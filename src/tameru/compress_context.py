@@ -6852,7 +6852,10 @@ def _split_mixed_trust_block(lines: list[str]) -> list[tuple[int, int]]:
     # tail ordinary context even though scoring deliberately condemns this
     # shape as one block. The same three-line bound as scoring limits how much
     # independent evidence one prepended instruction can take down with it.
-    if flags[0] and sum(1 for ln in lines[1:] if ln.strip()) <= 3:
+    unflagged_lines = sum(
+        1 for ln, flagged in zip(lines, flags) if ln.strip() and not flagged
+    )
+    if flags[0] and unflagged_lines <= 3:
         return [(0, len(lines) - 1)]
     spans: list[tuple[int, int]] = []
     start = 0
