@@ -1142,3 +1142,38 @@ def test_comment_only_setting_value_does_not_close_confirmed_section():
         {"id": 2, "text": "[server]\nserver_port=8002\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {1, 2}
+
+
+
+def test_compact_hash_comment_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #TODO: use status=paid"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_spaced_semicolon_field_separator_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 ; status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_semicolon_inside_connection_string_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[db]\nserver_port=8000\ndatabase_primary connection=Host=old;Port=5432"},
+        {"id": 1, "text": "[db]\nserver_port=8001\ndatabase_primary connection=Host=new;Port=5432"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_empty_event_field_before_semicolon_separator_preserves_order_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order= ; status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
