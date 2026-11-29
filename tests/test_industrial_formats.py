@@ -1378,6 +1378,8 @@ def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
         '[0x%04x] [INFO] {"status":"ok"} heartbeat',
         '[0x%04x] {ERROR:disk full, code: 42} recovery failed',
         '[0x%04x] {ERROR:disk full code: 42} recovery failed',
+        '[0x%04x] {ERROR:disk full} recovery failed',
+        '[0x%04x] {INFO:true} heartbeat',
         '[0x%04x] {INFO:{worker: "alpha"}} heartbeat',
         '[0x%04x] {INFO:"worker-alpha"} heartbeat',
         '[0x%04x] [NaN 49]',

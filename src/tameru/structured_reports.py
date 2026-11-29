@@ -337,9 +337,11 @@ def _json_adjacent_array_shape(text: str) -> bool:
             bare_value = False
             if key_match is not None:
                 value = rest[key_match.end():].lstrip()
-                bare_value = (bool(value)
-                              and value[0] not in '{["\'+-0123456789'
-                              and re.match(r"(?:true|false|null)\b", value) is None)
+                bare_value = (
+                    re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*}", value) is not None
+                    and re.match(r"(?:true|false|null)\s*}", value) is None
+                    and re.match(r"(?:nan|inf(?:inity)?)\s*}", value,
+                                 re.IGNORECASE) is None)
             log_key = (key_match is not None
                        and bare_value
                        and key_match.group(1).isupper()
