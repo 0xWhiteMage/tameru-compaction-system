@@ -67,9 +67,11 @@ from .supersession import (
     apply_supersession,
     _append_scoped,
     _assignments,
+    _ASSIGN_RE,
     _document_headers,
     _document_scopes,
     _confirmed_settings_scopes,
+    _distinctive_key,
     _line_scopes,
     _supersedes,
     _SUPERSESSION_MARKERS,
@@ -2147,7 +2149,9 @@ def _marked_lines(kept_lines: list[str]) -> list[str]:
     return [
         o for o in kept_lines
         if (any(m in o.casefold() for m in _SUPERSESSION_MARKERS)
-                or _assignments(o) or _eq_assignment_line(o))
+                or _assignments(o)
+                or ((m := _ASSIGN_RE.match(o)) is not None
+                    and _distinctive_key(m["key"], m["op"])))
     ]
 
 
