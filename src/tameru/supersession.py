@@ -707,8 +707,7 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         pass
     else:
         m = _ASSIGN_RE.match(line)
-        if (kind is not None or m is None or not _distinctive_key(m["key"], m["op"])
-                or _spaced_equals_event(m, line, True)):
+        if kind is not None or m is None or _spaced_equals_event(m, line, True):
             state[7] = None
     return state[7]
 
@@ -821,7 +820,12 @@ def _scope_state(scope) -> list:
         opener = scope[1][0] if len(scope) > 1 and scope[1] else "```"
         marker = re.match(r"(`{3,}|~{3,})", opener.lstrip())
         return [_FENCED_SCOPE, [], {}, marker.group(0) if marker else "```", opener]
-    return [scope[0], list(scope[1]), {}] if scope else ["", [], {}]
+    state = [scope[0], list(scope[1]), {}] if scope else ["", [], {}]
+    if scope and len(scope) > 2:
+        _config_segment_state(state)
+        state[6] = scope[2] if scope[2] is not None else 0
+        state[7] = scope[2]
+    return state
 
 
 def _document_scopes(text: str) -> dict[str, tuple]:
@@ -830,18 +834,21 @@ def _document_scopes(text: str) -> dict[str, tuple]:
     comparisons. A repeated line keeps its last occurrence's scope,
     matching ``orig_index``'s last-index convention."""
     state: list = ["", [], {}]
+    _config_segment_state(state)
     out: dict[str, tuple] = {}
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
         prev_opener = state[4] if len(state) > 4 else None
+        in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
+        segment = _config_segment(state, line, kind, in_string)
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
         if kind:
             continue
-        out[line] = (state[0], tuple(state[1]))
+        out[line] = (state[0], tuple(state[1]), segment)
     return out
 
 
@@ -903,10 +910,11 @@ def _append_scoped(after: str, lines: list[str], scope_of, headers, emit=None) -
             continue
         if scope and "\x1f" in scope[0]:
             continue
-        if scope and scope != cur and headers.get(scope):
-            out_lines.append(headers[scope])
+        base_scope = scope[:2] if scope else scope
+        if scope and base_scope != cur and headers.get(base_scope):
+            out_lines.append(headers[base_scope])
         if scope:
-            cur = scope
+            cur = base_scope
         out_lines.append(emit(line) if emit else line)
     if not out_lines:
         return after
@@ -940,7 +948,7 @@ def _same_setting(k1: str, k2: str, scopes: dict[str, set[str]]) -> bool:
     return b1 == _key_parts(k2)[1] and len(scopes.get(b1, ())) <= 1
 
 
-def _reassigns(newer: str, older: str, scopes=None) -> bool:
+def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bool:
     """True when both texts assign the same distinctive key and ``newer``
     gives it a different value — a later definition superseding an earlier
     one (``connect_timeout_ms = 30000`` then ``connect_timeout_ms = 5000``).
@@ -949,10 +957,10 @@ def _reassigns(newer: str, older: str, scopes=None) -> bool:
     DIFFERENT section is never read as this setting being redefined; a
     side whose scope is unknown compares unscoped, as before."""
     n_scope, o_scope = scopes or (None, None)
-    new_kv = _assignments_tracked(newer, _scope_state(n_scope))
+    new_kv = _assignments_tracked(newer, _scope_state(n_scope), confirmed_scopes=confirmed_scopes)
     if not new_kv:
         return False
-    old_kv = _assignments_tracked(older, _scope_state(o_scope))
+    old_kv = _assignments_tracked(older, _scope_state(o_scope), confirmed_scopes=confirmed_scopes)
     scopes = _scope_sets((new_kv, old_kv))
     return any(_same_setting(k_new, k, scopes) and new_kv[k_new] != v
                for k, v in old_kv.items()
@@ -1101,6 +1109,7 @@ def _supersedes(
     scopes=None,
     newer_scope: str | None = None,
     older_scope: str | None = None,
+    confirmed_scopes=None,
 ) -> bool:
     """True when `newer` explicitly marks `older` stale.
 
@@ -1137,7 +1146,7 @@ def _supersedes(
             and newer_scope != older_scope
         ):
             return False
-        return _reassigns(newer, older, scopes=scopes)
+        return _reassigns(newer, older, scopes=scopes, confirmed_scopes=confirmed_scopes)
 
     # Content overlap: at least two *distinctive* (non-filler) terms shared.
     return _meaningful_overlap(_content_terms(newer), _content_terms(older))
@@ -1383,7 +1392,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     or element[1].startswith(anc[1] + ".")
                 ):
                     continue
-                if element[0] == "par" and anc[1] not in enters[first_dependent][1]:
+                if element[0] == "par" and not any(
+                    parent == anc[1] for _indent, parent in enters[first_dependent][1]
+                ):
                     continue
                 if any(j in kept_ids and j not in stale and j != bid
                        and j < first_dependent

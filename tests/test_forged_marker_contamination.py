@@ -210,6 +210,23 @@ def test_kept_reassignment_still_vetoes_the_stale_value():
     )
 
 
+def test_explicit_notice_does_not_remove_generic_status_rows():
+    from tameru.compress_context import compress_context
+    text = (
+        "status = old for orders\nstatus = new for orders  # is now active\n"
+        + "\n".join("ordinary filler row %d" % i for i in range(100))
+    )
+    result = compress_context(text, "status", ccr=False, citations=False)
+    assert "status = old" in result.compressed_text
+    assert "status = new" in result.compressed_text
+
+
+def test_nondistinctive_assignment_rows_are_not_marked_for_stale_scans():
+    import tameru.compress_context as cc
+    assert "status = paid" not in cc._marked_lines(["status = paid"])
+    assert "redirect_template target=new" in cc._marked_lines(["redirect_template target=new"])
+
+
 def test_envelope_lines_without_positions_cannot_veto_by_reassignment():
     """Fact-floor candidates and kept lines inside a JSON envelope have no
     index in ``orig_index`` (the index covers envelope lines only). An

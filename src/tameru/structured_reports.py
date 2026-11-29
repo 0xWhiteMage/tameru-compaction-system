@@ -383,6 +383,50 @@ def _evident_report_format(root: Any) -> str | None:
     return kind
 
 
+def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
+                             already_scanned: int, max_fields: int) -> bool | None:
+    """True when a recognized report object starts a later line.
+
+    The contiguous prefix scan stops at prose. Report formats are atomic,
+    so probe only line-leading object openings after that stop, within the
+    same record budget; arbitrary braces inside log text are not decoded.
+    ``None`` means that budget ran out before a later object opening could
+    be classified, so the caller must fail open.
+    """
+    if hint == 'json':
+        return False
+    decoder = json.JSONDecoder(
+        object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
+        parse_constant=_reject_constant,
+    )
+    scanned = already_scanned
+    pos = start
+    while pos < len(text):
+        line_end = text.find('\n', pos)
+        if line_end < 0:
+            line_end = len(text)
+        line_start = pos
+        while line_start < line_end and text[line_start] in ' \t\r':
+            line_start += 1
+        if line_start < line_end and text[line_start] == '{':
+            if scanned >= max_records:
+                return None
+            scanned += 1
+            try:
+                root, _end = decoder.raw_decode(text, line_start)
+            except json.JSONDecodeError:
+                pass
+            except (ValueError, RecursionError):
+                return None
+            else:
+                if _evident_report_format(root) is not None:
+                    return True
+                pos = _end
+                continue
+        pos = line_end + 1
+    return False
+
+
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
         return None
@@ -420,7 +464,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     while scanned_values < max_records:
                         while scan_pos < len(text) and text[scan_pos].isspace():
                             scan_pos += 1
-                        if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                        if scan_pos >= len(text):
                             break
                         try:
                             suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
@@ -439,6 +483,14 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if scan_budget_exhausted:
                     return ReportSelection(hint, text, 0, 0,
                                            'JSON prefix scan record limit reached; original preserved', False)
+                if not report_in_prefix:
+                    line_report = _line_start_report_after(
+                        text, scan_pos, hint, max_records, scanned_values, max_fields
+                    )
+                    if line_report is None:
+                        return ReportSelection(hint, text, 0, 0,
+                                               'later JSON object could not be classified; original preserved', False)
+                    report_in_prefix = line_report
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)

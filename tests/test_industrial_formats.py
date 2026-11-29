@@ -809,6 +809,29 @@ def test_malformed_object_suffix_with_hyphenated_key_preserves_original():
 
 
 
+def test_json_scalar_before_pretty_notebook_preserves_original():
+    import json as _json
+    summary = '{"failed": 1, "suite": "orders"}'
+    source, _ = _notebook()
+    notebook = _json.dumps(_json.loads(source), indent=1)
+    text = summary + "\n42\n" + notebook
+    result = compress_context(text, "failed suite", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_banner_before_pretty_sarif_preserves_original():
+    import json as _json
+    summary = '{"failed": 1, "suite": "orders"}'
+    sarif = _json.dumps({
+        "version": "2.1.0",
+        "runs": [{"results": [{"message": "checkout failed"}]}],
+    }, indent=1)
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = summary + "\nbanner output\n" + sarif + "\n" + logs
+    result = compress_context(text, "failed suite", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
 def test_json_summary_before_report_and_long_logs_preserves_original():
     summary = '{"failed": 1, "suite": "orders"}'
     report = '{"errors":[{"message":"checkout failed"}],"data":null}'
@@ -1040,6 +1063,55 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         lines.insert(10, "[1,2,3]")
         text = "\n".join(lines)
         assert adapt_format(text, "999").format != "csv", row
+
+
+def test_nested_report_shaped_object_does_not_count_as_later_report():
+    import json as _json
+    from tameru.structured_reports import select_report
+    outer = _json.dumps({
+        "outer": {"errors": [{"message": "nested"}], "data": None},
+    }, indent=1)
+    text = '{"status": "ok"}\nbanner output\n' + outer + '\nplain output\n'
+    assert select_report(text, [], max_records=5, max_record_chars=1000, max_fields=100) is None
+
+
+def test_scan_budget_banner_before_pretty_sarif_preserves_original():
+    import json as _json
+    from tameru.industrial import IndustrialLimits
+    first = '{"status": "ok"}'
+    second = '{"passed": 18}'
+    sarif = _json.dumps({
+        "version": "2.1.0",
+        "runs": [{"results": [{"message": "checkout failed"}]}],
+    }, indent=1)
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\nbanner output\n" + sarif + "\n" + logs
+    result = compress_context(
+        text, "checkout failed", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
+def test_ambiguous_later_report_object_fails_open():
+    from tameru.structured_reports import select_report
+    text = (
+        '{"status": "ok"}\nbanner output\n'
+        '{"version":"2.1.0","version":"2.1.0","runs":[]}'
+    )
+    selection = select_report(
+        text, [], max_records=5, max_record_chars=1000, max_fields=100,
+    )
+    assert selection is not None
+    assert not selection.safe
+
+
+def test_malformed_hex_array_rows_preserve_original():
+    lines = ["[0x20,alpha,beta]"] * 100
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text
 
 
 def test_missing_comma_numeric_array_rows_do_not_become_csv():

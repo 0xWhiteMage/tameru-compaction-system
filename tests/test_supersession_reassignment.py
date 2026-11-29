@@ -411,6 +411,24 @@ def test_orphaned_subtable_drags_its_array_element():
     assert scored[2]["emit_prefix"] == ["[[servers]]", "[servers.tls]"]
 
 
+def test_orphaned_nested_yaml_keeps_outer_parent_when_repeated_later():
+    # A repeated parent header lower in the surviving block cannot scope the
+    # updated line above it, so the restored child header still needs its outer parent.
+    scored = [
+        {"id": 0, "text": "intro", "start": 0, "end": 0},
+        {
+            "id": 1,
+            "text": "database:\n  connection:\n    connect_timeout_ms: 30000",
+            "start": 1,
+            "end": 3,
+        },
+        {"id": 2, "text": "    connect_timeout_ms: 5000\ndatabase:", "start": 4, "end": 5},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert 1 not in kept
+    assert scored[2]["emit_prefix"] == ["database:", "  connection:"]
+
+
 def test_header_reemitted_when_decision_cache_dropped_the_stale_block():
     # A replayed frozen 'drop' removes the stale block before supersession
     # runs — without it in the analysis, the dependent loses its section
@@ -1068,6 +1086,23 @@ def test_comment_only_assignment_is_not_settings_evidence():
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
 
+
+
+def test_common_setting_does_not_close_confirmed_section():
+    from tameru.compress_context import compress_context
+    old = "redirect_template target = old"
+    new = "redirect_template target = new"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "host = localhost",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "redirect_template", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
 
 
 def test_valid_spaced_option_in_later_repeated_section_still_supersedes():
