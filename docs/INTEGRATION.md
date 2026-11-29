@@ -207,5 +207,9 @@ Whatever the harness, follow the rules below and the [repository guide](REPOSITO
   `role`/`content` dict list for `tameru.transcript`. Never import the
   host framework.
 - Keep CCR off in adapters with no retrieval path. The built-in secrets screen gates persistence but does not redact returned text; see [recovery and limitations](USAGE.md#recovery-storage-ccr).
-- Respect `fail_open`: when a result fails open the adapter must leave the
-  payload untouched, not substitute a degraded rewrite.
+- Respect the fallback kind. Ordinary `fail_open` means the engine is uncertain and
+  the adapter must leave the payload untouched, not substitute a degraded rewrite.
+  A result with both `fail_open` and `screened` is different: trust screening removed
+  instruction-shaped content and the engine returned a bounded safe fallback rather
+  than the original. Adapters may retain that screened fallback; they must not replace
+  it with the unscreened original.

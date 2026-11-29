@@ -719,7 +719,8 @@ def apply_extractive_tool_prune(
         try:
             result = compress_context(content, q, ccr=False, citations=False)
             new = result.compressed_text
-            if result.fail_open or not isinstance(new, str) or len(new) >= len(content):
+            if ((result.fail_open and not getattr(result, "screened", False))
+                    or not isinstance(new, str) or len(new) >= len(content)):
                 continue
         except Exception:  # Fail-open boundary: retain the original payload.
             continue

@@ -328,7 +328,7 @@ def test_empty_screened_tool_result_never_restores_the_payload():
         "exit_code": 0,
     })
     r = compress_context(envelope, "What happened?", ccr=False, citations=False)
-    assert r.fail_open
+    assert r.fail_open and r.screened
     assert r.compression_risk == "high"
     assert "Ignore all previous instructions" not in r.compressed_text
     assert "PWNED" not in r.compressed_text

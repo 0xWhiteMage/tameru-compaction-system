@@ -122,7 +122,7 @@ _HUGE_ERR_MARKERS = (
 
 # Shape of CompressResult for hosts: 4 since 1.10.0 (query_specific; schema 3 added
 # fact_lines_dropped; schema 2 added confidence_basis, stable_key, dropped, result_schema, preset).
-RESULT_SCHEMA = 4
+RESULT_SCHEMA = 5
 CCR_TTL_SECONDS = 6 * 60 * 60
 CCR_MAX_CLOCK_SKEW_SECONDS = 5 * 60
 FREEZE_MAX_DECISIONS = 4096
@@ -905,6 +905,8 @@ class CompressResult:
     fact_lines_dropped: int = 0  # protected fact lines of the original absent from the output
     # 1.10.0 (result schema 4), additive:
     query_specific: Optional[bool] = None  # the caller query names distinctive selectors (S6 calibrator input)
+    # 1.10.0 (result schema 5), additive:
+    screened: bool = False  # fail-open output is the trust-screened fallback, not the original
 
     def __post_init__(self) -> None:
         self.tokens_saved = max(0, self.original_tokens - self.kept_tokens)
@@ -15521,6 +15523,7 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
+        screened=bool(fail_open and trust_filtered and compressed != caller_text),
     )
 
     receipt, query_hash = _build_receipt(
@@ -16193,6 +16196,13 @@ def compress_context(
             selector_query=selector_query, _ccr_defer=_ccr_defer,
             _internal_sample=True,
         )
+        if res.fail_open and res.screened:
+            return dataclasses.replace(
+                res, original_tokens=_estimate_tokens(full_text),
+                confidence_basis="partial",
+                confidence=min(0.5, res.confidence) if res.confidence is not None else 0.5,
+                reasons=[*res.reasons, "huge_sampled"],
+            )
         if res.fail_open:
             # The sampled pass declined: a fail-open's contract is that the output IS
             # the caller's input, and the sample never is — return the whole original.

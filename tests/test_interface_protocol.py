@@ -139,7 +139,7 @@ def test_errors_never_echo_request_text():
 
 def test_version_info_and_describe():
     info = protocol.version_info()
-    assert info["engine"] == ENGINE_VERSION and info["protocol"] == 3 and info["result_schema"] == 4
+    assert info["engine"] == ENGINE_VERSION and info["protocol"] == 3 and info["result_schema"] == 5
     assert info["presets"] == ["dsh-tool-result@1", "tool-result@1"]
     assert info["capabilities"]["selector_query"] is True
     assert info["capabilities"]["plan"]["max_items"] == protocol.MAX_PLAN_ITEMS
@@ -148,7 +148,7 @@ def test_version_info_and_describe():
     json.dumps(info)
     res = compress_context("x\n" * 50, "x", ccr=False)
     assert protocol.describe(res, preset="p", decision=Decision(True, "ok")) == {
-        "result_schema": 4, "preset": "p", "decision": {"accept": True, "reason": "ok", "basis": None}}
+        "result_schema": 5, "preset": "p", "decision": {"accept": True, "reason": "ok", "basis": None}}
 
 
 def test_result_dict_keeps_the_v1_keys():
@@ -156,7 +156,7 @@ def test_result_dict_keeps_the_v1_keys():
     keys = set(protocol.result_to_dict(res))
     assert keys == {"text", "fail_open", "original_tokens", "kept_tokens", "tokens_saved_pct", "risk",
                     "confidence", "content_type", "reasons", "sanitized", "result_schema"} | {
-        "confidence_basis", "stable_key", "dropped", "preset", "fact_lines_dropped", "query_specific"}
+        "confidence_basis", "stable_key", "dropped", "preset", "fact_lines_dropped", "query_specific", "screened"}
         # result schema 2 + 3 + 4, additive
 
 
