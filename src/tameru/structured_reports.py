@@ -273,23 +273,16 @@ def _json_structured_suffix(text: str) -> bool:
     """True when a suffix plausibly opens another JSON document.
 
     A leading bracket alone is not enough: log levels and timestamps use the
-    same spelling. Complete JSON is decisive. For truncated JSON, the first
-    token after the opener still has JSON shape; a bracketed log word does
-    not, so concatenated truncated reports fall through validation while
-    ordinary logs remain prose.
+    same spelling. This is a lexical shape check only: it must not decode a
+    pending record, since callers use it exactly at their record budget.
     """
     stripped = text.lstrip()
     if not stripped.startswith(('{', '[')):
         return False
-    try:
-        json.JSONDecoder().raw_decode(stripped, 0)
-        return True
-    except json.JSONDecodeError:
-        pass
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+    if rest[0] in '{["}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
     if scalar is None:
@@ -344,11 +337,6 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                                    'ambiguous or excessive JSON structure; original preserved', False)
         else:
             trailing = text[prefix_end:]
-            try:
-                structured_suffix = _json_structured_suffix(trailing)
-            except (ValueError, RecursionError):
-                return ReportSelection(hint, text, 0, 0,
-                                       'ambiguous or excessive JSON structure; original preserved', False)
             if trailing.strip():
                 candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
                 if (candidate_lines <= max_records

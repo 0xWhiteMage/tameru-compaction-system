@@ -871,6 +871,8 @@ def test_over_limit_ndjson_scan_stays_within_record_budget(monkeypatch):
     def counting_raw_decode(decoder, text, *args, **kwargs):
         if text == source and not kwargs:
             decode_calls.append(args[0] if args else 0)
+        elif text != source and not kwargs:
+            decode_calls.append("suffix")
         return original_raw_decode(decoder, text, *args, **kwargs)
 
     monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
@@ -878,15 +880,17 @@ def test_over_limit_ndjson_scan_stays_within_record_budget(monkeypatch):
     assert not result.applied
     assert result.text == source
     assert len(decode_calls) == 4
-
+    assert "suffix" not in decode_calls
 
 
 def test_bracketed_log_after_scan_budget_stays_compressible():
+    from tameru.industrial import IndustrialLimits
     first = '{"failed": 1, "suite": "orders"}'
     second = '{"passed": 18, "suite": "orders"}'
     logs = "\n".join("[INFO] worker-alpha processed order=%d" % i for i in range(80))
     text = first + "\n" + second + "\n" + logs
-    result = compress_context(text, "order 79", ccr=False, citations=False)
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order 79", ccr=False, citations=False, limits=limits)
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
 
