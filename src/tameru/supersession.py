@@ -1352,6 +1352,21 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     return True
 
 
+def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None) -> list:
+    """Reconstruct the parser state captured at a scored block boundary."""
+    state = [entry[0], list(entry[1]), {}, None, None, in_string]
+    _config_segment_state(state)
+    state[6] = segment[0]
+    state[7] = segment[1]
+    state[8] = bool(segment[2])
+    state[9] = copy.deepcopy(segment[3]) if len(segment) > 3 else None
+    names = tuple(p for _indent, p in state[1])
+    if len(entry) > 2:
+        for index, count in enumerate(entry[2]):
+            state[10][(state[0], names[:index + 1])] = count
+    return state
+
+
 def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple) -> bool:
     """True when ``opener`` precedes content needing ``element``'s scope."""
     header = opener[2]
@@ -1489,7 +1504,6 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     enters: dict[int, tuple] = {}
     segment_enters: dict[int, tuple[int, int | None, bool]] = {}
     string_enters: dict[int, str | None] = {}
-    scope_snapshots: dict[int, list] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
@@ -1500,7 +1514,6 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             for index in range(len(parent_names))
         )
         enters[i] = (scope_state[0], tuple(scope_state[1]), parent_occurrences)
-        scope_snapshots[i] = copy.deepcopy(scope_state)
         segment_enters[i] = (scope_state[6], scope_state[7],
                              bool(len(scope_state) > 8 and scope_state[8]),
                              scope_state[9] if len(scope_state) > 9 else None)
@@ -1566,7 +1579,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                        or enters[i][2][index] == element[3])
                                   for index, (_i, p) in enumerate(enters[i][1]))))
                  and not any(existing[0] == element[0] and existing[1] == element[1]
-                             and _opens_with_header(texts[i], element, scope_snapshots[i], existing)
+                             and _opens_with_header(texts[i], element, _entry_scope_state(enters[i], segment_enters[i], string_enters[i]), existing)
                              for existing in defines.get(i, ()))),
                 None,
             )
