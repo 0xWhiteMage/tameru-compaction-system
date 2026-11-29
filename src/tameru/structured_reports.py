@@ -264,7 +264,7 @@ def _json_nonfinite_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
-    while pos < len(rest) and rest[pos] in ' \t':
+    while pos < len(rest) and rest[pos].isspace():
         pos += 1
     if pos == len(rest) or rest[pos] == ',':
         return True
