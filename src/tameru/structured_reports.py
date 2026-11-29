@@ -334,7 +334,14 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if not (rest[0] in '{["\'}]'
                     or _JSON_KEY_LINE_RE.match(rest) or key_match):
                 return False
+            bare_value = False
+            if key_match is not None:
+                value = rest[key_match.end():].lstrip()
+                bare_value = (bool(value)
+                              and value[0] not in '{["\'+-0123456789'
+                              and re.match(r"(?:true|false|null)\b", value) is None)
             log_key = (key_match is not None
+                       and bare_value
                        and key_match.group(1).isupper()
                        and key_match.group(1).casefold()
                        in {"info", "error", "warn", "warning", "debug", "trace",
@@ -357,6 +364,9 @@ def _json_adjacent_array_shape(text: str) -> bool:
         is_hex = token is not None
         if token is None:
             token = _JSON_NONFINITE_TOKEN_RE.match(rest)
+            if (token is not None and token.end() < len(rest)
+                    and rest[token.end()].isalpha()):
+                token = None
         if token is not None:
             pos = token.end()
             if pos == len(rest) or rest[pos] == ',':
@@ -386,8 +396,16 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     continue
                 return False
             return True
-        return (_json_literal_array_shape(rest)
-                or _json_numeric_array_shape(rest))
+        if (_json_literal_array_shape(rest)
+                or _json_numeric_array_shape(rest)):
+            return True
+        close = current.find(']')
+        if close >= 0:
+            tail = current[close + 1:].lstrip()
+            if tail.startswith(('[', '{')):
+                current = tail
+                continue
+        return False
     return True
 
 
