@@ -1245,3 +1245,17 @@ def test_scan_budget_unicode_indented_hex_array_preserves_original():
         limits=IndustrialLimits(max_records=2),
     )
     assert result.compressed_text == text
+
+
+def test_report_probe_uses_physical_lines_and_shared_whitespace():
+    from tameru.structured_reports import select_report
+    sarif = '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"x"}},"results":[]}]}'
+    first = '{"failed": 1, "suite": "orders"}'
+    for separator, indent in (("\r", ""), ("\n", "\u00a0")):
+        text = separator.join((first, "ordinary prose", indent + sarif))
+        selection = select_report(
+            text, [], max_records=10, max_record_chars=2000, max_fields=100,
+        )
+        assert selection is not None
+        assert not selection.safe
+        assert selection.text == text
