@@ -210,14 +210,14 @@ def test_kept_reassignment_still_vetoes_the_stale_value():
     )
 
 
-def test_explicit_newer_status_removes_stale_status_line():
+def test_explicit_notice_does_not_remove_generic_status_rows():
     from tameru.compress_context import compress_context
     text = (
         "status = old for orders\nstatus = new for orders  # is now active\n"
         + "\n".join("ordinary filler row %d" % i for i in range(100))
     )
     result = compress_context(text, "status", ccr=False, citations=False)
-    assert "status = old" not in result.compressed_text
+    assert "status = old" in result.compressed_text
     assert "status = new" in result.compressed_text
 
 
