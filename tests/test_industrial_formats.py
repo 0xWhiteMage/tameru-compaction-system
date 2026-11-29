@@ -1391,6 +1391,7 @@ def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
         '[0x%04x] [12:34:56] [1,2]',
         '[0x%04x] [123abc] [1,2]',
         '[0x%04x] [2024-01-02] [1,2]',
+        '[0x%04x] [2024-01-02], [1,2]',
     )
     for row in rows:
         sample = row % 1
