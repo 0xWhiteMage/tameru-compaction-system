@@ -4467,7 +4467,8 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         # and never when the caller pinned it (a pinned drop cancels the
         # compaction via pin-loss fail-open).
         masked = _triple_quoted_lines(original_text or "")
-        eligible = [ln for ln in marked if ln not in masked]
+        eligible = [ln for ln in kept if ln not in masked]
+        superseding = [ln for ln in marked if ln not in masked]
         pinned_lines = _PINNED_LINES.get()
         orig_counts = collections.Counter(original_text.split("\n")) if original_text else {}
         # A line can only be superseded by a same-key peer: precount the
@@ -4484,7 +4485,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             and ln in orig_index
             and orig_counts.get(ln, 0) == 1
             and ln not in pinned_lines
-            and _fact_superseded_in(ln, eligible, orig_index, scopes, bounded, scope_of, confirmed_scopes)
+            and _fact_superseded_in(ln, superseding, orig_index, scopes, bounded, scope_of, confirmed_scopes)
         }
         if stale:
             kept = [ln for ln in kept if ln not in stale]
