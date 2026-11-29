@@ -10471,7 +10471,7 @@ def _render(
                     dropped_tokens += d["tokens"]
                     d_text = d.get("full_text") or d["text"]
                     if d.get("trust_risk") and not d.get("pinned"):
-                        stub = "[§] (flagged block withheld)"
+                        stub = _FLAGGED_BLOCK_WITHHELD
                     else:
                         head = d_text.split("\n", 1)[0][:60]
                         tail = d_text.rsplit("\n", 1)[-1][:60]
@@ -10669,6 +10669,9 @@ def cache_wrap(compressed: str, query: str) -> str:
         "</compressed_context>\n\n"
         f"Answer the question: {safe_query}"
     )
+
+
+_FLAGGED_BLOCK_WITHHELD = "[§] (flagged block withheld)"
 
 
 def _block_fingerprint(block: dict[str, Any]) -> str:
@@ -13511,18 +13514,29 @@ def _apply_cost_gates(
     # injection-shaped paragraph in a two-line answer, or a document whose
     # lines all mention "ignore the system clock". A caller can only recover
     # from a fail-open, so an empty render fails open like any other doubt.
+    trust_filtered = any(
+        b.get("trust_risk") and not b.get("pinned") and b["id"] not in kept
+        for b in scored
+    )
     if not fail_open and (body_empty or not compressed.strip()) and caller_text.strip():
-        compressed = caller_text
-        kept = {b["id"] for b in scored}
+        # The fallback may restore uncertainty, never a screening decision:
+        # when the empty render is empty because instruction-shaped blocks
+        # were filtered, returning the caller's bytes would put those blocks
+        # back at the trust boundary's head. A screened empty result still
+        # fails open — the verdict is what the host needs — but only ordinary
+        # emptiness restores the original text.
+        if not trust_filtered:
+            compressed = caller_text
+            kept = {b["id"] for b in scored}
+        elif not compressed.strip():
+            compressed = _FLAGGED_BLOCK_WITHHELD
+        elif body_empty:
+            compressed = compressed.rstrip("\n") + "\n" + _FLAGGED_BLOCK_WITHHELD
         fail_open = True
         risk = "high"
         recall = 0.0
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
-    trust_filtered = any(
-        b.get("trust_risk") and not b.get("pinned") and b["id"] not in kept
-        for b in scored
-    )
 
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
@@ -13580,7 +13594,7 @@ def _apply_cost_gates(
         recall = 0.0
         kept_tokens = estimate_tokens(compressed)
 
-    if fail_open and compressed != caller_text:
+    if fail_open and compressed != caller_text and not trust_filtered:
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
     return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
