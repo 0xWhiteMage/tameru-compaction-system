@@ -289,11 +289,13 @@ def _json_structured_suffix(text: str) -> bool:
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["' or (stripped[0] == '{' and rest[0].isalpha()):
+    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*:", rest)):
         return True
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
-    return (scalar is not None
-            and (scalar.end() == len(rest) or rest[scalar.end()] in ' \t\r\n,]}'))
+    if scalar is None:
+        return False
+    return (scalar.end() == len(rest) or rest[scalar.end()] in ' \t\r\n,]}'
+            or rest[scalar.end()].isalpha())
 
 
 def _json_share(text: str) -> float:
@@ -340,9 +342,12 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             except (ValueError, RecursionError):
                 return ReportSelection(hint, text, 0, 0,
                                        'ambiguous or excessive JSON structure; original preserved', False)
-            if (trailing.strip() and report_format(prefix_root) is None
-                    and not structured_suffix):
-                return None
+            if trailing.strip():
+                if report_format(prefix_root) is not None:
+                    return ReportSelection(hint, text, 0, 0,
+                                           'recognized report has trailing output; original preserved', False)
+                if not structured_suffix:
+                    return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
         if exc.msg == 'Extra data':
