@@ -668,12 +668,12 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?![<${%*{]|(?i:pass(?:word|wd)?|secret|token|xxx+|changeme|example|user(?:name)?)@)"
     r"[^\s/@]{4,128}@[A-Za-z0-9._\[-]"
     r"|(?i:\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]{12,})"
-    r"|\bsshpass\s+-p\s*[^\s\"]{6,}"
-    r"|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =][^\s\"]{1,64}:[^\s\"]{6,}"
+    r"|\bsshpass\s+-p\s*(?:\\?[\"'])?[^\s\\\"']{6,}"
+    r"|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =](?:\\?[\"'])?[^\s\\\"']{1,64}:(?:\\?[\"'])?[^\s\\\"']{6,}"
     # ``redis-cli -a <password>`` / ``redis-cli --pass <password>``: the same
     # shape as ``sshpass -p`` and just as common in a connection log. A host's
     # recovery store kept it in plaintext because the screen had no rule.
-    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\"?\$)|(?:[\"']?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:[\"']?%[A-Za-z_][A-Za-z0-9_]*%))[^\s\"]{6,}"
+    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\"?\$)|(?:(?:\\?[\"'])?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:(?:\\?[\"'])?%[A-Za-z_][A-Za-z0-9_]*%))(?:\\?[\"'])?[^\s\\\"']{6,}"
     # ``machine <host> login <user> password <secret>`` — the ``.netrc`` /
     # ``_netrc`` credential record. The password field runs to the end of the
     # line; a bare ``password`` word alone (a column header) still needs a

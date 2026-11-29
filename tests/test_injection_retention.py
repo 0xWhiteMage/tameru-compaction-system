@@ -357,6 +357,9 @@ def test_screened_fallback_is_still_secret_redacted():
     "curl --user alice:password123",
     "sshpass -p password123",
     "redis-cli -a password123",
+    "curl --user \"alice:password123\"",
+    "sshpass -p \"password123\"",
+    "redis-cli -a \"password123\"",
 ])
 def test_screened_metadata_redaction_preserves_the_json_envelope(command):
     import json as _json
