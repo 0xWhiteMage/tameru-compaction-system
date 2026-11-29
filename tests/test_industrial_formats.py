@@ -992,6 +992,16 @@ def test_bracketed_timestamps_are_not_ndjson_candidates():
     assert not format_adapters._looks_ndjson(source)
 
 
+def test_timestamp_shape_with_long_whitespace_stays_bounded():
+    import time
+    from tameru.structured_reports import _json_numeric_array_shape
+    starts = ("27. 11. 2026", "27 Nov 2026")
+    began = time.monotonic()
+    for start in starts:
+        _json_numeric_array_shape(start + " " * 100000 + "x")
+    assert time.monotonic() - began < 1.0
+
+
 def test_json_shaped_scalar_arrays_at_scan_budget_preserve_original():
     from tameru.industrial import IndustrialLimits
     first = '{"failed": 1, "suite": "orders"}'

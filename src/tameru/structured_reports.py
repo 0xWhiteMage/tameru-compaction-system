@@ -293,8 +293,9 @@ def _json_hex_array_shape(rest: str) -> bool:
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
-    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
-            or _JSON_MONTH_DATE_RE.match(rest)):
+    date_prefix = rest[:64]
+    if (_JSON_LOCALIZED_DATE_RE.match(date_prefix) or _JSON_LOGCAT_EPOCH_RE.match(date_prefix)
+            or _JSON_MONTH_DATE_RE.match(date_prefix)):
         return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
