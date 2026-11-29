@@ -226,11 +226,28 @@ def _with_gaps(
     return out
 
 
+def _jsonl_candidate_line(line: str) -> bool:
+    stripped = line.lstrip()
+    if stripped.startswith("{"):
+        return True
+    if not stripped.startswith("["):
+        return False
+    if _json_loads(stripped) is not None:
+        return True
+    rest = stripped[1:].lstrip()
+    if not rest:
+        return True
+    if rest[0] in '{["' or rest.startswith(("true", "false", "null")):
+        return True
+    scalar = re.match(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", rest)
+    return bool(scalar and (scalar.end() == len(rest) or rest[scalar.end()] in " \t\r\n,]"))
+
+
 def _looks_ndjson(text: str) -> bool:
     lines = _sample_nonblank_lines(text, 32)
     if len(lines) < 2:
         return False
-    candidates = sum(line.lstrip().startswith(("{", "[")) for line in lines[:32])
+    candidates = sum(_jsonl_candidate_line(line) for line in lines[:32])
     parsed = sum(_json_loads(line) is not None for line in lines[:32])
     sample = min(len(lines), 32)
     return candidates >= max(2, sample // 2) and parsed >= 1

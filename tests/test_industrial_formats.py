@@ -878,3 +878,15 @@ def test_over_limit_ndjson_scan_stays_within_record_budget(monkeypatch):
     assert not result.applied
     assert result.text == source
     assert len(decode_calls) == 4
+
+
+
+def test_bracketed_log_after_scan_budget_stays_compressible():
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    logs = "\n".join("[INFO] worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
+

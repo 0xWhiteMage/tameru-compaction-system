@@ -371,11 +371,10 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                         scanned_values += 1
                         if _evident_report_format(suffix_root) is not None:
                             report_in_prefix = True
-                    scan_budget_exhausted = False
-                    if scanned_values >= max_records:
-                        while scan_pos < len(text) and text[scan_pos].isspace():
-                            scan_pos += 1
-                        scan_budget_exhausted = scan_pos < len(text) and text[scan_pos] in '{['
+                    while scan_pos < len(text) and text[scan_pos].isspace():
+                        scan_pos += 1
+                    scan_suffix = scan_pos < len(text) and _json_structured_suffix(text[scan_pos:])
+                    scan_budget_exhausted = scanned_values >= max_records and scan_suffix
                 except (ValueError, RecursionError):
                     return ReportSelection(hint, text, 0, 0,
                                            'ambiguous or excessive JSON structure; original preserved', False)
@@ -385,7 +384,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
-                if not structured_suffix:
+                if not scan_suffix:
                     return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
