@@ -1177,3 +1177,22 @@ def test_empty_event_field_before_semicolon_separator_preserves_order_rows():
         {"id": 2, "text": "payment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_compact_semicolon_event_separator_preserves_order_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_numbered_reference_with_colon_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 #42: status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}

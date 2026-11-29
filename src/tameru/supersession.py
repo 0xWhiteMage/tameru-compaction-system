@@ -546,7 +546,7 @@ def _advance(state: list, line: str) -> str | None:
 
 _FIELD_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./-]*=")
 _EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_./-]*=")
-_NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;])")
+_NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;:])")
 
 
 def _unquoted_field_boundary(value: str) -> bool:
@@ -566,8 +566,8 @@ def _unquoted_field_boundary(value: str) -> bool:
             quote = ch
         elif ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
             return True
-        elif (ch == ";" and (i == 0 or value[i - 1] in " \t,")
-              and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None):
+        elif (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
+              and (i == 0 or value[i - 1] in " \t," or "=" not in value[:i])):
             return True
     return False
 
