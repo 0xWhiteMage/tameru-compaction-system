@@ -331,6 +331,8 @@ def _json_tail_shape(tail: str) -> bool | None:
             return True
         if following.startswith(('[', '{')):
             return None
+        if _JSON_SCALAR_VALUE_RE.match(following):
+            return True
         return False
     if tail.startswith(('[', '{')):
         return None
@@ -436,7 +438,8 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return shape
             if rest[pos].isspace():
                 return True
-            return rest[pos] in '.eE+-'
+            if rest[pos] in '.eE':
+                return True
         close = current.find(']')
         if close >= 0:
             tail = current[close + 1:].lstrip()
