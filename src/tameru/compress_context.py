@@ -13589,8 +13589,12 @@ def _apply_cost_gates(
         for part, occurrences in pin_occurrences.items()
     )
     if source_pin_loss:
-        compressed = caller_text
-        kept = {block['id'] for block in scored}
+        if trust_filtered:
+            if _FLAGGED_BLOCK_WITHHELD not in compressed:
+                compressed = compressed.rstrip("\n") + "\n" + _FLAGGED_BLOCK_WITHHELD
+        else:
+            compressed = caller_text
+            kept = {block['id'] for block in scored}
         fail_open = True
         risk = 'high'
         recall = 0.0

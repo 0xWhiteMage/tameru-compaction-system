@@ -344,7 +344,11 @@ def result_to_dict(result: Any, *, sanitized: bool = False, preset: str | None =
     ``screened``. Every v1 key keeps its meaning."""
     return {
         "text": result.compressed_text,
-        "fail_open": bool(result.fail_open),
+        # Schema≤4 decoders treat fail_open as "use the original". A screened
+        # fallback is safe output, not the original, so it is compatible only
+        # when presented as an actionable compression result; schema-5 callers
+        # still see the explicit screened marker.
+        "fail_open": bool(result.fail_open) and not bool(getattr(result, "screened", False)),
         "original_tokens": int(result.original_tokens),
         "kept_tokens": int(result.kept_tokens),
         "tokens_saved_pct": float(result.tokens_saved_pct),

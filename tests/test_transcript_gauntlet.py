@@ -225,3 +225,34 @@ def test_ordinary_fail_open_still_retains_original(monkeypatch):
     monkeypatch.setattr(t, "compress_context", lambda *a, **k: OrdinaryFallback())
     out, count = t.apply_extractive_tool_prune(messages, protect_last_tool=0, min_chars=100, timing_gate=False)
     assert count == 0 and out is messages
+
+
+def test_screened_size_boundary_cases(monkeypatch):
+    payload = "x" * 100
+    base = [{"role": "user", "content": "q"}, {"role": "tool", "content": payload}]
+
+    class Result:
+        fail_open = True
+        screened = True
+        def __init__(self, text): self.compressed_text = text
+
+    for text, expected in (("y" * 100, "y" * 100), ("z" * 101, "[§] (flagged block withheld)")):
+        monkeypatch.setattr(t, "compress_context", lambda *a, _text=text, **k: Result(_text))
+        out, count = t.apply_extractive_tool_prune(base, protect_last_tool=0, min_chars=1, timing_gate=False)
+        assert count == 1 and out[1]["content"] == expected
+
+
+def test_both_adapter_aliases_honor_screened_results(monkeypatch):
+    from tameru import agent_extractive_engine, hermes_extractive_engine
+
+    class Result:
+        compressed_text = "[§] (flagged block withheld)"
+        fail_open = True
+        screened = True
+
+    payload = "x" * 120
+    messages = [{"role": "user", "content": "q"}, {"role": "tool", "content": payload}]
+    monkeypatch.setattr(t, "compress_context", lambda *a, **k: Result())
+    for adapter in (agent_extractive_engine, hermes_extractive_engine):
+        out, count = adapter.apply_extractive_tool_prune(messages, protect_last_tool=0, min_chars=1, timing_gate=False)
+        assert count == 1 and "flagged block withheld" in out[1]["content"]
