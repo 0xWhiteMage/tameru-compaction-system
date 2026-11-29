@@ -738,11 +738,13 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 9:
+    while len(state) <= 10:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
+        elif len(state) == 10:
+            state.append({})
         else:
             state.append(None)
     if state[6] is None:
@@ -761,6 +763,9 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
+        if kind == "yaml" and len(state) > 10:
+            current_identity = _scope_identity(state)
+            state[10][current_identity] = state[10].get(current_identity, 0) + 1
         # A nested YAML mapping remains inside any active ancestor boundary;
         # a sibling mapping or a new INI section is outside those scopes.
         boundaries = _active_log_boundaries(state) if kind == "yaml" else []
@@ -876,6 +881,10 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                            and not _spaced_equals_event(m, line, in_setting_scope))
         par = "/".join(p for _i, p in state[1])
         parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
+        if len(state) > 10 and state[1]:
+            occurrence = state[10].get(_scope_identity(state), 1)
+            if occurrence > 1:
+                parent += "yaml" + str(occurrence)
         if assignment_shape and parent and presence is not None:
             base = m["key"] + "|" + m["op"] + "|" + m["indent"]
             presence.setdefault(base, set()).add(parent)
@@ -927,6 +936,9 @@ def _scope_state(scope) -> list:
             state[9] = scope[4]
         elif state[8]:
             state[9] = [_scope_identity(state)]
+        if len(scope) > 5 and len(state) > 10:
+            identity = _scope_identity(state)
+            state[10][identity] = max(state[10].get(identity, 0), scope[5])
     return state
 
 
@@ -962,7 +974,11 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             # that proves it.
             if not previous[3] and log_closed:
                 continue
-        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary)
+        occurrence = 1
+        if len(state) > 10 and state[1]:
+            occurrence = state[10].get(_scope_identity(state), 1)
+        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary,
+                     occurrence)
     return out
 
 

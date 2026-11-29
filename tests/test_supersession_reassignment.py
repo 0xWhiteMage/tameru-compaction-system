@@ -1674,3 +1674,21 @@ def test_repeated_yaml_heading_starts_fresh_log_boundary_scope():
     result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
     assert "connect_timeout_ms=3000" not in result.compressed_text
     assert "connect_timeout_ms=5000" in result.compressed_text
+
+
+def test_reopened_yaml_scope_cannot_cross_log_boundary_but_reassigns_inside():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    connect_timeout_ms=5000",
+        "    connect_timeout_ms=7000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert "connect_timeout_ms=3000" in result.compressed_text
+    assert "connect_timeout_ms=5000" not in result.compressed_text
+    assert "connect_timeout_ms=7000" in result.compressed_text
