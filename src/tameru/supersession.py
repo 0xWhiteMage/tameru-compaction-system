@@ -576,6 +576,9 @@ def _unquoted_field_boundary(value: str) -> bool:
     """A whitespace/comma key=value boundary outside quoted value text."""
     quote = None
     escaped = False
+    unquoted_equals = False
+    unquoted_url = False
+    unquoted_tail = ""
     for i, ch in enumerate(value):
         if quote is not None:
             if escaped:
@@ -587,12 +590,18 @@ def _unquoted_field_boundary(value: str) -> bool:
             continue
         if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
             quote = ch
-        elif ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
+            continue
+        if ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
             return True
-        elif (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
-              and (i == 0 or value[i - 1] in " \t,"
-                   or ("=" not in _unquoted_spelling(value[:i]) and "://" not in _unquoted_spelling(value[:i])))):
+        if (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
+                and (i == 0 or value[i - 1] in " \t,"
+                     or not (unquoted_equals or unquoted_url))):
             return True
+        if ch == "=":
+            unquoted_equals = True
+        elif ch == "/" and unquoted_tail == ":/":
+            unquoted_url = True
+        unquoted_tail = (unquoted_tail + ch)[-2:]
     return False
 
 

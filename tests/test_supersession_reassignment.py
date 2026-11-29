@@ -1241,3 +1241,22 @@ def test_quoted_prose_in_numbered_comment_does_not_close_confirmed_section():
         {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_unquoted_field_boundary_scales_linearly_on_long_compound_values():
+    import time
+
+    def elapsed(chars):
+        unit = "x=" + "a" * 20 + ";status=paid"
+        value = (unit * (chars // len(unit) + 1))[:chars]
+        samples = []
+        for _ in range(4):
+            start = time.perf_counter()
+            supersession._unquoted_field_boundary(value)
+            samples.append(time.perf_counter() - start)
+        return min(samples)
+
+    short = elapsed(20_000)
+    long = elapsed(80_000)
+    assert long < max(short * 8, short + 0.02)
