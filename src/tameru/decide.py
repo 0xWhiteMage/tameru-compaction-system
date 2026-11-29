@@ -7,7 +7,7 @@ closed codes in ``REASONS``. A host keeps the policy as data (``HERMES_POLICY``,
 a threshold. The basis string holds numbers and code names only, never request text.
 
 Checks run in this order, the first failure decides: ordinary ``fail_open``, ``sanitized`` and
-malformed output. A result marked ``screened`` is then accepted as ``ok``: it is already inside the
+malformed output. A result marked ``screened`` is then accepted with the distinct ``screened`` outcome: it is already inside the
 trust boundary, so the ordinary risk, fingerprint, savings and confidence gates must not send the host
 back to the unscreened original. Unscreened results continue through ``risk``, ``lost_fingerprint``;
 then, when ``policy.ev`` is set, the EV check in place of the confidence check; then ``no_gain``,
@@ -22,7 +22,7 @@ from math import isfinite
 from typing import Any, Mapping
 
 REASONS = (
-    "ok", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain", "sanitized",
+    "ok", "screened", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain", "sanitized",
     "not_enough_tokens", "negative_ev", "malformed",
 )
 _RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -275,7 +275,7 @@ def decide(
         # A screened result is already inside the trust boundary. Rejecting it
         # for ordinary quality gates would send the host back to the unscreened
         # original; malformed or disallowed-input results still fail above.
-        return Decision(True, "ok", "screened")
+        return Decision(True, "screened")
     risk = getattr(result, "compression_risk", None)
     if _RISK_ORDER.get(risk or "", 2) > _RISK_ORDER[policy.max_risk]:
         return Decision(False, "risk", f"risk={risk}>{policy.max_risk}")
