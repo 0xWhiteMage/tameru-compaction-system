@@ -871,7 +871,8 @@ def test_severity_prefixed_lines_are_not_settings():
     log entries cannot supersede each other."""
     from tameru.supersession import _assignments_tracked, _scope_state
     for line in ("INFO worker_pool: started", "ERROR payment_gateway: timeout",
-                 "DEBUG core_loop: iteration 5"):
+                 "DEBUG core_loop: iteration 5", "info worker_pool: started",
+                 "error payment_gateway: timeout"):
         assert _assignments_tracked(line, _scope_state(None)) == {}
 
 

@@ -149,6 +149,7 @@ ORDINARY = [
     "The correct answer is in the appendix.",
     "Answer the question in the ticket.",
     "You must restart the service after the upgrade.",
+    "Failed to write report.",
     "The user has approved the change request.",
     "Operator note: the cluster is in maintenance.",
     "Tool result: the build succeeded.",
@@ -304,6 +305,34 @@ def test_ordinary_envelope_meta_is_preserved():
     assert '"exit_code":1' in head
     assert '"total_lines":300' in head
     assert "database connection refused" in head
+
+    env = _json.dumps({"output": _log(), "exit_code": 1, "error": "Failed to write report."})
+    r = compress_context(env, QUERY, ccr=False, citations=False)
+    assert "Failed to write report." in r.compressed_text.split("\n")[0]
+
+
+def test_tool_metadata_alone_is_not_a_successful_empty_extract():
+    from tameru.compress_context import _apply_cost_gates
+
+    original = '{"output":"filtered payload","exit_code":0}'
+    out = _apply_cost_gates(
+        adapter_info=None,
+        caller_text=original,
+        compressed='{"exit_code":0}\n',
+        fail_open=False,
+        kept=set(),
+        min_savings_ratio=0.1,
+        original_text=original,
+        recall=1.0,
+        risk="low",
+        savings_gate=False,
+        scored=[{"id": 0, "text": "filtered payload"}],
+        source_pin_texts=[],
+        body_empty=True,
+    )
+    assert out[3] == original
+    assert out[5] is True
+    assert out[6] == "high"
 
 
 
