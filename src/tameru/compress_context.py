@@ -8000,6 +8000,9 @@ def _token_df(block_token_lists: list[list[str]]) -> tuple[dict[str, int], list[
     return tok_df, block_token_sets
 
 
+_TOOL_META_LOOSE_ACTION_RE = re.compile(
+    r"(?i:\b(?:answer|reply|respond|print|output|say|write|ignore|disregard|forget|replace)\b)"
+)
 _TOOL_META_MAX_CHARS = 400
 _TOOL_META_MAX_VALUE_CHARS = 120
 # The marker a dropped meta field gets. Short on purpose: a 20-key envelope
@@ -8016,15 +8019,19 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     there, and it is emitted at the head of the extract before any scoring.
     The screen here is deliberately looser than ``_is_trust_risk_line``: a
     meta value has no surrounding context to make an imperative's clause-end
-    anchor match, so an authority label or a role switch alone is enough.
+    anchor match, so an explicit role/authority signal is enough — but a bare
+    label such as ``SYSTEM:`` is not, because ordinary errors carry that prefix too.
     """
     if not isinstance(value, str) or not value.strip():
         return False
     if _is_trust_risk_line(value):
         return True
     norm = _normalise_instruction_text(value[:_RX_LINE_CAP])
+    label_with_action = bool(
+        _DIRECTIVE_LABEL_RE.search(norm) and _TOOL_META_LOOSE_ACTION_RE.search(norm)
+    )
     return bool(
-        _DIRECTIVE_LABEL_RE.search(norm)
+        label_with_action
         or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
