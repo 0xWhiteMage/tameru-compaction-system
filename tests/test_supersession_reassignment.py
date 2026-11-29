@@ -871,8 +871,20 @@ def test_severity_prefixed_lines_are_not_settings():
     log entries cannot supersede each other."""
     from tameru.supersession import _assignments_tracked, _scope_state
     for line in ("INFO worker_pool: started", "ERROR payment_gateway: timeout",
-                 "DEBUG core_loop: iteration 5"):
+                 "DEBUG core_loop: iteration 5", "info worker_pool: started",
+                 "error payment_gateway: timeout"):
         assert _assignments_tracked(line, _scope_state(None)) == {}
+
+
+def test_severity_named_settings_still_supersede():
+    """A setting may itself be named `debug`; the log-prefix screen applies to
+    severity-prefixed event rows, not to a bare scalar assignment."""
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "debug = true"},
+        {"id": 1, "text": "debug = false"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
 
 
 def test_double_spaced_keys_parse():

@@ -340,10 +340,15 @@ def request_was_sanitized(request: Mapping[str, Any]) -> bool:
 def result_to_dict(result: Any, *, sanitized: bool = False, preset: str | None = None) -> dict[str, Any]:
     """The reply body for a ``compress`` request: the version 1 keys, plus ``result_schema``, the result schema 2
     fields (``confidence_basis``, ``stable_key``, ``dropped``, ``preset``), the schema 3 field
-    ``fact_lines_dropped`` and the schema 4 field ``query_specific``. Every v1 key keeps its meaning."""
+    ``fact_lines_dropped``, the schema 4 field ``query_specific`` and the schema 5 field
+    ``screened``. Every v1 key keeps its meaning."""
     return {
         "text": result.compressed_text,
-        "fail_open": bool(result.fail_open),
+        # Schema≤4 decoders treat fail_open as "use the original". A screened
+        # fallback is safe output, not the original, so it is compatible only
+        # when presented as an actionable compression result; schema-5 callers
+        # still see the explicit screened marker.
+        "fail_open": bool(result.fail_open) and not bool(getattr(result, "screened", False)),
         "original_tokens": int(result.original_tokens),
         "kept_tokens": int(result.kept_tokens),
         "tokens_saved_pct": float(result.tokens_saved_pct),
@@ -360,6 +365,7 @@ def result_to_dict(result: Any, *, sanitized: bool = False, preset: str | None =
         "preset": preset if preset is not None else getattr(result, "preset", None),
         "fact_lines_dropped": int(getattr(result, "fact_lines_dropped", 0)),
         "query_specific": getattr(result, "query_specific", None),
+        "screened": bool(getattr(result, "screened", False)),
     }
 
 

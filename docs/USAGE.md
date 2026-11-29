@@ -42,7 +42,7 @@ Installing the extra does not enable it. Pass `semantic_tier=SemanticTier(...)` 
 
 ## 1.10.0 results and bounded analysis
 
-Normal results use result schema **3**. Alongside `compressed_text`, `fail_open`, `reasons`, `confidence` and `receipt`, inspect:
+Normal results use result schema **5**. Alongside `compressed_text`, `fail_open`, `reasons`, `confidence` and `receipt`, inspect:
 
 | Field | Meaning |
 |---|---|
@@ -50,6 +50,7 @@ Normal results use result schema **3**. Alongside `compressed_text`, `fail_open`
 | `stable_key` | Digest for the engine version, input and query (including `selector_query` when supplied) |
 | `dropped` | Bounded summary of omitted spans: category, line count and first locator, not a recovery store |
 | `fact_lines_dropped` | Count of detected protected fact lines missing from the extract; a positive count caps confidence |
+| `screened` | True when trust screening removed instruction-shaped content and the output is bounded safe text rather than the original. In the direct API this can accompany `fail_open`; worker replies keep the safe output actionable for older decoders. Ordinary `fail_open` still means the original was returned |
 
 Rare assignment-shaped facts and error exemplars receive protection from destructive selectors and adapters. Dense fact dumps retain their previous handling and report `fact_dense` in the receipt. `selector_query` lets a host separate user intent from producing-call arguments for destructive pre-filters; scoring and confidence still use the full query (see [integration contracts](INTEGRATION.md#1100-host-contracts)).
 

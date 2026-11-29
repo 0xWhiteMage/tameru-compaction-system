@@ -6,11 +6,14 @@ closed codes in ``REASONS``. A host keeps the policy as data (``HERMES_POLICY``,
 ``DSH_POLICY`` express the two acceptance rules that shipped with 1.9.0) and never re-implements
 a threshold. The basis string holds numbers and code names only, never request text.
 
-Checks run in this order, the first failure decides: ``fail_open``, ``sanitized``, ``risk``,
-``lost_fingerprint``; then, when ``policy.ev`` is set, the EV check in place of the confidence check;
-then ``no_gain``, ``low_confidence`` (skipped under EV) and ``not_enough_tokens``. A result whose
-checked attributes are not usable values (non-str ``compressed_text``, non-numeric token counts or
-confidence) declines as ``malformed`` rather than raising — a host bug must not read as a crash.
+Checks run in this order, the first failure decides: ordinary ``fail_open``, ``sanitized`` and
+malformed output. A result marked ``screened`` is then accepted with the distinct ``screened`` outcome: it is already inside the
+trust boundary, so the ordinary risk, fingerprint, savings and confidence gates must not send the host
+back to the unscreened original. Unscreened results continue through ``risk``, ``lost_fingerprint``;
+then, when ``policy.ev`` is set, the EV check in place of the confidence check; then ``no_gain``,
+``low_confidence`` (skipped under EV) and ``not_enough_tokens``. A result whose checked attributes are
+not usable values (non-str ``compressed_text``, non-numeric token counts or confidence) declines as
+``malformed`` rather than raising — a host bug must not read as a crash.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ from math import isfinite
 from typing import Any, Mapping
 
 REASONS = (
-    "ok", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain", "sanitized",
+    "ok", "screened", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain", "sanitized",
     "not_enough_tokens", "negative_ev", "malformed",
 )
 _RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -261,16 +264,21 @@ def decide(
     stub, a header or a host summary) instead of the original — the choice at a forced event, per the
     analysis plan's P5 rule — and is named in the basis as ``alt=``; ``item_facts`` is the item's fact
     count for the marginal-L share."""
-    if result is None or getattr(result, "fail_open", True):
+    if result is None or (getattr(result, "fail_open", True) and not getattr(result, "screened", False)):
         return Decision(False, "fail_open")
     if sanitized and not policy.allow_sanitized:
         return Decision(False, "sanitized")
-    risk = getattr(result, "compression_risk", None)
-    if _RISK_ORDER.get(risk or "", 2) > _RISK_ORDER[policy.max_risk]:
-        return Decision(False, "risk", f"risk={risk}>{policy.max_risk}")
     text = getattr(result, "compressed_text", "")
     if not isinstance(text, str):
         return Decision(False, "malformed", "compressed_text not str")
+    if getattr(result, "screened", False):
+        # A screened result is already inside the trust boundary. Rejecting it
+        # for ordinary quality gates would send the host back to the unscreened
+        # original; malformed or disallowed-input results still fail above.
+        return Decision(True, "screened")
+    risk = getattr(result, "compression_risk", None)
+    if _RISK_ORDER.get(risk or "", 2) > _RISK_ORDER[policy.max_risk]:
+        return Decision(False, "risk", f"risk={risk}>{policy.max_risk}")
     if policy.require_fingerprints:
         wanted = fingerprints if isinstance(fingerprints, Mapping) else (
             _original_fingerprints(original) if isinstance(original, str) else None

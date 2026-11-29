@@ -315,10 +315,15 @@ def _distinctive_key(key: str, op: str) -> bool:
     if op == "=" and k in _GENERIC_EQ_KEYS:
         return False
     # A key opening with an uppercase severity token is a log prefix —
-    # `INFO worker_pool: started` is an event row, not a definition.
+    # `INFO worker_pool: started` is an event row, not a definition. Lowercase
+    # severities get the same reading only when the token prefixes a longer
+    # spaced key: `debug = true` remains a setting, while
+    # `debug core_loop: iteration 5` remains a log event.
     first = key.split(None, 1)[0] if key.split() else ""
-    if first in {"INFO", "ERROR", "WARN", "WARNING", "DEBUG", "TRACE",
-                 "FATAL", "CRITICAL", "PANIC", "NOTICE"}:
+    severities = {"info", "error", "warn", "warning", "debug", "trace",
+                  "fatal", "critical", "panic", "notice"}
+    if ((first.isupper() and first.casefold() in severities)
+            or (" " in key and first.casefold() in severities)):
         return False
     # A spaced key is prose unless it carries technical punctuation —
     # `gold_torus position` is a state-report field, but the word run in

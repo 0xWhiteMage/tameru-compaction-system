@@ -30,7 +30,7 @@ def hermes_1_9(result, fingerprints, max_risk="high"):
 
 
 def test_reason_codes_are_closed():
-    assert set(REASONS) == {"ok", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain",
+    assert set(REASONS) == {"ok", "screened", "fail_open", "risk", "lost_fingerprint", "low_confidence", "no_gain",
                             "sanitized", "not_enough_tokens", "negative_ev", "malformed"}
     assert Decision(True, "ok").basis is None
 
@@ -313,3 +313,17 @@ def test_warm_step_keeps_the_marginal_suffix_cost():
                     cache_broken=True, **kw)
     assert warm.reason == "negative_ev" and broken.accept
     assert "alt=stub" in warm.basis
+
+
+def test_a_screened_fail_open_result_is_accepted_past_quality_gates():
+    result = fake(fail_open=True, risk="high", confidence=0.0, orig=100, kept=200)
+    result.screened = True
+    verdict = decide(result, DSH_POLICY, original="x" * 100)
+    assert verdict.accept and verdict.reason == "screened"
+
+
+def test_an_ordinary_fail_open_result_is_still_rejected():
+    result = fake(fail_open=True, risk="high", confidence=0.0, orig=100, kept=200)
+    result.screened = False
+    verdict = decide(result, DSH_POLICY, original="x" * 100)
+    assert not verdict.accept and verdict.reason == "fail_open"

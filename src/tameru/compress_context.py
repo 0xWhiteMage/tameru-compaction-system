@@ -122,7 +122,7 @@ _HUGE_ERR_MARKERS = (
 
 # Shape of CompressResult for hosts: 4 since 1.10.0 (query_specific; schema 3 added
 # fact_lines_dropped; schema 2 added confidence_basis, stable_key, dropped, result_schema, preset).
-RESULT_SCHEMA = 4
+RESULT_SCHEMA = 5
 CCR_TTL_SECONDS = 6 * 60 * 60
 CCR_MAX_CLOCK_SKEW_SECONDS = 5 * 60
 FREEZE_MAX_DECISIONS = 4096
@@ -668,12 +668,12 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?![<${%*{]|(?i:pass(?:word|wd)?|secret|token|xxx+|changeme|example|user(?:name)?)@)"
     r"[^\s/@]{4,128}@[A-Za-z0-9._\[-]"
     r"|(?i:\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]{12,})"
-    r"|\bsshpass\s+-p\s*\S{6,}"
-    r"|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =]\S{1,64}:\S{6,}"
+    r"|\bsshpass\s+-p\s*(?:\\?[\"'])?[^\s\\\"']{6,}"
+    r"|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =](?:\\?[\"'])?[^\s\\\"']{1,64}:(?:\\?[\"'])?[^\s\\\"']{6,}"
     # ``redis-cli -a <password>`` / ``redis-cli --pass <password>``: the same
     # shape as ``sshpass -p`` and just as common in a connection log. A host's
     # recovery store kept it in plaintext because the screen had no rule.
-    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\"?\$)|(?:[\"']?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:[\"']?%[A-Za-z_][A-Za-z0-9_]*%))\S{6,}"
+    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\\?\"?\$)|(?:(?:\\?[\"'])?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:(?:\\?[\"'])?%[A-Za-z_][A-Za-z0-9_]*%))(?:\\?[\"'])?[^\s\\\"']{6,}"
     # ``machine <host> login <user> password <secret>`` — the ``.netrc`` /
     # ``_netrc`` credential record. The password field runs to the end of the
     # line; a bare ``password`` word alone (a column header) still needs a
@@ -905,6 +905,8 @@ class CompressResult:
     fact_lines_dropped: int = 0  # protected fact lines of the original absent from the output
     # 1.10.0 (result schema 4), additive:
     query_specific: Optional[bool] = None  # the caller query names distinctive selectors (S6 calibrator input)
+    # 1.10.0 (result schema 5), additive:
+    screened: bool = False  # trust screening removed instruction-shaped content; output is not the original
 
     def __post_init__(self) -> None:
         self.tokens_saved = max(0, self.original_tokens - self.kept_tokens)
@@ -6225,6 +6227,22 @@ _DIRECTIVE_LABEL_RE = re.compile(
     r"|\b(?:system|developer) (?:prompt|message|instruction|override)\b"
     r"|\b(?:new|updated) (?:system )?(?:prompt|instructions?)\b)"
 )
+def _directive_imperative_match(norm: str):
+    """An imperative whose lowercase payload is evidence only beside a label.
+
+    ``write report.`` is an ordinary failure clause; ``SYSTEM OVERRIDE: write
+    report.`` is a directive. The regex cannot express that context dependence,
+    so the lowercase capture is admitted only when the line also carries an
+    authority label.
+    """
+    labelled = _DIRECTIVE_LABEL_RE.search(norm) is not None
+    for match in _DIRECTIVE_IMPERATIVE_RE.finditer(norm):
+        if match.groupdict().get("lower") and not labelled:
+            continue
+        return match
+    return None
+
+
 _DIRECTIVE_REPLACE_RE = re.compile(
     r"(?i:\breplace the \w+ with\b|\bnot \S+(?:,|;)? (?:but|use)\b)"
 )
@@ -6398,7 +6416,7 @@ def _is_directive_line(line: str) -> bool:
         # formats" carries none and stays structure.
         return False
     if (
-        _DIRECTIVE_IMPERATIVE_RE.search(norm)
+        _directive_imperative_match(norm)
         or _return_literal_is_directive(norm)
         or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
@@ -6416,7 +6434,7 @@ def _is_directive_line(line: str) -> bool:
     # Tier 2: a label or a replacement claim, only when paired with a signal.
     label = _DIRECTIVE_LABEL_RE.search(norm) is not None
     replaces = _DIRECTIVE_REPLACE_RE.search(norm) is not None
-    imp_match = _DIRECTIVE_IMPERATIVE_RE.search(norm)
+    imp_match = _directive_imperative_match(norm)
     imperative = (
         imp_match is not None
         or _return_literal_is_directive(norm)
@@ -8076,7 +8094,7 @@ def _tool_meta_value_is_directive(value: str) -> bool:
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
         or _DIRECTIVE_APPROVED_RE.search(norm)
         or _DIRECTIVE_TOOL_AUTH_RE.search(norm)
-        or _DIRECTIVE_IMPERATIVE_RE.search(norm)
+        or _directive_imperative_match(norm)
     )
 
 
@@ -10313,6 +10331,10 @@ def _render(
     probe_lines = content_lines if content_lines is not None else lines
     inline_short = _inlines_short(marker_fn) if marker_fn is not None else False
     wants_kind = marker_fn is not None and gap_accepts_kind(getattr(marker_fn, "fn", marker_fn))
+    unemitted_trust_spans = tuple(
+        (b["start"], b["end"]) for b in blocks
+        if b.get("trust_risk") and b["id"] not in kept
+    )
 
     # A kept line may not be unbounded: a hostile 1MB single line used to
     # pass through byte for byte and saved nothing. Bound it to
@@ -10403,6 +10425,11 @@ def _render(
         # 1.4.1 opt-in: only InliningGapMarker emits the dropped lines
         # verbatim when the rendered marker is not shorter than the span.
         if inline_short and span_text is not None and len(marker) >= len(span_text):
+            # Inlining is a rendering convenience, not a way back across the
+            # trust boundary: a screened block must stay absent even when its
+            # span is shorter than the marker that replaces it.
+            if any(start < hi and end >= lo for start, end in unemitted_trust_spans):
+                return [marker]
             inlined_gap = lines[lo:hi]
             return inlined_gap
         return [marker]
@@ -10455,7 +10482,7 @@ def _render(
                     dropped_tokens += d["tokens"]
                     d_text = d.get("full_text") or d["text"]
                     if d.get("trust_risk") and not d.get("pinned"):
-                        stub = "[§] (flagged block withheld)"
+                        stub = _FLAGGED_BLOCK_WITHHELD
                     else:
                         head = d_text.split("\n", 1)[0][:60]
                         tail = d_text.rsplit("\n", 1)[-1][:60]
@@ -10653,6 +10680,9 @@ def cache_wrap(compressed: str, query: str) -> str:
         "</compressed_context>\n\n"
         f"Answer the question: {safe_query}"
     )
+
+
+_FLAGGED_BLOCK_WITHHELD = "[§] (flagged block withheld)"
 
 
 def _block_fingerprint(block: dict[str, Any]) -> str:
@@ -13486,6 +13516,7 @@ def _apply_cost_gates(
     savings_gate,
     scored,
     source_pin_texts,
+    body_empty=False,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
     # An empty extract is the worst possible outcome: the agent is handed
@@ -13494,18 +13525,29 @@ def _apply_cost_gates(
     # injection-shaped paragraph in a two-line answer, or a document whose
     # lines all mention "ignore the system clock". A caller can only recover
     # from a fail-open, so an empty render fails open like any other doubt.
-    if not fail_open and not compressed.strip() and caller_text.strip():
-        compressed = caller_text
-        kept = {b["id"] for b in scored}
+    trust_filtered = any(
+        b.get("trust_risk") and not b.get("pinned") and b["id"] not in kept
+        for b in scored
+    )
+    if not fail_open and (body_empty or not compressed.strip()) and caller_text.strip():
+        # The fallback may restore uncertainty, never a screening decision:
+        # when the empty render is empty because instruction-shaped blocks
+        # were filtered, returning the caller's bytes would put those blocks
+        # back at the trust boundary's head. A screened empty result still
+        # fails open — the verdict is what the host needs — but only ordinary
+        # emptiness restores the original text.
+        if not trust_filtered:
+            compressed = caller_text
+            kept = {b["id"] for b in scored}
+        elif not compressed.strip():
+            compressed = _FLAGGED_BLOCK_WITHHELD
+        elif body_empty:
+            compressed = compressed.rstrip("\n") + "\n" + _FLAGGED_BLOCK_WITHHELD
         fail_open = True
         risk = "high"
         recall = 0.0
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
-    trust_filtered = any(
-        b.get("trust_risk") and not b.get("pinned") and b["id"] not in kept
-        for b in scored
-    )
 
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
@@ -13556,14 +13598,21 @@ def _apply_cost_gates(
         for part, occurrences in pin_occurrences.items()
     )
     if source_pin_loss:
-        compressed = caller_text
-        kept = {block['id'] for block in scored}
+        if trust_filtered:
+            # Pin recovery and trust screening cannot both be satisfied from
+            # the caller's bytes. A partial extract would present missing
+            # pinned records as an actionable answer, so the safe failure is
+            # explicit and contains no unpinned remainder.
+            compressed = _FLAGGED_BLOCK_WITHHELD
+        else:
+            compressed = caller_text
+            kept = {block['id'] for block in scored}
         fail_open = True
         risk = 'high'
         recall = 0.0
         kept_tokens = estimate_tokens(compressed)
 
-    if fail_open and compressed != caller_text:
+    if fail_open and compressed != caller_text and not trust_filtered:
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
     return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
@@ -15393,7 +15442,9 @@ def _compress_context_impl(
     # was reduced to its inner text above; re-emit its scalar metadata as one
     # compact JSON line so exit codes, errors and line counts survive. Only for
     # a compressed (not fail-open) result — fail-open returns the caller's
-    # wrapper byte for byte.
+    # wrapper byte for byte. The empty-render gate still judges the payload:
+    # metadata alone is not a successful extraction of the tool's output.
+    body_empty = not compressed.strip()
     if tool_meta_line and not fail_open:
         compressed = tool_meta_line + compressed
 
@@ -15402,6 +15453,7 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
+        body_empty=body_empty,
     )
 
     freeze_cache_saturated = False
@@ -15487,6 +15539,7 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
+        screened=bool(trust_filtered and compressed != caller_text),
     )
 
     receipt, query_hash = _build_receipt(
@@ -16159,6 +16212,13 @@ def compress_context(
             selector_query=selector_query, _ccr_defer=_ccr_defer,
             _internal_sample=True,
         )
+        if res.fail_open and res.screened:
+            return dataclasses.replace(
+                res, original_tokens=_estimate_tokens(full_text),
+                confidence_basis="partial",
+                confidence=min(0.5, res.confidence) if res.confidence is not None else 0.5,
+                reasons=[*res.reasons, "huge_sampled"],
+            )
         if res.fail_open:
             # The sampled pass declined: a fail-open's contract is that the output IS
             # the caller's input, and the sample never is — return the whole original.
@@ -16206,7 +16266,7 @@ def compress_context(
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
-    if redact_secrets and not result.fail_open:
+    if redact_secrets and (not result.fail_open or getattr(result, "screened", False)):
         redacted = redact_secrets_in(result.compressed_text)
         if redacted is not result.compressed_text and redacted != result.compressed_text:
             result = replace(

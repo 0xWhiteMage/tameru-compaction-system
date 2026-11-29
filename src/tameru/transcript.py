@@ -23,6 +23,7 @@ from .compress_context import (
     _json_query_needles,
     _selector_patterns,
     _summary_preserves_required_facts,
+    _FLAGGED_BLOCK_WITHHELD,
     compress_context,
     preprocess_json,
 )
@@ -719,7 +720,14 @@ def apply_extractive_tool_prune(
         try:
             result = compress_context(content, q, ccr=False, citations=False)
             new = result.compressed_text
-            if result.fail_open or not isinstance(new, str) or len(new) >= len(content):
+            if not isinstance(new, str):
+                continue
+            screened = bool(getattr(result, "screened", False))
+            if result.fail_open and not screened:
+                continue
+            if screened and len(new) > len(content):
+                new = _FLAGGED_BLOCK_WITHHELD
+            elif not screened and len(new) >= len(content):
                 continue
         except Exception:  # Fail-open boundary: retain the original payload.
             continue
