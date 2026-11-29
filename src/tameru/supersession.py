@@ -685,6 +685,13 @@ def _scope_identity(state: list) -> tuple:
     return (state[0], tuple(p for _i, p in state[1]))
 
 
+def _scope_within(scope: tuple, boundary: tuple) -> bool:
+    """True when ``scope`` is inside ``boundary``'s section/parent subtree."""
+    section, parents = scope
+    b_section, b_parents = boundary
+    return section == b_section and parents[:len(b_parents)] == b_parents
+
+
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
@@ -705,7 +712,7 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 8:
+    while len(state) <= 9:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
@@ -728,24 +735,37 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
-        state[8] = False
-    elif kind == "str":
-        if not in_string:
-            m = _ASSIGN_RE.match(line)
-            if not (m and not _comment_only_value(m)
-                    and not _severity_log_assignment(m)
-                    and not _spaced_equals_event(m, line, True)):
-                state[7] = None
-    elif stripped.startswith(("#", ";")):
-        pass
+        inherited = (kind == "yaml" and len(state) > 9 and state[8]
+                     and state[9] is not None
+                     and _scope_within(_scope_identity(state), state[9]))
+        if not inherited:
+            state[8] = False
+            if len(state) > 9:
+                state[9] = None
     else:
-        m = _ASSIGN_RE.match(line)
-        if m is not None and _severity_log_assignment(m):
-            if state[0] or state[1]:
-                state[8] = True
-            state[7] = None
-        elif kind is not None or m is None or _spaced_equals_event(m, line, True):
-            state[7] = None
+        if len(state) > 9 and state[8] and state[9] is not None \
+                and not _scope_within(_scope_identity(state), state[9]):
+            state[8] = False
+            state[9] = None
+        if kind == "str":
+            if not in_string:
+                m = _ASSIGN_RE.match(line)
+                if not (m and not _comment_only_value(m)
+                        and not _severity_log_assignment(m)
+                        and not _spaced_equals_event(m, line, True)):
+                    state[7] = None
+        elif stripped.startswith(("#", ";")):
+            pass
+        else:
+            m = _ASSIGN_RE.match(line)
+            if m is not None and _severity_log_assignment(m):
+                if state[0] or state[1]:
+                    state[8] = True
+                    if len(state) > 9:
+                        state[9] = _scope_identity(state)
+                state[7] = None
+            elif kind is not None or m is None or _spaced_equals_event(m, line, True):
+                state[7] = None
     return state[7]
 
 
@@ -877,6 +897,10 @@ def _scope_state(scope) -> list:
         state[7] = scope[2]
         if len(scope) > 3:
             state[8] = bool(scope[3])
+        if len(scope) > 4:
+            state[9] = scope[4]
+        elif state[8]:
+            state[9] = _scope_identity(state)
     return state
 
 
@@ -902,6 +926,7 @@ def _document_scopes(text: str) -> dict[str, tuple]:
         if kind:
             continue
         log_closed = bool(len(state) > 8 and state[8])
+        log_boundary = state[9] if len(state) > 9 else None
         previous = out.get(line)
         if previous is not None and len(previous) > 3:
             # A repeated exact line can be both a live assignment and a later
@@ -911,7 +936,7 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             # that proves it.
             if not previous[3] and log_closed:
                 continue
-        out[line] = (state[0], tuple(state[1]), segment, log_closed)
+        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary)
     return out
 
 
@@ -1239,6 +1264,10 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         state[6], state[7] = start_segment_state[:2]
         if len(start_segment_state) > 2:
             state[8] = start_segment_state[2]
+        if len(start_segment_state) > 3:
+            state[9] = start_segment_state[3]
+        elif state[8]:
+            state[9] = _scope_identity(state)
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
@@ -1375,7 +1404,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
         segment_enters[i] = (scope_state[6], scope_state[7],
-                             bool(len(scope_state) > 8 and scope_state[8]))
+                             bool(len(scope_state) > 8 and scope_state[8]),
+                             scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)

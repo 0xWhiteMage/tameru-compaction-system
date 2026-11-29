@@ -1593,3 +1593,38 @@ def test_hidden_compact_spaced_assignment_still_counts_as_scope_ambiguity():
         "[beta]\ngold_torus position = 4000",
     )
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_nested_log_boundary_pops_with_its_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms=3000"
+    new = "connect_timeout_ms=5000"
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "  " + old,
+        "  " + new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_outer_log_boundary_survives_nested_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms=3000"
+    new = "connect_timeout_ms=5000"
+    doc = "\n".join((
+        "server:",
+        "  INFO worker_id=worker01",
+        "  worker:",
+        "    ordinary nested row",
+        "  " + old,
+        "  " + new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
