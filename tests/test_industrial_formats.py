@@ -424,6 +424,17 @@ class NotebookRecordTests(unittest.TestCase):
         self.assertEqual(adapted.text, source)
         self.assertEqual((adapted.total_records, adapted.kept_records), (63, 63))
 
+    def test_truncated_pretty_notebook_preserves_the_original(self):
+        import json as _json
+        source, _ = _notebook()
+        pretty = _json.dumps(_json.loads(source), indent=1)
+        truncated = pretty[:len(pretty) - 50]
+        adapted = adapt_format(truncated, "why did the cell fail")
+        self.assertEqual(adapted.text, truncated)
+        self.assertFalse(adapted.structurally_valid)
+        engine = compress_context(truncated, "why did the cell fail", ccr=False, citations=False)
+        self.assertEqual(engine.compressed_text, truncated)
+
     def test_malformed_notebook_structures_preserve_the_original(self):
         source, _ = _notebook()
         variants = (

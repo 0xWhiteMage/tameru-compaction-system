@@ -252,20 +252,29 @@ REPORT_FORMATS = frozenset({'sarif', 'notebook', 'graphql', 'lcov', 'junit'})
 _REPORT_JSON_SHARE = 0.5
 
 
-def _json_share(text: str) -> float:
-    """Fraction of non-blank lines that look like JSON (open a record).
+_JSON_LINE_RE = re.compile(
+    r'\s*(?:'
+    r'[{}\[\]]'
+    r'|"(?:\\.|[^"\\])*"\s*:'
+    r'|"(?:\\.|[^"\\])*"\s*,?\s*$'
+    r'|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*,?\s*$'
+    r'|(?:true|false|null)\s*,?\s*$'
+    r')'
+)
 
-    A tool result can legitimately lead with one JSON object and then hold
-    prose or log rows (a summary line before a dump). Requiring the whole
-    document to *start* with ``{`` alone let a single caller-authored line
-    divert the entire document into the report path, where a "malformed JSON"
-    verdict fails the call open and returns the whole input — a savings DoS
-    from one line (``{"a": 1}`` at the head of a 17 KB log did it).
+
+def _json_share(text: str) -> float:
+    """Fraction of non-blank lines shaped like JSON structure.
+
+    Pretty-printed property lines open with a quoted key rather than a brace,
+    so counting only ``{``/``[`` mistakes a truncated notebook or SARIF report
+    for JSON-leading prose. Scalar and key lines count only when they are
+    JSON-shaped; ordinary numbered or quoted prose remains prose.
     """
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return 0.0
-    jsonish = sum(1 for line in lines if line.lstrip().startswith(("{", "[")))
+    jsonish = sum(1 for line in lines if _JSON_LINE_RE.match(line))
     return jsonish / len(lines)
 
 
