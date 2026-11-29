@@ -6834,6 +6834,13 @@ def _split_mixed_trust_block(lines: list[str]) -> list[tuple[int, int]]:
     flags = [_is_trust_risk_line(ln) for ln in lines]
     if not any(flags) or all(flags):
         return [(0, len(lines) - 1)]
+    # A directive paragraph opens with its instruction and then continues it.
+    # Splitting that opening line from a short imperative tail would make the
+    # tail ordinary context even though scoring deliberately condemns this
+    # shape as one block. The same three-line bound as scoring limits how much
+    # independent evidence one prepended instruction can take down with it.
+    if flags[0] and sum(1 for ln in lines[1:] if ln.strip()) <= 3:
+        return [(0, len(lines) - 1)]
     spans: list[tuple[int, int]] = []
     start = 0
     for i in range(1, len(lines)):
