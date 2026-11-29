@@ -333,6 +333,7 @@ _FRAME_LINE_RE = re.compile(
     r"|Traceback\s+\(most\s+recent\s+call\s+last\)"  # Python header
     r"|\S+\([^)]*:\d+\)"                          # Go func(file.go:12)
     r"|in\s+\S+\s+at\s+line\s+\d+"                # .NET alt shape
+    r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}"         # PHP numbered frame
     r")"
 )
 _TABLE_ROW_RE = re.compile(r"^[^\s].*(?:\t|\||,\s|\s{2,}\S)")
