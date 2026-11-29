@@ -1357,11 +1357,39 @@ def _opens_with_header(text: str, header: str) -> bool:
     yaml_target = not header.lstrip().startswith("[")
     header_code = _code_part(header).rstrip()
     scope_stack = [(header_indent, True)] if yaml_target else []
+    fence = None
+    triple = None
     for line in (text or "").split("\n"):
         stripped = line.strip()
+        lstripped = line.lstrip()
+        if fence is not None:
+            if lstripped.startswith(fence):
+                fence = None
+            continue
+        if lstripped.startswith(("```", "~~~")):
+            marker = re.match(r"(`{3,}|~{3,})", lstripped)
+            fence = marker.group(0) if marker else lstripped[:3]
+            continue
+        if triple is not None:
+            triple = _triple_state(triple, line)
+            continue
         if not stripped or stripped.startswith(("#", ";")):
             continue
-        if line == header or _code_part(line).rstrip() == header_code:
+        code = _code_part(line)
+        if _TQ_DELIM_RE.search(code):
+            opened = _triple_state(None, code)
+            indent = len(line) - len(line.lstrip())
+            if yaml_target:
+                while scope_stack and scope_stack[-1][0] >= indent:
+                    scope_stack.pop()
+            if (_ASSIGN_RE.match(line) is not None
+                    and (not yaml_target
+                         or any(is_target for _indent, is_target in scope_stack))):
+                return False
+            if opened is not None:
+                triple = opened
+                continue
+        if line == header or code.rstrip() == header_code:
             return True
         indent = len(line) - len(line.lstrip())
         if yaml_target:
@@ -1372,7 +1400,7 @@ def _opens_with_header(text: str, header: str) -> bool:
                 scope_stack.append((indent, False))
             continue
         if _ASSIGN_RE.match(line) is not None:
-            if not yaml_target or (scope_stack and scope_stack[-1][1]):
+            if not yaml_target or any(is_target for _indent, is_target in scope_stack):
                 return False
     return False
 

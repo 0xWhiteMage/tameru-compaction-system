@@ -1781,8 +1781,8 @@ def test_opening_header_scan_ignores_dedented_sibling_settings():
 def test_opening_header_scan_resumes_after_nested_child_scope():
     text = "    backup:\n      mode=fast\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
     assert not supersession._opens_with_header(text, "  worker:")
-    unrelated = "    backup:\n      connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
-    assert supersession._opens_with_header(unrelated, "  worker:")
+    nested = "    backup:\n      connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(nested, "  worker:")
 
 
 def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
@@ -1795,3 +1795,14 @@ def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
     assert scored[1].get("emit_prefix") == ["server:"]
     assert "sibling_timeout_ms=5000" in scored[1]["text"]
     assert "database_state is now healthy" in scored[1]["text"]
+
+
+
+def test_opening_header_scan_ignores_triple_quoted_sample_headings():
+    text = '    example = """\n  worker:  # sample\n"""\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000'
+    assert not supersession._opens_with_header(text, "  worker:")
+
+
+def test_opening_header_scan_counts_triple_string_assignment_opener():
+    text = '    example = """\\n    sample\\n"""\\n  worker:\\n    connect_timeout_ms=7000'
+    assert not supersession._opens_with_header(text, "  worker:")
