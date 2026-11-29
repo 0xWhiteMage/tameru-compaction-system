@@ -129,6 +129,49 @@ def test_json_field_lookup_keeps_scalar_record_unit():
     assert '"unit": "milliseconds"' in result.compressed_text
 
 
+def test_fixed_budget_json_record_too_large_fails_open():
+    matching_record = {
+        "port": 5432,
+        **{f"field_{i}": f"value_{i}_" + "x" * 20 for i in range(100)},
+    }
+    services = {"db-prod-01": matching_record}
+    services.update({f"host-{i}": {"port": 1000 + i} for i in range(30)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        mode="fixed",
+        budget_ratio=0.1,
+        ccr=False,
+        citations=False,
+    )
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_fixed_budget_json_record_that_fits_still_compresses():
+    services = {
+        f"host-{i}": {"port": 1000 + i, "enabled": False}
+        for i in range(200)
+    }
+    services["db-prod-01"] = {"port": 5432, "enabled": True}
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        mode="fixed",
+        budget_ratio=0.1,
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert '"port": 5432' in result.compressed_text
+
+
 def test_wide_json_record_selected_by_nested_name_keeps_all_fields():
     services = {
         f"service-{i}": {

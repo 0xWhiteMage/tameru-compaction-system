@@ -13825,6 +13825,8 @@ def _apply_cost_gates(
     scored,
     source_pin_texts,
     body_empty=False,
+    budget_ratio=None,
+    mode_norm=None,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
     # An empty extract is the worst possible outcome: the agent is handed
@@ -13856,6 +13858,29 @@ def _apply_cost_gates(
         recall = 0.0
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
+
+    if (
+        not fail_open
+        and adapter_info is not None
+        and adapter_info.get("name") == "json"
+        and mode_norm == "fixed"
+    ):
+        # JSON adapter selection is structural: scoring may not split a complete
+        # record merely to satisfy fixed mode. If those complete units do not
+        # fit the caller's budget, uncertainty fails open instead of returning
+        # an over-budget extract. Pins remain outside the compressible budget.
+        ratio = 0.35 if budget_ratio is None else float(budget_ratio)
+        pinned_tokens = sum(b["tokens"] for b in scored if b.get("pinned"))
+        budget_tokens = pinned_tokens + max(
+            1, round(max(0, original_tokens - pinned_tokens) * ratio)
+        )
+        if kept_tokens > budget_tokens and not trust_filtered:
+            compressed = original_text
+            kept = {b["id"] for b in scored}
+            fail_open = True
+            risk = "high"
+            savings_gate = True
+            kept_tokens = estimate_tokens(compressed)
 
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
@@ -15778,7 +15803,7 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
-        body_empty=body_empty,
+        body_empty=body_empty, budget_ratio=budget_ratio, mode_norm=mode_norm,
     )
 
     freeze_cache_saturated = False
