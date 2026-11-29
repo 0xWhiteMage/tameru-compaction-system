@@ -421,6 +421,8 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
             else:
                 if _evident_report_format(root) is not None:
                     return True
+                pos = _end
+                continue
         pos = line_end + 1
     return False
 

@@ -1065,6 +1065,16 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         assert adapt_format(text, "999").format != "csv", row
 
 
+def test_nested_report_shaped_object_does_not_count_as_later_report():
+    import json as _json
+    from tameru.structured_reports import select_report
+    outer = _json.dumps({
+        "outer": {"errors": [{"message": "nested"}], "data": None},
+    }, indent=1)
+    text = '{"status": "ok"}\nbanner output\n' + outer + '\nplain output\n'
+    assert select_report(text, [], max_records=5, max_record_chars=1000, max_fields=100) is None
+
+
 def test_scan_budget_banner_before_pretty_sarif_preserves_original():
     import json as _json
     from tameru.industrial import IndustrialLimits
