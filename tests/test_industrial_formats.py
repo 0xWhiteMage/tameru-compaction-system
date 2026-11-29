@@ -1277,8 +1277,22 @@ def test_nonfinite_array_cr_before_bracket_is_structural_evidence():
 
 
 def test_same_line_object_does_not_consume_report_probe_slot():
-    from tameru.structured_reports import _line_start_report_after
+    from tameru.structured_reports import _line_start_report_after, select_report
     sarif = '{"version":"2.1.0","runs":[]}'
     for separator in ("\r", "\n", "\r\n"):
         text = '{"ordinary": 1} {"second": 2}' + separator + sarif
         assert _line_start_report_after(text, 0, "sarif", 2, 0, 100) is True
+
+        prefixed = separator.join((
+            '{"failed": 1, "suite": "orders"}',
+            "ordinary prose",
+            '{"ordinary": 1} {"second": 2}',
+            sarif,
+        ))
+        selection = select_report(
+            prefixed, [], max_records=3, max_record_chars=2000, max_fields=100,
+        )
+        assert selection is not None
+        assert not selection.safe
+        assert selection.text == prefixed
+        assert selection.reason == 'recognized report has trailing output; original preserved'
