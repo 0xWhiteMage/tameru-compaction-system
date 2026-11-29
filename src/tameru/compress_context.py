@@ -67,6 +67,7 @@ from .supersession import (
     apply_supersession,
     _append_scoped,
     _assignments,
+    _assignments_tracked,
     _document_headers,
     _document_scopes,
     _line_scopes,
@@ -4133,6 +4134,50 @@ def _eq_assignment_line(ln: str) -> bool:
     return eq >= 0 and (colon < 0 or eq < colon)
 
 
+def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) -> set[str]:
+    """Exact stale lines for spaced colon assignments, using original positions.
+
+    Scene/state reports repeat fields such as ``gold_torus position: old``.
+    The line is distinctive enough to be a definition, but exact duplicates make
+    the string-keyed position/scope maps ambiguous. Walk the original document
+    once with the real scope state and drop an output line only when *every*
+    original occurrence of that exact line was reassigned by a different value
+    on a later surviving line. Single-word colon keys stay out: level fields in
+    event rows legitimately repeat, while spaced technical keys are the state
+    fields this line-level veto exists for.
+    """
+    entries: list[tuple[int, str, str, str]] = []
+    state: list = ["", [], {}]
+    for pos, line in enumerate((original_text or "").split("\n")):
+        for scoped, value in _assignments_tracked(line, state).items():
+            key_part = scoped.split("\x1f")[-1]
+            try:
+                key, op, _indent = key_part.rsplit("|", 2)
+            except ValueError:
+                continue
+            if op == ":" and " " in key.strip():
+                entries.append((pos, line, scoped, value))
+    by_scoped: dict[str, list[tuple[int, int, str, str]]] = {}
+    for index, (pos, line, scoped, value) in enumerate(entries):
+        by_scoped.setdefault(scoped, []).append((pos, index, line, value))
+    kept_set = set(kept_lines)
+    superseded_indices: set[int] = set()
+    for group in by_scoped.values():
+        surviving_values: set[str] = set()
+        for _pos, index, line, value in reversed(group):
+            if len(surviving_values) > 1 or (surviving_values and value not in surviving_values):
+                superseded_indices.add(index)
+            if line in kept_set:
+                surviving_values.add(value)
+    occurrences: dict[str, list[int]] = {}
+    for index, (_pos, line, _scoped, _value) in enumerate(entries):
+        occurrences.setdefault(line, []).append(index)
+    return {
+        line for line, indices in occurrences.items()
+        if indices and all(index in superseded_indices for index in indices)
+    }
+
+
 def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int | None,
                       scored=None, kept_ids=None, min_savings_ratio=None,
                       original_text=None, adapter_info=None) -> str:
@@ -4240,6 +4285,11 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             and ln not in pinned_lines
             and _fact_superseded_in(ln, eligible, orig_index, scopes, bounded, scope_of)
         }
+        if original_text:
+            stale.update(
+                ln for ln in _superseded_spaced_colon_lines(original_text, kept)
+                if ln not in pinned_lines
+            )
         if stale:
             kept = [ln for ln in kept if ln not in stale]
             compressed = "\n".join(kept)

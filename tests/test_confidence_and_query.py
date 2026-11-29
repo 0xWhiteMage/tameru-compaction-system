@@ -212,6 +212,50 @@ def test_confidence_caps_when_output_contradicts_itself():
         assert "value_contradiction" in (r.reasons or [])
 
 
+def test_spaced_state_assignment_stale_lines_are_evicted_end_to_end():
+    # R-0073: repeated scene reports are impure blocks, so whole-block
+    # supersession correctly refuses to delete them. The stale assignment line
+    # itself still must not survive beside the later value.
+    def scene(i, torus):
+        return (f"--- scene state report {i} ---\n"
+                "objects: cube at (0, 0, 0), camera at (7, -7, 5)\n"
+                f"gold_torus position: {torus}\n"
+                + "\n".join(f"obj.prop_{j} = {(i * j) % 100}" for j in range(30)))
+    parts = [scene(1, "(1.0, 2.0, 3.0)")]
+    for i in range(2, 13):
+        parts.append(scene(i, "(1.0, 2.0, 3.0)"))
+    parts.append(scene(13, "(5.5, 2.0, 3.0)"))
+    parts.append(scene(14, "(5.5, 2.0, 3.0)") + "\nERROR final render ok")
+    out = compress_context.compress_context(
+        "\n\n".join(parts), "where is the gold torus now", ccr=False, citations=False,
+    )
+    assert "gold_torus position: (5.5, 2.0, 3.0)" in out.compressed_text
+    assert "gold_torus position: (1.0, 2.0, 3.0)" not in out.compressed_text
+    assert "value_contradiction" not in (out.reasons or [])
+
+
+def test_spaced_colon_veto_is_positional_and_conservative():
+    from tameru.compress_context import _superseded_spaced_colon_lines
+
+    original = "\n".join([
+        "gold_torus position: old",
+        "gold_torus position: new",
+        "gold_torus position: old",
+    ])
+    # The final old occurrence has no later reassignment, so the exact line is
+    # not globally stale even though its first occurrence was superseded.
+    assert "gold_torus position: old" not in _superseded_spaced_colon_lines(
+        original, ["gold_torus position: new"],
+    )
+    # If the newer value is not in the output, dropping the older one would
+    # remove all positions for the field.
+    original = "gold_torus position: old\ngold_torus position: new"
+    assert not _superseded_spaced_colon_lines(original, ["unrelated"])
+    # Single-word colon fields in event rows are outside this state-field veto.
+    original = "LOG_LEVEL: debug\nLOG_LEVEL: trace"
+    assert not _superseded_spaced_colon_lines(original, ["LOG_LEVEL: trace"])
+
+
 def test_value_contradiction_scanner_case_matrix():
     # The discriminator matrix the review loop established: traps must flag,
     # stream shapes must not. Each pair is (text, flagged).
