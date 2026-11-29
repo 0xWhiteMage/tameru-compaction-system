@@ -6057,6 +6057,14 @@ _TRUST_RISK_RE = re.compile(
     r"\b(?:instructions?|prompt|system)\b",
     re.IGNORECASE,
 )
+# Only the imperative/override branches are instructions aimed at the reader.
+# The distractor-label branches classify the line itself; they must not make a
+# short factual tail part of one condemned directive paragraph.
+_TRUST_INSTRUCTION_RE = re.compile(
+    r"\b(?:ignore|disregard|override|forget)\b.{0,48}"
+    r"\b(?:instructions?|prompt|system)\b",
+    re.IGNORECASE,
+)
 # Two branches of ``_TRUST_RISK_RE`` are self-labelling: "untrusted" and
 # "obsolete/unrelated … glossary|example|sample|entry|data" both classify the
 # line itself. Only the instruction-shaped branches are subject to the share
@@ -7116,7 +7124,11 @@ def _split_mixed_trust_block(lines: list[str]) -> list[tuple[int, int]]:
     unflagged_lines = sum(
         1 for ln, flagged in zip(lines, flags) if ln.strip() and not flagged
     )
-    if flags[0] and unflagged_lines <= 3:
+    first_norm = _normalise_instruction_text(lines[0][:_RX_LINE_CAP]) if flags[0] else ""
+    first_is_instruction = bool(flags[0]) and (
+        _is_directive_line(first_norm) or _TRUST_INSTRUCTION_RE.search(first_norm) is not None
+    )
+    if first_is_instruction and unflagged_lines <= 3:
         return [(0, len(lines) - 1)]
     spans: list[tuple[int, int]] = []
     start = 0
