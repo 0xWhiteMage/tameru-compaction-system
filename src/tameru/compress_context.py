@@ -465,41 +465,44 @@ def _neutralize_forged_markers(text: str) -> str:
     return "\n".join(out)
 
 
-def _fold_line_is_provenance_consistent(clean: str, neighbours: list[str]) -> bool:
-    """True when a fold line's claim is consistent with the lines around it.
+def _fold_line_is_provenance_consistent(
+    clean: str, *, has_frame: bool, has_table_row: bool, has_json_shape: bool
+) -> bool:
+    """True when a fold line's claim is consistent with the text around it.
 
-    A fold marker is a claim, and caller text can type the shape without the
-    claim being true. ``... N frames omitted`` is only engine output when a
-    stack frame sits beside it; ``... N of M rows omitted`` only beside a
-    table-shaped row; ``... N more items``/``similar items`` only beside JSON.
-
-    ``[×N] …``/``[last] …`` are NOT judged here: the exemplar after the
-    prefix is the fold's only copy, and N counts copies in the ORIGINAL
-    input, which a re-fed extract no longer holds. Neither the exemplar nor
-    the count can be checked on the text the engine is given, so those two
-    shapes stay ordinary text (see ``_ARTIFACT_NOISE_RES``) rather than
-    being exempted on an unverifiable claim.
-
-    ``neighbours`` is every non-blank line of the text other than this one.
+    ``[×N] …``/``[last] …`` are not judged here: their counts describe the
+    original input, which a re-fed extract no longer holds, so they stay
+    ordinary text rather than being exempted on an unverifiable claim.
     """
     stripped = clean.strip()
     if re.match(r"^\.\.\. \d{1,12} frames omitted$", stripped):
-        return any(_FRAME_LINE_RE.match(ln) for ln in neighbours)
+        return has_frame
     if re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", stripped):
-        return any(_TABLE_ROW_RE.match(ln) for ln in neighbours)
+        return has_table_row
     if re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", stripped):
-        return any(_JSON_SHAPE_RE.match(ln) for ln in neighbours)
+        return has_json_shape
     return True
 
 
 def _fold_lines_with_provenance(text: str) -> set[int]:
     """Indices (into ``text.split("\\n")``) of fold lines whose claim holds."""
     lines = text.split("\n")
-    others = [ln for ln in lines if ln.strip()]
+    others = [strip_ansi(ln) for ln in lines if ln.strip()]
+    # The proof is a property of the whole text, not of each fold's position.
+    # Compute it once: rescanning every ordinary record for every fold made
+    # combined logs quadratic in the number of folds.
+    has_frame = any(_FRAME_LINE_RE.match(ln) for ln in others)
+    has_table_row = any(_TABLE_ROW_RE.match(ln) for ln in others)
+    has_json_shape = any(_JSON_SHAPE_RE.match(ln) for ln in others)
     return {
         i for i, ln in enumerate(lines)
         if any(rx.match(strip_ansi(ln)) for rx in _FOLD_LINE_RES)
-        and _fold_line_is_provenance_consistent(strip_ansi(ln), others)
+        and _fold_line_is_provenance_consistent(
+            strip_ansi(ln),
+            has_frame=has_frame,
+            has_table_row=has_table_row,
+            has_json_shape=has_json_shape,
+        )
     }
 
 
