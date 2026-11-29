@@ -1416,3 +1416,19 @@ def test_dotted_logger_and_numeric_thread_tags_do_not_block_compaction():
     assert _json_structured_suffix('[0x0001] [1234] [1,2]')
     assert _json_structured_suffix('[0x0001] [1234,2] worker')
     assert _json_structured_suffix('[0x0001] [12.5] worker')
+
+
+def test_concatenated_integer_arrays_scan_iteratively_and_extra_braces_fail_open():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    chain = " ".join("[1234]" for _ in range(300))
+    assert _json_structured_suffix("[0x0001] " + chain)
+    rows = (
+        '[0x%04x] [1234]}',
+        '[0x%04x] {INFO:worker.alpha}}',
+    )
+    for row in rows:
+        assert _json_structured_suffix(row % 1)
+        text = '{"status":"OK"}\n' + "\n".join(row % i for i in range(100))
+        result = compress_context(text, "status", ccr=False, citations=False)
+        assert result.compressed_text == text, row

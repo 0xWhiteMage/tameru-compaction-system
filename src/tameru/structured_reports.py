@@ -320,6 +320,16 @@ def _json_object_scan(text: str) -> tuple[int | None, bool]:
     return None, False
 
 
+def _json_tail_shape(tail: str) -> bool | None:
+    """Classify a same-line structural tail; None means another candidate."""
+    tail = tail.lstrip()
+    if not tail or tail.startswith((',', ']', '}')):
+        return True
+    if tail.startswith(('[', '{')):
+        return None
+    return False
+
+
 def _json_adjacent_array_shape(text: str) -> bool:
     """Bounded lexical shape check for adjacent array/object candidates."""
     current = text
@@ -353,13 +363,11 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return True
             if not log_key or multi_field:
                 return True
-            tail = current[close + 1:].lstrip()
-            if not tail or tail.startswith((',', ']')):
-                return True
-            if tail.startswith(('[', '{')):
-                current = tail
+            shape = _json_tail_shape(current[close + 1:])
+            if shape is None:
+                current = current[close + 1:].lstrip()
                 continue
-            return False
+            return shape
         if rest[0] in '{["\'}]':
             return True
         token = _JSON_HEX_ARRAY_RE.match(rest)
@@ -374,13 +382,11 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if pos == len(rest) or rest[pos] == ',':
                 return True
             if rest[pos] == ']':
-                tail = rest[pos + 1:].lstrip()
-                if not tail or tail.startswith((',', ']')):
-                    return True
-                if tail.startswith(('[', '{')):
-                    current = tail
+                shape = _json_tail_shape(rest[pos + 1:])
+                if shape is None:
+                    current = rest[pos + 1:].lstrip()
                     continue
-                return False
+                return shape
             if not rest[pos].isspace():
                 if is_hex or rest[pos].isdigit() or rest[pos] in '.+-':
                     return True
@@ -390,17 +396,34 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if pos == len(rest) or rest[pos] == ',':
                 return True
             if rest[pos] == ']':
-                tail = rest[pos + 1:].lstrip()
-                if not tail or tail.startswith((',', ']')):
-                    return True
-                if tail.startswith(('[', '{')):
-                    current = tail
+                shape = _json_tail_shape(rest[pos + 1:])
+                if shape is None:
+                    current = rest[pos + 1:].lstrip()
                     continue
-                return False
+                return shape
             return True
-        if (_json_literal_array_shape(rest)
-                or _json_numeric_array_shape(rest)):
+        if _json_literal_array_shape(rest):
             return True
+        numeric = None
+        if not (_same_line_match(_JSON_LOCALIZED_DATE_RE, rest)
+                or _same_line_match(_JSON_LOGCAT_EPOCH_RE, rest)
+                or _same_line_match(_JSON_MONTH_DATE_RE, rest)):
+            numeric = _JSON_NUMERIC_ARRAY_RE.match(rest)
+        if numeric is not None:
+            pos = numeric.end()
+            if pos == len(rest) or rest[pos] == ',':
+                return True
+            if rest[pos] == ']':
+                if not re.fullmatch(r'[+-]?\d+', numeric.group()):
+                    return True
+                shape = _json_tail_shape(rest[pos + 1:])
+                if shape is None:
+                    current = rest[pos + 1:].lstrip()
+                    continue
+                return shape
+            if rest[pos].isspace():
+                return True
+            return rest[pos] in '.eE+-'
         close = current.find(']')
         if close >= 0:
             tail = current[close + 1:].lstrip()
@@ -419,7 +442,7 @@ def _json_closing_array_tail_shape(tail: str) -> bool:
         if pos >= 0:
             line_end = min(line_end, pos)
     same_line = tail[:line_end].lstrip()
-    if not same_line or same_line.startswith((',', ']')):
+    if not same_line or same_line.startswith((',', ']', '}')):
         return True
     if same_line.startswith(('[', '{')):
         return _json_adjacent_array_shape(same_line)
