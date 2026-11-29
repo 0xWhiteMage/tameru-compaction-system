@@ -1758,3 +1758,14 @@ def test_commented_ini_heading_opening_block_suppresses_duplicate_restoration():
     assert apply == {1}
     assert scored[1].get("emit_prefix") is None
     assert scored[1]["text"] == "# operator note\n[server]\nconnect_timeout_ms=5000"
+
+
+def test_prose_before_reopened_ini_heading_does_not_force_duplicate_restoration():
+    scored = [
+        {"text": "[server]\nconnect_timeout_ms=3000"},
+        {"text": "operator note\n[server]\nconnect_timeout_ms=5000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[1]["text"] == "operator note\n[server]\nconnect_timeout_ms=5000"

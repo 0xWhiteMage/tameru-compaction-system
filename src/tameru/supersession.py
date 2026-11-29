@@ -1359,7 +1359,9 @@ def _opens_with_header(text: str, header: str) -> bool:
             continue
         if line == header:
             return True
-        if len(line) > _MAX_HEADER_LINE or _PARENT_RE.match(line) is None:
+        if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line) is not None:
+            continue
+        if _ASSIGN_RE.match(line) is not None:
             return False
     return False
 
