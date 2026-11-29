@@ -877,10 +877,12 @@ def _document_scopes(text: str) -> dict[str, tuple]:
         previous = out.get(line)
         if previous is not None and len(previous) > 3:
             # A repeated exact line can be both a live assignment and a later
-            # log echo. The closed marker means every observed occurrence is
-            # post-boundary; one pre-boundary occurrence is enough evidence
-            # that the value really was assigned in the live section.
-            log_closed = bool(previous[3]) and log_closed
+            # log echo. Prefer the open occurrence's whole scope: one
+            # pre-boundary occurrence is enough evidence that the value really
+            # was assigned in the live section, and its segment is the one
+            # that proves it.
+            if not previous[3] and log_closed:
+                continue
         out[line] = (state[0], tuple(state[1]), segment, log_closed)
     return out
 
