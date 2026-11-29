@@ -294,6 +294,31 @@ def test_spaced_colon_veto_is_positional_and_conservative():
     )
 
 
+    # Failure recorded on the assignment line itself is evidence too.
+    original = "worker_mode state: failed\nworker_mode state: ok"
+    assert not _superseded_spaced_colon_lines(original, ["worker_mode state: ok"])
+
+    # A failover mode is a state value, not failure evidence merely because it
+    # starts with "fail".
+    original = "worker_mode state: standby\nworker_mode state: failover enabled"
+    assert _superseded_spaced_colon_lines(original, ["worker_mode state: failover enabled"]) == {
+        "worker_mode state: standby",
+    }
+
+    # Deletion is decided against the final output: if budget eviction removed
+    # the replacement, the older value is the field's only surviving value.
+    from tameru.compress_context import _drop_superseded_spaced_colon_lines
+    original = "worker_mode state: standby\nworker_mode state: failover enabled"
+    final_without_replacement = "worker_mode state: standby\nother evidence"
+    assert "worker_mode state: standby" in _drop_superseded_spaced_colon_lines(
+        final_without_replacement, original, (),
+    )
+    final_with_replacement = "worker_mode state: standby\nworker_mode state: failover enabled"
+    assert "worker_mode state: standby" not in _drop_superseded_spaced_colon_lines(
+        final_with_replacement, original, (),
+    )
+
+
 def test_value_contradiction_scanner_case_matrix():
     # The discriminator matrix the review loop established: traps must flag,
     # stream shapes must not. Each pair is (text, flagged).

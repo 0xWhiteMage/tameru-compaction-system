@@ -4407,13 +4407,19 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
         line: {scoped for _pos, scoped in positions}
         for line, positions in by_line.items()
     }
-    err_positions = {
-        i for i, line in enumerate(original_lines)
-        if _OUTCOME_ERR_NEAR_RE.search(line) or _OUTCOME_ANOMALY_RE.search(line)
-    }
+    # ``failover`` is a state noun, not failure evidence; the broad outcome
+    # matcher intentionally treats ``fail`` prefixes as errors elsewhere, so
+    # scrub only that whole word for this positional evidence test. A line such
+    # as ``failover failed`` still matches through the remaining ``failed``.
+    failover_only = re.compile(r"(?i)\bfailover\b")
+    err_positions = set()
+    for i, line in enumerate(original_lines):
+        evidence_text = failover_only.sub("", line)
+        if _OUTCOME_ERR_NEAR_RE.search(evidence_text) or _OUTCOME_ANOMALY_RE.search(evidence_text):
+            err_positions.add(i)
 
     def error_context(pos: int) -> bool:
-        return pos - 1 in err_positions or pos + 1 in err_positions or pos + 2 in err_positions
+        return pos in err_positions or pos - 1 in err_positions or pos + 1 in err_positions or pos + 2 in err_positions
 
     kept_set = set(kept_lines)
     superseded_indices: set[int] = set()
@@ -4439,6 +4445,26 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
         and not any(error_context(pos) for pos, _index in indexed)
         and all(index in superseded_indices for _pos, index in indexed)
     }
+
+
+def _drop_superseded_spaced_colon_lines(
+    compressed: str,
+    original_text: str | None,
+    pinned_lines,
+) -> str:
+    """Drop proven stale spaced-colon state lines from the final floor output.
+
+    The check must run after fact restoration and budget eviction: a replacement
+    present only in an intermediate render is not evidence if the final output
+    evicted it again.
+    """
+    if not original_text:
+        return compressed
+    lines = compressed.split("\n")
+    stale = _superseded_spaced_colon_lines(original_text, lines).difference(pinned_lines)
+    if not stale:
+        return compressed
+    return "\n".join(ln for ln in lines if ln not in stale)
 
 
 def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int | None,
@@ -4548,11 +4574,6 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             and ln not in pinned_lines
             and _fact_superseded_in(ln, eligible, orig_index, scopes, bounded, scope_of)
         }
-        if original_text:
-            stale.update(
-                ln for ln in _superseded_spaced_colon_lines(original_text, kept)
-                if ln not in pinned_lines
-            )
         if stale:
             kept = [ln for ln in kept if ln not in stale]
             compressed = "\n".join(kept)
@@ -4564,7 +4585,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         and not _pair_kept(f)
     ]
     if not missing:
-        return compressed
+        return _drop_superseded_spaced_colon_lines(compressed, original_text, pinned_lines if original_text else ())
     # The ratio budget can fit nothing on a near-empty extract — a floor that
     # protects nothing protects no one. The absolute minimum keeps the budget
     # meaningful on a one-or-two-line extract without unbounding it. The base is
@@ -4630,7 +4651,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         if fp:
             kept_fps.add(fp)
     if not chosen:
-        return compressed
+        return _drop_superseded_spaced_colon_lines(compressed, original_text, pinned_lines if original_text else ())
     # Each restored setting goes back inside its own section — mid-document
     # when the section survived, under a re-emitted header when it did not —
     # never bare at the end where it would read as the last section's value.
@@ -4646,9 +4667,9 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         original_text.split("\n") if original_text is not None else None,
     )
     if out == compressed:
-        return compressed
+        return _drop_superseded_spaced_colon_lines(compressed, original_text, pinned_lines if original_text else ())
     if scored is None or kept_ids is None or min_savings_ratio is None or original_text is None:
-        return out
+        return _drop_superseded_spaced_colon_lines(out, original_text, pinned_lines if original_text else ())
     head_tok = estimate_tokens(original_text) * (1.0 - float(min_savings_ratio))
     need_tok = estimate_tokens(out) - head_tok
     need_chr = len(out) - len(original_text) * (1.0 - float(min_savings_ratio)) if adapter_info is not None else 0.0
@@ -4755,7 +4776,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             orig_index,
             original_text.split("\n") if original_text is not None else None,
         )
-    return out
+    return _drop_superseded_spaced_colon_lines(out, original_text, pinned_lines if original_text else ())
 
 
 def _count_fact_lines_dropped(facts, out_text: str) -> int:
