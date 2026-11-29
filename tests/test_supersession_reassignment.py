@@ -1454,3 +1454,38 @@ def test_log_closed_section_does_not_line_supersede_telemetry_events():
     result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_uppercase_debug_setting_does_not_close_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG = true",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        old,
+        new,
+        "INFO: worker running",
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text

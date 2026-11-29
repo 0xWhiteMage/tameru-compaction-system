@@ -683,6 +683,11 @@ def _scope_identity(state: list) -> tuple:
     return (state[0], tuple(p for _i, p in state[1]))
 
 
+def _severity_log_assignment(m) -> bool:
+    """Assignment-shaped text whose operator shape is a log prefix."""
+    return m["op"] == ":" and _severity_prefixed_key(m["key"])
+
+
 def _config_segment_state(state: list) -> None:
     while len(state) <= 8:
         if len(state) == 6:
@@ -712,14 +717,14 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         if not in_string:
             m = _ASSIGN_RE.match(line)
             if not (m and not _comment_only_value(m)
-                    and not _severity_prefixed_key(m["key"])
+                    and not _severity_log_assignment(m)
                     and not _spaced_equals_event(m, line, True)):
                 state[7] = None
     elif stripped.startswith(("#", ";")):
         pass
     else:
         m = _ASSIGN_RE.match(line)
-        if m is not None and _severity_prefixed_key(m["key"]):
+        if m is not None and _severity_log_assignment(m):
             if state[7] is not None and (state[0] or state[1]):
                 state[8] = True
             state[7] = None
@@ -868,8 +873,15 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             continue
         if kind:
             continue
-        out[line] = (state[0], tuple(state[1]), segment,
-                     bool(len(state) > 8 and state[8]))
+        log_closed = bool(len(state) > 8 and state[8])
+        previous = out.get(line)
+        if previous is not None and len(previous) > 3:
+            # A repeated exact line can be both a live assignment and a later
+            # log echo. The closed marker means every observed occurrence is
+            # post-boundary; one pre-boundary occurrence is enough evidence
+            # that the value really was assigned in the live section.
+            log_closed = bool(previous[3]) and log_closed
+        out[line] = (state[0], tuple(state[1]), segment, log_closed)
     return out
 
 
