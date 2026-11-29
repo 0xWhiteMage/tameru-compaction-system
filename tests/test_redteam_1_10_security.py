@@ -376,6 +376,12 @@ def test_angle_bracket_redis_literals_are_still_credentials():
     assert not contains_secret('redis-cli -a "<password>"')
 
 
+def test_a_row_fold_with_table_evidence_survives_a_refeed():
+    table = "name | status\nalpha | ok\n... 2 of 3 rows omitted"
+    assert _fold_lines_with_provenance(table) == {2}
+    assert _strip_artifact_noise(table) == table
+
+
 def test_fold_provenance_skips_the_table_scan_when_no_row_fold_exists(monkeypatch):
     import tameru.compress_context as cc
 
