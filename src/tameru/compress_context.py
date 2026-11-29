@@ -10600,7 +10600,7 @@ def cache_wrap(compressed: str, query: str) -> str:
     # is neutralized rather than echoed as engine-framed text.
     safe_query = query
     if query and _is_trust_risk_line(query):
-        safe_query = " ".join(
+        safe_query = "\n".join(
             "［" + ln.strip() + "］" if _is_trust_risk_line(ln) else ln
             for ln in query.split("\n")
         )
