@@ -1090,8 +1090,8 @@ def test_comment_only_assignment_is_not_settings_evidence():
 
 def test_common_setting_does_not_close_confirmed_section():
     from tameru.compress_context import compress_context
-    old = "redirect_template target=old"
-    new = "redirect_template target=new"
+    old = "redirect_template target = old"
+    new = "redirect_template target = new"
     doc = "\n".join((
         "[server]",
         "server_port=8000",

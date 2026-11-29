@@ -4483,6 +4483,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             if _eq_assignment_line(ln)
             and (m := _ASSIGN_RE.match(ln)) is not None
             and _distinctive_key(m["key"], m["op"])
+            and (" " not in m["key"] or ln[:m.start("op")].endswith((" ", "\t")))
             and eq_counts.get(ln.split("=", 1)[0].strip().casefold(), 0) > 1
             and ln in orig_index
             and orig_counts.get(ln, 0) == 1
