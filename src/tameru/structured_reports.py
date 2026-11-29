@@ -284,6 +284,17 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
+def _json_closing_array_tail_shape(tail: str) -> bool:
+    """Array evidence after `]`, considering only the same physical line."""
+    line_end = len(tail)
+    for newline in ("\n", "\r"):
+        pos = tail.find(newline)
+        if pos >= 0:
+            line_end = min(line_end, pos)
+    same_line = tail[:line_end]
+    return not same_line.strip() or same_line.lstrip().startswith(',')
+
+
 def _json_hex_array_shape(rest: str) -> bool:
     match = _JSON_HEX_ARRAY_RE.match(rest)
     if match is None:
@@ -296,7 +307,7 @@ def _json_hex_array_shape(rest: str) -> bool:
         # Once the bracket closes, only end-of-line or a comma continuation is
         # array evidence; same-line prose after the bracket stays log-shaped.
         tail = rest[pos + 1:]
-        return not tail.strip() or tail.lstrip().startswith(',')
+        return _json_closing_array_tail_shape(tail)
     if not rest[pos].isspace():
         return False
     # Whitespace inside the brackets is malformed-array evidence even when the
@@ -308,7 +319,7 @@ def _json_hex_array_shape(rest: str) -> bool:
         return True
     if rest[pos] == ']':
         tail = rest[pos + 1:]
-        return not tail.strip() or tail.lstrip().startswith(',')
+        return _json_closing_array_tail_shape(tail)
     return True
 
 

@@ -1166,3 +1166,19 @@ def test_missing_separator_hex_array_rows_preserve_original():
     text = "\n".join(lines)
     result = compress_context(text, "1,2,3", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+def test_standalone_hex_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    from tameru.structured_reports import _json_hex_array_shape
+    assert _json_hex_array_shape("0x20]\nordinary next line")
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = "[0x20]"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
