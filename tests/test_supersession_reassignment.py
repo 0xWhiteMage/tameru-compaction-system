@@ -1658,3 +1658,19 @@ def test_outdented_comment_does_not_pop_nested_log_scope():
     result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
     assert "telemetry_reading=41" in result.compressed_text
     assert "telemetry_reading=42" in result.compressed_text
+
+
+def test_repeated_yaml_heading_starts_fresh_log_boundary_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    connect_timeout_ms=5000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert "connect_timeout_ms=3000" not in result.compressed_text
+    assert "connect_timeout_ms=5000" in result.compressed_text

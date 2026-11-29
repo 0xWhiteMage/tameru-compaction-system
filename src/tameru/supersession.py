@@ -764,6 +764,11 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         # A nested YAML mapping remains inside any active ancestor boundary;
         # a sibling mapping or a new INI section is outside those scopes.
         boundaries = _active_log_boundaries(state) if kind == "yaml" else []
+        if kind == "yaml":
+            # This heading opens a fresh occurrence of its own mapping even
+            # when the path spelling repeats; ancestor boundaries still apply.
+            current = _scope_identity(state)
+            boundaries = [b for b in boundaries if b != current]
         _set_log_boundaries(state, boundaries)
     else:
         _set_log_boundaries(state, _active_log_boundaries(state))
