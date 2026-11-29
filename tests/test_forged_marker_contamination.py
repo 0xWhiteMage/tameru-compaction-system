@@ -1567,3 +1567,19 @@ def test_stale_log_echo_does_not_delete_live_replacement():
     ))
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
     assert new in result.compressed_text
+
+
+def test_repeated_value_rollback_is_ambiguous_and_preserved():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        old,
+        new,
+        old,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text

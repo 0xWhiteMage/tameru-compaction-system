@@ -2157,7 +2157,7 @@ def _marked_lines(kept_lines: list[str]) -> list[str]:
 
 
 def _first_line_index(text: str | None) -> dict[str, int] | None:
-    """First position of each exact line; repeated assignments are idempotent."""
+    """First position of each exact line, for spotting repeated occurrences."""
     if text is None:
         return None
     out: dict[str, int] = {}
@@ -2182,9 +2182,12 @@ def _fact_superseded_in(
     deletion is deliberate — the floor and stage restores never put
     the stale line back, the same way they never put back a safety deletion.
     Reassignment supersession is directionless on its own (``k = v1`` vs ``k = v2`` are
-    symmetric), so ``orig_index`` — each line's position in the original text — gates it:
+    symmetric), so ``orig_index`` — each line's last position in the original text — gates it:
     only a surviving line with a KNOWN-later position may veto the candidate, otherwise
-    a kept stale value would refuse to let the current one back in. A line inside a JSON
+    a kept stale value would refuse to let the current one back in. Repeated exact
+    assignment text can be a rollback, a same-name setting in another section, or a
+    log echo, so interleaved/duplicated occurrences make bare-reassignment order
+    unknown rather than directional evidence. A line inside a JSON
     envelope has no position in ``orig_index``, so its order is unknown — unknown order
     still permits prose-marker vetoes (render markers count as later, matching the
     pre-gate behavior) but never a bare reassignment. A kept bounded variant resolves
@@ -2192,18 +2195,32 @@ def _fact_superseded_in(
     not make its order unknowable. ``line_scopes`` is each original
     line's config section: same-named keys in different sections are different settings,
     so a later ``[b] k = v2`` must not veto restoring ``[a] k = v1``."""
-    positions = orig_first_index if orig_first_index is not None else orig_index
-    lp = positions.get(line) if positions is not None else None
+    first_positions = orig_first_index if orig_first_index is not None else orig_index
+    lp = orig_index.get(line) if orig_index is not None else None
     ls = line_scopes or {}
     old_scope = ls.get(line)
 
     def _later(o: str) -> bool | None:
-        if lp is None or positions is None:
+        if lp is None or orig_index is None or first_positions is None:
             return None
-        pos = positions.get(o)
+        first_lp = first_positions.get(line)
+        if first_lp is not None and first_lp != lp:
+            # Repeated exact text can be independent occurrences — including
+            # the same key in different sections, a rollback, or a log echo.
+            # Line-level deletion cannot distinguish those occurrences, so a
+            # bare reassignment has no safe direction for this candidate.
+            return None
+        pos = orig_index.get(o)
+        first_pos = first_positions.get(o)
         if pos is None and bounded_index is not None:
             pos = bounded_index.get(o)
-        return None if pos is None else pos > lp
+        if pos is None:
+            return None
+        if first_pos is not None and first_pos != pos and first_pos < lp < pos:
+            # Interleaved exact repetitions can be either echoes or rollbacks;
+            # their ordering is ambiguous rather than evidence either way.
+            return None
+        return pos > lp
 
     return any(
         o != line
