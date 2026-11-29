@@ -1274,3 +1274,11 @@ def test_nonfinite_array_cr_before_bracket_is_structural_evidence():
     assert _json_nonfinite_array_shape("nan\r] INFO worker")
     assert not _json_nonfinite_array_shape("nan \t] INFO worker")
     assert not _json_nonfinite_array_shape("nan] INFO worker")
+
+
+def test_same_line_object_does_not_consume_report_probe_slot():
+    from tameru.structured_reports import _line_start_report_after
+    sarif = '{"version":"2.1.0","runs":[]}'
+    for separator in ("\r", "\n", "\r\n"):
+        text = '{"ordinary": 1} {"second": 2}' + separator + sarif
+        assert _line_start_report_after(text, 0, "sarif", 2, 0, 100) is True

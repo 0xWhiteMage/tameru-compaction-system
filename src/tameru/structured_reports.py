@@ -483,7 +483,16 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
             else:
                 if _evident_report_format(root) is not None:
                     return True
+                # Only physical line starts are record candidates. Resume after
+                # the decoded object's line so a concatenated object cannot
+                # consume another scan slot.
                 pos = _end
+                while pos < len(text) and text[pos] not in '\r\n':
+                    pos += 1
+                if pos < len(text):
+                    pos += 1
+                    if text[pos - 1] == '\r' and pos < len(text) and text[pos] == '\n':
+                        pos += 1
                 continue
         if line_end >= len(text):
             break
