@@ -315,7 +315,7 @@ def _json_share(text: str) -> float:
 
 def _evident_report_format(root: Any) -> str | None:
     kind = report_format(root)
-    if kind == 'graphql' and (not isinstance(root.get('errors'), list) or not root['errors']):
+    if kind == 'graphql' and (root['errors'] == [] or isinstance(root['errors'], (int, float))):
         return None
     return kind
 
@@ -346,19 +346,6 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             trailing = text[prefix_end:]
             try:
                 structured_suffix = _json_structured_suffix(trailing)
-                prefix_values = [prefix_root]
-                scan_pos = prefix_end
-                decoder = json.JSONDecoder()
-                while len(prefix_values) < max_records:
-                    while scan_pos < len(text) and text[scan_pos].isspace():
-                        scan_pos += 1
-                    if scan_pos >= len(text) or text[scan_pos] not in '{[':
-                        break
-                    try:
-                        suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
-                    except json.JSONDecodeError:
-                        break
-                    prefix_values.append(suffix_root)
             except (ValueError, RecursionError):
                 return ReportSelection(hint, text, 0, 0,
                                        'ambiguous or excessive JSON structure; original preserved', False)
@@ -366,7 +353,34 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
                 if (candidate_lines <= max_records
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
-                    return None  # retain the existing JSONL path
+                    return None  # retain the existing JSONL path before decoding records
+                try:
+                    prefix_values = [prefix_root]
+                    scan_pos = prefix_end
+                    decoder = json.JSONDecoder()
+                    while len(prefix_values) < max_records:
+                        while scan_pos < len(text) and text[scan_pos].isspace():
+                            scan_pos += 1
+                        if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                            break
+                        try:
+                            suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
+                        except json.JSONDecodeError:
+                            break
+                        prefix_values.append(suffix_root)
+                    scan_budget_exhausted = False
+                    if len(prefix_values) >= max_records:
+                        while scan_pos < len(text) and text[scan_pos].isspace():
+                            scan_pos += 1
+                        scan_budget_exhausted = scan_pos < len(text) and text[scan_pos] in '{['
+                except (ValueError, RecursionError):
+                    return ReportSelection(hint, text, 0, 0,
+                                           'ambiguous or excessive JSON structure; original preserved', False)
+                over_limit_jsonl = (candidate_lines > max_records
+                                    and _valid_json_lines(text, candidate_lines, max_record_chars, max_fields))
+                if scan_budget_exhausted and not over_limit_jsonl:
+                    return ReportSelection(hint, text, 0, 0,
+                                           'JSON prefix scan limit reached; original preserved', False)
                 if any(_evident_report_format(value) is not None for value in prefix_values):
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)

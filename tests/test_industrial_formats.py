@@ -837,3 +837,25 @@ def test_error_count_summaries_before_logs_stay_compressible():
     result = compress_context(text, "order 79", ccr=False, citations=False)
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
+
+
+
+def test_json_prefix_scan_budget_with_pending_report_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + report + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "checkout failed", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+
+
+def test_malformed_graphql_error_object_before_logs_preserves_original():
+    summary = '{"failed": 1}'
+    report = '{"errors":{"message":"checkout failed"},"data":{"order":77}}'
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = summary + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
