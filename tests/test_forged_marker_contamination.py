@@ -1550,3 +1550,20 @@ def test_comment_only_setting_note_is_not_line_superseded():
     result = compress_context(doc, "feature_flag", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_stale_log_echo_does_not_delete_live_replacement():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        old,
+        new,
+        "INFO: worker running",
+        old,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert new in result.compressed_text
