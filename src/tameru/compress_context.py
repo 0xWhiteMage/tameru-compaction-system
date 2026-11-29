@@ -2196,31 +2196,40 @@ def _fact_superseded_in(
     line's config section: same-named keys in different sections are different settings,
     so a later ``[b] k = v2`` must not veto restoring ``[a] k = v1``."""
     first_positions = orig_first_index if orig_first_index is not None else orig_index
-    lp = orig_index.get(line) if orig_index is not None else None
     ls = line_scopes or {}
     old_scope = ls.get(line)
 
+    def _bounds(x: str) -> tuple[int, int] | None:
+        if orig_index is None or first_positions is None:
+            return None
+        last = orig_index.get(x)
+        first = first_positions.get(x)
+        if last is None and bounded_index is not None:
+            last = bounded_index.get(x)
+        if last is None:
+            return None
+        return (first if first is not None else last, last)
+
     def _later(o: str) -> bool | None:
-        if lp is None or orig_index is None or first_positions is None:
+        candidate = _bounds(line)
+        newer = _bounds(o)
+        if candidate is None or newer is None:
             return None
-        first_lp = first_positions.get(line)
-        if first_lp is not None and first_lp != lp:
-            # Repeated exact text can be independent occurrences — including
-            # the same key in different sections, a rollback, or a log echo.
-            # Line-level deletion cannot distinguish those occurrences, so a
-            # bare reassignment has no safe direction for this candidate.
-            return None
-        pos = orig_index.get(o)
-        first_pos = first_positions.get(o)
-        if pos is None and bounded_index is not None:
-            pos = bounded_index.get(o)
-        if pos is None:
-            return None
-        if first_pos is not None and first_pos != pos and first_pos < lp < pos:
-            # Interleaved exact repetitions can be either echoes or rollbacks;
-            # their ordering is ambiguous rather than evidence either way.
-            return None
-        return pos > lp
+        c_first, c_last = candidate
+        o_first, o_last = newer
+        prose_marker = any(m in o.casefold() for m in _SUPERSESSION_MARKERS)
+        if not prose_marker and c_first != c_last:
+            # Repeated exact assignment text can be independent occurrences —
+            # including the same key in different sections, a rollback, or a
+            # log echo. Line-level deletion cannot distinguish them.
+            return False
+        if c_last < o_first:
+            return True
+        if o_last < c_first:
+            return False
+        # Overlapping repetition intervals are ambiguous ordering evidence,
+        # not merely unknown positions: veto destructive supersession outright.
+        return False
 
     return any(
         o != line

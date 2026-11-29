@@ -1583,3 +1583,21 @@ def test_repeated_value_rollback_is_ambiguous_and_preserved():
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_repeated_settings_do_not_erase_order_around_override_comments():
+    from tameru.compress_context import _fact_superseded_in, _first_line_index
+    marker = "operator note: connect timeout setting override approved"
+    setting = "connect timeout = 5000"
+
+    def superseded(lines):
+        text = "\n".join(lines)
+        index = {ln: i for i, ln in enumerate(text.split("\n"))}
+        return _fact_superseded_in(
+            setting, [marker], index, {}, None, None, None,
+            _first_line_index(text),
+        )
+
+    assert not superseded([marker, "[server]", setting, setting])
+    assert not superseded([marker, "[server]", setting, setting, marker])
+    assert superseded(["[server]", setting, setting, marker])
