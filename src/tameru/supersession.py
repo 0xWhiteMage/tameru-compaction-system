@@ -1352,10 +1352,15 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
 
 
 def _opens_with_header(text: str, header: str) -> bool:
-    """True when the first significant line of ``text`` is ``header``."""
+    """True when ``header`` appears before any content line in ``text``."""
     for line in (text or "").split("\n"):
-        if line.strip():
-            return line == header
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if line == header:
+            return True
+        if len(line) > _MAX_HEADER_LINE or _PARENT_RE.match(line) is None:
+            return False
     return False
 
 
