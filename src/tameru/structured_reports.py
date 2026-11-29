@@ -414,6 +414,27 @@ def _evident_report_format(root: Any) -> str | None:
     return kind
 
 
+def _line_start_array_after(text: str, start: int) -> bool:
+    """True when a later line opens with structured array evidence.
+
+    This is deliberately lexical: callers use it exactly when the record
+    budget is exhausted, so it must not decode another record.
+    """
+    pos = start
+    while pos < len(text):
+        line_end = text.find('\n', pos)
+        if line_end < 0:
+            line_end = len(text)
+        line_start = pos
+        while line_start < line_end and text[line_start] in ' \t\r':
+            line_start += 1
+        if line_start < line_end and text[line_start] == '[':
+            if _json_structured_suffix(text[line_start:line_end]):
+                return True
+        pos = line_end + 1
+    return False
+
+
 def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
                              already_scanned: int, max_fields: int) -> bool | None:
     """True when a recognized report object starts a later line.
@@ -507,6 +528,8 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     while scan_pos < len(text) and text[scan_pos].isspace():
                         scan_pos += 1
                     scan_suffix = scan_pos < len(text) and _json_structured_suffix(text[scan_pos:])
+                    if scanned_values >= max_records and not scan_suffix:
+                        scan_suffix = _line_start_array_after(text, scan_pos)
                     scan_budget_exhausted = scanned_values >= max_records and scan_suffix
                 except (ValueError, RecursionError):
                     return ReportSelection(hint, text, 0, 0,

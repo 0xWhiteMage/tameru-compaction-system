@@ -1182,3 +1182,18 @@ def test_standalone_hex_array_at_scan_budget_preserves_original():
         limits=IndustrialLimits(max_records=2),
     )
     assert result.compressed_text == text
+
+
+def test_scan_budget_log_before_hex_array_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    log = "[INFO] worker-alpha startup complete"
+    pending = "[0x20]"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + log + "\n" + pending + "\n" + logs
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
