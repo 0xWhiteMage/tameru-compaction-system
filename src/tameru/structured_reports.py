@@ -313,7 +313,7 @@ def _json_hex_array_shape(rest: str) -> bool:
     # Whitespace inside the brackets is malformed-array evidence even when the
     # missing separator is followed by prose. The log-tag exception begins only
     # after the closing bracket.
-    while pos < len(rest) and rest[pos] in ' \t\r':
+    while pos < len(rest) and rest[pos] in ' \t':
         pos += 1
     if pos == len(rest) or rest[pos] == ',':
         return True

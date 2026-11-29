@@ -1212,3 +1212,21 @@ def test_scan_budget_cr_delimited_hex_array_preserves_original():
         limits=IndustrialLimits(max_records=2),
     )
     assert result.compressed_text == text
+
+
+def test_cr_inside_hex_array_preserves_original_with_budget_available():
+    from tameru.industrial import IndustrialLimits
+    from tameru.structured_reports import _json_hex_array_shape
+    assert _json_hex_array_shape("0x20\r] INFO worker")
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    malformed = "[0x20\r] INFO worker-alpha startup complete"
+    records = []
+    for _ in range(4):
+        records.extend((first, second))
+    text = "\n".join((*records, malformed))
+    result = compress_context(
+        text, "orders", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=10),
+    )
+    assert result.compressed_text == text
