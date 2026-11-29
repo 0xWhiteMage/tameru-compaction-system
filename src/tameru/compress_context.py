@@ -906,7 +906,7 @@ class CompressResult:
     # 1.10.0 (result schema 4), additive:
     query_specific: Optional[bool] = None  # the caller query names distinctive selectors (S6 calibrator input)
     # 1.10.0 (result schema 5), additive:
-    screened: bool = False  # fail-open output is the trust-screened fallback, not the original
+    screened: bool = False  # trust screening removed instruction-shaped content; output is not the original
 
     def __post_init__(self) -> None:
         self.tokens_saved = max(0, self.original_tokens - self.kept_tokens)
@@ -13583,6 +13583,15 @@ def _apply_cost_gates(
             savings_gate = True
             kept_tokens = estimate_tokens(compressed)
 
+    if trust_filtered and compressed != caller_text and len(compressed) > len(caller_text):
+        # Screening is a security decision, not a compression-quality trade:
+        # never let its safe output grow beyond the payload it replaces.
+        compressed = _FLAGGED_BLOCK_WITHHELD
+        fail_open = True
+        risk = "high"
+        recall = 0.0
+        kept_tokens = estimate_tokens(compressed)
+
     pin_occurrences = collections.Counter(source_pin_texts)
     source_pin_loss = not fail_open and any(
         _count_pin_block_occurrences(compressed, part) < occurrences
@@ -13590,8 +13599,11 @@ def _apply_cost_gates(
     )
     if source_pin_loss:
         if trust_filtered:
-            if _FLAGGED_BLOCK_WITHHELD not in compressed:
-                compressed = compressed.rstrip("\n") + "\n" + _FLAGGED_BLOCK_WITHHELD
+            # Pin recovery and trust screening cannot both be satisfied from
+            # the caller's bytes. A partial extract would present missing
+            # pinned records as an actionable answer, so the safe failure is
+            # explicit and contains no unpinned remainder.
+            compressed = _FLAGGED_BLOCK_WITHHELD
         else:
             compressed = caller_text
             kept = {block['id'] for block in scored}
@@ -15527,7 +15539,7 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
-        screened=bool(fail_open and trust_filtered and compressed != caller_text),
+        screened=bool(trust_filtered and compressed != caller_text),
     )
 
     receipt, query_hash = _build_receipt(

@@ -209,7 +209,7 @@ Whatever the harness, follow the rules below and the [repository guide](REPOSITO
 - Keep CCR off in adapters with no retrieval path. The built-in secrets screen gates persistence but does not redact returned text; see [recovery and limitations](USAGE.md#recovery-storage-ccr).
 - Respect the fallback kind. Ordinary `fail_open` means the engine is uncertain and
   the adapter must leave the payload untouched, not substitute a degraded rewrite.
-  A result with both `fail_open` and `screened` is different: trust screening removed
-  instruction-shaped content and the engine returned a bounded safe fallback rather
-  than the original. Adapters may retain that screened fallback; they must not replace
-  it with the unscreened original.
+  `screened` is independent of fallback status: trust screening removed
+  instruction-shaped content and the engine returned bounded safe text rather than the
+  original. Adapters may retain that screened result even when it is not an ordinary
+  compression win; they must not replace it with the unscreened original.
