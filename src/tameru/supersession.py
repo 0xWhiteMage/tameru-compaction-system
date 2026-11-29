@@ -578,7 +578,11 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     if not (m["op"] == "=" and " " in m["key"]
             and not line[:m.start("op")].endswith((" ", "\t"))):
         return False
-    return _unquoted_field_boundary(m["val"]) or not in_setting_scope
+    value = m["val"]
+    comment = _code_comment_pos(line)
+    if comment is not None and comment > m.start("val"):
+        value = line[m.start("val"):comment]
+    return _unquoted_field_boundary(value) or not in_setting_scope
 
 
 def _unambiguous_setting_line(m, line: str) -> bool:
