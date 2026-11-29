@@ -996,12 +996,18 @@ def test_localized_timestamp_after_scan_budget_stays_compressible():
     from tameru.industrial import IndustrialLimits
     first = '{"failed": 1, "suite": "orders"}'
     second = '{"passed": 18, "suite": "orders"}'
-    logs = "\n".join("[27. 11. 2026 15:30:%02d] order=%d processed" % (i % 60, i) for i in range(80))
-    text = first + "\n" + second + "\n" + logs
     limits = IndustrialLimits(max_records=2)
-    result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
-    assert result.compressed_text != text
-    assert "order=79" in result.compressed_text
+    stamps = (
+        "[27. 11. 2026 15:30:%02d] order=%d processed",
+        "[27. 11. 2026, 15:30:%02d] order=%d processed",
+        "[1764280200.%03d 4242 4242 I OrderWorker] order=%d processed",
+    )
+    for stamp in stamps:
+        logs = "\n".join(stamp % (i % 60 if stamp.count('%') == 2 else i % 1000, i) for i in range(80))
+        text = first + "\n" + second + "\n" + logs
+        result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
+        assert result.compressed_text != text, stamp
+        assert "order=79" in result.compressed_text, stamp
 
 
 def test_missing_comma_numeric_array_rows_do_not_become_csv():
