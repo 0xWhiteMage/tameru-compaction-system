@@ -288,6 +288,14 @@ def test_oversized_meta_does_not_hide_later_status_fields():
     assert len(_compact_json(bounded)) <= 400
 
 
+def test_oversized_meta_key_is_skipped_before_it_can_consume_the_line_budget():
+    huge_key = "K" * 10000
+    bounded = _bounded_tool_meta({huge_key: "v", "exit_code": 0})
+    assert huge_key not in bounded
+    assert bounded["exit_code"] == 0
+    assert len(_compact_json(bounded)) <= 400
+
+
 def test_fail_open_returns_the_callers_wrapper_untouched():
     raw = _terminal(exit_code=1)
     result = _compress(raw, "continue")

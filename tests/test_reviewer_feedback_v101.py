@@ -84,6 +84,27 @@ class FixedModeTrustGateTests(unittest.TestCase):
         ]
         self.assertEqual(cc._stitch_neighbors(blocks, {1}), {1})
 
+    def test_json_continuation_blocks_are_staged_until_the_record_closes(self):
+        blocks = [
+            _block(0, 'prefix\n"db-prod-01": {', block_type="json"),
+            _block(1, '"port": 5432,', block_type="json"),
+            _block(2, '"enabled": true', block_type="json"),
+            _block(3, "}", block_type="json"),
+        ]
+        self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0, 1, 2, 3})
+
+    def test_unclosed_json_at_the_continuation_bound_uses_the_safe_fallback(self):
+        blocks = [_block(0, 'prefix\n"db-prod-01": {', block_type="json")]
+        blocks.extend(
+            _block(index, f'"field-{index}": "value",', block_type="json")
+            for index in range(1, 34)
+        )
+        blocks.append(_block(34, "}", block_type="json"))
+
+        stitched = cc._stitch_neighbors(blocks, {0})
+
+        self.assertEqual(stitched, set(range(35)))
+
 
 class FreezeDecisionContractTests(unittest.TestCase):
     def test_cached_keep_and_drop_decisions_are_enforced(self):

@@ -6598,6 +6598,87 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
+def _json_string_size(text: str) -> int:
+    """Length of ``json.dumps(text, ensure_ascii=False)`` without copying it."""
+    size = 2
+    for ch in text:
+        code = ord(ch)
+        if ch in '"\\' or ch in "\b\f\n\r\t":
+            size += 2
+        elif code < 0x20:
+            size += 6
+        else:
+            size += 1
+    return size
+
+
+def _compact_json_within(value: Any, limit: int) -> str | None:
+    """Serialize compact JSON only while it fits ``limit`` characters.
+
+    The writer aborts as soon as the next token cannot fit. String lengths are
+    accounted before encoding them, so an oversized string never produces an
+    oversized serialized copy first.
+    """
+    chunks: list[str] = []
+    used = 0
+
+    class OverLimit(Exception):
+        pass
+
+    def raw(token: str) -> None:
+        nonlocal used
+        if used + len(token) > limit:
+            raise OverLimit
+        chunks.append(token)
+        used += len(token)
+
+    def string(text: str) -> None:
+        nonlocal used
+        size = _json_string_size(text)
+        if used + size > limit:
+            raise OverLimit
+        chunks.append(json.dumps(text, ensure_ascii=False))
+        used += size
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            string(item)
+        elif item is None:
+            raw("null")
+        elif item is True:
+            raw("true")
+        elif item is False:
+            raw("false")
+        elif isinstance(item, (int, float)):
+            raw(json.dumps(item, separators=(",", ":"), ensure_ascii=False))
+        elif isinstance(item, dict):
+            raw("{")
+            first = True
+            for key, child in item.items():
+                if not first:
+                    raw(",")
+                first = False
+                string(str(key))
+                raw(":")
+                walk(child)
+            raw("}")
+        elif isinstance(item, list):
+            raw("[")
+            for index, child in enumerate(item):
+                if index:
+                    raw(",")
+                walk(child)
+            raw("]")
+        else:
+            raw(json.dumps(item, separators=(",", ":"), ensure_ascii=False))
+
+    try:
+        walk(value)
+    except (OverLimit, TypeError, ValueError, RecursionError):
+        return None
+    return "".join(chunks)
+
+
 @dataclass(frozen=True)
 class ToolPayload:
     """A tool result split into its text payload and its envelope (v1.4.0).
@@ -8214,10 +8295,11 @@ def _bounded_tool_meta(meta: dict) -> dict:
             value = _TOOL_META_OMITTED
         elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
             value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
-        # Check the bound BEFORE adding every retained field, including an
-        # omission placeholder. A field too large for the remaining budget is
-        # skipped, so it cannot hide later status fields that do fit.
-        if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
+        # Serialize the candidate only inside the remaining bound. The writer
+        # aborts while emitting an oversized field instead of allocating the
+        # complete serialized field first; a field that cannot fit is skipped,
+        # so it cannot hide later status fields that do fit.
+        if _compact_json_within({**out, key: value}, _TOOL_META_MAX_CHARS) is None:
             continue
         out[key] = value
     return out
@@ -8753,14 +8835,24 @@ def _stitch_neighbors(blocks: list[dict[str, Any]], kept: set[int]) -> set[int]:
         depth = brace_delta(tail)
         q = i + 1
         walked = 0
+        staged: list[int] = []
+        closed = False
         while depth > 0 and q in by_id and walked < 32 and by_id[q]["type"] == "json":
-            extra.add(q)
+            staged.append(q)
             for ln in by_id[q]["text"].split("\n"):
                 depth += brace_delta(ln)
                 if depth <= 0:
+                    closed = True
                     break
             q += 1
             walked += 1
+        if closed:
+            extra.update(staged)
+        elif staged:
+            # An incomplete JSON record is not evidence of the answer. Keep
+            # every block so the normal saturation path falls back to the
+            # original rather than emitting a partially stitched record.
+            extra.update(by_id)
     # Structural closure must never undo trust gating. Explicit caller pins
     # remain the sole opt-in override.
     return {
