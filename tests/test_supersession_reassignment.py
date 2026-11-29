@@ -1557,3 +1557,30 @@ def test_compact_lowercase_key_value_log_closes_configuration_scope():
     result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_section_log_after_ordinary_output_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "ordinary output row",
+        "INFO worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_log_hidden_section_assignment_still_counts_as_scope_ambiguity():
+    scored = _scored(
+        "connect_timeout_ms = 9000",
+        "[alpha]\ndebug output=console\nconnect_timeout_ms = 3000",
+        "[beta]\nconnect_timeout_ms = 4000",
+    )
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}

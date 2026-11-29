@@ -741,7 +741,7 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     else:
         m = _ASSIGN_RE.match(line)
         if m is not None and _severity_log_assignment(m):
-            if state[7] is not None and (state[0] or state[1]):
+            if state[0] or state[1]:
                 state[8] = True
             state[7] = None
         elif kind is not None or m is None or _spaced_equals_event(m, line, True):
@@ -788,12 +788,16 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
 
 
 def _assignments_tracked(text: str, state: list, minted: list | None = None,
-                        confirmed_scopes: set[tuple] | None = None) -> dict[str, str]:
+                        confirmed_scopes: set[tuple] | None = None,
+                        presence: dict[str, set[str]] | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
     earlier block scopes this block's settings the way it does in the
     document. ``minted``, when given, collects each scope element the
-    text's own headers define: ``('sec', name)`` or ``('par', name)``."""
+    text's own headers define: ``('sec', name)`` or ``('par', name)``.
+    ``presence`` collects scoped assignment-shaped rows even when a log
+    boundary keeps them out of the value map, preserving cross-section
+    ambiguity for unscoped-namesake matching."""
     out: dict[str, str] = {}
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
@@ -819,14 +823,20 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
+        assignment_shape = bool(m and not _spaced_equals_event(m, line, in_setting_scope)
+                                and not comment_val
+                                and _distinctive_key(m["key"], m["op"])
+                                and state[0] != _FENCED_SCOPE)
+        par = "/".join(p for _i, p in state[1])
+        parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
+        if assignment_shape and parent and presence is not None:
+            base = m["key"] + "|" + m["op"] + "|" + m["indent"]
+            presence.setdefault(base, set()).add(parent)
         if len(state) > 8 and state[8]:
             continue
-        if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
-                and _distinctive_key(m["key"], m["op"]):
+        if assignment_shape:
             if state[0] == _FENCED_SCOPE:
                 continue
-            par = "/".join(p for _i, p in state[1])
-            parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
             # '\x1f' can never appear inside a key or a quoted table name
             # (TOML forbids control characters), so a literal key like
             # ``a/b`` or a quoted name like ``"a\xa7b"`` can't collide the
@@ -1353,6 +1363,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         for i in range(len(scored))
     )
     defines: dict[int, list[tuple[str, str]]] = {}
+    assignment_presence: dict[str, set[str]] = {}
     enters: dict[int, tuple] = {}
     segment_enters: dict[int, tuple[int, int | None, bool]] = {}
     string_enters: dict[int, str | None] = {}
@@ -1365,7 +1376,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                              bool(len(scope_state) > 8 and scope_state[8]))
         string_enters[i] = scope_state[5]
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
-                                  confirmed_scopes)
+                                  confirmed_scopes, assignment_presence)
         defines[i] = minted
         if i in kept_set or i in frozen_dropped:
             if len(terms_by_id.get(i, ())) <= _MAX_SUPERSESSION_TOKENS:
@@ -1375,6 +1386,10 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         for k in kv:
             basename_index.setdefault(_key_parts(k)[1], set()).add(k)
     scopes = _scope_sets(block_kv.values())
+    for base, parents in assignment_presence.items():
+        # A log boundary can hide a section's values without proving they were
+        # telemetry; their shaped presence still makes unscoped matching ambiguous.
+        scopes.setdefault(base, set()).update(parents)
 
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
