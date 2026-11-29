@@ -4421,7 +4421,13 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
     def error_context(pos: int) -> bool:
         return pos in err_positions or pos - 1 in err_positions or pos + 1 in err_positions or pos + 2 in err_positions
 
-    kept_set = set(kept_lines)
+    output_scopes: dict[str, set[str]] = {}
+    output_state: list = ["", [], {}]
+    for output_line in kept_lines:
+        if _marker_name(output_line):
+            continue
+        for output_scoped in _assignments_tracked(output_line, output_state):
+            output_scopes.setdefault(output_line, set()).add(output_scoped)
     superseded_indices: set[int] = set()
     for scoped, group in by_scoped.items():
         surviving_values: set[str] = set()
@@ -4429,7 +4435,7 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
             if len(surviving_values) > 1 or (surviving_values and value not in surviving_values):
                 superseded_indices.add(index)
             if (
-                line in kept_set
+                scoped in output_scopes.get(line, set())
                 and pos == first_pos[line]
                 and line_is_unambiguous[line]
                 and line_scopes[line] == {scoped}

@@ -269,6 +269,21 @@ def test_spaced_colon_veto_is_positional_and_conservative():
         original, ["  gold_torus position: new"],
     )
 
+    # If the replacement's section header did not survive, the same text in
+    # the extract parses under a different mapping and cannot prove the live
+    # same-scope replacement survived.
+    original = "\n".join([
+        "database:",
+        "  gold_torus position: old",
+        "  gold_torus position: new",
+    ])
+    assert not _superseded_spaced_colon_lines(
+        original, ["cache:", "  gold_torus position: new"],
+    )
+    assert _superseded_spaced_colon_lines(
+        original, ["database:", "  gold_torus position: new"],
+    ) == {"  gold_torus position: old"}
+
     # An identical literal in a fence is documentation, not another state
     # assignment; deleting by text would alter the example too.
     original = "\n".join([
