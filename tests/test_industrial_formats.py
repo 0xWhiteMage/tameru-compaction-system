@@ -1368,3 +1368,22 @@ def test_colon_delimited_log_tags_do_not_block_compaction():
     assert result.compressed_text != text
     assert len(result.compressed_text) < len(text)
     assert "ERROR: task rolled back" in result.compressed_text
+
+
+def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    rows = (
+        '[0x%04x] {"status":"ok"} [INFO] heartbeat',
+        '[0x%04x] {ERROR:disk full, code: 42} recovery failed',
+        '[0x%04x] [NaN 49]',
+        '[0x%04x] [0x1.8p+2, 49]',
+    )
+    for row in rows:
+        sample = row % 1
+        assert _json_structured_suffix(sample), sample
+        text = '{"status":"OK"}\n' + "\n".join(row % i for i in range(100))
+        result = compress_context(text, "status", ccr=False, citations=False)
+        assert result.compressed_text == text, sample
+    assert not _json_structured_suffix(
+        '[0x0001] {INFO:worker-alpha} heartbeat received')

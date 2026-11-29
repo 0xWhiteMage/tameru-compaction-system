@@ -284,11 +284,13 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
-def _json_object_close(text: str) -> int | None:
-    """Lexically locate the closing brace of a same-line object candidate."""
+def _json_object_scan(text: str) -> tuple[int | None, bool]:
+    """Locate an object close and whether it has a top-level comma."""
     depth = 0
+    bracket_depth = 0
     quote = None
     escaped = False
+    top_level_comma = False
     for pos, ch in enumerate(text):
         if quote is not None:
             if escaped:
@@ -305,8 +307,14 @@ def _json_object_close(text: str) -> int | None:
         elif ch == '}':
             depth -= 1
             if depth == 0:
-                return pos
-    return None
+                return pos, top_level_comma
+        elif ch == '[':
+            bracket_depth += 1
+        elif ch == ']' and bracket_depth:
+            bracket_depth -= 1
+        elif ch == ',' and depth == 1 and bracket_depth == 0:
+            top_level_comma = True
+    return None, False
 
 
 def _json_adjacent_array_shape(text: str) -> bool:
@@ -328,8 +336,10 @@ def _json_adjacent_array_shape(text: str) -> bool:
                        and key_match.group(1).casefold()
                        in {"info", "error", "warn", "warning", "debug", "trace",
                            "fatal", "critical", "panic", "notice"})
-            close = _json_object_close(current)
+            close, multi_field = _json_object_scan(current)
             if close is None:
+                return True
+            if not log_key or multi_field:
                 return True
             tail = current[close + 1:].lstrip()
             if not tail or tail.startswith((',', ']')):
@@ -337,7 +347,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if tail.startswith(('[', '{')):
                 current = tail
                 continue
-            return not log_key
+            return False
         if rest[0] in '{["\'}]':
             return True
         token = _JSON_HEX_ARRAY_RE.match(rest)
@@ -357,6 +367,9 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     continue
                 return False
             if not rest[pos].isspace():
+                if (is_hex and re.match(r"(?:\.[0-9a-fA-F]+|[pP][+-]?\d+)",
+                                        rest[pos:])):
+                    return True
                 return False
             while pos < len(rest) and rest[pos] in ' \t':
                 pos += 1
@@ -370,7 +383,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     current = tail
                     continue
                 return False
-            return is_hex
+            return True
         return (_json_literal_array_shape(rest)
                 or _json_numeric_array_shape(rest))
     return True
