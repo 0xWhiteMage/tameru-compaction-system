@@ -969,3 +969,13 @@ def test_spaced_option_value_may_contain_an_equals_sign():
         {"id": 1, "text": "[server]\nredirect_template target=new=value"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_comma_delimited_spaced_key_value_events_are_not_settings():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991,status=paid"},
+        {"id": 1, "text": "payment_gateway order=992,status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
