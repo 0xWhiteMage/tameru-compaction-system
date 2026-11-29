@@ -5739,6 +5739,39 @@ def _selector_in_json_value(value: Any, selector: re.Pattern[str]) -> bool | Non
     return None if stack or budget <= 0 else False
 
 
+def _selector_in_own_json_fields(value: Any, selector: re.Pattern[str]) -> bool | None:
+    """Whether ``selector`` identifies ``value`` itself, rather than a nested
+    array record."""
+    stack = [value]
+    budget = 2048
+    while stack and budget > 0:
+        item = stack.pop()
+        budget -= 1
+        if isinstance(item, str):
+            if selector.search(item):
+                return True
+        elif isinstance(item, dict):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for key, child in item.items():
+                if selector.search(str(key)):
+                    return True
+                stack.append(child)
+        elif isinstance(item, list):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for child in item:
+                # Object entries inside an array are sub-records. Their contents
+                # identify those records, not the container that holds the array.
+                if not isinstance(child, dict):
+                    stack.append(child)
+        elif item is not None and selector.search(str(item)):
+            return True
+    return None if stack or budget <= 0 else False
+
+
 def _crush_value(
     val: Any,
     depth: int,
@@ -5746,6 +5779,11 @@ def _crush_value(
     query_selectors: list[re.Pattern[str]] | None = None,
     _preserve_record: bool = False,
 ) -> Any:
+    if _preserve_record:
+        # Selection already chose this record as evidence. Its nested arrays,
+        # nulls, empty lists and scalar siblings are part of that evidence, so
+        # no query-driven reduction is safe inside it.
+        return val
     if query_selectors is None:
         query_selectors = _selector_patterns(query_needles)
     if depth > 10:
@@ -5756,19 +5794,28 @@ def _crush_value(
         if not val:
             return []
         matching = []
-        rest = []
+        uncertain = False
         for item in val:
-            blob = json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item
-            if query_selectors and any(selector.search(blob) for selector in query_selectors):
-                # A matching record is evidence as a whole. Recursing into it
-                # can mistake one matching field for permission to drop its
-                # sibling fields, losing the exact value the record exists to
-                # answer.
+            item_match = False
+            for selector in query_selectors or []:
+                scan = _selector_in_own_json_fields(item, selector)
+                if scan is None:
+                    uncertain = True
+                    break
+                if scan:
+                    item_match = True
+                    break
+            if uncertain:
+                break
+            if item_match:
+                # A directly matching record is evidence as a whole. A match
+                # nested inside its child array identifies that child record
+                # instead, so structural filtering can continue there.
                 matching.append(
                     _crush_value(item, depth + 1, query_needles, query_selectors, True)
                 )
-            else:
-                rest.append(item)
+        if uncertain:
+            return val
         # No Baseline RAG first-3 cliff: if nothing matches, keep the
         # whole array. Destructive crush only happens when needles hit.
         if matching:

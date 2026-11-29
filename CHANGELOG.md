@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Fix: valid JSON object keys are recognized regardless of script, Unicode JSON query selection can match decoded Han and syllabic names, and structured extraction keeps complete matching object/array records instead of retaining only an opener.
-- Fix: JSON catalogue extraction no longer drops a value-matched record merely because another record key matched first, scalar records keep sibling units, and fixed-mode JSON extraction fails open when the complete selected record cannot fit the caller's budget.
+- Fix: JSON catalogue extraction no longer drops a value-matched record merely because another record key matched first, scalar records keep sibling units, selected records retain nested arrays and null or empty-list fields intact, and fixed-mode JSON extraction fails open when the complete selected record cannot fit the caller's budget.
 - Fix: transcript pruning treats tool results as unconsumed until a later assistant turn exists, so trailing parallel results remain byte-exact even when only some are covered by `protect_last_tool`.
 - Fix: tool-envelope unwrapping preserves nested and list metadata as well as scalars; bounded output still withholds instruction-shaped metadata at any nesting depth.
 - Fix: the integration guide now reports the worker protocol's current additive result schema 5 instead of the older schema 3.

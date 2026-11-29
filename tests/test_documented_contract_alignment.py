@@ -202,6 +202,33 @@ def test_wide_json_record_selected_by_nested_name_keeps_all_fields():
     )
 
 
+def test_selected_json_record_is_retained_complete():
+    record = {
+        "port": 5432,
+        "details": [
+            {"name": "db-prod-01-detail", "value": 1},
+            {"name": "unrelated-detail", "value": 2},
+        ],
+        "nullable": None,
+        "empty": [],
+        "enabled": True,
+    }
+    services = {"db-prod-01": record}
+    services.update({f"host-{i}": {"port": 1000 + i} for i in range(30)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]["db-prod-01"]
+    assert retained == record
+
+
 def test_selected_json_record_keeps_nested_values_without_sibling_fields():
     services = {f"host-{i}": {"port": 1000 + i, "enabled": False} for i in range(30)}
     services["db-prod-01"] = {
