@@ -581,6 +581,33 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     return _unquoted_field_boundary(m["val"]) or not in_setting_scope
 
 
+def _positive_settings_context(text: str) -> bool:
+    """The text is shaped as a settings fragment, not merely mixed output.
+
+    A heading alone is not enough evidence for the ambiguous spaced-key
+    spelling: log rows can carry the same shape. Require the fragment to
+    consist only of settings syntax (headers, assignments and comments), so
+    a pure INI/YAML control still reassigns while mixed output preserves
+    event history.
+    """
+    lines = [line for line in (text or "").split("\n") if line.strip()]
+    if not lines:
+        return False
+    header = assignment = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("#", ";")):
+            continue
+        if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
+            header = True
+            continue
+        if _ASSIGN_RE.match(line):
+            assignment = True
+            continue
+        return False
+    return header and assignment
+
+
 def _assignments_tracked(text: str, state: list, minted: list | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
@@ -588,6 +615,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None) -> 
     document. ``minted``, when given, collects each scope element the
     text's own headers define: ``('sec', name)`` or ``('par', name)``."""
     out: dict[str, str] = {}
+    positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
@@ -606,7 +634,8 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None) -> 
         # scalar ``;``.
         val = m["val"].lstrip() if m else ""
         comment_val = val.startswith("#") or (val.startswith(";") and m["op"] == "=")
-        in_setting_scope = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (positive_settings
+                            and bool((state[0] and state[0] != _FENCED_SCOPE) or state[1]))
         if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
                 and _distinctive_key(m["key"], m["op"]):
             if state[0] == _FENCED_SCOPE:
@@ -982,6 +1011,7 @@ def _pure_assignments(text: str, scope=None) -> bool:
     its string lines are unanalysed content, and approving the block for
     deletion can strand half a value (an opener without its closer)."""
     state = _scope_state(scope)
+    positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
         if not s:
@@ -995,7 +1025,8 @@ def _pure_assignments(text: str, scope=None) -> bool:
         if kind in {"ini", "yaml"}:
             continue
         m = _ASSIGN_RE.match(line)
-        in_setting_scope = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (positive_settings
+                            and bool((state[0] and state[0] != _FENCED_SCOPE) or state[1]))
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
@@ -1101,7 +1132,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
-        enters[i] = (scope_state[0], tuple(p for _i, p in scope_state[1]))
+        enters[i] = (scope_state[0], tuple(scope_state[1]))
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted)
         defines[i] = minted
         if i in kept_set or i in frozen_dropped:
@@ -1149,7 +1180,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  if i not in stale
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
-                      or (element[0] == "par" and element[1] in enters[i][1]))
+                      or (element[0] == "par"
+                          and any(p == element[1] for _i, p in enters[i][1])))
                  and element not in defines.get(i, ())),
                 None,
             )

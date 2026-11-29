@@ -1012,3 +1012,21 @@ def test_unquoted_separator_still_marks_a_multi_field_event_in_scope():
         {"id": 1, "text": "[server]\npayment_gateway order=992 status=failed"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_yaml_reassignment_across_header_only_blocks_does_not_crash():
+    scored = [
+        {"id": 0, "text": "database:"},
+        {"id": 1, "text": "  host_setting: a"},
+        {"id": 2, "text": "  host_setting: b"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+def test_mixed_output_section_heading_does_not_make_single_field_events_settings():
+    scored = [
+        {"id": 0, "text": "[server]\nworker started\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\nworker started\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
