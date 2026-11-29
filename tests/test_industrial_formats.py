@@ -1259,3 +1259,18 @@ def test_report_probe_uses_physical_lines_and_shared_whitespace():
         assert selection is not None
         assert not selection.safe
         assert selection.text == text
+
+
+def test_numeric_log_exceptions_do_not_cross_physical_lines():
+    from tameru.structured_reports import _json_numeric_array_shape
+    assert _json_numeric_array_shape("123456789\r 123 456 I")
+    assert _json_numeric_array_shape("27 Nov\r 2026")
+    assert not _json_numeric_array_shape("123456789 123 456 I")
+    assert not _json_numeric_array_shape("27 Nov 2026")
+
+
+def test_nonfinite_array_cr_before_bracket_is_structural_evidence():
+    from tameru.structured_reports import _json_nonfinite_array_shape
+    assert _json_nonfinite_array_shape("nan\r] INFO worker")
+    assert not _json_nonfinite_array_shape("nan \t] INFO worker")
+    assert not _json_nonfinite_array_shape("nan] INFO worker")

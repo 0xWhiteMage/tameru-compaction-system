@@ -323,9 +323,18 @@ def _json_hex_array_shape(rest: str) -> bool:
     return True
 
 
+def _same_line_match(pattern: re.Pattern, rest: str):
+    """Regex match whose matched span does not cross a physical line."""
+    match = pattern.match(rest)
+    if match is None or '\r' in rest[:match.end()] or '\n' in rest[:match.end()]:
+        return None
+    return match
+
+
 def _json_numeric_array_shape(rest: str) -> bool:
-    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
-            or _JSON_MONTH_DATE_RE.match(rest)):
+    if (_same_line_match(_JSON_LOCALIZED_DATE_RE, rest)
+            or _same_line_match(_JSON_LOGCAT_EPOCH_RE, rest)
+            or _same_line_match(_JSON_MONTH_DATE_RE, rest)):
         return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
@@ -341,13 +350,13 @@ def _json_nonfinite_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
-    while pos < len(rest) and rest[pos].isspace():
+    while pos < len(rest) and rest[pos] in ' \t':
         pos += 1
     if pos == len(rest) or rest[pos] == ',':
         return True
-    if rest[pos] != ']':
-        return False
-    return bool(re.match(r'[ \t]*(?:\r?\n|$)', rest[pos + 1:]))
+    if rest[pos] == ']':
+        return _json_closing_array_tail_shape(rest[pos + 1:])
+    return bool(rest[pos].isspace())
 
 
 def _jsonish_line(line: str) -> bool:
