@@ -69,6 +69,7 @@ from .supersession import (
     _assignments,
     _document_headers,
     _document_scopes,
+    _confirmed_settings_scopes,
     _line_scopes,
     _supersedes,
     _SUPERSESSION_MARKERS,
@@ -2145,7 +2146,8 @@ def _marked_lines(kept_lines: list[str]) -> list[str]:
     here would let the floor restore the stale ``k = v1`` beside it."""
     return [
         o for o in kept_lines
-        if any(m in o.casefold() for m in _SUPERSESSION_MARKERS) or _assignments(o)
+        if (any(m in o.casefold() for m in _SUPERSESSION_MARKERS)
+                or _assignments(o) or _eq_assignment_line(o))
     ]
 
 
@@ -2156,6 +2158,7 @@ def _fact_superseded_in(
     line_scopes: dict[str, str] | None = None,
     bounded_index: dict[str, int] | None = None,
     scope_of: dict | None = None,
+    confirmed_scopes=None,
 ) -> bool:
     """``True`` when a line surviving in the output explicitly marks ``line`` stale
     (``supersession._supersedes``: an is-now/obsolete/override marker plus shared distinctive
@@ -2194,6 +2197,7 @@ def _fact_superseded_in(
             newer_scope=ls.get(o),
             older_scope=old_scope,
             scopes=(scope_of.get(o), scope_of.get(line)) if scope_of is not None else None,
+            confirmed_scopes=confirmed_scopes,
         )
         for o in marked
     )
@@ -4122,6 +4126,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
     orig_index = {ln: i for i, ln in enumerate(before.split("\n"))} if before is not None else None
     bounded = _bounded_orig_index(kept, orig_index)
     scope_of = _document_scopes(before) if before is not None else None
+    confirmed_scopes = _confirmed_settings_scopes([before]) if before is not None else None
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers) if before is not None else None
     marked = _marked_lines(kept)
@@ -4146,7 +4151,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
     )
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != after and ln not in after
-               and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of)
+               and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
                and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))]
     extra = list(err) + sorted(out.difference(err))
@@ -4154,7 +4159,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
         index = orig_index or {}
         for pos, ln in enumerate(extra):
             if (ln != after and ln not in after
-                    and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of)
+                    and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
                     and not _fact_variant_present(ln, kept)
                     and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))):
                 missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
@@ -4184,18 +4189,19 @@ def _restore_fact_lines(before: str, after: str) -> str:
     index = {ln: i for i, ln in enumerate(before.split("\n"))}
     bounded = _bounded_orig_index(kept, index)
     scope_of = _document_scopes(before)
+    confirmed_scopes = _confirmed_settings_scopes([before])
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers)
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
-               and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of)
+               and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
     # E12: protected outcome lines get the same treatment.
     for pos, ln in enumerate(extra):
         if (ln in before and ln not in after
-                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of)
+                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes)
                 and not _fact_variant_present(ln, kept)):
             missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
     return _restored_block(
@@ -4435,6 +4441,8 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
     raw_terms = tuple(t for t in _extract_terms(query or "") if len(t) >= 3)
     hit_terms = tuple(t.casefold() for t in raw_terms)
     scope_of = _document_scopes(original_text) if original_text is not None else None
+    confirmed_scopes = (_confirmed_settings_scopes([original_text])
+                        if original_text is not None else None)
     marked = _marked_lines(kept)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``
@@ -4472,7 +4480,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             and ln in orig_index
             and orig_counts.get(ln, 0) == 1
             and ln not in pinned_lines
-            and _fact_superseded_in(ln, eligible, orig_index, scopes, bounded, scope_of)
+            and _fact_superseded_in(ln, eligible, orig_index, scopes, bounded, scope_of, confirmed_scopes)
         }
         if stale:
             kept = [ln for ln in kept if ln not in stale]
@@ -4480,7 +4488,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             marked = [o for o in marked if o not in stale]
     missing = [
         f for f in facts
-        if f[3] not in compressed and not _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of)
+        if f[3] not in compressed and not _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
         and not _fact_variant_present(f[3], kept, tuple(s for s in (f[1], f[2]) if s))
         and not _pair_kept(f)
     ]

@@ -1088,6 +1088,23 @@ def test_comment_only_assignment_is_not_settings_evidence():
 
 
 
+def test_common_setting_does_not_close_confirmed_section():
+    from tameru.compress_context import compress_context
+    old = "redirect_template target=old"
+    new = "redirect_template target=new"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "host = localhost",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "redirect_template", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_valid_spaced_option_in_later_repeated_section_still_supersedes():
     scored = [
         {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
