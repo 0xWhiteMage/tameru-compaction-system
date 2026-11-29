@@ -8170,8 +8170,8 @@ def _bounded_tool_meta(meta: dict) -> dict:
     in one of them never reaches the trust screen and sits at the top of the
     output. Two guards:
 
-    * a field whose value reads as a directive is dropped (its key stays, so
-      the shape of the envelope is still visible);
+    * a field whose name reads as a directive is dropped; a field whose value
+      reads as one is replaced with an omission placeholder when it fits;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -8186,31 +8186,39 @@ def _bounded_tool_meta(meta: dict) -> dict:
     def contains_directive(value) -> bool:
         stack = [value]
         budget = 1024
-        while stack and budget:
-            budget -= 1
+        while stack and budget > 0:
             item = stack.pop()
+            budget -= 1  # visiting this node
             if isinstance(item, str):
                 if _tool_meta_value_is_directive(item):
                     return True
             elif isinstance(item, dict):
+                if len(item) > budget:
+                    return True
+                budget -= len(item)  # queueing every child also spends the scan bound
                 for key, child in item.items():
                     if _tool_meta_value_is_directive(str(key)):
                         return True
                     stack.append(child)
             elif isinstance(item, list):
+                if len(item) > budget:
+                    return True
+                budget -= len(item)
                 stack.extend(item)
-        return bool(stack)
+        return bool(stack) or budget <= 0
 
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(str(key)) or contains_directive(value):
-            out[key] = _TOOL_META_OMITTED
+        if _tool_meta_value_is_directive(str(key)):
             continue
-        if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
+        if contains_directive(value):
+            value = _TOOL_META_OMITTED
+        elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
             value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
-        # Check the bound BEFORE adding, so the last field cannot push the
-        # line past the cap (a 20-key envelope of directives used to leak).
+        # Check the bound BEFORE adding every retained field, including an
+        # omission placeholder. A field too large for the remaining budget is
+        # skipped, so it cannot hide later status fields that do fit.
         if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
-            break
+            continue
         out[key] = value
     return out
 
