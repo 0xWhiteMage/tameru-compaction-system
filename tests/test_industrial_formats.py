@@ -7,7 +7,7 @@ import json
 import unittest
 
 from tameru.compress_context import compress_context
-from tameru.format_adapters import FormatLimits, adapt_format, detect_format
+from tameru.format_adapters import FormatLimits, _jsonl_candidate_line, adapt_format, detect_format
 
 
 class FormatDetectionTests(unittest.TestCase):
@@ -1133,3 +1133,166 @@ def test_missing_comma_array_at_scan_budget_preserves_original():
     result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
     assert result.compressed_text == text
 
+
+
+def test_hexadecimal_log_tags_do_not_look_like_ndjson_rows():
+    lines = ["{\"type\":\"header\",\"id\":1}"]
+    lines.extend("[0x1234] INFO heartbeat worker alpha" for _ in range(20))
+    text = "\n".join(lines)
+    result = adapt_format(text, "heartbeat")
+    assert result.format != "ndjson"
+
+
+def test_closed_hex_array_without_prose_still_counts_as_malformed_json():
+    assert _jsonl_candidate_line("[0x20,alpha,beta]", False)
+    assert _jsonl_candidate_line("[0x20 ,alpha,beta]", False)
+    assert _jsonl_candidate_line("[0x20]", False)
+    assert _jsonl_candidate_line("[0x20 ]", False)
+    assert not _jsonl_candidate_line("[0x1234] INFO heartbeat", False)
+
+
+def test_spaced_malformed_hex_array_rows_preserve_original():
+    lines = ["[0x20 ,alpha,beta]"] * 50 + ["[0x30 ]"] * 50
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_missing_separator_hex_array_rows_preserve_original():
+    assert _jsonl_candidate_line("[0x20 alpha,beta]", False)
+    lines = ["[0x20 alpha,beta]"] * 50 + ["[0x30 beta,gamma]"] * 50
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_standalone_hex_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    from tameru.structured_reports import _json_hex_array_shape
+    assert _json_hex_array_shape("0x20]\nordinary next line")
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = "[0x20]"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
+def test_scan_budget_log_before_hex_array_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    log = "[INFO] worker-alpha startup complete"
+    pending = "[0x20]"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + log + "\n" + pending + "\n" + logs
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
+def test_scan_budget_cr_delimited_hex_array_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    log = "[INFO] worker-alpha startup complete"
+    pending = "[0x20]"
+    logs = "\r".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = "\r".join((first, second, log, pending, logs))
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
+def test_cr_inside_hex_array_preserves_original_with_budget_available():
+    from tameru.industrial import IndustrialLimits
+    from tameru.structured_reports import _json_hex_array_shape
+    assert _json_hex_array_shape("0x20\r] INFO worker")
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    malformed = "[0x20\r] INFO worker-alpha startup complete"
+    records = []
+    for _ in range(4):
+        records.extend((first, second))
+    text = "\n".join((*records, malformed))
+    result = compress_context(
+        text, "orders", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=10),
+    )
+    assert result.compressed_text == text
+
+
+def test_scan_budget_unicode_indented_hex_array_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    log = "[INFO] worker-alpha startup complete"
+    pending = "\u00a0[0x20]"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + log + "\n" + pending + "\n" + logs
+    result = compress_context(
+        text, "order=79", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
+def test_report_probe_uses_physical_lines_and_shared_whitespace():
+    from tameru.structured_reports import select_report
+    sarif = '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"x"}},"results":[]}]}'
+    first = '{"failed": 1, "suite": "orders"}'
+    for separator, indent in (("\r", ""), ("\n", "\u00a0")):
+        text = separator.join((first, "ordinary prose", indent + sarif))
+        selection = select_report(
+            text, [], max_records=10, max_record_chars=2000, max_fields=100,
+        )
+        assert selection is not None
+        assert not selection.safe
+        assert selection.text == text
+
+
+def test_numeric_log_exceptions_do_not_cross_physical_lines():
+    from tameru.structured_reports import _json_numeric_array_shape
+    assert _json_numeric_array_shape("123456789\r 123 456 I")
+    assert _json_numeric_array_shape("27 Nov\r 2026")
+    assert not _json_numeric_array_shape("123456789 123 456 I")
+    assert not _json_numeric_array_shape("27 Nov 2026")
+
+
+def test_nonfinite_array_cr_before_bracket_is_structural_evidence():
+    from tameru.structured_reports import _json_nonfinite_array_shape
+    assert _json_nonfinite_array_shape("nan\r] INFO worker")
+    assert not _json_nonfinite_array_shape("nan \t] INFO worker")
+    assert not _json_nonfinite_array_shape("nan] INFO worker")
+
+
+def test_same_line_object_does_not_consume_report_probe_slot():
+    from tameru.structured_reports import _line_start_report_after, select_report
+    sarif = '{"version":"2.1.0","runs":[]}'
+    for separator in ("\r", "\n", "\r\n"):
+        text = '{"ordinary": 1} {"second": 2}' + separator + sarif
+        assert _line_start_report_after(text, 0, "sarif", 2, 0, 100) is True
+
+        prefixed = separator.join((
+            '{"failed": 1, "suite": "orders"}',
+            "ordinary prose",
+            '{"ordinary": 1} {"second": 2}',
+            sarif,
+        ))
+        selection = select_report(
+            prefixed, [], max_records=3, max_record_chars=2000, max_fields=100,
+        )
+        assert selection is not None
+        assert not selection.safe
+        assert selection.text == prefixed
+        assert selection.reason == 'recognized report has trailing output; original preserved'

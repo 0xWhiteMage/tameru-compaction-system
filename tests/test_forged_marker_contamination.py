@@ -1535,3 +1535,69 @@ def test_huge_input_caller_forged_elision_still_neutralized():
 
 def middle_lines():
     return "ERROR core failure: disk quota exceeded\n" + "2026-11-05 INFO post error noise line\n" * 200
+
+
+def test_comment_only_setting_note_is_not_line_superseded():
+    from tameru.compress_context import compress_context
+    old = "feature_flag = ; remember operator note alpha"
+    new = "feature_flag = enabled  # is now active remember operator note alpha"
+    doc = "\n".join((
+        "[server]",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "feature_flag", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_stale_log_echo_does_not_delete_live_replacement():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        old,
+        new,
+        "INFO: worker running",
+        old,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert new in result.compressed_text
+
+
+def test_repeated_value_rollback_is_ambiguous_and_preserved():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        old,
+        new,
+        old,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_repeated_settings_do_not_erase_order_around_override_comments():
+    from tameru.compress_context import _fact_superseded_in, _first_line_index
+    marker = "operator note: connect timeout setting override approved"
+    setting = "connect timeout = 5000"
+
+    def superseded(lines):
+        text = "\n".join(lines)
+        index = {ln: i for i, ln in enumerate(text.split("\n"))}
+        return _fact_superseded_in(
+            setting, [marker], index, {}, None, None, None,
+            _first_line_index(text),
+        )
+
+    assert not superseded([marker, "[server]", setting, setting])
+    assert not superseded([marker, "[server]", setting, setting, marker])
+    assert superseded(["[server]", setting, setting, marker])

@@ -68,6 +68,7 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
+    _comment_only_value,
     _document_headers,
     _document_scopes,
     _confirmed_settings_scopes,
@@ -2155,6 +2156,16 @@ def _marked_lines(kept_lines: list[str]) -> list[str]:
     ]
 
 
+def _first_line_index(text: str | None) -> dict[str, int] | None:
+    """First position of each exact line, for spotting repeated occurrences."""
+    if text is None:
+        return None
+    out: dict[str, int] = {}
+    for i, ln in enumerate(text.split("\n")):
+        out.setdefault(ln, i)
+    return out
+
+
 def _fact_superseded_in(
     line: str,
     marked: list[str],
@@ -2163,6 +2174,7 @@ def _fact_superseded_in(
     bounded_index: dict[str, int] | None = None,
     scope_of: dict | None = None,
     confirmed_scopes=None,
+    orig_first_index: dict[str, int] | None = None,
 ) -> bool:
     """``True`` when a line surviving in the output explicitly marks ``line`` stale
     (``supersession._supersedes``: an is-now/obsolete/override marker plus shared distinctive
@@ -2170,9 +2182,12 @@ def _fact_superseded_in(
     deletion is deliberate — the floor and stage restores never put
     the stale line back, the same way they never put back a safety deletion.
     Reassignment supersession is directionless on its own (``k = v1`` vs ``k = v2`` are
-    symmetric), so ``orig_index`` — each line's position in the original text — gates it:
+    symmetric), so ``orig_index`` — each line's last position in the original text — gates it:
     only a surviving line with a KNOWN-later position may veto the candidate, otherwise
-    a kept stale value would refuse to let the current one back in. A line inside a JSON
+    a kept stale value would refuse to let the current one back in. Repeated exact
+    assignment text can be a rollback, a same-name setting in another section, or a
+    log echo, so interleaved/duplicated occurrences veto destructive supersession
+    instead of supplying directional evidence. A line inside a JSON
     envelope has no position in ``orig_index``, so its order is unknown — unknown order
     still permits prose-marker vetoes (render markers count as later, matching the
     pre-gate behavior) but never a bare reassignment. A kept bounded variant resolves
@@ -2180,17 +2195,41 @@ def _fact_superseded_in(
     not make its order unknowable. ``line_scopes`` is each original
     line's config section: same-named keys in different sections are different settings,
     so a later ``[b] k = v2`` must not veto restoring ``[a] k = v1``."""
-    lp = orig_index.get(line) if orig_index is not None else None
+    first_positions = orig_first_index if orig_first_index is not None else orig_index
     ls = line_scopes or {}
     old_scope = ls.get(line)
 
-    def _later(o: str) -> bool | None:
-        if lp is None or orig_index is None:
+    def _bounds(x: str) -> tuple[int, int] | None:
+        if orig_index is None or first_positions is None:
             return None
-        pos = orig_index.get(o)
-        if pos is None and bounded_index is not None:
-            pos = bounded_index.get(o)
-        return None if pos is None else pos > lp
+        last = orig_index.get(x)
+        first = first_positions.get(x)
+        if last is None and bounded_index is not None:
+            last = bounded_index.get(x)
+        if last is None:
+            return None
+        return (first if first is not None else last, last)
+
+    def _later(o: str) -> bool | None:
+        candidate = _bounds(line)
+        newer = _bounds(o)
+        if candidate is None or newer is None:
+            return None
+        c_first, c_last = candidate
+        o_first, o_last = newer
+        prose_marker = any(m in o.casefold() for m in _SUPERSESSION_MARKERS)
+        if not prose_marker and c_first != c_last:
+            # Repeated exact assignment text can be independent occurrences —
+            # including the same key in different sections, a rollback, or a
+            # log echo. Line-level deletion cannot distinguish them.
+            return False
+        if c_last < o_first:
+            return True
+        if o_last < c_first:
+            return False
+        # Overlapping repetition intervals are ambiguous ordering evidence,
+        # not merely unknown positions: veto destructive supersession outright.
+        return False
 
     return any(
         o != line
@@ -4128,6 +4167,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
         return after
     kept = after.split("\n")
     orig_index = {ln: i for i, ln in enumerate(before.split("\n"))} if before is not None else None
+    orig_first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, orig_index)
     scope_of = _document_scopes(before) if before is not None else None
     confirmed_scopes = _confirmed_settings_scopes([before]) if before is not None else None
@@ -4155,7 +4195,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
     )
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != after and ln not in after
-               and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
+               and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
                and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))]
     extra = list(err) + sorted(out.difference(err))
@@ -4163,7 +4203,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
         index = orig_index or {}
         for pos, ln in enumerate(extra):
             if (ln != after and ln not in after
-                    and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
+                    and not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
                     and not _fact_variant_present(ln, kept)
                     and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))):
                 missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
@@ -4191,6 +4231,7 @@ def _restore_fact_lines(before: str, after: str) -> str:
     marked = _marked_lines(kept)
     extra = list(err) + sorted(out.difference(err))
     index = {ln: i for i, ln in enumerate(before.split("\n"))}
+    first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, index)
     scope_of = _document_scopes(before)
     confirmed_scopes = _confirmed_settings_scopes([before])
@@ -4198,14 +4239,14 @@ def _restore_fact_lines(before: str, after: str) -> str:
     scopes = _line_scopes(before, line_headers)
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
-               and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes)
+               and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
     # E12: protected outcome lines get the same treatment.
     for pos, ln in enumerate(extra):
         if (ln in before and ln not in after
-                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes)
+                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
                 and not _fact_variant_present(ln, kept)):
             missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
     return _restored_block(
@@ -4395,6 +4436,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
     remains the append stands and the cost gate decides, exactly as before."""
     kept = compressed.split("\n")
     orig_index = {ln: i for i, ln in enumerate(original_text.split("\n"))} if original_text else None
+    orig_first_index = _first_line_index(original_text)
     bounded = _bounded_orig_index(kept, orig_index)
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(original_text, line_headers) if original_text else None
@@ -4482,13 +4524,14 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             ln for ln in eligible
             if _eq_assignment_line(ln)
             and (m := _ASSIGN_RE.match(ln)) is not None
+            and not _comment_only_value(m)
             and _distinctive_key(m["key"], m["op"])
             and (" " not in m["key"] or ln[:m.start("op")].endswith((" ", "\t")))
             and eq_counts.get(ln.split("=", 1)[0].strip().casefold(), 0) > 1
             and ln in orig_index
             and orig_counts.get(ln, 0) == 1
             and ln not in pinned_lines
-            and _fact_superseded_in(ln, superseding, orig_index, scopes, bounded, scope_of, confirmed_scopes)
+            and _fact_superseded_in(ln, superseding, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
         }
         if stale:
             kept = [ln for ln in kept if ln not in stale]
@@ -4496,7 +4539,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             marked = [o for o in marked if o not in stale]
     missing = [
         f for f in facts
-        if f[3] not in compressed and not _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes)
+        if f[3] not in compressed and not _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
         and not _fact_variant_present(f[3], kept, tuple(s for s in (f[1], f[2]) if s))
         and not _pair_kept(f)
     ]

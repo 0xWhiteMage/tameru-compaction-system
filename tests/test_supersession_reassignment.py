@@ -1417,3 +1417,415 @@ def test_closed_multiline_assignment_can_confirm_its_section():
 def test_unclosed_multiline_assignment_does_not_confirm_its_section():
     text = "[server]\nnotes = \"\"\"\nbody"
     assert supersession._confirmed_settings_scopes([text]) == set()
+
+
+def test_closed_section_log_line_does_not_scope_later_telemetry_events():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nINFO: worker running"},
+        {"id": 1, "text": "telemetry_reading=41"},
+        {"id": 2, "text": "telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_live_section_without_log_interruption_still_supersedes():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "telemetry_reading=41"},
+        {"id": 2, "text": "telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+def test_log_closed_section_does_not_line_supersede_telemetry_events():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO: worker running",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_uppercase_debug_setting_does_not_close_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG = true",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        old,
+        new,
+        "INFO: worker running",
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_repeated_spaced_replacement_echo_keeps_live_segment_scope():
+    from tameru.compress_context import compress_context
+    old = "redirect_template target = old"
+    new = "redirect_template target = new"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        old,
+        new,
+        "INFO: worker running",
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "redirect_template", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_key_value_severity_log_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_lowercase_spaced_ini_option_does_not_close_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms=30000"
+    new = "connect_timeout_ms=5000"
+    doc = "\n".join((
+        "[server]",
+        "debug output = console",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_compact_lowercase_key_value_log_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "info worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_section_log_after_ordinary_output_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "ordinary output row",
+        "INFO worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_log_hidden_section_assignment_still_counts_as_scope_ambiguity():
+    scored = _scored(
+        "connect_timeout_ms = 9000",
+        "[alpha]\ndebug output=console\nconnect_timeout_ms = 3000",
+        "[beta]\nconnect_timeout_ms = 4000",
+    )
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_hidden_compact_spaced_assignment_still_counts_as_scope_ambiguity():
+    scored = _scored(
+        "gold_torus position = 9000",
+        "[alpha]\ndebug output=console\ngold_torus position=3000",
+        "[beta]\ngold_torus position = 4000",
+    )
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_nested_log_boundary_pops_with_its_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms=3000"
+    new = "connect_timeout_ms=5000"
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "  " + old,
+        "  " + new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_outer_log_boundary_survives_nested_log_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms=3000"
+    new = "connect_timeout_ms=5000"
+    doc = "\n".join((
+        "server:",
+        "  INFO worker_id=worker01",
+        "  worker:",
+        "    ERROR worker_id=worker02",
+        "  " + old,
+        "  " + new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_lowercase_log_with_space_after_equals_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "[server]",
+        "info worker_id= worker01",
+        "telemetry_reading=41",
+        "telemetry_reading=42",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+
+
+def test_outdented_comment_does_not_pop_nested_log_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "# operator note",
+        "    telemetry_reading=41",
+        "    telemetry_reading=42",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+
+
+def test_repeated_yaml_heading_starts_fresh_log_boundary_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    connect_timeout_ms=5000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert "connect_timeout_ms=3000" not in result.compressed_text
+    assert "connect_timeout_ms=5000" in result.compressed_text
+
+
+def test_reopened_yaml_scope_cannot_cross_log_boundary_but_reassigns_inside():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    connect_timeout_ms=5000",
+        "    connect_timeout_ms=7000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
+    assert "connect_timeout_ms=3000" in result.compressed_text
+    assert "connect_timeout_ms=5000" not in result.compressed_text
+    assert "connect_timeout_ms=7000" in result.compressed_text
+
+
+def test_reopened_yaml_header_restored_for_its_own_occurrence():
+    scored = _scored(
+        "server:\n  worker:\n    connect_timeout_ms=3000\n    INFO worker_id=worker01",
+        "  worker:\n    connect_timeout_ms=5000",
+        "    connect_timeout_ms=7000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {0, 2}
+    assert scored[2]["text"].startswith("  worker:\n")
+    assert scored[2]["emit_prefix"] == ["  worker:"]
+
+
+def test_document_scope_restores_yaml_occurrences_for_each_parent():
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    database:",
+        "      connect_timeout_ms=5000",
+    ))
+    line = "      connect_timeout_ms=5000"
+    scope = supersession._document_scopes(doc)[line]
+    assert scope[5] == (1, 2, 1)
+    state = supersession._scope_state(scope)
+    names = ("server", "worker", "database")
+    for index, count in enumerate(scope[5]):
+        assert state[10][("", names[:index + 1])] == count
+
+
+def test_later_reopened_yaml_heading_does_not_orphan_prior_setting():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000"},
+        {"text": "    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert "connect_timeout_ms=3000" not in scored[1]["text"]
+    assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
+    assert "connect_timeout_ms=5000" in scored[1]["text"]
+    assert "connect_timeout_ms=7000" in scored[1]["text"]
+
+
+def test_ini_heading_opening_block_suppresses_duplicate_restoration():
+    scored = [
+        {"text": "[server]\nconnect_timeout_ms=3000"},
+        {"text": "[server]\nconnect_timeout_ms=5000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[1]["text"] == "[server]\nconnect_timeout_ms=5000"
+
+
+def test_commented_ini_heading_opening_block_suppresses_duplicate_restoration():
+    scored = [
+        {"text": "[server]\nconnect_timeout_ms=3000"},
+        {"text": "# operator note\n[server]\nconnect_timeout_ms=5000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[1]["text"] == "# operator note\n[server]\nconnect_timeout_ms=5000"
+
+
+def test_prose_before_reopened_ini_heading_does_not_force_duplicate_restoration():
+    scored = [
+        {"text": "[server]\nconnect_timeout_ms=3000"},
+        {"text": "operator note\n[server]\nconnect_timeout_ms=5000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[1]["text"] == "operator note\n[server]\nconnect_timeout_ms=5000"
+
+
+def _worker_scan_state():
+    state = ["", [(0, "server"), (2, "worker")], {}]
+    supersession._config_segment_state(state)
+    state[10][("", ("server",))] = 1
+    state[10][("", ("server", "worker"))] = 1
+    return state
+
+
+def _worker_element():
+    return ("par", "worker", "  worker:", 1)
+
+
+def test_opening_header_scan_ignores_dedented_sibling_settings():
+    text = "  sibling_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
+    dependent = "    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(dependent, _worker_element(), _worker_scan_state(), _worker_element())
+
+
+def test_opening_header_scan_resumes_after_nested_child_scope():
+    text = "    backup:\n      mode=fast\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
+    nested = "    backup:\n      connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(nested, _worker_element(), _worker_scan_state(), _worker_element())
+
+
+def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000\n    database_state=down"},
+        {"text": "  sibling_timeout_ms=5000\n  worker:\n    database_state is now healthy"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") == ["server:"]
+    assert "sibling_timeout_ms=5000" in scored[1]["text"]
+    assert "database_state is now healthy" in scored[1]["text"]
+
+
+
+def test_opening_header_scan_ignores_triple_quoted_sample_headings():
+    text = '    example = """\n  worker:  # sample\n"""\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000'
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
+
+
+def test_opening_header_scan_counts_triple_string_assignment_opener():
+    text = '    example = """\n    sample\n"""\n  worker:\n    connect_timeout_ms=7000'
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
+
+
+def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000\n    database_state=down"},
+        {"text": "    example = \"\"\"\n    sample\n\"\"\"\n  worker:\n    database_state is now healthy"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
+    assert "example = \"\"\"" in scored[1]["text"]

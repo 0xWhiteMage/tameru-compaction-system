@@ -5,6 +5,7 @@ compress_context (which consumes this module), so no import cycles.
 from __future__ import annotations
 
 import bisect
+import copy
 import re
 from typing import Any
 
@@ -296,6 +297,17 @@ _GENERIC_EQ_KEYS = frozenset(
 )
 
 
+def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
+    """True when an assignment-shaped line opens as a log severity."""
+    first = key.split(None, 1)[0] if key.split() else ""
+    severities = {"info", "error", "warn", "warning", "debug", "trace",
+                  "fatal", "critical", "panic", "notice"}
+    if uppercase:
+        return first.isupper() and first.casefold() in severities
+    return ((first.isupper() and first.casefold() in severities)
+            or (" " in key and first.casefold() in severities))
+
+
 def _distinctive_key(key: str, op: str) -> bool:
     """A key specific enough that two different values for it cannot both
     be current. Short and generic words (``note``, ``result``, ``value``)
@@ -312,11 +324,7 @@ def _distinctive_key(key: str, op: str) -> bool:
     # severities get the same reading only when the token prefixes a longer
     # spaced key: `debug = true` remains a setting, while
     # `debug core_loop: iteration 5` remains a log event.
-    first = key.split(None, 1)[0] if key.split() else ""
-    severities = {"info", "error", "warn", "warning", "debug", "trace",
-                  "fatal", "critical", "panic", "notice"}
-    if ((first.isupper() and first.casefold() in severities)
-            or (" " in key and first.casefold() in severities)):
+    if _severity_prefixed_key(key):
         return False
     # A spaced key is prose unless it carries technical punctuation —
     # `gold_torus position` is a state-report field, but the word run in
@@ -383,6 +391,11 @@ def _advance(state: list, line: str) -> str | None:
         return "str"
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
+    if lstripped.startswith(("#", ";")):
+        # Indentationless comments do not dedent YAML-style mappings. Leaving
+        # the parent stack intact also keeps scoped log boundaries active for
+        # indented rows after the comment.
+        return None
     code_part = _code_part(line)
     indent = len(line) - len(line.lstrip())
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
@@ -678,9 +691,63 @@ def _scope_identity(state: list) -> tuple:
     return (state[0], tuple(p for _i, p in state[1]))
 
 
+def _scope_within(scope: tuple, boundary: tuple) -> bool:
+    """True when ``scope`` is inside ``boundary``'s section/parent subtree."""
+    section, parents = scope
+    b_section, b_parents = boundary
+    return section == b_section and parents[:len(b_parents)] == b_parents
+
+
+def _log_boundary_list(state: list) -> list:
+    """Active log-boundary scopes, accepting older single-scope state."""
+    if len(state) <= 9 or state[9] is None:
+        return []
+    return list(state[9]) if isinstance(state[9], list) else [state[9]]
+
+
+def _set_log_boundaries(state: list, boundaries: list) -> None:
+    if len(state) > 8:
+        state[8] = bool(boundaries)
+    if len(state) > 9:
+        state[9] = boundaries or None
+
+
+def _active_log_boundaries(state: list) -> list:
+    """Log boundaries whose scope subtree still contains the current line."""
+    current = _scope_identity(state)
+    return [b for b in _log_boundary_list(state)
+            if _scope_within(current, b)]
+
+
+def _severity_log_assignment(m) -> bool:
+    """Assignment-shaped text whose key/operator shape is a log prefix."""
+    if m["op"] == ":":
+        return _severity_prefixed_key(m["key"])
+    if " " not in m["key"]:
+        return False
+    if _severity_prefixed_key(m["key"], uppercase=True):
+        return True
+    # Lowercase multiword INI options usually space before the operator
+    # (`debug output = console`); compact key=value text is the ambiguous log
+    # shape. Whitespace after the operator is value spacing, not an INI cue.
+    # Treat the compact lowercase form as a log boundary because mistaking a
+    # real log for settings can delete independent telemetry, while the
+    # reverse only preserves more text.
+    op_start = m.start("op")
+    compact = op_start == 0 or not m.string[op_start - 1].isspace()
+    return compact and _severity_prefixed_key(m["key"])
+
+
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 7:
-        state.append(0 if len(state) == 6 else None)
+    while len(state) <= 10:
+        if len(state) == 6:
+            state.append(0)
+        elif len(state) == 8:
+            state.append(False)
+        elif len(state) == 10:
+            state.append({})
+        else:
+            state.append(None)
     if state[6] is None:
         state[6] = 0
 
@@ -697,20 +764,42 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
-    elif kind == "str":
-        if not in_string:
-            m = _ASSIGN_RE.match(line)
-            if not (m and not _comment_only_value(m)
-                    and not _spaced_equals_event(m, line, True)):
-                state[7] = None
-    elif stripped.startswith(("#", ";")):
-        pass
+        if kind == "yaml" and len(state) > 10:
+            current_identity = _scope_identity(state)
+            state[10][current_identity] = state[10].get(current_identity, 0) + 1
+        # A nested YAML mapping remains inside any active ancestor boundary;
+        # a sibling mapping or a new INI section is outside those scopes.
+        boundaries = _active_log_boundaries(state) if kind == "yaml" else []
+        if kind == "yaml":
+            # This heading opens a fresh occurrence of its own mapping even
+            # when the path spelling repeats; ancestor boundaries still apply.
+            current = _scope_identity(state)
+            boundaries = [b for b in boundaries if b != current]
+        _set_log_boundaries(state, boundaries)
     else:
-        m = _ASSIGN_RE.match(line)
-        if kind is not None or m is None or _spaced_equals_event(m, line, True):
-            state[7] = None
+        _set_log_boundaries(state, _active_log_boundaries(state))
+        if kind == "str":
+            if not in_string:
+                m = _ASSIGN_RE.match(line)
+                if not (m and not _comment_only_value(m)
+                        and not _severity_log_assignment(m)
+                        and not _spaced_equals_event(m, line, True)):
+                    state[7] = None
+        elif stripped.startswith(("#", ";")):
+            pass
+        else:
+            m = _ASSIGN_RE.match(line)
+            if m is not None and _severity_log_assignment(m):
+                if state[0] or state[1]:
+                    boundaries = _active_log_boundaries(state)
+                    current = _scope_identity(state)
+                    if current not in boundaries:
+                        boundaries.append(current)
+                    _set_log_boundaries(state, boundaries)
+                state[7] = None
+            elif kind is not None or m is None or _spaced_equals_event(m, line, True):
+                state[7] = None
     return state[7]
-
 
 def _comment_only_value(m) -> bool:
     val = m["val"].lstrip()
@@ -751,12 +840,16 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
 
 
 def _assignments_tracked(text: str, state: list, minted: list | None = None,
-                        confirmed_scopes: set[tuple] | None = None) -> dict[str, str]:
+                        confirmed_scopes: set[tuple] | None = None,
+                        presence: dict[str, set[str]] | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
     earlier block scopes this block's settings the way it does in the
     document. ``minted``, when given, collects each scope element the
-    text's own headers define: ``('sec', name)`` or ``('par', name)``."""
+    text's own headers define: ``('sec', name)`` or ``('par', name)``.
+    ``presence`` collects scoped assignment-shaped rows even when a log
+    boundary keeps them out of the value map, preserving cross-section
+    ambiguity for unscoped-namesake matching."""
     out: dict[str, str] = {}
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
@@ -769,7 +862,10 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
             elif minted is not None and kind == "yaml":
-                minted.append(("par", state[1][-1][1], line))
+                occurrence = 1
+                if len(state) > 10:
+                    occurrence = state[10].get(_scope_identity(state), 1)
+                minted.append(("par", state[1][-1][1], line, occurrence))
             continue
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
@@ -782,12 +878,25 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
-        if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
-                and _distinctive_key(m["key"], m["op"]):
+        assignment_shape = bool(m and not comment_val
+                                and _distinctive_key(m["key"], m["op"])
+                                and state[0] != _FENCED_SCOPE)
+        value_shape = bool(assignment_shape
+                           and not _spaced_equals_event(m, line, in_setting_scope))
+        par = "/".join(p for _i, p in state[1])
+        parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
+        if len(state) > 10 and state[1]:
+            occurrence = state[10].get(_scope_identity(state), 1)
+            if occurrence > 1:
+                parent += "yaml" + str(occurrence)
+        if assignment_shape and parent and presence is not None:
+            base = m["key"] + "|" + m["op"] + "|" + m["indent"]
+            presence.setdefault(base, set()).add(parent)
+        if len(state) > 8 and state[8]:
+            continue
+        if value_shape:
             if state[0] == _FENCED_SCOPE:
                 continue
-            par = "/".join(p for _i, p in state[1])
-            parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
             # '\x1f' can never appear inside a key or a quoted table name
             # (TOML forbids control characters), so a literal key like
             # ``a/b`` or a quoted name like ``"a\xa7b"`` can't collide the
@@ -825,14 +934,31 @@ def _scope_state(scope) -> list:
         _config_segment_state(state)
         state[6] = scope[2] if scope[2] is not None else 0
         state[7] = scope[2]
+        if len(scope) > 3:
+            state[8] = bool(scope[3])
+        if len(scope) > 4:
+            state[9] = scope[4]
+        elif state[8]:
+            state[9] = [_scope_identity(state)]
+        if len(scope) > 5 and len(state) > 10:
+            stored = scope[5]
+            if isinstance(stored, tuple):
+                names = tuple(p for _indent, p in state[1])
+                for index, count in enumerate(stored):
+                    identity = (state[0], names[:index + 1])
+                    state[10][identity] = max(state[10].get(identity, 0), count)
+            else:
+                identity = _scope_identity(state)
+                state[10][identity] = max(state[10].get(identity, 0), stored)
     return state
 
 
 def _document_scopes(text: str) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
-    comparisons. A repeated line keeps its last occurrence's scope,
-    matching ``orig_index``'s last-index convention."""
+    comparisons. A repeated line normally keeps its last occurrence's scope,
+    but an open pre-boundary assignment occurrence is preferred over a later
+    log-closed echo."""
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
@@ -848,7 +974,24 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             continue
         if kind:
             continue
-        out[line] = (state[0], tuple(state[1]), segment)
+        log_closed = bool(len(state) > 8 and state[8])
+        log_boundary = state[9] if len(state) > 9 else None
+        previous = out.get(line)
+        if previous is not None and len(previous) > 3:
+            # A repeated exact line can be both a live assignment and a later
+            # log echo. Prefer the open occurrence's whole scope: one
+            # pre-boundary occurrence is enough evidence that the value really
+            # was assigned in the live section, and its segment is the one
+            # that proves it.
+            if not previous[3] and log_closed:
+                continue
+        parent_names = tuple(p for _indent, p in state[1])
+        occurrences = tuple(
+            state[10].get((state[0], parent_names[:index + 1]), 1)
+            for index in range(len(parent_names))
+        ) if len(state) > 10 else ()
+        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary,
+                     occurrences)
     return out
 
 
@@ -1160,7 +1303,7 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
-                       start_segment_state: tuple[int, int | None] | None = None,
+                       start_segment_state: tuple[int, int | None, bool] | tuple[int, int | None] | None = None,
                        start_string_state: str | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
@@ -1173,7 +1316,13 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     state = _scope_state(scope)
     _config_segment_state(state)
     if start_segment_state is not None:
-        state[6], state[7] = start_segment_state
+        state[6], state[7] = start_segment_state[:2]
+        if len(start_segment_state) > 2:
+            state[8] = start_segment_state[2]
+        if len(start_segment_state) > 3:
+            state[9] = start_segment_state[3]
+        elif state[8]:
+            state[9] = [_scope_identity(state)]
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
@@ -1193,12 +1342,76 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
+        if len(state) > 8 and state[8]:
+            return False
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
             continue
         return False
     return True
+
+
+def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
+                       parser_state: tuple) -> list:
+    """Reconstruct the parser state captured at a scored block boundary."""
+    state = [entry[0], list(entry[1]), {}, parser_state[0], parser_state[1], in_string]
+    _config_segment_state(state)
+    state[6] = segment[0]
+    state[7] = segment[1]
+    state[8] = bool(segment[2])
+    state[9] = copy.deepcopy(segment[3]) if len(segment) > 3 else None
+    names = tuple(p for _indent, p in state[1])
+    if len(entry) > 2:
+        for index, count in enumerate(entry[2]):
+            state[10][(state[0], names[:index + 1])] = count
+    return state
+
+
+def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple) -> bool:
+    """True when ``opener`` precedes content needing ``element``'s scope."""
+    header = opener[2]
+    header_code = _code_part(header).rstrip()
+    state = copy.deepcopy(scope_state)
+
+    def depends_on_element() -> bool:
+        if element[0] == "sec":
+            return state[0] == element[1]
+        names = tuple(p for _indent, p in state[1])
+        for index, (_indent, parent) in enumerate(state[1]):
+            if parent != element[1]:
+                continue
+            occurrence = 1
+            if len(state) > 10:
+                occurrence = state[10].get((state[0], names[:index + 1]), 1)
+            if len(element) < 4 or occurrence == element[3]:
+                return True
+        return False
+
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line)
+        _config_segment(state, line, kind, in_string)
+        if kind:
+            if opener[0] == "sec" and kind == "ini" and (
+                state[0] == opener[1]
+                or line == header
+                or _code_part(line).rstrip() == header_code
+            ):
+                return True
+            if (opener[0] == "par" and kind == "yaml"
+                    and (line == header or _code_part(line).rstrip() == header_code)):
+                return True
+            if (kind == "str" and not in_string
+                    and _ASSIGN_RE.match(line) is not None
+                    and depends_on_element()):
+                return False
+            continue
+        if _ASSIGN_RE.match(line) is not None and depends_on_element():
+            return False
+    return False
 
 
 def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]:
@@ -1298,18 +1511,29 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         for i in range(len(scored))
     )
     defines: dict[int, list[tuple[str, str]]] = {}
+    assignment_presence: dict[str, set[str]] = {}
     enters: dict[int, tuple] = {}
-    segment_enters: dict[int, tuple[int, int | None]] = {}
+    segment_enters: dict[int, tuple[int, int | None, bool]] = {}
     string_enters: dict[int, str | None] = {}
+    parser_enters: dict[int, tuple] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
-        enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
-        segment_enters[i] = (scope_state[6], scope_state[7])
+        parent_names = tuple(p for _indent, p in scope_state[1])
+        parent_occurrences = tuple(
+            scope_state[10].get((scope_state[0], parent_names[:index + 1]), 1)
+            for index in range(len(parent_names))
+        )
+        enters[i] = (scope_state[0], tuple(scope_state[1]), parent_occurrences)
+        segment_enters[i] = (scope_state[6], scope_state[7],
+                             bool(len(scope_state) > 8 and scope_state[8]),
+                             scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
+        parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
+                            scope_state[4] if len(scope_state) > 4 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
-                                  confirmed_scopes)
+                                  confirmed_scopes, assignment_presence)
         defines[i] = minted
         if i in kept_set or i in frozen_dropped:
             if len(terms_by_id.get(i, ())) <= _MAX_SUPERSESSION_TOKENS:
@@ -1319,6 +1543,10 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         for k in kv:
             basename_index.setdefault(_key_parts(k)[1], set()).add(k)
     scopes = _scope_sets(block_kv.values())
+    for base, parents in assignment_presence.items():
+        # A log boundary can hide a section's values without proving they were
+        # telemetry; their shaped presence still makes unscoped matching ambiguous.
+        scopes.setdefault(base, set()).update(parents)
 
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
@@ -1359,8 +1587,14 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
                       or (element[0] == "par"
-                          and any(p == element[1] for _i, p in enters[i][1])))
-                 and element not in defines.get(i, ())),
+                          and any(p == element[1]
+                                  and (len(element) < 4
+                                       or len(enters[i]) < 3
+                                       or enters[i][2][index] == element[3])
+                                  for index, (_i, p) in enumerate(enters[i][1]))))
+                 and not any(existing[0] == element[0] and existing[1] == element[1]
+                             and _opens_with_header(texts[i], element, _entry_scope_state(enters[i], segment_enters[i], string_enters[i], parser_enters[i]), existing)
+                             for existing in defines.get(i, ()))),
                 None,
             )
             if first_dependent is None:

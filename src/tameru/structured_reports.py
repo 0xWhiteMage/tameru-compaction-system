@@ -284,17 +284,57 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
+def _json_closing_array_tail_shape(tail: str) -> bool:
+    """Array evidence after `]`, considering only the same physical line."""
+    line_end = len(tail)
+    for newline in ("\n", "\r"):
+        pos = tail.find(newline)
+        if pos >= 0:
+            line_end = min(line_end, pos)
+    same_line = tail[:line_end]
+    return not same_line.strip() or same_line.lstrip().startswith(',')
+
+
 def _json_hex_array_shape(rest: str) -> bool:
     match = _JSON_HEX_ARRAY_RE.match(rest)
     if match is None:
         return False
     pos = match.end()
-    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
+    if pos == len(rest) or rest[pos] == ',':
+        return True
+    if rest[pos] == ']':
+        # `[0xABCD] INFO ...` is a common log-tag shape, not a malformed array.
+        # Once the bracket closes, only end-of-line or a comma continuation is
+        # array evidence; same-line prose after the bracket stays log-shaped.
+        tail = rest[pos + 1:]
+        return _json_closing_array_tail_shape(tail)
+    if not rest[pos].isspace():
+        return False
+    # Whitespace inside the brackets is malformed-array evidence even when the
+    # missing separator is followed by prose. The log-tag exception begins only
+    # after the closing bracket.
+    while pos < len(rest) and rest[pos] in ' \t':
+        pos += 1
+    if pos == len(rest) or rest[pos] == ',':
+        return True
+    if rest[pos] == ']':
+        tail = rest[pos + 1:]
+        return _json_closing_array_tail_shape(tail)
+    return True
+
+
+def _same_line_match(pattern: re.Pattern, rest: str):
+    """Regex match whose matched span does not cross a physical line."""
+    match = pattern.match(rest)
+    if match is None or '\r' in rest[:match.end()] or '\n' in rest[:match.end()]:
+        return None
+    return match
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
-    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
-            or _JSON_MONTH_DATE_RE.match(rest)):
+    if (_same_line_match(_JSON_LOCALIZED_DATE_RE, rest)
+            or _same_line_match(_JSON_LOGCAT_EPOCH_RE, rest)
+            or _same_line_match(_JSON_MONTH_DATE_RE, rest)):
         return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
@@ -310,13 +350,13 @@ def _json_nonfinite_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
-    while pos < len(rest) and rest[pos].isspace():
+    while pos < len(rest) and rest[pos] in ' \t':
         pos += 1
     if pos == len(rest) or rest[pos] == ',':
         return True
-    if rest[pos] != ']':
-        return False
-    return bool(re.match(r'[ \t]*(?:\r?\n|$)', rest[pos + 1:]))
+    if rest[pos] == ']':
+        return _json_closing_array_tail_shape(rest[pos + 1:])
+    return bool(rest[pos].isspace())
 
 
 def _jsonish_line(line: str) -> bool:
@@ -383,6 +423,28 @@ def _evident_report_format(root: Any) -> str | None:
     return kind
 
 
+def _line_start_array_after(text: str, start: int) -> bool:
+    """True when a later line opens with structured array evidence.
+
+    This is deliberately lexical: callers use it exactly when the record
+    budget is exhausted, so it must not decode another record.
+    """
+    pos = start
+    while pos < len(text):
+        line_end = pos
+        while line_end < len(text) and text[line_end] not in '\r\n':
+            line_end += 1
+        line = text[pos:line_end].lstrip()
+        if line.startswith('[') and _json_structured_suffix(line):
+            return True
+        if line_end >= len(text):
+            break
+        pos = line_end + 1
+        if text[line_end] == '\r' and pos < len(text) and text[pos] == '\n':
+            pos += 1
+    return False
+
+
 def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
                              already_scanned: int, max_fields: int) -> bool | None:
     """True when a recognized report object starts a later line.
@@ -402,11 +464,11 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
     scanned = already_scanned
     pos = start
     while pos < len(text):
-        line_end = text.find('\n', pos)
-        if line_end < 0:
-            line_end = len(text)
+        line_end = pos
+        while line_end < len(text) and text[line_end] not in '\r\n':
+            line_end += 1
         line_start = pos
-        while line_start < line_end and text[line_start] in ' \t\r':
+        while line_start < line_end and text[line_start].isspace():
             line_start += 1
         if line_start < line_end and text[line_start] == '{':
             if scanned >= max_records:
@@ -421,9 +483,22 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
             else:
                 if _evident_report_format(root) is not None:
                     return True
+                # Only physical line starts are record candidates. Resume after
+                # the decoded object's line so a concatenated object cannot
+                # consume another scan slot.
                 pos = _end
+                while pos < len(text) and text[pos] not in '\r\n':
+                    pos += 1
+                if pos < len(text):
+                    pos += 1
+                    if text[pos - 1] == '\r' and pos < len(text) and text[pos] == '\n':
+                        pos += 1
                 continue
+        if line_end >= len(text):
+            break
         pos = line_end + 1
+        if text[line_end] == '\r' and pos < len(text) and text[pos] == '\n':
+            pos += 1
     return False
 
 
@@ -476,6 +551,8 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     while scan_pos < len(text) and text[scan_pos].isspace():
                         scan_pos += 1
                     scan_suffix = scan_pos < len(text) and _json_structured_suffix(text[scan_pos:])
+                    if scanned_values >= max_records and not scan_suffix:
+                        scan_suffix = _line_start_array_after(text, scan_pos)
                     scan_budget_exhausted = scanned_values >= max_records and scan_suffix
                 except (ValueError, RecursionError):
                     return ReportSelection(hint, text, 0, 0,
