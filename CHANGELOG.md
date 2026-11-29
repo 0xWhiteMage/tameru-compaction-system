@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Fix: comment-only unset settings such as `key = ; note` are no longer candidates for line-level supersession deletion, preserving operator notes that never assigned a value.
-- Fix: bracketed hexadecimal log tags with same-line message text no longer count as malformed JSON array rows, while closed or comma-continued malformed hexadecimal arrays still preserve fail-open evidence.
+- Fix: bracketed hexadecimal log tags with same-line message text no longer count as malformed JSON array rows, while closed or comma-continued malformed hexadecimal arrays still preserve fail-open evidence, including forms with whitespace before array punctuation.
 - Fix: severity-prefixed log lines now close a contiguous settings run for supersession analysis, so later single-field telemetry/event rows cannot inherit the confirmed section and silently delete earlier readings.
 - Fix: concatenated JSON prefixes now scan scalar separators and probe line-leading report objects after prose without decoding beyond the record budget; when that budget leaves a later object unclassified, the original input is preserved.
 - Fix: malformed hexadecimal-led arrays are recognized as malformed JSON-shaped rows, so mixed streams cannot bypass fail-open retention and lose records through ordinary compaction.

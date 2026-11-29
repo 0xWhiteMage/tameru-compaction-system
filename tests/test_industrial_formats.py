@@ -1145,5 +1145,15 @@ def test_hexadecimal_log_tags_do_not_look_like_ndjson_rows():
 
 def test_closed_hex_array_without_prose_still_counts_as_malformed_json():
     assert _jsonl_candidate_line("[0x20,alpha,beta]", False)
+    assert _jsonl_candidate_line("[0x20 ,alpha,beta]", False)
     assert _jsonl_candidate_line("[0x20]", False)
+    assert _jsonl_candidate_line("[0x20 ]", False)
     assert not _jsonl_candidate_line("[0x1234] INFO heartbeat", False)
+
+
+def test_spaced_malformed_hex_array_rows_preserve_original():
+    lines = ["[0x20 ,alpha,beta]"] * 50 + ["[0x30 ]"] * 50
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text
