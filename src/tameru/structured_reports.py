@@ -284,6 +284,25 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
+def _json_adjacent_array_shape(text: str) -> bool:
+    """Bounded lexical shape check for an adjacent array/object candidate."""
+    if not text.startswith(('[', '{')):
+        return False
+    rest = text[1:].lstrip()
+    if not rest:
+        return True
+    if rest[0] in '{["\'}]' or (text[0] == '{' and _JSON_KEY_LINE_RE.match(rest)):
+        return True
+    nonfinite = _JSON_NONFINITE_TOKEN_RE.match(rest)
+    if nonfinite is not None:
+        pos = nonfinite.end()
+        return pos == len(rest) or rest[pos] in ',] \t\r\n'
+    if _JSON_HEX_ARRAY_RE.match(rest):
+        return True
+    return (_json_literal_array_shape(rest)
+            or _json_numeric_array_shape(rest))
+
+
 def _json_closing_array_tail_shape(tail: str) -> bool:
     """Array evidence after `]`, considering only the same physical line."""
     line_end = len(tail)
@@ -292,9 +311,11 @@ def _json_closing_array_tail_shape(tail: str) -> bool:
         if pos >= 0:
             line_end = min(line_end, pos)
     same_line = tail[:line_end].lstrip()
-    return (not same_line
-            or same_line.startswith(',')
-            or same_line.startswith(('[', '{', ']')))
+    if not same_line or same_line.startswith((',', ']')):
+        return True
+    if same_line.startswith(('[', '{')):
+        return _json_adjacent_array_shape(same_line)
+    return False
 
 
 def _json_hex_array_shape(rest: str) -> bool:

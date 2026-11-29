@@ -1327,3 +1327,17 @@ def test_concatenated_hex_array_after_json_prefix_is_preserved():
     assert not selection.safe
     assert selection.text == text
     assert selection.reason == "malformed JSON record; original preserved"
+
+
+def test_adjacent_bracketed_log_levels_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    assert not _json_structured_suffix("[0xABCD] [INFO] worker started")
+    assert not _json_structured_suffix("[nan] [INFO] worker started")
+    text = ('{"status":"OK"}\n'
+            + "\n".join("[0x1234] [INFO] processed batch %d" % i for i in range(100))
+            + "\nERROR: task rolled back")
+    result = compress_context(text, "rolled back", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert len(result.compressed_text) < len(text)
+    assert "ERROR: task rolled back" in result.compressed_text
