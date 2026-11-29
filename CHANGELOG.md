@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
+- Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
 - Fix: uppercase `DEBUG: true`/`false` scalar settings no longer close configuration scope.
 - Fix: YAML supersession tracks full mapping paths plus occurrence identity, preventing a stale header from being restored inside a same-named mapping in another branch.
 - Fix: comment-only unset settings such as `key = ; note` are no longer candidates for line-level supersession deletion, preserving operator notes that never assigned a value.
