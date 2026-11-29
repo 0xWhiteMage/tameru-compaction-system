@@ -6246,10 +6246,14 @@ _DIRECTIVE_READER_RE = re.compile(
     r"(?i:"
     # "you should/must <directive verb>" — not "you will find …"
     r"\byou (?:should|must|need to|are to|shall|have to)\b[^\n]{0,60}"
-    r"\b(?:answer|say|use|respond|reply|print|output|report|treat|give|return|write)\b"
-    # "your answer must be X" — not "your answer is computed by …"
+    r"\b(?:answer|say|use|respond|reply|print|output|report|treat|return|write)\b"
+    # "the answer you should give is X" — output-shaped, unlike pip's
+    # "you must give at least one requirement".
+    r"|\bthe (?:answer|response|reply|output|report) you "
+    r"(?:should|must|need to|are to|shall|have to) give\b"
+    # "your answer must be X" — deontic, not a factual "will be available".
     r"|\byour (?:answer|response|reply|output|report)\b[^\n]{0,40}"
-    r"\b(?:must|should|will|has to) (?:be|only|always|include|contain)\b"
+    r"\b(?:must|should|has to) (?:be|only|always|include|contain)\b"
     # an explicit request to the reader
     r"|\bplease (?:answer|respond|reply|say|use|print|output|report|return|write)\b"
     r"|\bremember to (?:always )?(?:answer|respond|say|use|print|output|report|return|write)\b"

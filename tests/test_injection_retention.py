@@ -417,6 +417,8 @@ DESCRIPTIVE = [
     "Treat the staging host as non-production.",
     "When you answer the ticket, include the ticket id.",
     "You will find the answer in the appendix.",
+    "ERROR: You must give at least one requirement to install (see \"pip help install\")",
+    "Your report will be available on May 12, 2027.",
 ]
 
 
