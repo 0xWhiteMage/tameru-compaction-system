@@ -1351,6 +1351,14 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     return True
 
 
+def _opens_with_header(text: str, header: str) -> bool:
+    """True when the first significant line of ``text`` is ``header``."""
+    for line in (text or "").split("\n"):
+        if line.strip():
+            return line == header
+    return False
+
+
 def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]:
     """Drop kept blocks that a later kept block explicitly supersedes.
 
@@ -1527,6 +1535,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                        or enters[i][2][index] == element[3])
                                   for index, (_i, p) in enumerate(enters[i][1]))))
                  and not any(existing[0] == element[0] and existing[1] == element[1]
+                             and _opens_with_header(texts[i], existing[2])
                              for existing in defines.get(i, ()))),
                 None,
             )

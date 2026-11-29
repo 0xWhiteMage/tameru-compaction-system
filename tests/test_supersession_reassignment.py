@@ -1723,3 +1723,16 @@ def test_document_scope_restores_yaml_occurrences_for_each_parent():
     names = ("server", "worker", "database")
     for index, count in enumerate(scope[5]):
         assert state[10][("", names[:index + 1])] == count
+
+
+def test_later_reopened_yaml_heading_does_not_orphan_prior_setting():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000"},
+        {"text": "    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert "connect_timeout_ms=3000" not in scored[1]["text"]
+    assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
+    assert "connect_timeout_ms=5000" in scored[1]["text"]
+    assert "connect_timeout_ms=7000" in scored[1]["text"]
