@@ -376,6 +376,7 @@ def test_a_distractor_label_does_not_take_down_adjacent_facts():
 
 def test_angle_bracket_redis_literals_are_still_credentials():
     assert contains_secret("redis-cli -a '<s3cr3t123>'")
+    assert not contains_secret(r'redis-cli -a \"$REDIS_PASSWORD\"')
     assert not contains_secret('redis-cli -a "<password>"')
 
 

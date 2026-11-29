@@ -673,7 +673,7 @@ _SECRETS_EXTRA_RE = re.compile(
     # ``redis-cli -a <password>`` / ``redis-cli --pass <password>``: the same
     # shape as ``sshpass -p`` and just as common in a connection log. A host's
     # recovery store kept it in plaintext because the screen had no rule.
-    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\"?\$)|(?:(?:\\?[\"'])?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:(?:\\?[\"'])?%[A-Za-z_][A-Za-z0-9_]*%))(?:\\?[\"'])?[^\s\\\"']{6,}"
+    r"|\bredis-cli\b[^\n]{0,200}?\s(?:-a|--pass)\s*(?!(?:\\?\"?\$)|(?:(?:\\?[\"'])?<(?i:password|pass|token|secret|redis[-_ ]password)>)|(?:(?:\\?[\"'])?%[A-Za-z_][A-Za-z0-9_]*%))(?:\\?[\"'])?[^\s\\\"']{6,}"
     # ``machine <host> login <user> password <secret>`` — the ``.netrc`` /
     # ``_netrc`` credential record. The password field runs to the end of the
     # line; a bare ``password`` word alone (a column header) still needs a
