@@ -338,7 +338,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if key_match is not None:
                 value = rest[key_match.end():].lstrip()
                 bare_value = (
-                    re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*}", value) is not None
+                    re.match(r"[A-Za-z_][A-Za-z0-9_.-]*\s*}", value) is not None
                     and re.match(r"(?:true|false|null)\s*}", value) is None
                     and re.match(r"(?:nan|inf(?:inity)?)\s*}", value,
                                  re.IGNORECASE) is None)
@@ -471,7 +471,11 @@ def _json_numeric_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
-    if pos == len(rest) or rest[pos] in ',]':
+    if pos == len(rest) or rest[pos] == ',':
+        return True
+    if rest[pos] == ']':
+        if re.fullmatch(r'[+-]?\d+', match.group()):
+            return _json_closing_array_tail_shape(rest[pos + 1:])
         return True
     return rest[pos].isspace()
 

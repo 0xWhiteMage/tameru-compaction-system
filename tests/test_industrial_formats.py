@@ -1395,3 +1395,24 @@ def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
         assert result.compressed_text == text, sample
     assert not _json_structured_suffix(
         '[0x0001] {INFO:worker-alpha} heartbeat received')
+
+
+def test_dotted_logger_and_numeric_thread_tags_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    rows = (
+        '[0x%04x] {INFO:worker.alpha} heartbeat',
+        '[0x%04x] [INFO] [1234] heartbeat',
+    )
+    for row in rows:
+        assert not _json_structured_suffix(row % 1)
+        text = ('{"status":"OK"}\n'
+                + "\n".join(row % i for i in range(100))
+                + "\nERROR: task rolled back")
+        result = compress_context(text, "rolled back", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert len(result.compressed_text) < len(text)
+        assert "ERROR: task rolled back" in result.compressed_text
+    assert _json_structured_suffix('[0x0001] [1234] [1,2]')
+    assert _json_structured_suffix('[0x0001] [1234,2] worker')
+    assert _json_structured_suffix('[0x0001] [12.5] worker')
