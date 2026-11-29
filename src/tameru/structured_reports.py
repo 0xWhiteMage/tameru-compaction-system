@@ -289,7 +289,7 @@ def _json_structured_suffix(text: str) -> bool:
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*:", rest)):
+    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
     if scalar is None:
@@ -343,6 +343,10 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 return ReportSelection(hint, text, 0, 0,
                                        'ambiguous or excessive JSON structure; original preserved', False)
             if trailing.strip():
+                candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
+                if (candidate_lines <= max_records
+                        and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
+                    return None  # retain the existing JSONL path
                 if report_format(prefix_root) is not None:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)

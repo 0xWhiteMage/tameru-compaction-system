@@ -787,3 +787,22 @@ def test_json_summary_before_brace_tagged_logs_is_still_json_leading_text():
     result = compress_context(summary + "\n" + logs, "which order failed", ccr=False, citations=False)
     assert result.compressed_text != summary + "\n" + logs
     assert "order=19" in result.compressed_text
+
+
+
+def test_jsonl_first_record_with_report_shape_still_uses_ndjson_path():
+    first = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    rest = "\n".join('{"message":"quiet %d"}' % i for i in range(30))
+    text = first + "\n" + rest
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "checkout failed" in result.compressed_text
+
+
+def test_malformed_object_suffix_with_hyphenated_key_preserves_original():
+    text = ('{"failed": 1}\n'
+            '{report-id: 7,\n'
+            ' "cells": [\n'
+            '  {"cell_type":"code","source":["print(1)"]}\n')
+    result = compress_context(text, "which cell", ccr=False, citations=False)
+    assert result.compressed_text == text
