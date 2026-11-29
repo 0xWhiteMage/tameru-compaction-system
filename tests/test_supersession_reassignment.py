@@ -1736,3 +1736,14 @@ def test_later_reopened_yaml_heading_does_not_orphan_prior_setting():
     assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
     assert "connect_timeout_ms=5000" in scored[1]["text"]
     assert "connect_timeout_ms=7000" in scored[1]["text"]
+
+
+def test_ini_heading_opening_block_suppresses_duplicate_restoration():
+    scored = [
+        {"text": "[server]\nconnect_timeout_ms=3000"},
+        {"text": "[server]\nconnect_timeout_ms=5000"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[1]["text"] == "[server]\nconnect_timeout_ms=5000"
