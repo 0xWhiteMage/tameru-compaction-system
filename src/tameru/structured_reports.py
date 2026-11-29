@@ -315,7 +315,7 @@ def _json_share(text: str) -> float:
 
 def _evident_report_format(root: Any) -> str | None:
     kind = report_format(root)
-    if kind == 'graphql' and (root['errors'] == [] or isinstance(root['errors'], (int, float))):
+    if kind == 'graphql' and (not isinstance(root['errors'], (list, dict)) or root['errors'] == []):
         return None
     return kind
 

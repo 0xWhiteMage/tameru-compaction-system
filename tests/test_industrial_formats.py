@@ -890,3 +890,11 @@ def test_bracketed_log_after_scan_budget_stays_compressible():
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
 
+
+def test_quoted_error_count_before_logs_stays_compressible():
+    summary = '{"errors": "0", "suite": "orders"}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
