@@ -4415,7 +4415,7 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
     err_positions = set()
     for i, line in enumerate(original_lines):
         evidence_text = failover_only.sub("", line)
-        if _OUTCOME_ERR_NEAR_RE.search(evidence_text) or _OUTCOME_ANOMALY_RE.search(evidence_text):
+        if _OUTCOME_ERR_NEAR_RE.search(evidence_text) or _OUTCOME_ANOMALY_RE.search(line):
             err_positions.add(i)
 
     def error_context(pos: int) -> bool:
@@ -4424,7 +4424,7 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
     output_scopes: dict[str, set[str]] = {}
     output_state: list = ["", [], {}]
     for output_line in kept_lines:
-        if _marker_name(output_line):
+        if _marker_name(output_line) or re.fullmatch(r"\[.*\bomitted\b.*\]", output_line):
             continue
         for output_scoped in _assignments_tracked(output_line, output_state):
             output_scopes.setdefault(output_line, set()).add(output_scoped)

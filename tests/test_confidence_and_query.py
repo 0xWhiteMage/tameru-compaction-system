@@ -320,6 +320,19 @@ def test_spaced_colon_veto_is_positional_and_conservative():
         "worker_mode state: standby",
     }
 
+
+    # Anomaly punctuation around the word remains failure evidence.
+    original = "worker_mode state: standby\n!failover!\nworker_mode state: active"
+    assert not _superseded_spaced_colon_lines(original, ["worker_mode state: active"])
+
+    # The documented custom bracketed gap marker is render structure, not an
+    # INI section that rescopes the correction after it.
+    original = "gold_torus position: old\ngold_torus position: new"
+    assert _superseded_spaced_colon_lines(
+        original,
+        ["[... 10 of 42 chars omitted ...]", "gold_torus position: new"],
+    ) == {"gold_torus position: old"}
+
     # Deletion is decided against the final output: if budget eviction removed
     # the replacement, the older value is the field's only surviving value.
     from tameru.compress_context import _drop_superseded_spaced_colon_lines
