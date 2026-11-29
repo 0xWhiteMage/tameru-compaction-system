@@ -13502,6 +13502,7 @@ def _apply_cost_gates(
     savings_gate,
     scored,
     source_pin_texts,
+    body_empty=False,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
     # An empty extract is the worst possible outcome: the agent is handed
@@ -13510,7 +13511,7 @@ def _apply_cost_gates(
     # injection-shaped paragraph in a two-line answer, or a document whose
     # lines all mention "ignore the system clock". A caller can only recover
     # from a fail-open, so an empty render fails open like any other doubt.
-    if not fail_open and not compressed.strip() and caller_text.strip():
+    if not fail_open and (body_empty or not compressed.strip()) and caller_text.strip():
         compressed = caller_text
         kept = {b["id"] for b in scored}
         fail_open = True
@@ -15409,7 +15410,9 @@ def _compress_context_impl(
     # was reduced to its inner text above; re-emit its scalar metadata as one
     # compact JSON line so exit codes, errors and line counts survive. Only for
     # a compressed (not fail-open) result — fail-open returns the caller's
-    # wrapper byte for byte.
+    # wrapper byte for byte. The empty-render gate still judges the payload:
+    # metadata alone is not a successful extraction of the tool's output.
+    body_empty = not compressed.strip()
     if tool_meta_line and not fail_open:
         compressed = tool_meta_line + compressed
 
@@ -15418,6 +15421,7 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
+        body_empty=body_empty,
     )
 
     freeze_cache_saturated = False
