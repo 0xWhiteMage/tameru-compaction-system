@@ -1296,3 +1296,34 @@ def test_same_line_object_does_not_consume_report_probe_slot():
         assert not selection.safe
         assert selection.text == prefixed
         assert selection.reason == 'recognized report has trailing output; original preserved'
+
+
+def test_hex_array_extra_closer_and_concatenated_json_are_structured_evidence():
+    from tameru.structured_reports import _json_structured_suffix
+    assert _json_structured_suffix("[0xABCD]]")
+    assert _json_structured_suffix("[0xABCD] [1,2]")
+    assert _json_structured_suffix('[0xABCD] {"ok": 1}')
+    assert not _json_structured_suffix("[0xABCD] INFO worker started")
+
+
+def test_malformed_hex_rows_stay_json_shaped_and_fail_open_end_to_end():
+    from tameru.compress_context import compress_context
+    text = ('{"status":"deployed"}\n'
+            + "\n".join("[0x%04x]]" % (0x1000 + i) for i in range(100)))
+    adapted = adapt_format(text, "status")
+    assert adapted.format == "json"
+    assert adapted.text == text
+    result = compress_context(text, "status", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_concatenated_hex_array_after_json_prefix_is_preserved():
+    from tameru.structured_reports import select_report
+    rows = "\n\n".join("[0x%04x] [1,2,3]" % i for i in range(1, 8))
+    text = '{"status":"OK"}\n\n' + rows
+    selection = select_report(text, ["status"], max_records=20,
+                              max_record_chars=1000, max_fields=100)
+    assert selection is not None
+    assert not selection.safe
+    assert selection.text == text
+    assert selection.reason == "malformed JSON record; original preserved"

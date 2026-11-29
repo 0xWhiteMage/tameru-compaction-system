@@ -291,8 +291,10 @@ def _json_closing_array_tail_shape(tail: str) -> bool:
         pos = tail.find(newline)
         if pos >= 0:
             line_end = min(line_end, pos)
-    same_line = tail[:line_end]
-    return not same_line.strip() or same_line.lstrip().startswith(',')
+    same_line = tail[:line_end].lstrip()
+    return (not same_line
+            or same_line.startswith(',')
+            or same_line.startswith(('[', '{', ']')))
 
 
 def _json_hex_array_shape(rest: str) -> bool:
