@@ -39,7 +39,10 @@ messages, n_changed = apply_extractive_tool_prune(
 
 It calls `compress_context` per tool payload with `ccr=False,
 citations=False` (no disk writes, no markers in the transcript) and skips
-any payload that fails open or doesn't shrink.
+any payload that fails open or doesn't shrink. A tool result is eligible only
+after a later assistant turn has consumed it; trailing single or parallel
+results are left byte-exact even when `protect_last_tool` is smaller than the
+trailing batch.
 
 **Building a query for a tool result.** The last user message is often
 "continue", which says nothing about an old tool payload. If your harness
@@ -110,7 +113,7 @@ replacement = result.compressed_text if decision.accept else source
 
 `tool-result@1` and `dsh-tool-result@1` resolve to explicit keyword options, not a `preset=` argument to `compress_context`. Both disable CCR. Overrides go in `resolve_preset(name, overrides={...})`. Supply `original` (or precomputed `fingerprints`) to fingerprint-requiring policies; without either they decline. The full query drives scoring and confidence, while `build_selector_query` omits the producing call's name and arguments for destructive pre-filters.
 
-`tameru.protocol` is a pure schema library, **not an executable worker**. A host owns process startup, line framing and dispatch. `version_info()` reports protocol **3** and result schema **3**. `validate_request` validates a compress request into `compress_context` keyword arguments, forcing CCR off; `result_to_dict` serialises the result. Unknown fields and unsafe regex pins raise `ProtocolError` with a fixed `code`, never echoed request text. Earlier protocol versions remain supported. A worker must pop and resolve `derive_selector_query` itself before calling the engine; it is not a compression keyword.
+`tameru.protocol` is a pure schema library, **not an executable worker**. A host owns process startup, line framing and dispatch. `version_info()` reports protocol **3** and result schema **5**. `validate_request` validates a compress request into `compress_context` keyword arguments, forcing CCR off; `result_to_dict` serialises the result. Unknown fields and unsafe regex pins raise `ProtocolError` with a fixed `code`, never echoed request text. Earlier protocol versions remain supported. A worker must pop and resolve `derive_selector_query` itself before calling the engine; it is not a compression keyword.
 
 Protocol v3 also defines `stats` and `plan` requests (`validate_stats_request`, `validate_plan_request`, `plan_to_dict`); the host dispatches these separately, not through `validate_request`. Regex pins are capped at 16 patterns of 200 characters and reject unbounded quantifiers and other risky shapes; `{"literal": "..."}` pins avoid regex syntax.
 

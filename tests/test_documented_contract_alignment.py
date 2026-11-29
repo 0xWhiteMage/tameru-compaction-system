@@ -1,0 +1,127 @@
+import json
+
+import pytest
+
+from tameru.compress_context import compress_context, route_content_type
+from tameru.transcript import apply_extractive_tool_prune
+
+
+@pytest.mark.parametrize("ensure_ascii", [False, True])
+def test_unicode_json_is_routed_as_json_and_preserves_related_value(ensure_ascii):
+    data = {"项目": [{"名称": f"サービス{i}", "ポート": i} for i in range(20)]}
+    data["项目"][12] = {"名称": "本番データベース", "ポート": 5432}
+    text = json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
+
+    assert route_content_type(text.split("\n")) == "json"
+    result = compress_context(
+        text,
+        "本番データベース のポートは何ですか？",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert "本番データベース" in result.compressed_text
+    assert "5432" in result.compressed_text
+
+
+def test_nested_json_record_keeps_the_values_it_identifies():
+    services = {f"host-{i}": {"port": 1000 + i, "enabled": False} for i in range(200)}
+    services["db-prod-01"] = {"port": 5432, "enabled": True}
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert '"db-prod-01"' in result.compressed_text
+    assert '"port": 5432' in result.compressed_text
+    assert '"enabled": true' in result.compressed_text
+
+
+def _payload() -> str:
+    return (
+        "INFO start\n"
+        + "noise line\n" * 200
+        + "ERROR: missing dependency\nFAIL: build failed\n"
+    )
+
+
+def _parallel_transcript() -> list[dict]:
+    return [
+        {"role": "user", "content": "Why did the build fail?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": f"call_{i}", "function": {"name": "run", "arguments": "{}"}}
+                for i in range(3)
+            ],
+        },
+        *[
+            {"role": "tool", "tool_call_id": f"call_{i}", "content": _payload()}
+            for i in range(3)
+        ],
+    ]
+
+
+def test_single_result_without_a_later_assistant_turn_is_unconsumed():
+    messages = [
+        {"role": "user", "content": "Why did the build fail?"},
+        {"role": "tool", "tool_call_id": "call_0", "content": _payload()},
+    ]
+
+    out, changed = apply_extractive_tool_prune(
+        messages,
+        query="Why did the build fail?",
+        min_chars=100,
+        protect_last_tool=0,
+    )
+
+    assert changed == 0
+    assert out is messages
+
+
+def test_parallel_results_at_transcript_end_are_unconsumed_and_not_pruned():
+    messages = _parallel_transcript()
+
+    out, changed = apply_extractive_tool_prune(
+        messages,
+        query="Why did the build fail?",
+        min_chars=100,
+        protect_last_tool=2,
+    )
+
+    assert changed == 0
+    assert [m["content"] == _payload() for m in out if m["role"] == "tool"] == [True, True, True]
+
+
+def test_consumed_history_can_prune_while_latest_parallel_results_stay_exact():
+    payload = _payload()
+    consumed = [
+        {"role": "user", "content": "Why did the build fail?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "old", "function": {"name": "run", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "old", "content": payload},
+        {"role": "assistant", "content": "I have read that result."},
+    ]
+    messages = consumed + _parallel_transcript()[1:]
+
+    out, changed = apply_extractive_tool_prune(
+        messages,
+        query="Why did the build fail?",
+        min_chars=100,
+        protect_last_tool=2,
+    )
+
+    tools = [m for m in out if m["role"] == "tool"]
+    assert changed == 1
+    assert tools[0]["content"] != payload
+    assert [m["content"] == payload for m in tools[1:]] == [True, True, True]

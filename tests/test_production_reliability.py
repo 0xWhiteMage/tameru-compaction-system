@@ -1161,6 +1161,7 @@ class HermesAdapterReliabilityTests(unittest.TestCase):
         messages = [
             {"role": "user", "content": "Find FACT-77"},
             {"role": "tool", "content": "x" * 900},
+            {"role": "assistant", "content": "seen"},
             {"role": "tool", "content": "recent-a"},
             {"role": "tool", "content": "recent-b"},
         ]

@@ -1167,7 +1167,7 @@ def route_content_type(lines: list[str]) -> str:
     joined = "\n".join(sample).strip()
     if (
         joined[:1] in "{["
-        and re.search(r'"[A-Za-z0-9_]+"\s*:', joined)
+        and re.search(r'"(?:\\.|[^"\\\r\n])*"\s*:', joined)
         and importish == 0
         and _json_lines_parse(lines)
     ):
@@ -5716,6 +5716,17 @@ def _json_query_needles(query: str) -> list[str]:
         or "_" in term
         or len(term) >= 8
     }
+    # Non-Latin names do not carry the length signal Latin words do. Han
+    # bigrams are already curated by ``han_units``; longer syllabic runs count
+    # when they are not question/filler phrases or short field names.
+    han = set(han_units(query))
+    for term in _extract_terms(query):
+        if term in han or (
+            len(term) >= 4
+            and not term.isascii()
+            and not any(ch in _KANA_STOP for ch in term)
+        ):
+            strong.add(term)
     return sorted(strong or terms)
 
 _JSON_SUMMARY_STOP_WORDS = {
@@ -6551,8 +6562,7 @@ class ToolPayload:
 
     ``inner``   the payload text (the whole input when it was not wrapped)
     ``field``   ``"content"`` or ``"output"`` when unwrapped, else ``None``
-    ``meta``    the OTHER top-level keys whose values are scalars
-                (str/int/float/bool/None), in original key order — for Hermes
+    ``meta``    the OTHER top-level keys, in original key order — for Hermes
                 tools that is ``exit_code``, ``error``, ``total_lines``, ...
     ``wrapped`` True when the input was a JSON object wrapper
     ``order``   every top-level key of the original object, in order (lets
@@ -6594,11 +6604,7 @@ def unwrap_tool_payload(text: str, min_field_chars: int = 200) -> ToolPayload:
     for key in ("content", "output"):
         val = parsed.get(key)
         if isinstance(val, str) and len(val) > min_field_chars:
-            meta = {
-                k: v
-                for k, v in parsed.items()
-                if k != key and (v is None or isinstance(v, (str, int, float, bool)))
-            }
+            meta = {k: v for k, v in parsed.items() if k != key}
             return ToolPayload(
                 inner=val, field=key, meta=meta, wrapped=True, order=tuple(parsed)
             )
@@ -6608,9 +6614,8 @@ def unwrap_tool_payload(text: str, min_field_chars: int = 200) -> ToolPayload:
 def rewrap_tool_payload(payload: ToolPayload, new_inner: str) -> str:
     """Rebuild a tool-result JSON object around a replacement payload.
 
-    ``new_inner`` goes back under ``payload.field`` and the scalar ``meta``
-    keys keep their original order; non-scalar keys the unwrap dropped are not
-    restored. An unwrapped payload returns ``new_inner`` unchanged. Compact
+    ``new_inner`` goes back under ``payload.field`` and the ``meta`` keys keep
+    their original order. An unwrapped payload returns ``new_inner`` unchanged. Compact
     separators, so the result is one line of JSON that Hermes' own
     ``"exit_code"\\s*:\\s*N`` matchers still read.
     """
@@ -8115,9 +8120,9 @@ def _tool_meta_value_is_directive(value: str) -> bool:
 
 
 def _bounded_tool_meta(meta: dict) -> dict:
-    """The envelope's scalar metadata, bounded and screened.
+    """The envelope's metadata, bounded and screened.
 
-    A tool envelope carries scalars beside its payload (``exit_code``,
+    A tool envelope carries fields beside its payload (``exit_code``,
     ``error``, ``total_lines``). They are re-emitted as one compact JSON line
     at the head of the extract, before any scoring — so an instruction placed
     in one of them never reaches the trust screen and sits at the top of the
@@ -8135,8 +8140,27 @@ def _bounded_tool_meta(meta: dict) -> dict:
         key=lambda item: (item[1][0].lower() not in outcome_keys, item[0]),
     )
     out: dict = {}
+
+    def contains_directive(value) -> bool:
+        stack = [value]
+        budget = 1024
+        while stack and budget:
+            budget -= 1
+            item = stack.pop()
+            if isinstance(item, str):
+                if _tool_meta_value_is_directive(item):
+                    return True
+            elif isinstance(item, dict):
+                for key, child in item.items():
+                    if _tool_meta_value_is_directive(str(key)):
+                        return True
+                    stack.append(child)
+            elif isinstance(item, list):
+                stack.extend(item)
+        return bool(stack)
+
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(value):
+        if _tool_meta_value_is_directive(str(key)) or contains_directive(value):
             out[key] = _TOOL_META_OMITTED
             continue
         if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
@@ -8644,6 +8668,49 @@ def _stitch_neighbors(blocks: list[dict[str, Any]], kept: set[int]) -> set[int]:
                         continue
                     break
                 break
+    # A pretty-printed JSON record can cross a block boundary when the key
+    # line that answers the query is the last line of its block. Keep the
+    # bounded remainder of that object/array; otherwise the output carries
+    # the identifier but drops the exact values it identifies.
+    def brace_delta(line: str) -> int:
+        depth = 0
+        in_string = False
+        escaped = False
+        for ch in line:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+        return depth
+
+    opener_re = re.compile(r'^\s*(?:"(?:\\.|[^"\\])*"\s*:\s*)?[{\[]\s*$')
+    for i in list(kept):
+        b = by_id[i]
+        if b["type"] != "json" or not (b.get("entity_hits") or b.get("term_hits")):
+            continue
+        tail = next((ln for ln in reversed(b["text"].split("\n")) if ln.strip()), "")
+        if opener_re.match(tail) is None:
+            continue
+        depth = brace_delta(tail)
+        q = i + 1
+        walked = 0
+        while depth > 0 and q in by_id and walked < 32 and by_id[q]["type"] == "json":
+            extra.add(q)
+            for ln in by_id[q]["text"].split("\n"):
+                depth += brace_delta(ln)
+                if depth <= 0:
+                    break
+            q += 1
+            walked += 1
     # Structural closure must never undo trust gating. Explicit caller pins
     # remain the sole opt-in override.
     return {
@@ -15143,7 +15210,7 @@ def _compress_context_impl(
     _PINNED_BLOCK_TEXTS.set(tuple(source_pin_texts))
     industrial_text = industrial.text if industrial.applied else caller_text
     text = _norm_newlines(strip_ansi(industrial_text))
-    # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
+    # v1.4.0 (G9): keep the wrapper's metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
     if (
@@ -15152,7 +15219,7 @@ def _compress_context_impl(
         and analysis_text is not caller_text
     ):
         # A marker line ahead of a JSON envelope hides it in the original —
-        # the cleaned view still parses, so the wrapper's scalar metadata
+        # the cleaned view still parses, so the wrapper's metadata
         # (exit_code, error, total_lines) is recovered, not dropped. Only a
         # successful unwrap may rebind ``tool_payload``: an unwrapped result's
         # ``inner`` is the cleaned text itself, which would silently discard
@@ -15197,7 +15264,7 @@ def _compress_context_impl(
         text = _neutralize_forged_markers(text)
     tool_meta_line = ""
     if tool_payload.wrapped and tool_payload.meta:
-        # The envelope's scalar metadata is caller text too — a marker-shaped
+        # The envelope's metadata is caller text too — a marker-shaped
         # span inside a field value would emit verbatim at the output head.
         # It is also a place an instruction can hide: the meta line is emitted
         # BEFORE any scoring, so a flagged value never reaches the trust
@@ -15455,7 +15522,7 @@ def _compress_context_impl(
     )
 
     # v1.4.0 (G9): a Hermes tool wrapper ({"output": ..., "exit_code": 1, ...})
-    # was reduced to its inner text above; re-emit its scalar metadata as one
+    # was reduced to its inner text above; re-emit its metadata as one
     # compact JSON line so exit codes, errors and line counts survive. Only for
     # a compressed (not fail-open) result — fail-open returns the caller's
     # wrapper byte for byte. The empty-render gate still judges the payload:

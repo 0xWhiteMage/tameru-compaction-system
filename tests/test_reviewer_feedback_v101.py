@@ -169,6 +169,7 @@ class CcrPrivacyRegressionTests(unittest.TestCase):
         messages = [
             {"role": "user", "content": "find the safe result"},
             {"role": "tool", "content": raw},
+            {"role": "assistant", "content": "seen"},
         ]
         out, changed = apply_extractive_tool_prune(
             messages, protect_last_tool=0, min_chars=100
