@@ -1042,6 +1042,14 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         assert adapt_format(text, "999").format != "csv", row
 
 
+def test_malformed_hex_array_rows_preserve_original():
+    lines = ["[0x20,alpha,beta]"] * 100
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
 def test_missing_comma_numeric_array_rows_do_not_become_csv():
     source = "[0,0,0]\n" + "\n".join("[1 %d,%d]" % (i, i) for i in range(1, 30))
     result = adapt_format(source, "29")

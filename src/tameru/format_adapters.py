@@ -27,7 +27,7 @@ from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
-from .structured_reports import _json_literal_array_shape, _json_nonfinite_array_shape, _json_numeric_array_shape, _unique_object, select_report
+from .structured_reports import _json_hex_array_shape, _json_literal_array_shape, _json_nonfinite_array_shape, _json_numeric_array_shape, _unique_object, select_report
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
 
 
@@ -239,7 +239,8 @@ def _jsonl_candidate_line(line: str, parsed: bool) -> bool:
         return True
     if rest[0] in '{["\'' or rest.startswith(("true", "false", "null")):
         return True
-    if _json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest):
+    if (_json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest)
+            or _json_hex_array_shape(rest)):
         return True
     return _json_numeric_array_shape(rest)
 
