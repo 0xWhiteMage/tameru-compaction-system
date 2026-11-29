@@ -5673,6 +5673,7 @@ def _crush_value(
     depth: int,
     query_needles: list[str],
     query_selectors: list[re.Pattern[str]] | None = None,
+    _preserve_record: bool = False,
 ) -> Any:
     if query_selectors is None:
         query_selectors = _selector_patterns(query_needles)
@@ -5688,8 +5689,12 @@ def _crush_value(
         for item in val:
             blob = json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item
             if query_selectors and any(selector.search(blob) for selector in query_selectors):
+                # A matching record is evidence as a whole. Recursing into it
+                # can mistake one matching field for permission to drop its
+                # sibling fields, losing the exact value the record exists to
+                # answer.
                 matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors)
+                    _crush_value(item, depth + 1, query_needles, query_selectors, True)
                 )
             else:
                 rest.append(item)
@@ -5701,26 +5706,34 @@ def _crush_value(
                 matching.append(f"... {leftover} more items")
             return matching
         return [
-            _crush_value(x, depth + 1, query_needles, query_selectors)
+            _crush_value(x, depth + 1, query_needles, query_selectors, _preserve_record)
             for x in val
         ]
     if isinstance(val, dict):
         items = list(val.items())
         omitted_items = 0
-        if query_selectors and len(items) > 8:
+        matched_record_keys: set[Any] = set()
+        if query_selectors and len(items) > 1 and not _preserve_record:
             matching_items = []
             for key, child in items:
-                try:
-                    blob = json.dumps({key: child}, ensure_ascii=False)
-                except (TypeError, ValueError, RecursionError):
-                    blob = str(key)
-                if any(selector.search(blob) for selector in query_selectors):
+                # Object keys name the record. A nested field/value match is
+                # ambiguous evidence — it may be an attribute inside one record
+                # rather than a catalogue entry — so uncertainty keeps the
+                # object intact instead of cutting sibling evidence away.
+                if any(selector.search(str(key)) for selector in query_selectors):
                     matching_items.append((key, child))
             if matching_items and len(matching_items) < len(items):
                 omitted_items = len(items) - len(matching_items)
                 items = matching_items
+                matched_record_keys = {key for key, _child in matching_items}
         out: dict[str, Any] = {}
         for k, v in items:
+            if k in matched_record_keys:
+                # The catalog selector chose this record; retain the complete
+                # record instead of treating one matching field as licence to
+                # discard its sibling evidence.
+                out[k] = _crush_value(v, depth + 1, query_needles, query_selectors, True)
+                continue
             if v is None:
                 continue
             if isinstance(v, list) and not v:
@@ -5745,7 +5758,7 @@ def _crush_value(
                     continue
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
-            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors)
+            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors, _preserve_record)
         if omitted_items:
             marker = "..."
             while marker in out:
@@ -14199,7 +14212,7 @@ def _split_into_lines(
     route_hint,
     text,
 ):
-    """Split the working text into lines and decide the content type; ``recall_base`` is the text recall is measured against. Returns ``(lines, content_type, recall_base)``."""
+    """Split the working text into lines and decide the content type; ``recall_base`` is the text recall is measured against. Returns ``(lines, content_type, recall_base, adapter_info)``."""
     if adapter_info is not None:
         # Adapters already choose complete records. Do not crush/fold inside them.
         lines = text.split("\n")
@@ -14209,6 +14222,17 @@ def _split_into_lines(
         lines, content_type = preprocess(text, query or "", content_hint=route_hint)
         if industrial.applied:
             content_type = industrial.profile.format
+        if content_type == "json":
+            # Whole-document JSON selection is structural or fail-open. Even
+            # when this pass made no further reduction (notably a re-fed
+            # extract), re-scoring its lines could keep a record opener while
+            # discarding the values that answer the query.
+            adapter_info = {
+                "name": "json",
+                "total_records": None,
+                "kept_records": None,
+                "reason": "complete JSON records selected",
+            }
         # Recall must be measured against the text the selector actually saw.
         recall_base = "\n".join(lines) if content_type == "log" else text
     else:
@@ -14231,6 +14255,12 @@ def _split_into_lines(
             summarized = preprocess_json(text, query or "")
             if summarized != text:
                 lines = _compact_progress_lines(summarized.split("\n"))
+                adapter_info = {
+                    "name": "json",
+                    "total_records": None,
+                    "kept_records": None,
+                    "reason": "complete JSON records selected",
+                }
         elif content_type == "text":
             lines = _fold_repeated_sentences(lines)
             # 1.10.0: compile / resolve / download / passing-test noise in text-routed tool output is
@@ -14253,7 +14283,7 @@ def _split_into_lines(
                     and len(_segment_blocks_memo(split)) >= _PROSE_MIN_BLOCKS
                 ):
                     lines = split
-    return lines, content_type, recall_base
+    return lines, content_type, recall_base, adapter_info
 
 
 def _preprocess_for_selectors(
@@ -15485,7 +15515,7 @@ def _compress_context_impl(
         # LLM failed or returned a longer result — fall through to extract.
         strategy_norm = "extract"
 
-    lines, content_type, recall_base = _split_into_lines(
+    lines, content_type, recall_base, adapter_info = _split_into_lines(
         adapter_info=adapter_info,
         code_hint=code_hint,
         industrial=industrial,
@@ -15531,7 +15561,7 @@ def _compress_context_impl(
             # second pre-filter pass sees the same query it would have without
             # ``selector_query`` (the anchor text), instead of the stale original.
             gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-            lines, content_type, recall_base = _split_into_lines(
+            lines, content_type, recall_base, adapter_info = _split_into_lines(
                 adapter_info=adapter_info,
                 code_hint=code_hint,
                 industrial=industrial,

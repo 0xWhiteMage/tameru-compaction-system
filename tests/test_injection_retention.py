@@ -250,6 +250,8 @@ def test_a_real_json_report_still_compresses():
     r = compress_context(text, "DB-PROD-11", ccr=False, citations=False)
     assert not r.fail_open
     assert "DB-PROD-11" in r.compressed_text
+    assert '"uri": "src/db.py"' in r.compressed_text
+    assert '"level": "error"' in r.compressed_text
 
 
 # ---------------------------------------------------------------- envelope meta
