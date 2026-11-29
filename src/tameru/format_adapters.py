@@ -27,7 +27,7 @@ from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
-from .structured_reports import _unique_object, select_report
+from .structured_reports import _JSON_NONFINITE_TOKEN_RE, _unique_object, select_report
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
 
 
@@ -239,7 +239,7 @@ def _jsonl_candidate_line(line: str) -> bool:
         return True
     if rest[0] in '{["' or rest.startswith(("true", "false", "null")):
         return True
-    if re.match(r"[+-]?(?:nan|inf(?:inity)?)(?=\s*[,\]]|$)", rest, re.IGNORECASE):
+    if _JSON_NONFINITE_TOKEN_RE.match(rest):
         return True
     scalar = re.match(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", rest)
     return bool(scalar and (scalar.end() == len(rest) or rest[scalar.end()] in " \t\r\n,]"))

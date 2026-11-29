@@ -256,6 +256,7 @@ _JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 _JSON_SCALAR_VALUE_RE = re.compile(
     r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
+_JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)(?=\s*[,\]]|$)', re.IGNORECASE)
 
 
 def _jsonish_line(line: str) -> bool:
@@ -283,6 +284,8 @@ def _json_structured_suffix(text: str) -> bool:
     if not rest:
         return True
     if rest[0] in '{["}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+        return True
+    if _JSON_NONFINITE_TOKEN_RE.match(rest):
         return True
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
     if scalar is None:
