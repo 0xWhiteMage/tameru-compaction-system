@@ -738,7 +738,26 @@ def test_json_summary_before_bracketed_logs_is_still_json_leading_text():
     summary = '{\n "failed": 1,\n "suite": "orders"\n}'
     logs = "\n".join(
         "[INFO] order=%d processed by worker-alpha" % i for i in range(20)
-    ) + "\n[ERROR] order=19 failed checkout total"
+    ) + "\n" + "\n".join(
+        "[2024-01-02T03:04:%02dZ] order=%d processed by worker-alpha" % (i, i) for i in range(20)
+    ) + "\n[2024-01-02T03:05:00Z] [ERROR] order=19 failed checkout total"
     result = compress_context(summary + "\n" + logs, "which order failed", ccr=False, citations=False)
     assert result.compressed_text != summary + "\n" + logs
     assert "order=19" in result.compressed_text
+
+
+
+def test_json_decoder_limit_in_structured_suffix_preserves_original_through_adapter():
+    text = '{"failed": 1}\n[' + '9' * 5000 + ']'
+    result = adapt_format(text, "which failed")
+    assert not result.applied
+    assert result.text == text
+
+
+def test_malformed_object_suffix_with_unquoted_first_key_preserves_original():
+    text = ('{"failed": 1}\n'
+            '{nbformat: 4,\n'
+            ' "cells": [\n'
+            '  {"cell_type":"code","source":["print(1)"]}\n')
+    result = compress_context(text, "which cell", ccr=False, citations=False)
+    assert result.compressed_text == text

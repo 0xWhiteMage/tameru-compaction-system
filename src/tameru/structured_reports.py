@@ -287,8 +287,13 @@ def _json_structured_suffix(text: str) -> bool:
     except json.JSONDecodeError:
         pass
     rest = stripped[1:].lstrip()
-    return (not rest or rest[0] in '{["'
-            or _JSON_SCALAR_VALUE_RE.match(rest) is not None)
+    if not rest:
+        return True
+    if rest[0] in '{["' or (stripped[0] == '{' and rest[0].isalpha()):
+        return True
+    scalar = _JSON_SCALAR_VALUE_RE.match(rest)
+    return (scalar is not None
+            and (scalar.end() == len(rest) or rest[scalar.end()] in ' \t\r\n,]}'))
 
 
 def _json_share(text: str) -> float:
@@ -325,10 +330,18 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             prefix_root, prefix_end = json.JSONDecoder().raw_decode(text, first)
         except json.JSONDecodeError:
             pass
+        except (ValueError, RecursionError):
+            return ReportSelection(hint, text, 0, 0,
+                                   'ambiguous or excessive JSON structure; original preserved', False)
         else:
             trailing = text[prefix_end:]
+            try:
+                structured_suffix = _json_structured_suffix(trailing)
+            except (ValueError, RecursionError):
+                return ReportSelection(hint, text, 0, 0,
+                                       'ambiguous or excessive JSON structure; original preserved', False)
             if (trailing.strip() and report_format(prefix_root) is None
-                    and not _json_structured_suffix(trailing)):
+                    and not structured_suffix):
                 return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
