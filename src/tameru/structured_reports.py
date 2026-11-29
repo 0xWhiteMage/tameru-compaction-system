@@ -256,6 +256,67 @@ _JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 _JSON_SCALAR_VALUE_RE = re.compile(
     r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
+_JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
+_JSON_NUMERIC_ARRAY_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
+_JSON_LOCALIZED_DATE_RE = re.compile(
+    r'\d{1,2}\.\s{1,8}\d{1,2}\.\s{1,8}\d{2,4}'
+    r'(?:\s{0,8},?\s{0,8}\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\s{0,8}(?=\])|$)'
+)
+_JSON_LOGCAT_EPOCH_RE = re.compile(r'\d{9,13}(?:\.\d+)?\s+\d+\s+\d+\s+[VDIWEA]\b')
+_JSON_HEX_ARRAY_RE = re.compile(r'[+-]?0x[0-9a-f]+', re.IGNORECASE)
+_JSON_MONTH_DATE_RE = re.compile(
+    r'\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|'
+    r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s{1,8}\d{2,4}'
+    r'(?:\s{0,8},?\s{0,8}\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\s{0,8}(?=\])|$)',
+    re.IGNORECASE,
+)
+
+
+def _json_literal_array_shape(rest: str) -> bool:
+    match = re.match(r'[A-Za-z]+', rest)
+    if match is None:
+        return False
+    token = match.group().lower()
+    literals = ('true', 'false', 'null')
+    if not any(literal.startswith(token) or token.startswith(literal) for literal in literals):
+        return False
+    pos = match.end()
+    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
+
+
+def _json_hex_array_shape(rest: str) -> bool:
+    match = _JSON_HEX_ARRAY_RE.match(rest)
+    if match is None:
+        return False
+    pos = match.end()
+    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
+
+
+def _json_numeric_array_shape(rest: str) -> bool:
+    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
+            or _JSON_MONTH_DATE_RE.match(rest)):
+        return False
+    match = _JSON_NUMERIC_ARRAY_RE.match(rest)
+    if match is None:
+        return False
+    pos = match.end()
+    if pos == len(rest) or rest[pos] in ',]':
+        return True
+    return rest[pos].isspace()
+
+
+def _json_nonfinite_array_shape(rest: str) -> bool:
+    match = _JSON_NONFINITE_TOKEN_RE.match(rest)
+    if match is None:
+        return False
+    pos = match.end()
+    while pos < len(rest) and rest[pos].isspace():
+        pos += 1
+    if pos == len(rest) or rest[pos] == ',':
+        return True
+    if rest[pos] != ']':
+        return False
+    return bool(re.match(r'[ \t]*(?:\r?\n|$)', rest[pos + 1:]))
 
 
 def _jsonish_line(line: str) -> bool:
@@ -273,24 +334,23 @@ def _json_structured_suffix(text: str) -> bool:
     """True when a suffix plausibly opens another JSON document.
 
     A leading bracket alone is not enough: log levels and timestamps use the
-    same spelling. Complete JSON is decisive. For truncated JSON, the first
-    token after the opener still has JSON shape; a bracketed log word does
-    not, so concatenated truncated reports fall through validation while
-    ordinary logs remain prose.
+    same spelling. This is a lexical shape check only: it must not decode a
+    pending record, since callers use it exactly at their record budget.
     """
     stripped = text.lstrip()
     if not stripped.startswith(('{', '[')):
         return False
-    try:
-        json.JSONDecoder().raw_decode(stripped, 0)
-        return True
-    except json.JSONDecodeError:
-        pass
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+    if rest[0] in '{["\'}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
+    if _json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest):
+        return True
+    if _JSON_HEX_ARRAY_RE.match(rest):
+        return _json_hex_array_shape(rest)
+    if _JSON_NUMERIC_ARRAY_RE.match(rest):
+        return _json_numeric_array_shape(rest)
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
     if scalar is None:
         return False
@@ -315,8 +375,11 @@ def _json_share(text: str) -> float:
 
 def _evident_report_format(root: Any) -> str | None:
     kind = report_format(root)
-    if kind == 'graphql' and (not isinstance(root.get('errors'), list) or not root['errors']):
-        return None
+    if kind == 'graphql':
+        errors = root['errors']
+        numeric_string = isinstance(errors, str) and re.fullmatch(r'[-+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?', errors.strip())
+        if errors == [] or isinstance(errors, (int, float)) or numeric_string:
+            return None
     return kind
 
 
@@ -344,33 +407,42 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                                    'ambiguous or excessive JSON structure; original preserved', False)
         else:
             trailing = text[prefix_end:]
-            try:
-                structured_suffix = _json_structured_suffix(trailing)
-                prefix_values = [prefix_root]
-                scan_pos = prefix_end
-                decoder = json.JSONDecoder()
-                while len(prefix_values) < max_records:
-                    while scan_pos < len(text) and text[scan_pos].isspace():
-                        scan_pos += 1
-                    if scan_pos >= len(text) or text[scan_pos] not in '{[':
-                        break
-                    try:
-                        suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
-                    except json.JSONDecodeError:
-                        break
-                    prefix_values.append(suffix_root)
-            except (ValueError, RecursionError):
-                return ReportSelection(hint, text, 0, 0,
-                                       'ambiguous or excessive JSON structure; original preserved', False)
             if trailing.strip():
                 candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
                 if (candidate_lines <= max_records
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
-                    return None  # retain the existing JSONL path
-                if any(_evident_report_format(value) is not None for value in prefix_values):
+                    return None  # retain the existing JSONL path before decoding records
+                try:
+                    report_in_prefix = _evident_report_format(prefix_root) is not None
+                    scanned_values = 1
+                    scan_pos = prefix_end
+                    decoder = json.JSONDecoder()
+                    while scanned_values < max_records:
+                        while scan_pos < len(text) and text[scan_pos].isspace():
+                            scan_pos += 1
+                        if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                            break
+                        try:
+                            suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
+                        except json.JSONDecodeError:
+                            break
+                        scanned_values += 1
+                        if _evident_report_format(suffix_root) is not None:
+                            report_in_prefix = True
+                    while scan_pos < len(text) and text[scan_pos].isspace():
+                        scan_pos += 1
+                    scan_suffix = scan_pos < len(text) and _json_structured_suffix(text[scan_pos:])
+                    scan_budget_exhausted = scanned_values >= max_records and scan_suffix
+                except (ValueError, RecursionError):
+                    return ReportSelection(hint, text, 0, 0,
+                                           'ambiguous or excessive JSON structure; original preserved', False)
+                if scan_budget_exhausted:
+                    return ReportSelection(hint, text, 0, 0,
+                                           'JSON prefix scan record limit reached; original preserved', False)
+                if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
-                if not structured_suffix:
+                if not scan_suffix:
                     return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None

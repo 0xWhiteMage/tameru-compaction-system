@@ -837,3 +837,227 @@ def test_error_count_summaries_before_logs_stay_compressible():
     result = compress_context(text, "order 79", ccr=False, citations=False)
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
+
+
+
+def test_json_prefix_scan_budget_with_pending_report_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + report + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "checkout failed", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+
+
+def test_malformed_graphql_error_object_before_logs_preserves_original():
+    summary = '{"failed": 1}'
+    report = '{"errors":{"message":"checkout failed"},"data":{"order":77}}'
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = summary + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+
+def test_over_limit_ndjson_scan_stays_within_record_budget(monkeypatch):
+    import json as _json
+    source = "\n".join(_json.dumps({"id": index}) for index in range(5))
+    decode_calls = []
+    original_raw_decode = _json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, text, *args, **kwargs):
+        if text == source and not kwargs:
+            decode_calls.append(args[0] if args else 0)
+        elif text != source and not kwargs:
+            decode_calls.append("suffix")
+        return original_raw_decode(decoder, text, *args, **kwargs)
+
+    monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
+    result = adapt_format(source, "id 4", FormatLimits(max_records=4))
+    assert not result.applied
+    assert result.text == source
+    assert len(decode_calls) == 4
+    assert "suffix" not in decode_calls
+
+
+def test_bracketed_log_after_scan_budget_stays_compressible():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    limits = IndustrialLimits(max_records=2)
+    for tag in ("[INF]", "[INFO]"):
+        logs = "\n".join(tag + " worker-alpha processed order=%d" % i for i in range(80))
+        text = first + "\n" + second + "\n" + logs
+        result = compress_context(text, "order 79", ccr=False, citations=False, limits=limits)
+        assert result.compressed_text != text, tag
+        assert "order=79" in result.compressed_text, tag
+
+
+def test_quoted_error_count_before_logs_stays_compressible():
+    summary = '{"errors": "0", "suite": "orders"}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
+
+def test_graphql_error_message_before_logs_preserves_original():
+    report = '{"errors": "checkout failed", "data": {"order": 77}}'
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_malformed_nan_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[nan,%d,%d]" % (i, i) for i in range(1, 30))
+    result = adapt_format(source, "29")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
+
+
+def test_nonfinite_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = '[nan, 3, "order-77"]'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+
+
+def test_scientific_error_count_before_logs_stays_compressible():
+    summary = '{"errors": "0e0", "data": {"checked": 18}}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
+
+
+def test_array_led_ndjson_detection_decodes_each_sample_once(monkeypatch):
+    import json as _json
+    from tameru import format_adapters
+    source = "\n".join("[%d,%d,\"row\"]" % (i, i) for i in range(4))
+    decode_calls = []
+    original_raw_decode = _json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, text, *args, **kwargs):
+        decode_calls.append(text)
+        return original_raw_decode(decoder, text, *args, **kwargs)
+
+    monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
+    assert format_adapters._looks_ndjson(source)
+    assert len(decode_calls) == 4
+
+
+def test_standalone_nonfinite_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[nan]" for _ in range(20))
+    result = adapt_format(source, "nan")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
+
+
+def test_pretty_nonfinite_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = '[\nnan\n, "order-77"\n]'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+
+
+def test_unfinished_numeric_array_rows_do_not_become_csv():
+    for token in ("1.", "1e", "1e+"):
+        source = "[0,0,0]\n" + "\n".join("[%s,%d,%d]" % (token, i, i) for i in range(1, 30))
+        result = adapt_format(source, "29")
+        assert result.format == "ndjson", token
+        assert not result.applied, token
+        assert result.text == source, token
+
+
+def test_bracketed_timestamps_are_not_ndjson_candidates():
+    from tameru import format_adapters
+    source = "[0,0,0]\n" + "\n".join("[2024-01-%02d] event" % i for i in range(1, 30))
+    assert not format_adapters._looks_ndjson(source)
+
+
+def test_timestamp_shape_with_long_whitespace_stays_bounded():
+    import time
+    from tameru.structured_reports import _json_numeric_array_shape
+    starts = ("27. 11. 2026", "27 Nov 2026")
+    began = time.monotonic()
+    for start in starts:
+        _json_numeric_array_shape(start + " " * 100000 + "x")
+    assert time.monotonic() - began < 1.0
+
+
+def test_json_shaped_scalar_arrays_at_scan_budget_preserve_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    logs = "\n".join("[INFO] worker processed order=%d" % i for i in range(80))
+    limits = IndustrialLimits(max_records=2)
+    padded_date_array = "[27. 11. 2026" + " " * 60 + ", 5, 6]"
+    for pending in ("[]", "[0x20,1]", "[27. 11. 2026, 5, 6]", padded_date_array):
+        text = first + "\n" + second + "\n" + pending + "\n" + logs
+        result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
+        assert result.compressed_text == text, pending
+
+
+def test_localized_timestamp_after_scan_budget_stays_compressible():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    limits = IndustrialLimits(max_records=2)
+    stamps = (
+        "[27. 11. 2026 15:30:%02d] order=%d processed",
+        "[27. 11. 2026, 15:30:%02d] order=%d processed",
+        "[1764280200.%03d 4242 4242 I OrderWorker] order=%d processed",
+        "[27 Nov 2026 15:30:%02d] order=%d processed",
+    )
+    for stamp in stamps:
+        logs = "\n".join(stamp % (i % 60 if stamp.count('%') == 2 else i % 1000, i) for i in range(80))
+        text = first + "\n" + second + "\n" + logs
+        result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
+        assert result.compressed_text != text, stamp
+        assert "order=79" in result.compressed_text, stamp
+
+
+def test_malformed_scalar_array_rows_do_not_become_csv():
+    for row in ("[+1,%d,%d]", "[tru,%d,%d]", "['raw',%d,%d]"):
+        lines = ["id,total"] + [row % (i, i * 10) for i in range(50)]
+        lines.insert(10, "[1,2,3]")
+        text = "\n".join(lines)
+        assert adapt_format(text, "999").format != "csv", row
+
+
+def test_missing_comma_numeric_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[1 %d,%d]" % (i, i) for i in range(1, 30))
+    result = adapt_format(source, "29")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
+
+
+def test_missing_comma_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = '[1 2, "order-77"]'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+

@@ -27,7 +27,7 @@ from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
-from .structured_reports import _unique_object, select_report
+from .structured_reports import _json_literal_array_shape, _json_nonfinite_array_shape, _json_numeric_array_shape, _unique_object, select_report
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
 
 
@@ -226,12 +226,32 @@ def _with_gaps(
     return out
 
 
+def _jsonl_candidate_line(line: str, parsed: bool) -> bool:
+    stripped = line.lstrip()
+    if stripped.startswith("{"):
+        return True
+    if not stripped.startswith("["):
+        return False
+    if parsed:
+        return True
+    rest = stripped[1:].lstrip()
+    if not rest:
+        return True
+    if rest[0] in '{["\'' or rest.startswith(("true", "false", "null")):
+        return True
+    if _json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest):
+        return True
+    return _json_numeric_array_shape(rest)
+
+
 def _looks_ndjson(text: str) -> bool:
     lines = _sample_nonblank_lines(text, 32)
     if len(lines) < 2:
         return False
-    candidates = sum(line.lstrip().startswith(("{", "[")) for line in lines[:32])
-    parsed = sum(_json_loads(line) is not None for line in lines[:32])
+    sampled = lines[:32]
+    parsed_flags = [_json_loads(line) is not None for line in sampled]
+    candidates = sum(_jsonl_candidate_line(line, parsed) for line, parsed in zip(sampled, parsed_flags))
+    parsed = sum(parsed_flags)
     sample = min(len(lines), 32)
     return candidates >= max(2, sample // 2) and parsed >= 1
 
