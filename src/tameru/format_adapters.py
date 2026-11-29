@@ -239,6 +239,8 @@ def _jsonl_candidate_line(line: str) -> bool:
         return True
     if rest[0] in '{["' or rest.startswith(("true", "false", "null")):
         return True
+    if re.match(r"[+-]?(?:nan|inf(?:inity)?)(?=\s*[,\]]|$)", rest, re.IGNORECASE):
+        return True
     scalar = re.match(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", rest)
     return bool(scalar and (scalar.end() == len(rest) or rest[scalar.end()] in " \t\r\n,]"))
 

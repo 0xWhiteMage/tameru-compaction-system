@@ -910,3 +910,11 @@ def test_graphql_error_message_before_logs_preserves_original():
     result = compress_context(text, "checkout failed", ccr=False, citations=False)
     assert result.compressed_text == text
 
+
+def test_malformed_nan_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[nan,%d,%d]" % (i, i) for i in range(1, 30))
+    result = adapt_format(source, "29")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
+
