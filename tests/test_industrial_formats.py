@@ -887,7 +887,10 @@ def test_bracketed_log_after_scan_budget_stays_compressible():
     from tameru.industrial import IndustrialLimits
     first = '{"failed": 1, "suite": "orders"}'
     second = '{"passed": 18, "suite": "orders"}'
-    logs = "\n".join("[INFO] worker-alpha processed order=%d" % i for i in range(80))
+    logs = "\n".join(
+        ("[INFO]" if i % 2 == 0 else "[INF]") + " worker-alpha processed order=%d" % i
+        for i in range(80)
+    )
     text = first + "\n" + second + "\n" + logs
     limits = IndustrialLimits(max_records=2)
     result = compress_context(text, "order 79", ccr=False, citations=False, limits=limits)
@@ -954,4 +957,12 @@ def test_array_led_ndjson_detection_decodes_each_sample_once(monkeypatch):
     monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
     assert format_adapters._looks_ndjson(source)
     assert len(decode_calls) == 4
+
+
+def test_standalone_nonfinite_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[nan]" for _ in range(20))
+    result = adapt_format(source, "nan")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
 
