@@ -122,6 +122,24 @@ def _odd_backslashes(text: str, pos: int) -> bool:
     return n % 2 == 1
 
 
+def _single_quote_closes(line: str, i: int, bracket: str | None) -> bool:
+    """Whether a single quote at ``i`` closes its literal."""
+    if not _odd_backslashes(line, i):
+        return True
+    j = i + 1
+    while j < len(line) and line[j] in " \t":
+        j += 1
+    nxt = line[j] if j < len(line) else ""
+    return (
+        j >= len(line) or nxt in "#;"
+        or (line.find("'", j) < 0 and (
+            (nxt == "]" and bracket == "[")
+            or (nxt == "}" and bracket == "{")
+            or (nxt == ")" and bracket == "(")
+            or (nxt == "," and bracket in "[{")))
+    )
+
+
 def _code_comment_pos(line: str, pos: int = 0) -> int | None:
     """Offset of the ``#``/``;`` that starts a comment — at column 0 or
     right after whitespace — or ``None``. Single- and double-quoted
@@ -144,32 +162,7 @@ def _code_comment_pos(line: str, pos: int = 0) -> int | None:
                 prefixed_at = None
         elif sq:
             if c == "'":
-                close = True
-                if _odd_backslashes(line, i):
-                    # ``\'`` escapes only where a Python string could keep
-                    # going: the next non-whitespace char must be content,
-                    # not a comment start or EOL — ``'C:\dir\' # c`` and
-                    # ``path = 'C:\dir\'`` close the literal (TOML/YAML
-                    # literals never escape) while ``'it\'s'``/``'a\' b'``
-                    # read as escaped apostrophes. Inside a ``[``/``{``
-                    # container a terminator (``]``/``}``/``,``) closes it
-                    # too — ``['C:\dir\']`` is a valid array — but only
-                    # when no ``'`` remains: a later quote lets the Python
-                    # string complete (``['a\'] # b'`` is one string), and
-                    # cutting there would hide a real ``"""`` opener past
-                    # its end.
-                    j = i + 1
-                    while j < len(line) and line[j] in " \t":
-                        j += 1
-                    nxt = line[j] if j < len(line) else ""
-                    close = (
-                        j >= len(line) or nxt in "#;"
-                        or (line.find("'", j) < 0 and (
-                            (nxt == "]" and sq_bracket == "[")
-                            or (nxt == "}" and sq_bracket == "{")
-                            or (nxt == ")" and sq_bracket == "(")
-                            or (nxt == "," and sq_bracket in "[{")))
-                    )
+                close = _single_quote_closes(line, i, sq_bracket)
                 if close:
                     sq = False
                     sq_bracket = None
@@ -549,48 +542,50 @@ _EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_./-]*=")
 _NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;:])")
 
 
-def _unquoted_spelling(value: str) -> str:
-    """Value text with quoted contents blanked at the same offsets."""
-    out = []
+def _quote_mask(value: str) -> list[bool]:
+    """Offsets outside single/double quoted literals in a scalar value."""
+    out = [True] * len(value)
     quote = None
     escaped = False
+    brackets: list[str] = []
+    sq_bracket: str | None = None
     for i, ch in enumerate(value):
         if quote is not None:
+            out[i] = False
             if escaped:
                 escaped = False
             elif quote == '"' and ch == "\\":
                 escaped = True
-            elif ch == quote:
+            elif ch == quote and (quote == '"' or _single_quote_closes(value, i, sq_bracket)):
                 quote = None
-            out.append(" ")
+                sq_bracket = None
             continue
         if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
             quote = ch
-            out.append(" ")
-        else:
-            out.append(ch)
-    return "".join(out)
+            sq_bracket = brackets[-1] if ch == "'" and brackets else None
+            out[i] = False
+            continue
+        if ch in "[{(":
+            brackets.append(ch)
+        elif ch in "]})" and brackets and _BRACKET_PAIRS[brackets[-1]] == ch:
+            brackets.pop()
+    return out
+
+
+def _unquoted_spelling(value: str) -> str:
+    """Value text with quoted contents blanked at the same offsets."""
+    mask = _quote_mask(value)
+    return "".join(ch if mask[i] else " " for i, ch in enumerate(value))
 
 
 def _unquoted_field_boundary(value: str) -> bool:
     """A whitespace/comma key=value boundary outside quoted value text."""
-    quote = None
-    escaped = False
+    mask = _quote_mask(value)
     unquoted_equals = False
     unquoted_url = False
     unquoted_tail = ""
     for i, ch in enumerate(value):
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif quote == '"' and ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-                unquoted_tail = ""
-            continue
-        if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
-            quote = ch
+        if not mask[i]:
             unquoted_tail = ""
             continue
         if ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
