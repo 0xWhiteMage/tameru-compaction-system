@@ -1010,6 +1010,14 @@ def test_localized_timestamp_after_scan_budget_stays_compressible():
         assert "order=79" in result.compressed_text, stamp
 
 
+def test_malformed_scalar_array_rows_do_not_become_csv():
+    for row in ("[+1,%d,%d]", "[tru,%d,%d]", "['raw',%d,%d]"):
+        lines = ["id,total"] + [row % (i, i * 10) for i in range(50)]
+        lines.insert(10, "[1,2,3]")
+        text = "\n".join(lines)
+        assert adapt_format(text, "999").format != "csv", row
+
+
 def test_missing_comma_numeric_array_rows_do_not_become_csv():
     source = "[0,0,0]\n" + "\n".join("[1 %d,%d]" % (i, i) for i in range(1, 30))
     result = adapt_format(source, "29")

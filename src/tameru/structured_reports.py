@@ -257,9 +257,21 @@ _JSON_SCALAR_VALUE_RE = re.compile(
     r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
 _JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
-_JSON_NUMERIC_ARRAY_RE = re.compile(r'-?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
+_JSON_NUMERIC_ARRAY_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
 _JSON_LOCALIZED_DATE_RE = re.compile(r'\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}(?=[\s,\]]|$)')
 _JSON_LOGCAT_EPOCH_RE = re.compile(r'\d{9,13}(?:\.\d+)?\s+\d+\s+\d+\s+[VDIWEA]\b')
+
+
+def _json_literal_array_shape(rest: str) -> bool:
+    match = re.match(r'[A-Za-z]+', rest)
+    if match is None:
+        return False
+    token = match.group().lower()
+    literals = ('true', 'false', 'null')
+    if not any(literal.startswith(token) or token.startswith(literal) for literal in literals):
+        return False
+    pos = match.end()
+    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
@@ -312,9 +324,9 @@ def _json_structured_suffix(text: str) -> bool:
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+    if rest[0] in '{["\'}' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
-    if _json_nonfinite_array_shape(rest):
+    if _json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest):
         return True
     if _JSON_NUMERIC_ARRAY_RE.match(rest):
         return _json_numeric_array_shape(rest)
