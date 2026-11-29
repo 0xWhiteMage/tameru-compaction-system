@@ -390,6 +390,11 @@ def _advance(state: list, line: str) -> str | None:
         return "str"
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
+    if lstripped.startswith(("#", ";")):
+        # Indentationless comments do not dedent YAML-style mappings. Leaving
+        # the parent stack intact also keeps scoped log boundaries active for
+        # indented rows after the comment.
+        return None
     code_part = _code_part(line)
     indent = len(line) - len(line.lstrip())
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:

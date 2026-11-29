@@ -1642,3 +1642,19 @@ def test_lowercase_log_with_space_after_equals_closes_configuration_scope():
     result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
     assert "telemetry_reading=41" in result.compressed_text
     assert "telemetry_reading=42" in result.compressed_text
+
+
+def test_outdented_comment_does_not_pop_nested_log_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    INFO worker_id=worker01",
+        "# operator note",
+        "    telemetry_reading=41",
+        "    telemetry_reading=42",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
