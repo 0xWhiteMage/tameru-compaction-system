@@ -1864,3 +1864,40 @@ def test_uppercase_debug_colon_message_still_closes_configuration_scope():
     assert old in result.compressed_text
     assert new in result.compressed_text
 
+
+def test_same_named_yaml_branch_does_not_restore_stale_header_in_other_branch():
+    """A dropped alpha/node header must not be replayed inside beta/node."""
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "beta:\n  node:\n    endpoint_url: https://example.test",
+        "    cache_size_mb: 64",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 2, 3})
+    assert kept == {2, 3}
+    assert scored[2].get("emit_prefix") is None
+    assert "node:" not in scored[2]["text"]
+
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "beta:\n  node:\n    endpoint_url: https://example.test",
+        "    cache_size_mb: 64",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2, 3})
+    assert kept == {1, 2, 3}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[2].get("emit_prefix") is None
+
+
+def test_nested_yaml_header_inside_stale_scope_is_not_a_branch_boundary():
+    """A child mapping within the stale branch does not replace its ancestors."""
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "    child:\n      endpoint_url: https://example.test",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["alpha:", "  node:"]
+
