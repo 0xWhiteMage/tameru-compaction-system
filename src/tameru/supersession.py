@@ -689,9 +689,19 @@ def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
         return _severity_prefixed_key(m["key"])
-    # Equals-shaped INI options commonly use lowercase words (`debug output
-    # = console`); only an uppercase severity token is strong log evidence.
-    return " " in m["key"] and _severity_prefixed_key(m["key"], uppercase=True)
+    if " " not in m["key"]:
+        return False
+    if _severity_prefixed_key(m["key"], uppercase=True):
+        return True
+    # Lowercase multiword INI options usually space the operator (`debug
+    # output = console`); compact key=value text is the ambiguous log shape.
+    # Treat the compact lowercase form as a log boundary because mistaking a
+    # real log for settings can delete independent telemetry, while the
+    # reverse only preserves more text.
+    op_start, op_end = m.start("op"), m.end("op")
+    compact = (op_start == 0 or not m.string[op_start - 1].isspace()) \
+        and (op_end >= len(m.string) or not m.string[op_end].isspace())
+    return compact and _severity_prefixed_key(m["key"])
 
 
 def _config_segment_state(state: list) -> None:

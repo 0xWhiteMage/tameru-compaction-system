@@ -1540,3 +1540,20 @@ def test_lowercase_spaced_ini_option_does_not_close_configuration_scope():
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
     assert old not in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_compact_lowercase_key_value_log_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "info worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
