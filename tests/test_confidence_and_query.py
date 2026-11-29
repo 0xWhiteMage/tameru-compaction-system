@@ -319,6 +319,34 @@ def test_spaced_colon_veto_is_positional_and_conservative():
     )
 
 
+def test_spaced_state_supersession_uses_post_eviction_output():
+    # The replacement is initially rendered, but the fact floor evicts it to
+    # pay for a restored fact. Supersession must be judged after that eviction:
+    # deleting the standby line there would leave the field with no value.
+    from tameru.compress_context import _apply_fact_floor
+    original = "\n".join([
+        "worker_mode state: standby",
+        "worker_mode state: active",
+        "needed_fact key: restore-me",
+    ])
+    compressed = "worker_mode state: standby\nworker_mode state: active"
+    facts = [(2, "needed_fact key", "restore-me", "needed_fact key: restore-me")]
+    scored = [{"id": 1, "text": "worker_mode state: active", "score": 0.0}]
+    out = _apply_fact_floor(
+        compressed=compressed,
+        facts=facts,
+        query="",
+        budget_chars=None,
+        scored=scored,
+        kept_ids={1},
+        min_savings_ratio=0.5,
+        original_text=original,
+    )
+    assert "worker_mode state: active" not in out  # evicted by the floor budget
+    assert "worker_mode state: standby" in out
+    assert "needed_fact key: restore-me" in out
+
+
 def test_value_contradiction_scanner_case_matrix():
     # The discriminator matrix the review loop established: traps must flag,
     # stream shapes must not. Each pair is (text, flagged).
