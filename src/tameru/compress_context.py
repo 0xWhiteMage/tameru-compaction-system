@@ -5705,8 +5705,22 @@ def _crush_value(
             for x in val
         ]
     if isinstance(val, dict):
+        items = list(val.items())
+        omitted_items = 0
+        if query_selectors and len(items) > 8:
+            matching_items = []
+            for key, child in items:
+                try:
+                    blob = json.dumps({key: child}, ensure_ascii=False)
+                except (TypeError, ValueError, RecursionError):
+                    blob = str(key)
+                if any(selector.search(blob) for selector in query_selectors):
+                    matching_items.append((key, child))
+            if matching_items and len(matching_items) < len(items):
+                omitted_items = len(items) - len(matching_items)
+                items = matching_items
         out: dict[str, Any] = {}
-        for k, v in val.items():
+        for k, v in items:
             if v is None:
                 continue
             if isinstance(v, list) and not v:
@@ -5732,6 +5746,11 @@ def _crush_value(
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
             out[k] = _crush_value(v, depth + 1, query_needles, query_selectors)
+        if omitted_items:
+            marker = "..."
+            while marker in out:
+                marker += "."
+            out[marker] = f"... {omitted_items} more items"
         return out
     return val
 
@@ -8332,12 +8351,9 @@ def _score_one_block(
     entity_hits = 0
     term_hits = 0
     rare_term_hits = 0
-    matched_entities: list[str] = []
-    matched_terms: list[str] = []
     for e in entities:
         if _soft_has(b["text"], e):
             entity_hits += 1
-            matched_entities.append(e)
             df = entity_df.get(e, 1)
             score += 1.4 + 4.6 * math.log((n + 1) / (df + 1))
             reason = "query entity"
@@ -8368,7 +8384,6 @@ def _score_one_block(
             continue
         if term_test(lower):
             term_hits += 1
-            matched_terms.append(t)
             df = term_df.get(t, 1)
             if df <= max(2, int(0.2 * n)):
                 rare_term_hits += 1
@@ -8537,8 +8552,6 @@ def _score_one_block(
             "reason": reason,
             "entity_hits": entity_hits,
             "term_hits": term_hits,
-            "matched_entities": matched_entities,
-            "matched_terms": matched_terms,
             "rare_term_hits": rare_term_hits,
             "trust_risk": trust_risk,
             "error_exemplar": error_exemplar,
@@ -8806,95 +8819,6 @@ def _stitch_neighbors(blocks: list[dict[str, Any]], kept: set[int]) -> set[int]:
                         continue
                     break
                 break
-    # A pretty-printed JSON record can cross a block boundary when the key
-    # line that answers the query is the last line of its block. Keep the
-    # bounded remainder of that object/array; otherwise the output carries
-    # the identifier but drops the exact values it identifies.
-    def brace_delta(line: str) -> int:
-        depth = 0
-        in_string = False
-        escaped = False
-        for ch in line:
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_string = False
-            elif ch == '"':
-                in_string = True
-            elif ch in "{[":
-                depth += 1
-            elif ch in "}]":
-                depth -= 1
-        return depth
-
-    opener_re = re.compile(r'^\s*(?:"(?:\\.|[^"\\])*"\s*:\s*)?[{\[]\s*$')
-    for i in list(kept):
-        b = by_id[i]
-        if b["type"] != "json" or not (b.get("entity_hits") or b.get("term_hits")):
-            continue
-        tail = next((ln for ln in reversed(b["text"].split("\n")) if ln.strip()), "")
-        if opener_re.match(tail) is None:
-            continue
-        matched_entities = list(b.get("matched_entities", ()))
-        matched_terms = list(b.get("matched_terms", ()))
-        term_tests = {term: _term_test(term) for term in matched_terms}
-
-        def line_has_evidence(line: str) -> bool:
-            lower = line.lower()
-            return any(_soft_has(line, entity) for entity in matched_entities) or any(
-                test(lower) for test in term_tests.values()
-            )
-
-        def inside_evidence_container(lines: list[str]) -> bool:
-            # Track evidence-bearing openers in the part of the record already
-            # present. A generic nested key such as ``"options": {`` is answer
-            # evidence when it opens inside the still-unclosed queried record.
-            depth = 0
-            evidence_depths: list[int] = []
-            for line in lines:
-                delta = brace_delta(line)
-                if delta > 0 and line_has_evidence(line):
-                    evidence_depths.extend(range(depth + 1, depth + delta + 1))
-                depth += delta
-                evidence_depths = [open_depth for open_depth in evidence_depths if depth >= open_depth]
-            return bool(evidence_depths)
-
-        lines = b["text"].split("\n")
-        tail_at = len(lines) - 1
-        while tail_at >= 0 and not lines[tail_at].strip():
-            tail_at -= 1
-        evidence = matched_entities or matched_terms
-        if evidence and not (
-            line_has_evidence(tail) or inside_evidence_container(lines[: max(0, tail_at)])
-        ):
-            # A hit earlier in the block does not make an unrelated trailing
-            # opener part of the answer. Close only an opener that is direct
-            # query evidence or is nested inside an unclosed evidence record.
-            continue
-        depth = brace_delta(tail)
-        q = i + 1
-        walked = 0
-        staged: list[int] = []
-        closed = False
-        while depth > 0 and q in by_id and walked < 32 and by_id[q]["type"] == "json":
-            staged.append(q)
-            for ln in by_id[q]["text"].split("\n"):
-                depth += brace_delta(ln)
-                if depth <= 0:
-                    closed = True
-                    break
-            q += 1
-            walked += 1
-        if closed:
-            extra.update(staged)
-        elif staged:
-            # An incomplete JSON record is not evidence of the answer. Keep
-            # every block so the normal saturation path falls back to the
-            # original rather than emitting a partially stitched record.
-            extra.update(by_id)
     # Structural closure must never undo trust gating. Explicit caller pins
     # remain the sole opt-in override.
     return {

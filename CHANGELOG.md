@@ -28,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security: artifact-marker screening stays harness-agnostic — the engine no longer names a host's banner; callers declare their own via the new `artifact_markers` option and get the same sparse-strip, dominant-no-op treatment. ANSI escapes inside a marker can no longer hide it from the scan gate, internal samples screen every marker except the sampler's own elision separators, and a record-boundary fact line is never restored without its record body.
 
 ### Fixed
-- Fix: valid JSON object keys are recognized regardless of script, Unicode JSON query selection can match decoded Han and syllabic names, and structured extraction closes a query-hit object or array instead of retaining only its opener.
+- Fix: valid JSON object keys are recognized regardless of script, Unicode JSON query selection can match decoded Han and syllabic names, and structured extraction keeps complete matching object/array records instead of retaining only an opener.
 - Fix: transcript pruning treats tool results as unconsumed until a later assistant turn exists, so trailing parallel results remain byte-exact even when only some are covered by `protect_last_tool`.
 - Fix: tool-envelope unwrapping preserves nested and list metadata as well as scalars; bounded output still withholds instruction-shaped metadata at any nesting depth.
 - Fix: the integration guide now reports the worker protocol's current additive result schema 5 instead of the older schema 3.

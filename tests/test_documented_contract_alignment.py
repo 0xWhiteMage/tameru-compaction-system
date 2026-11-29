@@ -64,6 +64,31 @@ def test_nested_json_record_keeps_the_values_it_identifies():
     assert '"enabled": true' in result.compressed_text
 
 
+def test_selected_json_record_keeps_nested_values_without_sibling_fields():
+    services = {f"host-{i}": {"port": 1000 + i, "enabled": False} for i in range(30)}
+    services["db-prod-01"] = {
+        "port": 5432,
+        "timeout": {"seconds": 30},
+        "options": {"retries": 3},
+    }
+    services["other-host"] = {"port": 9999, "timeout": {"seconds": 99}}
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What timeout does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert '"db-prod-01"' in result.compressed_text
+    assert '"seconds": 30' in result.compressed_text
+    assert '"retries": 3' in result.compressed_text
+    assert "other-host" not in result.compressed_text
+    assert '"seconds": 99' not in result.compressed_text
+
+
 def _payload() -> str:
     return (
         "INFO start\n"
