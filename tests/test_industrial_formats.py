@@ -1003,3 +1003,23 @@ def test_localized_timestamp_after_scan_budget_stays_compressible():
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
 
+
+def test_missing_comma_numeric_array_rows_do_not_become_csv():
+    source = "[0,0,0]\n" + "\n".join("[1 %d,%d]" % (i, i) for i in range(1, 30))
+    result = adapt_format(source, "29")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == source
+
+
+def test_missing_comma_array_at_scan_budget_preserves_original():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    pending = '[1 2, "order-77"]'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + pending + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text == text
+

@@ -258,20 +258,19 @@ _JSON_SCALAR_VALUE_RE = re.compile(
 )
 _JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
 _JSON_NUMERIC_ARRAY_RE = re.compile(r'-?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
+_JSON_LOCALIZED_DATE_RE = re.compile(r'\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}(?=[\s\]]|$)')
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
+    if _JSON_LOCALIZED_DATE_RE.match(rest):
+        return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
         return False
     pos = match.end()
     if pos == len(rest) or rest[pos] in ',]':
         return True
-    if not rest[pos].isspace():
-        return False
-    while pos < len(rest) and rest[pos].isspace():
-        pos += 1
-    return pos == len(rest) or rest[pos] in ',]'
+    return rest[pos].isspace()
 
 
 def _json_nonfinite_array_shape(rest: str) -> bool:
