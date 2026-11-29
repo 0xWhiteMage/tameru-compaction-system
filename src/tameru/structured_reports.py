@@ -269,6 +269,28 @@ def _jsonish_line(line: str) -> bool:
     )
 
 
+def _json_structured_suffix(text: str) -> bool:
+    """True when a suffix plausibly opens another JSON document.
+
+    A leading bracket alone is not enough: log levels and timestamps use the
+    same spelling. Complete JSON is decisive. For truncated JSON, the first
+    token after the opener still has JSON shape; a bracketed log word does
+    not, so concatenated truncated reports fall through validation while
+    ordinary logs remain prose.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith(('{', '[')):
+        return False
+    try:
+        json.JSONDecoder().raw_decode(stripped, 0)
+        return True
+    except json.JSONDecodeError:
+        pass
+    rest = stripped[1:].lstrip()
+    return (not rest or rest[0] in '{["'
+            or _JSON_SCALAR_VALUE_RE.match(rest) is not None)
+
+
 def _json_share(text: str) -> float:
     """Fraction of non-blank lines shaped like JSON structure.
 
@@ -306,7 +328,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         else:
             trailing = text[prefix_end:]
             if (trailing.strip() and report_format(prefix_root) is None
-                    and not trailing.lstrip().startswith(('{', '['))):
+                    and not _json_structured_suffix(trailing)):
                 return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None

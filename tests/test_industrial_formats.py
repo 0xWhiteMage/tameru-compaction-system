@@ -731,3 +731,14 @@ def test_json_summary_before_truncated_notebook_preserves_the_original():
     text = "\n  " + summary + "\n" + truncated
     result = compress_context(text, "why did the cell fail", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+
+def test_json_summary_before_bracketed_logs_is_still_json_leading_text():
+    summary = '{\n "failed": 1,\n "suite": "orders"\n}'
+    logs = "\n".join(
+        "[INFO] order=%d processed by worker-alpha" % i for i in range(20)
+    ) + "\n[ERROR] order=19 failed checkout total"
+    result = compress_context(summary + "\n" + logs, "which order failed", ccr=False, citations=False)
+    assert result.compressed_text != summary + "\n" + logs
+    assert "order=19" in result.compressed_text
