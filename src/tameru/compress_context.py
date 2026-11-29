@@ -2186,8 +2186,8 @@ def _fact_superseded_in(
     only a surviving line with a KNOWN-later position may veto the candidate, otherwise
     a kept stale value would refuse to let the current one back in. Repeated exact
     assignment text can be a rollback, a same-name setting in another section, or a
-    log echo, so interleaved/duplicated occurrences make bare-reassignment order
-    unknown rather than directional evidence. A line inside a JSON
+    log echo, so interleaved/duplicated occurrences veto destructive supersession
+    instead of supplying directional evidence. A line inside a JSON
     envelope has no position in ``orig_index``, so its order is unknown — unknown order
     still permits prose-marker vetoes (render markers count as later, matching the
     pre-gate behavior) but never a bare reassignment. A kept bounded variant resolves

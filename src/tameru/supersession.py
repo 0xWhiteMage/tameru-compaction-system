@@ -883,8 +883,9 @@ def _scope_state(scope) -> list:
 def _document_scopes(text: str) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
-    comparisons. A repeated line keeps its last occurrence's scope,
-    matching ``orig_index``'s last-index convention."""
+    comparisons. A repeated line normally keeps its last occurrence's scope,
+    but an open pre-boundary assignment occurrence is preferred over a later
+    log-closed echo."""
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
