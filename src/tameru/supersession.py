@@ -940,8 +940,15 @@ def _scope_state(scope) -> list:
         elif state[8]:
             state[9] = [_scope_identity(state)]
         if len(scope) > 5 and len(state) > 10:
-            identity = _scope_identity(state)
-            state[10][identity] = max(state[10].get(identity, 0), scope[5])
+            stored = scope[5]
+            if isinstance(stored, tuple):
+                names = tuple(p for _indent, p in state[1])
+                for index, count in enumerate(stored):
+                    identity = (state[0], names[:index + 1])
+                    state[10][identity] = max(state[10].get(identity, 0), count)
+            else:
+                identity = _scope_identity(state)
+                state[10][identity] = max(state[10].get(identity, 0), stored)
     return state
 
 
@@ -977,11 +984,13 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             # that proves it.
             if not previous[3] and log_closed:
                 continue
-        occurrence = 1
-        if len(state) > 10 and state[1]:
-            occurrence = state[10].get(_scope_identity(state), 1)
+        parent_names = tuple(p for _indent, p in state[1])
+        occurrences = tuple(
+            state[10].get((state[0], parent_names[:index + 1]), 1)
+            for index in range(len(parent_names))
+        ) if len(state) > 10 else ()
         out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary,
-                     occurrence)
+                     occurrences)
     return out
 
 

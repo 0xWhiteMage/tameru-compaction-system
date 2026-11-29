@@ -1704,3 +1704,22 @@ def test_reopened_yaml_header_restored_for_its_own_occurrence():
     assert kept == {0, 2}
     assert scored[2]["text"].startswith("  worker:\n")
     assert scored[2]["emit_prefix"] == ["  worker:"]
+
+
+def test_document_scope_restores_yaml_occurrences_for_each_parent():
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    connect_timeout_ms=3000",
+        "    INFO worker_id=worker01",
+        "  worker:",
+        "    database:",
+        "      connect_timeout_ms=5000",
+    ))
+    line = "      connect_timeout_ms=5000"
+    scope = supersession._document_scopes(doc)[line]
+    assert scope[5] == (1, 2, 1)
+    state = supersession._scope_state(scope)
+    names = ("server", "worker", "database")
+    for index, count in enumerate(scope[5]):
+        assert state[10][("", names[:index + 1])] == count
