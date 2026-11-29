@@ -955,8 +955,8 @@ def test_function_keyword_is_part_of_the_scope():
 def test_spaced_ini_option_still_supersedes_without_inline_event_fields():
     from tameru.supersession import apply_supersession
     scored = [
-        {"id": 0, "text": "[server]\nread_timeout ms=5000"},
-        {"id": 1, "text": "[server]\nread_timeout ms=8000"},
+        {"id": 0, "text": "[server]\nserver_port=8000\nread_timeout ms=5000"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nread_timeout ms=8000"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
 
@@ -965,8 +965,8 @@ def test_spaced_ini_option_still_supersedes_without_inline_event_fields():
 def test_spaced_option_value_may_contain_an_equals_sign():
     from tameru.supersession import apply_supersession
     scored = [
-        {"id": 0, "text": "[server]\nredirect_template target=old=value"},
-        {"id": 1, "text": "[server]\nredirect_template target=new=value"},
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old=value"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new=value"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
 
@@ -992,16 +992,16 @@ def test_single_field_spaced_key_value_rows_are_preserved_when_unscoped():
 
 def test_single_field_spaced_ini_option_is_scoped_as_a_setting():
     scored = [
-        {"id": 0, "text": "[server]\nredirect_template target=old"},
-        {"id": 1, "text": "[server]\nredirect_template target=new"},
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
 
 
 def test_quoted_separator_does_not_make_a_scoped_option_an_event():
     scored = [
-        {"id": 0, "text": '[server]\nredirect_template target="old,status=paid"'},
-        {"id": 1, "text": '[server]\nredirect_template target="new,status=paid"'},
+        {"id": 0, "text": '[server]\nserver_port=8000\nredirect_template target="old,status=paid"'},
+        {"id": 1, "text": '[server]\nserver_port=8001\nredirect_template target="new,status=paid"'},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
 
@@ -1030,3 +1030,22 @@ def test_mixed_output_section_heading_does_not_make_single_field_events_settings
         {"id": 1, "text": "[server]\nworker started\npayment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_heading_only_single_field_event_rows_do_not_supersede():
+    scored = [
+        {"id": 0, "text": "[server]\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_split_ini_section_still_scopes_a_confirmed_spaced_option():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "redirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {2, 3}

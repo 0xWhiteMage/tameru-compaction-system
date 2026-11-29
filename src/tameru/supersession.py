@@ -581,34 +581,60 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     return _unquoted_field_boundary(m["val"]) or not in_setting_scope
 
 
-def _positive_settings_context(text: str) -> bool:
-    """The text is shaped as a settings fragment, not merely mixed output.
+def _unambiguous_setting_line(m, line: str) -> bool:
+    """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
+    return bool(m and (m["op"] == ":" or " " not in m["key"]
+                       or line[:m.start("op")].endswith((" ", "\t"))))
 
-    A heading alone is not enough evidence for the ambiguous spaced-key
-    spelling: log rows can carry the same shape. Require the fragment to
-    consist only of settings syntax (headers, assignments and comments), so
-    a pure INI/YAML control still reassigns while mixed output preserves
-    event history.
+
+def _positive_settings_context(text: str) -> bool:
+    """The fragment has independent settings evidence near a heading.
+
+    The ambiguous spaced rows themselves do not count as evidence; mixed log
+    output can carry a bracketed heading and rows of the same shape. A pure
+    INI/YAML control must instead include an unambiguous assignment (or use
+    the colon/whitespace-separated spelling) before reassignment is enabled.
     """
-    lines = [line for line in (text or "").split("\n") if line.strip()]
-    if not lines:
-        return False
-    header = assignment = False
-    for line in lines:
+    header = evidence = False
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
         stripped = line.strip()
         if stripped.startswith(("#", ";")):
             continue
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
             header = True
             continue
-        if _ASSIGN_RE.match(line):
-            assignment = True
-            continue
-        return False
-    return header and assignment
+        m = _ASSIGN_RE.match(line)
+        if m and _unambiguous_setting_line(m, line):
+            evidence = True
+    return header and evidence
 
 
-def _assignments_tracked(text: str, state: list, minted: list | None = None) -> dict[str, str]:
+def _scope_identity(state: list) -> tuple:
+    return (state[0], tuple(p for _i, p in state[1]))
+
+
+def _confirmed_settings_scopes(texts) -> set[tuple]:
+    """Scopes containing independent, unambiguous assignment evidence."""
+    state: list = ["", [], {}]
+    out: set[tuple] = set()
+    for text in texts:
+        for line in (text or "").split("\n"):
+            if not line.strip():
+                continue
+            kind = _advance(state, line)
+            if kind:
+                continue
+            m = _ASSIGN_RE.match(line)
+            if m and _unambiguous_setting_line(m, line) and state[0] != _FENCED_SCOPE:
+                if state[0] or state[1]:
+                    out.add(_scope_identity(state))
+    return out
+
+
+def _assignments_tracked(text: str, state: list, minted: list | None = None,
+                        confirmed_scopes: set[tuple] | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
     earlier block scopes this block's settings the way it does in the
@@ -634,8 +660,9 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None) -> 
         # scalar ``;``.
         val = m["val"].lstrip() if m else ""
         comment_val = val.startswith("#") or (val.startswith(";") and m["op"] == "=")
-        in_setting_scope = (positive_settings
-                            and bool((state[0] and state[0] != _FENCED_SCOPE) or state[1]))
+        scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (scoped and _scope_identity(state) in confirmed_scopes
+                            if confirmed_scopes is not None else positive_settings and scoped)
         if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
                 and _distinctive_key(m["key"], m["op"]):
             if state[0] == _FENCED_SCOPE:
@@ -1003,7 +1030,7 @@ def _supersedes(
 _MAX_SUPERSESSION_TOKENS = 120
 
 
-def _pure_assignments(text: str, scope=None) -> bool:
+def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
@@ -1025,8 +1052,9 @@ def _pure_assignments(text: str, scope=None) -> bool:
         if kind in {"ini", "yaml"}:
             continue
         m = _ASSIGN_RE.match(line)
-        in_setting_scope = (positive_settings
-                            and bool((state[0] and state[0] != _FENCED_SCOPE) or state[1]))
+        scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (scoped and _scope_identity(state) in confirmed_scopes
+                            if confirmed_scopes is not None else positive_settings and scoped)
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
@@ -1127,13 +1155,15 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     # still scopes the settings that follow it. Every scored block is
     # walked in order, kept or not — a dropped header scopes just the same.
     scope_state: list = ["", [], {}]
+    confirmed_scopes = _confirmed_settings_scopes(scored[i].get("text", "") for i in range(len(scored)))
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
         enters[i] = (scope_state[0], tuple(scope_state[1]))
-        kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted)
+        kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
+                                  confirmed_scopes)
         defines[i] = minted
         if i in kept_set or i in frozen_dropped:
             if len(terms_by_id.get(i, ())) <= _MAX_SUPERSESSION_TOKENS:
@@ -1165,7 +1195,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                 superseded_keys.setdefault(prev_id, set()).add(prev_key)
             seen.setdefault(k, []).append((i, v, k))
     for bid, keys in superseded_keys.items():
-        if keys and set(block_kv[bid]) <= keys and _pure_assignments(texts[bid], enters.get(bid)):
+        if (keys and set(block_kv[bid]) <= keys
+                and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes)):
             stale.add(bid)
 
     # A stale block still drops — but the scope elements it mints must not
