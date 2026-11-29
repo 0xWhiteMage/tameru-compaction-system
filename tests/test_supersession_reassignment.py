@@ -1232,3 +1232,12 @@ def test_semicolon_after_quoted_url_is_still_an_event_separator():
         {"id": 2, "text": "payment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_quoted_prose_in_numbered_comment_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #42: \"use\" status=paid"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}

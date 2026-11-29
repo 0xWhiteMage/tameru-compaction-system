@@ -615,10 +615,13 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
         comment = _code_comment_pos(line, comment + 1)
     if comment is not None and comment >= m.start("val"):
         value = line[m.start("val"):comment]
-    hash_comment = re.search(r"#[0-9]+:\s*", _unquoted_spelling(value))
-    if (hash_comment is not None
-            and _FIELD_START_RE.match(value, hash_comment.end()) is None):
-        value = value[:hash_comment.start()]
+    hash_comment = re.search(r"#[0-9]+:", _unquoted_spelling(value))
+    if hash_comment is not None:
+        field_start = hash_comment.end()
+        while field_start < len(value) and value[field_start].isspace():
+            field_start += 1
+        if _FIELD_START_RE.match(value, field_start) is None:
+            value = value[:hash_comment.start()]
     return _unquoted_field_boundary(value) or not in_setting_scope
 
 
