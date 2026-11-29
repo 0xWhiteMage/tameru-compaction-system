@@ -698,10 +698,11 @@ def test_pretty_json_summary_before_logs_stays_compressible():
     import json
     summary = json.dumps({"failed": 2, "suite": "orders"}, indent=1)
     logs = "\n".join(f"INFO worker processed order={i}" for i in range(20))
-    text = summary + "\n" + logs
-    result = compress_context(text, "which orders processed", ccr=False, citations=False)
-    assert result.compressed_text != text
-    assert "order=19" in result.compressed_text
+    for leading in ("", "\n", "  ", "\n  "):
+        text = leading + summary + "\n" + logs
+        result = compress_context(text, "which orders processed", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert "order=19" in result.compressed_text
 
 
 def test_json_line_probe_is_linear_on_padded_numeric_columns():
