@@ -384,14 +384,16 @@ def _evident_report_format(root: Any) -> str | None:
 
 
 def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
-                             already_scanned: int, max_fields: int) -> bool:
+                             already_scanned: int, max_fields: int) -> bool | None:
     """True when a recognized report object starts a later line.
 
     The contiguous prefix scan stops at prose. Report formats are atomic,
     so probe only line-leading object openings after that stop, within the
     same record budget; arbitrary braces inside log text are not decoded.
+    ``None`` means that budget ran out before a later object opening could
+    be classified, so the caller must fail open.
     """
-    if hint == 'json' or already_scanned >= max_records:
+    if hint == 'json':
         return False
     decoder = json.JSONDecoder(
         object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
@@ -399,7 +401,7 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
     )
     scanned = already_scanned
     pos = start
-    while scanned < max_records and pos < len(text):
+    while pos < len(text):
         line_end = text.find('\n', pos)
         if line_end < 0:
             line_end = len(text)
@@ -407,6 +409,8 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
         while line_start < line_end and text[line_start] in ' \t\r':
             line_start += 1
         if line_start < line_end and text[line_start] == '{':
+            if scanned >= max_records:
+                return None
             scanned += 1
             try:
                 root, _end = decoder.raw_decode(text, line_start)
@@ -476,9 +480,13 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     return ReportSelection(hint, text, 0, 0,
                                            'JSON prefix scan record limit reached; original preserved', False)
                 if not report_in_prefix:
-                    report_in_prefix = _line_start_report_after(
+                    line_report = _line_start_report_after(
                         text, scan_pos, hint, max_records, scanned_values, max_fields
                     )
+                    if line_report is None:
+                        return ReportSelection(hint, text, 0, 0,
+                                               'JSON prefix scan record limit reached; original preserved', False)
+                    report_in_prefix = line_report
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)

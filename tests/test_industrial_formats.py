@@ -1065,6 +1065,24 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         assert adapt_format(text, "999").format != "csv", row
 
 
+def test_scan_budget_banner_before_pretty_sarif_preserves_original():
+    import json as _json
+    from tameru.industrial import IndustrialLimits
+    first = '{"status": "ok"}'
+    second = '{"passed": 18}'
+    sarif = _json.dumps({
+        "version": "2.1.0",
+        "runs": [{"results": [{"message": "checkout failed"}]}],
+    }, indent=1)
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\nbanner output\n" + sarif + "\n" + logs
+    result = compress_context(
+        text, "checkout failed", ccr=False, citations=False,
+        limits=IndustrialLimits(max_records=2),
+    )
+    assert result.compressed_text == text
+
+
 def test_malformed_hex_array_rows_preserve_original():
     lines = ["[0x20,alpha,beta]"] * 100
     lines.insert(10, "[1,2,3]")
