@@ -930,3 +930,12 @@ def test_nonfinite_array_at_scan_budget_preserves_original():
     result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
     assert result.compressed_text == text
 
+
+def test_scientific_error_count_before_logs_stays_compressible():
+    summary = '{"errors": "0e0", "data": {"checked": 18}}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
+
