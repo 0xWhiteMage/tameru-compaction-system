@@ -1355,8 +1355,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
 def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
                        parser_state: tuple) -> list:
     """Reconstruct the parser state captured at a scored block boundary."""
-    state = [entry[0], list(entry[1]), copy.deepcopy(parser_state[0]),
-             parser_state[1], parser_state[2], in_string]
+    state = [entry[0], list(entry[1]), {}, parser_state[0], parser_state[1], in_string]
     _config_segment_state(state)
     state[6] = segment[0]
     state[7] = segment[1]
@@ -1374,25 +1373,10 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
     header = opener[2]
     header_code = _code_part(header).rstrip()
     state = copy.deepcopy(scope_state)
-    for line in (text or "").split("\n"):
-        if not line.strip():
-            continue
-        in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
-        _config_segment(state, line, kind, in_string)
-        if kind:
-            if opener[0] == "sec" and kind == "ini" and state[0] == opener[1]:
-                return True
-            if (opener[0] == "par" and kind == "yaml"
-                    and (line == header or _code_part(line).rstrip() == header_code)):
-                return True
-            continue
-        if _ASSIGN_RE.match(line) is None:
-            continue
+
+    def depends_on_element() -> bool:
         if element[0] == "sec":
-            if state[0] == element[1]:
-                return False
-            continue
+            return state[0] == element[1]
         names = tuple(p for _indent, p in state[1])
         for index, (_indent, parent) in enumerate(state[1]):
             if parent != element[1]:
@@ -1401,7 +1385,32 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             if len(state) > 10:
                 occurrence = state[10].get((state[0], names[:index + 1]), 1)
             if len(element) < 4 or occurrence == element[3]:
+                return True
+        return False
+
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line)
+        _config_segment(state, line, kind, in_string)
+        if kind:
+            if opener[0] == "sec" and kind == "ini" and (
+                state[0] == opener[1]
+                or line == header
+                or _code_part(line).rstrip() == header_code
+            ):
+                return True
+            if (opener[0] == "par" and kind == "yaml"
+                    and (line == header or _code_part(line).rstrip() == header_code)):
+                return True
+            if (kind == "str" and not in_string
+                    and _ASSIGN_RE.match(line) is not None
+                    and depends_on_element()):
                 return False
+            continue
+        if _ASSIGN_RE.match(line) is not None and depends_on_element():
+            return False
     return False
 
 
@@ -1521,8 +1530,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                              bool(len(scope_state) > 8 and scope_state[8]),
                              scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
-        parser_enters[i] = (copy.copy(scope_state[2]),
-                            scope_state[3] if len(scope_state) > 3 else None,
+        parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
                             scope_state[4] if len(scope_state) > 4 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)

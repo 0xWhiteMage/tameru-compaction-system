@@ -1816,5 +1816,16 @@ def test_opening_header_scan_ignores_triple_quoted_sample_headings():
 
 
 def test_opening_header_scan_counts_triple_string_assignment_opener():
-    text = '    example = """\\n    sample\\n"""\\n  worker:\\n    connect_timeout_ms=7000'
+    text = '    example = """\n    sample\n"""\n  worker:\n    connect_timeout_ms=7000'
     assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
+
+
+def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000\n    database_state=down"},
+        {"text": "    example = \"\"\"\n    sample\n\"\"\"\n  worker:\n    database_state is now healthy"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
+    assert "example = \"\"\"" in scored[1]["text"]
