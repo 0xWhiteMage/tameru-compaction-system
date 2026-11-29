@@ -991,3 +991,15 @@ def test_bracketed_timestamps_are_not_ndjson_candidates():
     source = "[0,0,0]\n" + "\n".join("[2024-01-%02d] event" % i for i in range(1, 30))
     assert not format_adapters._looks_ndjson(source)
 
+
+def test_localized_timestamp_after_scan_budget_stays_compressible():
+    from tameru.industrial import IndustrialLimits
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    logs = "\n".join("[27. 11. 2026 15:30:%02d] order=%d processed" % (i % 60, i) for i in range(80))
+    text = first + "\n" + second + "\n" + logs
+    limits = IndustrialLimits(max_records=2)
+    result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
+

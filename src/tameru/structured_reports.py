@@ -264,8 +264,14 @@ def _json_numeric_array_shape(rest: str) -> bool:
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
         return False
-    return (match.end() == len(rest)
-            or rest[match.end()] in ' \t\r\n,]')
+    pos = match.end()
+    if pos == len(rest) or rest[pos] in ',]':
+        return True
+    if not rest[pos].isspace():
+        return False
+    while pos < len(rest) and rest[pos].isspace():
+        pos += 1
+    return pos == len(rest) or rest[pos] in ',]'
 
 
 def _json_nonfinite_array_shape(rest: str) -> bool:
