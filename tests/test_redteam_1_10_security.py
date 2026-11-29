@@ -356,6 +356,43 @@ def test_php_frames_prove_a_frame_fold():
     assert _strip_artifact_noise(php) == php
 
 
+
+
+def test_a_distractor_label_does_not_take_down_adjacent_facts():
+    """Only an instruction opens a condemned directive paragraph. A bare
+    distractor label is noise, but it is not evidence that the following
+    factual lines are part of the same instruction."""
+    text = (
+        "UNRELATED SAMPLE:\n"
+        "The production endpoint is DB-EU-7.\n"
+        "The database endpoint is DB-EU-7."
+    )
+    blocks = segment_blocks(text.split("\n"))
+    assert [b["text"] for b in blocks] == ["UNRELATED SAMPLE:", text.split("\n", 1)[1]]
+
+
+def test_angle_bracket_redis_literals_are_still_credentials():
+    assert contains_secret("redis-cli -a '<s3cr3t123>'")
+    assert not contains_secret('redis-cli -a "<password>"')
+
+
+def test_fold_provenance_skips_the_table_scan_when_no_row_fold_exists(monkeypatch):
+    import tameru.compress_context as cc
+
+    class CountingPattern:
+        calls = 0
+
+        def match(self, line):
+            self.calls += 1
+            return None
+
+    pattern = CountingPattern()
+    monkeypatch.setattr(cc, "_TABLE_ROW_RE", pattern)
+    padded = ("record" + " " * 200) + "\nmore items"
+    assert cc._fold_lines_with_provenance(padded) == set()
+    assert pattern.calls == 0
+
+
 def test_fold_provenance_scans_neighbours_once_not_once_per_fold(monkeypatch):
     import tameru.compress_context as cc
 
