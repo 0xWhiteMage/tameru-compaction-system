@@ -1517,7 +1517,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                        or len(enters[i]) < 3
                                        or enters[i][2][index] == element[3])
                                   for index, (_i, p) in enumerate(enters[i][1]))))
-                 and element not in defines.get(i, ())),
+                 and not any(existing[0] == element[0] and existing[1] == element[1]
+                             for existing in defines.get(i, ()))),
                 None,
             )
             if first_dependent is None:
