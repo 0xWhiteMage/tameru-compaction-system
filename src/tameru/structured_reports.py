@@ -355,10 +355,11 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
                     return None  # retain the existing JSONL path before decoding records
                 try:
-                    prefix_values = [prefix_root]
+                    report_in_prefix = _evident_report_format(prefix_root) is not None
+                    scanned_values = 1
                     scan_pos = prefix_end
                     decoder = json.JSONDecoder()
-                    while len(prefix_values) < max_records:
+                    while scanned_values < max_records:
                         while scan_pos < len(text) and text[scan_pos].isspace():
                             scan_pos += 1
                         if scan_pos >= len(text) or text[scan_pos] not in '{[':
@@ -367,9 +368,11 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                             suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
                         except json.JSONDecodeError:
                             break
-                        prefix_values.append(suffix_root)
+                        scanned_values += 1
+                        if _evident_report_format(suffix_root) is not None:
+                            report_in_prefix = True
                     scan_budget_exhausted = False
-                    if len(prefix_values) >= max_records:
+                    if scanned_values >= max_records:
                         while scan_pos < len(text) and text[scan_pos].isspace():
                             scan_pos += 1
                         scan_budget_exhausted = scan_pos < len(text) and text[scan_pos] in '{['
@@ -381,7 +384,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if scan_budget_exhausted and not over_limit_jsonl:
                     return ReportSelection(hint, text, 0, 0,
                                            'JSON prefix scan limit reached; original preserved', False)
-                if any(_evident_report_format(value) is not None for value in prefix_values):
+                if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
                 if not structured_suffix:
