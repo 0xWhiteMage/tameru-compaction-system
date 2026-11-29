@@ -843,6 +843,8 @@ def _scope_state(scope) -> list:
         _config_segment_state(state)
         state[6] = scope[2] if scope[2] is not None else 0
         state[7] = scope[2]
+        if len(scope) > 3:
+            state[8] = bool(scope[3])
     return state
 
 
@@ -866,7 +868,8 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             continue
         if kind:
             continue
-        out[line] = (state[0], tuple(state[1]), segment)
+        out[line] = (state[0], tuple(state[1]), segment,
+                     bool(len(state) > 8 and state[8]))
     return out
 
 

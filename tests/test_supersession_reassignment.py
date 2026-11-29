@@ -1437,3 +1437,20 @@ def test_live_section_without_log_interruption_still_supersedes():
         {"id": 2, "text": "telemetry_reading=42"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+def test_log_closed_section_does_not_line_supersede_telemetry_events():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO: worker running",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
