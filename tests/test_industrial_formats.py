@@ -1083,6 +1083,19 @@ def test_scan_budget_banner_before_pretty_sarif_preserves_original():
     assert result.compressed_text == text
 
 
+def test_ambiguous_later_report_object_fails_open():
+    from tameru.structured_reports import select_report
+    text = (
+        '{"status": "ok"}\nbanner output\n'
+        '{"version":"2.1.0","version":"2.1.0","runs":[]}'
+    )
+    selection = select_report(
+        text, [], max_records=5, max_record_chars=1000, max_fields=100,
+    )
+    assert selection is not None
+    assert not selection.safe
+
+
 def test_malformed_hex_array_rows_preserve_original():
     lines = ["[0x20,alpha,beta]"] * 100
     lines.insert(10, "[1,2,3]")

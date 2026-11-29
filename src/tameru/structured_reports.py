@@ -416,6 +416,8 @@ def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
                 root, _end = decoder.raw_decode(text, line_start)
             except json.JSONDecodeError:
                 pass
+            except (ValueError, RecursionError):
+                return None
             else:
                 if _evident_report_format(root) is not None:
                     return True
@@ -485,7 +487,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     )
                     if line_report is None:
                         return ReportSelection(hint, text, 0, 0,
-                                               'JSON prefix scan record limit reached; original preserved', False)
+                                               'later JSON object could not be classified; original preserved', False)
                     report_in_prefix = line_report
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
