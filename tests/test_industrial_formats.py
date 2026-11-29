@@ -1157,3 +1157,12 @@ def test_spaced_malformed_hex_array_rows_preserve_original():
     text = "\n".join(lines)
     result = compress_context(text, "1,2,3", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+def test_missing_separator_hex_array_rows_preserve_original():
+    assert _jsonl_candidate_line("[0x20 alpha,beta]", False)
+    lines = ["[0x20 alpha,beta]"] * 50 + ["[0x30 beta,gamma]"] * 50
+    lines.insert(10, "[1,2,3]")
+    text = "\n".join(lines)
+    result = compress_context(text, "1,2,3", ccr=False, citations=False)
+    assert result.compressed_text == text

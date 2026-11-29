@@ -289,19 +289,27 @@ def _json_hex_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
+    if pos == len(rest) or rest[pos] == ',':
+        return True
+    if rest[pos] == ']':
+        # `[0xABCD] INFO ...` is a common log-tag shape, not a malformed array.
+        # Once the bracket closes, only end-of-line or a comma continuation is
+        # array evidence; same-line prose after the bracket stays log-shaped.
+        tail = rest[pos + 1:]
+        return not tail.strip() or tail.lstrip().startswith(',')
+    if not rest[pos].isspace():
+        return False
+    # Whitespace inside the brackets is malformed-array evidence even when the
+    # missing separator is followed by prose. The log-tag exception begins only
+    # after the closing bracket.
     while pos < len(rest) and rest[pos] in ' \t\r':
         pos += 1
-    if pos == len(rest):
+    if pos == len(rest) or rest[pos] == ',':
         return True
-    # `[0xABCD] INFO ...` is a common log-tag shape, not a malformed array.
-    # Once the bracket closes, only end-of-line or a comma continuation is
-    # array evidence; same-line prose after the bracket stays log-shaped.
     if rest[pos] == ']':
         tail = rest[pos + 1:]
         return not tail.strip() or tail.lstrip().startswith(',')
-    # Whitespace before array punctuation is still array evidence; whitespace
-    # followed by prose remains ambiguous and therefore non-JSON-shaped.
-    return rest[pos] == ','
+    return True
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
