@@ -658,6 +658,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             m = _ASSIGN_RE.match(line)
             segment = _config_segment(state, line, kind)
             if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and _distinctive_key(m["key"], m["op"])
                     and state[0] != _FENCED_SCOPE and segment is not None
                     and (state[0] or state[1])):
                 out.add((_scope_identity(state), segment))
@@ -1063,7 +1064,7 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
-                       start_segment: int | None = None) -> bool:
+                       start_segment_state: tuple[int, int | None] | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
@@ -1072,7 +1073,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     deletion can strand half a value (an opener without its closer)."""
     state = _scope_state(scope)
     _config_segment_state(state)
-    state[7] = start_segment
+    if start_segment_state is not None:
+        state[6], state[7] = start_segment_state
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
@@ -1194,13 +1196,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     confirmed_scopes = _confirmed_settings_scopes(scored[i].get("text", "") for i in range(len(scored)))
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
-    segment_enters: dict[int, int | None] = {}
+    segment_enters: dict[int, tuple[int, int | None]] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
         enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
-        segment_enters[i] = scope_state[7]
+        segment_enters[i] = (scope_state[6], scope_state[7])
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes)
         defines[i] = minted

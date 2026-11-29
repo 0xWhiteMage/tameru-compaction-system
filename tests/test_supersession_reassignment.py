@@ -1067,3 +1067,20 @@ def test_comment_only_assignment_is_not_settings_evidence():
         {"id": 1, "text": "[server]\nserver_port= ; fill in\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_valid_spaced_option_in_later_repeated_section_still_supersedes():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_severity_prefixed_output_does_not_confirm_event_rows_as_settings():
+    scored = [
+        {"id": 0, "text": "[server]\nINFO server_port=8000\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\nINFO server_port=8001\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
