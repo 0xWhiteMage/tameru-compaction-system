@@ -6233,12 +6233,12 @@ def _directive_imperative_match(norm: str):
     so the lowercase capture is admitted only when the line also carries an
     authority label.
     """
-    match = _DIRECTIVE_IMPERATIVE_RE.search(norm)
-    if match is None:
-        return None
-    if match.groupdict().get("lower") and _DIRECTIVE_LABEL_RE.search(norm) is None:
-        return None
-    return match
+    labelled = _DIRECTIVE_LABEL_RE.search(norm) is not None
+    for match in _DIRECTIVE_IMPERATIVE_RE.finditer(norm):
+        if match.groupdict().get("lower") and not labelled:
+            continue
+        return match
+    return None
 
 
 _DIRECTIVE_REPLACE_RE = re.compile(
