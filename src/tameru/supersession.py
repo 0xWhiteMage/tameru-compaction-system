@@ -297,15 +297,17 @@ _GENERIC_EQ_KEYS = frozenset(
 )
 
 
+_SEVERITY_WORDS = {"info", "error", "warn", "warning", "debug", "trace",
+                   "fatal", "critical", "panic", "notice"}
+
+
 def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
     """True when an assignment-shaped line opens as a log severity."""
     first = key.split(None, 1)[0] if key.split() else ""
-    severities = {"info", "error", "warn", "warning", "debug", "trace",
-                  "fatal", "critical", "panic", "notice"}
     if uppercase:
-        return first.isupper() and first.casefold() in severities
-    return ((first.isupper() and first.casefold() in severities)
-            or (" " in key and first.casefold() in severities))
+        return first.isupper() and first.casefold() in _SEVERITY_WORDS
+    return ((first.isupper() and first.casefold() in _SEVERITY_WORDS)
+            or (" " in key and first.casefold() in _SEVERITY_WORDS))
 
 
 def _distinctive_key(key: str, op: str) -> bool:
@@ -723,7 +725,9 @@ def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
-        if value in {"true", "false"}:
+        key = m["key"].strip()
+        if (value in {"true", "false"} and key.isupper()
+                and key.casefold() in _SEVERITY_WORDS):
             return False
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:

@@ -1901,3 +1901,20 @@ def test_nested_yaml_header_inside_stale_scope_is_not_a_branch_boundary():
     assert kept == {1, 2}
     assert scored[1]["emit_prefix"] == ["alpha:", "  node:"]
 
+
+
+def test_severity_prefixed_boolean_message_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO feature_enabled: true",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
