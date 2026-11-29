@@ -313,6 +313,13 @@ def _json_share(text: str) -> float:
     return jsonish / len(lines)
 
 
+def _evident_report_format(root: Any) -> str | None:
+    kind = report_format(root)
+    if kind == 'graphql' and (not isinstance(root.get('errors'), list) or not root['errors']):
+        return None
+    return kind
+
+
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
         return None
@@ -339,12 +346,19 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             trailing = text[prefix_end:]
             try:
                 structured_suffix = _json_structured_suffix(trailing)
-                suffix_root = None
-                stripped_suffix = trailing.lstrip()
-                if stripped_suffix.startswith(('{', '[')):
-                    suffix_root, _suffix_end = json.JSONDecoder().raw_decode(stripped_suffix, 0)
-            except json.JSONDecodeError:
-                suffix_root = None
+                prefix_values = [prefix_root]
+                scan_pos = prefix_end
+                decoder = json.JSONDecoder()
+                while len(prefix_values) < max_records:
+                    while scan_pos < len(text) and text[scan_pos].isspace():
+                        scan_pos += 1
+                    if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                        break
+                    try:
+                        suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
+                    except json.JSONDecodeError:
+                        break
+                    prefix_values.append(suffix_root)
             except (ValueError, RecursionError):
                 return ReportSelection(hint, text, 0, 0,
                                        'ambiguous or excessive JSON structure; original preserved', False)
@@ -353,7 +367,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if (candidate_lines <= max_records
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
                     return None  # retain the existing JSONL path
-                if report_format(prefix_root) is not None or report_format(suffix_root) is not None:
+                if any(_evident_report_format(value) is not None for value in prefix_values):
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
                 if not structured_suffix:

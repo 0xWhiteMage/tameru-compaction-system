@@ -816,3 +816,24 @@ def test_json_summary_before_report_and_long_logs_preserves_original():
     text = summary + "\n" + report + "\n" + logs
     result = compress_context(text, "checkout failed", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+
+def test_two_json_summaries_before_report_and_long_logs_preserve_original():
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_error_count_summaries_before_logs_stay_compressible():
+    first = '{"errors": 0, "suite": "orders"}'
+    second = '{"errors": 0, "data": {"checked": 18}}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text
