@@ -567,7 +567,8 @@ def _unquoted_field_boundary(value: str) -> bool:
         elif ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
             return True
         elif (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
-              and (i == 0 or value[i - 1] in " \t," or "=" not in value[:i])):
+              and (i == 0 or value[i - 1] in " \t,"
+                   or ("=" not in value[:i] and "://" not in value[:i]))):
             return True
     return False
 
@@ -591,6 +592,10 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
         comment = _code_comment_pos(line, comment + 1)
     if comment is not None and comment >= m.start("val"):
         value = line[m.start("val"):comment]
+    hash_comment = re.search(r"#[0-9]+:\s*", value)
+    if (hash_comment is not None
+            and _FIELD_START_RE.match(value, hash_comment.end()) is None):
+        value = value[:hash_comment.start()]
     return _unquoted_field_boundary(value) or not in_setting_scope
 
 

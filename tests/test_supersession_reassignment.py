@@ -1196,3 +1196,20 @@ def test_numbered_reference_with_colon_does_not_hide_event_fields():
         {"id": 2, "text": "payment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_jdbc_url_semicolon_property_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[db]\nserver_port=8000\ndatabase_primary url=jdbc:postgresql://old/db;databaseName=orders"},
+        {"id": 1, "text": "[db]\nserver_port=8001\ndatabase_primary url=jdbc:postgresql://new/db;databaseName=orders"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_numbered_comment_prose_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #42: use databaseName=orders"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
