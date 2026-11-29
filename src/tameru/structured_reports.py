@@ -289,7 +289,15 @@ def _json_hex_array_shape(rest: str) -> bool:
     if match is None:
         return False
     pos = match.end()
-    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
+    # `[0xABCD] INFO ...` is a common log-tag shape, not a malformed array.
+    # Once the bracket closes, only end-of-line or a comma continuation is
+    # array evidence; same-line prose after the bracket stays log-shaped.
+    if pos < len(rest) and rest[pos] == ']':
+        tail = rest[pos + 1:]
+        return not tail.strip() or tail.lstrip().startswith(',')
+    # Whitespace directly after the first token is ambiguous with a tag too;
+    # require a comma or closing bracket before treating the row as JSON-shaped.
+    return pos == len(rest) or rest[pos] == ','
 
 
 def _json_numeric_array_shape(rest: str) -> bool:

@@ -7,7 +7,7 @@ import json
 import unittest
 
 from tameru.compress_context import compress_context
-from tameru.format_adapters import FormatLimits, adapt_format, detect_format
+from tameru.format_adapters import FormatLimits, _jsonl_candidate_line, adapt_format, detect_format
 
 
 class FormatDetectionTests(unittest.TestCase):
@@ -1133,3 +1133,17 @@ def test_missing_comma_array_at_scan_budget_preserves_original():
     result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
     assert result.compressed_text == text
 
+
+
+def test_hexadecimal_log_tags_do_not_look_like_ndjson_rows():
+    lines = ["{\"type\":\"header\",\"id\":1}"]
+    lines.extend("[0x1234] INFO heartbeat worker alpha" for _ in range(20))
+    text = "\n".join(lines)
+    result = adapt_format(text, "heartbeat")
+    assert result.format != "ndjson"
+
+
+def test_closed_hex_array_without_prose_still_counts_as_malformed_json():
+    assert _jsonl_candidate_line("[0x20,alpha,beta]", False)
+    assert _jsonl_candidate_line("[0x20]", False)
+    assert not _jsonl_candidate_line("[0x1234] INFO heartbeat", False)
