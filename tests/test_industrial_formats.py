@@ -1341,3 +1341,14 @@ def test_adjacent_bracketed_log_levels_do_not_block_compaction():
     assert result.compressed_text != text
     assert len(result.compressed_text) < len(text)
     assert "ERROR: task rolled back" in result.compressed_text
+
+
+def test_malformed_unquoted_object_after_hex_array_fails_open_end_to_end():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    assert _json_structured_suffix('[0xABCD] {status: "pending"}')
+    text = ('{"status":"deployed"}\n'
+            + "\n".join('[0x%04x] {status: "pending"}' % (0x1000 + i)
+                        for i in range(100)))
+    result = compress_context(text, "status", ccr=False, citations=False)
+    assert result.compressed_text == text

@@ -291,7 +291,10 @@ def _json_adjacent_array_shape(text: str) -> bool:
     rest = text[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["\'}]' or (text[0] == '{' and _JSON_KEY_LINE_RE.match(rest)):
+    if (rest[0] in '{["\'}]'
+            or (text[0] == '{' and (
+                _JSON_KEY_LINE_RE.match(rest)
+                or re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)))):
         return True
     nonfinite = _JSON_NONFINITE_TOKEN_RE.match(rest)
     if nonfinite is not None:
