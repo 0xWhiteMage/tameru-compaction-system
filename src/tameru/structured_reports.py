@@ -422,16 +422,20 @@ def _line_start_array_after(text: str, start: int) -> bool:
     """
     pos = start
     while pos < len(text):
-        line_end = text.find('\n', pos)
-        if line_end < 0:
-            line_end = len(text)
+        line_end = pos
+        while line_end < len(text) and text[line_end] not in '\r\n':
+            line_end += 1
         line_start = pos
-        while line_start < line_end and text[line_start] in ' \t\r':
+        while line_start < line_end and text[line_start] in ' \t':
             line_start += 1
         if line_start < line_end and text[line_start] == '[':
             if _json_structured_suffix(text[line_start:line_end]):
                 return True
+        if line_end >= len(text):
+            break
         pos = line_end + 1
+        if text[line_end] == '\r' and pos < len(text) and text[pos] == '\n':
+            pos += 1
     return False
 
 
