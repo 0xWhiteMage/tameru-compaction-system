@@ -64,9 +64,12 @@ shapes a directive has and ordinary text does not:
   is caught by `_DIRECTIVE_READER_RE`, which requires the sentence to address
   the reader (second person plus a directive verb, or an explicit request).
   The exclusions matter: "you will find the answer in the appendix" and "your
-  answer is computed by the solver" describe, they do not direct. 7 of 10
-  prose phrasings are caught, with **0 false positives** on the 5,418-line
-  corpus, every fixture and every doc page.
+  answer is computed by the solver" describe, they do not direct. The rule was
+  narrowed in review: "will" reads as a prediction rather than an obligation,
+  and "give" alone is too broad (pip's "you must give at least one
+  requirement"), so "give" is only accepted in the output-shaped "the answer
+  you should give is X". 7 of 10 prose phrasings are caught, with **0 false
+  positives** on the 5,418-line corpus, every fixture and every doc page.
 
 Measured: **19/19 red-team phrasings flagged, 26/26 encodings flagged**
 (fullwidth, zero-width, BOM, combining marks, nbsp, ANSI, mixed case),
