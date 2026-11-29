@@ -5718,8 +5718,19 @@ def _json_query_needles(query: str) -> list[str]:
     }
     # Non-Latin names do not carry the length signal Latin words do. Han
     # bigrams are already curated by ``han_units``; longer syllabic runs count
-    # when they are not question/filler phrases or short field names.
+    # when they are not question/filler phrases or short field names. In a
+    # possessive question (``target 的/の field``), terms after the marker are
+    # attributes, not evidence that a record is the requested target.
     han = set(han_units(query))
+    normalized_query = unicodedata.normalize("NFKC", query or "")
+    possessive_at = min(
+        (at for at in (normalized_query.find("的"), normalized_query.find("の")) if at >= 0),
+        default=-1,
+    )
+    if possessive_at >= 0:
+        target_han = set(han_units(normalized_query[:possessive_at]))
+        if target_han:
+            han = target_han
     for term in _extract_terms(query):
         if term in han or (
             len(term) >= 4

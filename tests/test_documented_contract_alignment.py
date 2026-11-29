@@ -25,6 +25,27 @@ def test_unicode_json_is_routed_as_json_and_preserves_related_value(ensure_ascii
     assert "5432" in result.compressed_text
 
 
+def test_possessive_attribute_term_cannot_select_the_wrong_record():
+    cities = [
+        {"name": f"city-{i}", "population": 1000 + i, "notes": "ordinary notes"}
+        for i in range(40)
+    ]
+    cities[8] = {"name": "Paris", "population": 2140000, "notes": "ordinary notes"}
+    cities[20] = {"name": "Lyon", "population": 520000, "notes": "人口密度のメモ"}
+    text = json.dumps({"cities": cities}, indent=2)
+
+    result = compress_context(
+        text,
+        "巴黎的人口是多少？",
+        ccr=False,
+        citations=False,
+    )
+
+    assert result.fail_open or (
+        "Paris" in result.compressed_text and "2140000" in result.compressed_text
+    )
+
+
 def test_nested_json_record_keeps_the_values_it_identifies():
     services = {f"host-{i}": {"port": 1000 + i, "enabled": False} for i in range(200)}
     services["db-prod-01"] = {"port": 5432, "enabled": True}
