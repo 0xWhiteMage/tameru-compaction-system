@@ -684,8 +684,9 @@ def _scope_identity(state: list) -> tuple:
 
 
 def _severity_log_assignment(m) -> bool:
-    """Assignment-shaped text whose operator shape is a log prefix."""
-    return m["op"] == ":" and _severity_prefixed_key(m["key"])
+    """Assignment-shaped text whose key/operator shape is a log prefix."""
+    return (_severity_prefixed_key(m["key"])
+            and (m["op"] == ":" or " " in m["key"]))
 
 
 def _config_segment_state(state: list) -> None:

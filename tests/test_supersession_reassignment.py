@@ -1507,3 +1507,20 @@ def test_repeated_spaced_replacement_echo_keeps_live_segment_scope():
     result = compress_context(doc, "redirect_template", ccr=False, citations=False)
     assert old not in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_key_value_severity_log_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading=41"
+    new = "telemetry_reading=42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO worker_id=worker01",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
