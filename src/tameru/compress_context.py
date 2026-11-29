@@ -68,6 +68,7 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
+    _comment_only_value,
     _document_headers,
     _document_scopes,
     _confirmed_settings_scopes,
@@ -4482,6 +4483,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             ln for ln in eligible
             if _eq_assignment_line(ln)
             and (m := _ASSIGN_RE.match(ln)) is not None
+            and not _comment_only_value(m)
             and _distinctive_key(m["key"], m["op"])
             and (" " not in m["key"] or ln[:m.start("op")].endswith((" ", "\t")))
             and eq_counts.get(ln.split("=", 1)[0].strip().casefold(), 0) > 1

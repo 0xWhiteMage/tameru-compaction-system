@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security: artifact-marker screening stays harness-agnostic — the engine no longer names a host's banner; callers declare their own via the new `artifact_markers` option and get the same sparse-strip, dominant-no-op treatment. ANSI escapes inside a marker can no longer hide it from the scan gate, internal samples screen every marker except the sampler's own elision separators, and a record-boundary fact line is never restored without its record body.
 
 ### Fixed
+- Fix: comment-only unset settings such as `key = ; note` are no longer candidates for line-level supersession deletion, preserving operator notes that never assigned a value.
 - Fix: bracketed hexadecimal log tags with same-line message text no longer count as malformed JSON array rows, while closed or comma-continued malformed hexadecimal arrays still preserve fail-open evidence.
 - Fix: severity-prefixed log lines now close a contiguous settings run for supersession analysis, so later single-field telemetry/event rows cannot inherit the confirmed section and silently delete earlier readings.
 - Fix: concatenated JSON prefixes now scan scalar separators and probe line-leading report objects after prose without decoding beyond the record budget; when that budget leaves a later object unclassified, the original input is preserved.

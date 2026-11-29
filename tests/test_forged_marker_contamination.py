@@ -1535,3 +1535,18 @@ def test_huge_input_caller_forged_elision_still_neutralized():
 
 def middle_lines():
     return "ERROR core failure: disk quota exceeded\n" + "2026-11-05 INFO post error noise line\n" * 200
+
+
+def test_comment_only_setting_note_is_not_line_superseded():
+    from tameru.compress_context import compress_context
+    old = "feature_flag = ; remember operator note alpha"
+    new = "feature_flag = enabled  # is now active remember operator note alpha"
+    doc = "\n".join((
+        "[server]",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "feature_flag", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
