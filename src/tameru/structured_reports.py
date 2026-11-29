@@ -259,15 +259,15 @@ _JSON_SCALAR_VALUE_RE = re.compile(
 _JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
 _JSON_NUMERIC_ARRAY_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
 _JSON_LOCALIZED_DATE_RE = re.compile(
-    r'\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}'
-    r'(?:\s*,?\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?=[\s\]]|$)'
+    r'\d{1,2}\.\s{1,8}\d{1,2}\.\s{1,8}\d{2,4}'
+    r'(?:\s{0,8},?\s{0,8}\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\s{0,8}(?=\])|$)'
 )
 _JSON_LOGCAT_EPOCH_RE = re.compile(r'\d{9,13}(?:\.\d+)?\s+\d+\s+\d+\s+[VDIWEA]\b')
 _JSON_HEX_ARRAY_RE = re.compile(r'[+-]?0x[0-9a-f]+', re.IGNORECASE)
 _JSON_MONTH_DATE_RE = re.compile(
     r'\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|'
-    r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{2,4}'
-    r'(?:\s*,?\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?=[\s\]]|$)',
+    r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s{1,8}\d{2,4}'
+    r'(?:\s{0,8},?\s{0,8}\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\s{0,8}(?=\])|$)',
     re.IGNORECASE,
 )
 
@@ -293,9 +293,8 @@ def _json_hex_array_shape(rest: str) -> bool:
 
 
 def _json_numeric_array_shape(rest: str) -> bool:
-    date_prefix = rest[:64]
-    if (_JSON_LOCALIZED_DATE_RE.match(date_prefix) or _JSON_LOGCAT_EPOCH_RE.match(date_prefix)
-            or _JSON_MONTH_DATE_RE.match(date_prefix)):
+    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
+            or _JSON_MONTH_DATE_RE.match(rest)):
         return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:

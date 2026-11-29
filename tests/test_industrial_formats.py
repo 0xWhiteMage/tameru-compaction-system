@@ -1008,7 +1008,8 @@ def test_json_shaped_scalar_arrays_at_scan_budget_preserve_original():
     second = '{"passed": 18, "suite": "orders"}'
     logs = "\n".join("[INFO] worker processed order=%d" % i for i in range(80))
     limits = IndustrialLimits(max_records=2)
-    for pending in ("[]", "[0x20,1]", "[27. 11. 2026, 5, 6]"):
+    padded_date_array = "[27. 11. 2026" + " " * 60 + ", 5, 6]"
+    for pending in ("[]", "[0x20,1]", "[27. 11. 2026, 5, 6]", padded_date_array):
         text = first + "\n" + second + "\n" + pending + "\n" + logs
         result = compress_context(text, "order=79", ccr=False, citations=False, limits=limits)
         assert result.compressed_text == text, pending
