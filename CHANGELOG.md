@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.
 - Fix: concatenated singleton arrays scan iteratively, and extra closing braces remain malformed structured evidence.
 - Fix: scalar log tags no longer hide trailing structured evidence, while comma-separated scalars remain protected.
+- Performance: long comma runs after scalar log tags now scan linearly instead of recopying the suffix.
 - Fix: structured evidence remains protected when a JSON object precedes a log tag, a severity-looking object contains additional fields, or adjacent arrays contain malformed numeric values.
 - Fix: uppercase `DEBUG: true`/`false` scalar settings no longer close configuration scope.
 - Fix: YAML supersession tracks full mapping paths plus occurrence identity, preventing a stale header from being restored inside a same-named mapping in another branch.
