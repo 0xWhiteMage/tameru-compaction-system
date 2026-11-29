@@ -317,8 +317,8 @@ def _distinctive_key(key: str, op: str) -> bool:
     # A key opening with an uppercase severity token is a log prefix —
     # `INFO worker_pool: started` is an event row, not a definition.
     first = key.split(None, 1)[0] if key.split() else ""
-    if first in {"INFO", "ERROR", "WARN", "WARNING", "DEBUG", "TRACE",
-                 "FATAL", "CRITICAL", "PANIC", "NOTICE"}:
+    if first.casefold() in {"info", "error", "warn", "warning", "debug", "trace",
+                            "fatal", "critical", "panic", "notice"}:
         return False
     # A spaced key is prose unless it carries technical punctuation —
     # `gold_torus position` is a state-report field, but the word run in
