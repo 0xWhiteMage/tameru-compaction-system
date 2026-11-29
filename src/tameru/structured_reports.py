@@ -291,6 +291,7 @@ def _json_object_scan(text: str) -> tuple[int | None, bool]:
     quote = None
     escaped = False
     top_level_comma = False
+    key_colons = 0
     for pos, ch in enumerate(text):
         if quote is not None:
             if escaped:
@@ -307,13 +308,15 @@ def _json_object_scan(text: str) -> tuple[int | None, bool]:
         elif ch == '}':
             depth -= 1
             if depth == 0:
-                return pos, top_level_comma
+                return pos, top_level_comma or key_colons > 1
         elif ch == '[':
             bracket_depth += 1
         elif ch == ']' and bracket_depth:
             bracket_depth -= 1
         elif ch == ',' and depth == 1 and bracket_depth == 0:
             top_level_comma = True
+        elif ch == ':' and depth == 1 and bracket_depth == 0:
+            key_colons += 1
     return None, False
 
 
@@ -367,8 +370,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     continue
                 return False
             if not rest[pos].isspace():
-                if (is_hex and re.match(r"(?:\.[0-9a-fA-F]+|[pP][+-]?\d+)",
-                                        rest[pos:])):
+                if is_hex or rest[pos].isdigit() or rest[pos] in '.+-':
                     return True
                 return False
             while pos < len(rest) and rest[pos] in ' \t':

@@ -1376,8 +1376,11 @@ def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
     rows = (
         '[0x%04x] {"status":"ok"} [INFO] heartbeat',
         '[0x%04x] {ERROR:disk full, code: 42} recovery failed',
+        '[0x%04x] {ERROR:disk full code: 42} recovery failed',
         '[0x%04x] [NaN 49]',
+        '[0x%04x] [NaN123]',
         '[0x%04x] [0x1.8p+2, 49]',
+        '[0x%04x] [0x1e+2, 49]',
     )
     for row in rows:
         sample = row % 1
