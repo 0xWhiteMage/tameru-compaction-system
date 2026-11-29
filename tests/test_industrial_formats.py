@@ -692,3 +692,23 @@ class TabIndentedNotYamlTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pretty_json_summary_before_logs_stays_compressible():
+    import json
+    summary = json.dumps({"failed": 2, "suite": "orders"}, indent=1)
+    logs = "\n".join(f"INFO worker processed order={i}" for i in range(20))
+    text = summary + "\n" + logs
+    result = compress_context(text, "which orders processed", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=19" in result.compressed_text
+
+
+def test_json_line_probe_is_linear_on_padded_numeric_columns():
+    import time
+    from tameru import structured_reports
+    line = '12345 ' * 2000 + 'next'
+    started = time.perf_counter()
+    for _ in range(100):
+        assert not structured_reports._jsonish_line(line)
+    assert time.perf_counter() - started < 1.0

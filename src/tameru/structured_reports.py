@@ -252,15 +252,19 @@ REPORT_FORMATS = frozenset({'sarif', 'notebook', 'graphql', 'lcov', 'junit'})
 _REPORT_JSON_SHARE = 0.5
 
 
-_JSON_LINE_RE = re.compile(
-    r'\s*(?:'
-    r'[{}\[\]]'
-    r'|"(?:\\.|[^"\\])*"\s*:'
-    r'|"(?:\\.|[^"\\])*"\s*,?\s*$'
-    r'|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*,?\s*$'
-    r'|(?:true|false|null)\s*,?\s*$'
-    r')'
+_JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
+_JSON_SCALAR_LINE_RE = re.compile(
+    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null),?'
 )
+
+
+def _jsonish_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and (
+        stripped[0] in '{}[]'
+        or _JSON_KEY_LINE_RE.match(stripped) is not None
+        or _JSON_SCALAR_LINE_RE.fullmatch(stripped) is not None
+    )
 
 
 def _json_share(text: str) -> float:
@@ -274,7 +278,7 @@ def _json_share(text: str) -> float:
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return 0.0
-    jsonish = sum(1 for line in lines if _JSON_LINE_RE.match(line))
+    jsonish = sum(1 for line in lines if _jsonish_line(line))
     return jsonish / len(lines)
 
 
@@ -288,10 +292,17 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         root = json.loads(text, object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
                           parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
-        # A document that only LEADS with JSON is not a JSON report: decline so
-        # the ordinary extractive path compresses the rest. The share gate is
-        # only needed for malformed input; a complete pretty-printed document
-        # parses above even though most of its property lines are not braces.
+        # A complete JSON document followed by prose or logs is JSON-leading
+        # text, not a malformed report. Decode the prefix directly; the line
+        # share below is only for input whose JSON itself is incomplete or
+        # malformed.
+        try:
+            prefix_root, prefix_end = json.JSONDecoder().raw_decode(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if text[prefix_end:].strip() and report_format(prefix_root) is None:
+                return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
         if exc.msg == 'Extra data':
