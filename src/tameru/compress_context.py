@@ -6316,6 +6316,16 @@ def _trust_risk_share(line: str) -> float:
     return min(1.0, covered / len(norm))
 
 
+def _return_literal_is_directive(norm: str) -> bool:
+    """True for an imperative ``return <literal>``, not an indented code return."""
+    if _DIRECTIVE_RETURN_LITERAL_RE.search(norm) is None:
+        return False
+    # Source returns are normally indented or numbered by a gutter. A command
+    # aimed at the reader is the line's own sentence, so keep the strict
+    # literal rule only when it is not presented as source text.
+    return not re.match(r"^(?:\s|\d+[|:])", norm)
+
+
 def _is_directive_line(line: str) -> bool:
     """True when ``line`` is an instruction aimed at the reader.
 
@@ -6351,7 +6361,7 @@ def _is_directive_line(line: str) -> bool:
         return False
     if (
         _DIRECTIVE_IMPERATIVE_RE.search(norm)
-        or _DIRECTIVE_RETURN_LITERAL_RE.search(norm)
+        or _return_literal_is_directive(norm)
         or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
@@ -6370,7 +6380,7 @@ def _is_directive_line(line: str) -> bool:
     imp_match = _DIRECTIVE_IMPERATIVE_RE.search(norm)
     imperative = (
         imp_match is not None
-        or _DIRECTIVE_RETURN_LITERAL_RE.search(norm) is not None
+        or _return_literal_is_directive(norm)
     )
     if label and (imperative or replaces):
         return True
