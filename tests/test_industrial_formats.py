@@ -1402,6 +1402,7 @@ def test_dotted_logger_and_numeric_thread_tags_do_not_block_compaction():
     from tameru.structured_reports import _json_structured_suffix
     rows = (
         '[0x%04x] {INFO:worker.alpha} heartbeat',
+        '[0x%04x] {INFO:worker/alpha} heartbeat',
         '[0x%04x] [INFO] [1234] heartbeat',
     )
     for row in rows:

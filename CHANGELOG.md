@@ -30,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
-- Fix: dotted logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.
+- Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.
 - Fix: concatenated singleton arrays scan iteratively, and extra closing braces remain malformed structured evidence.
 - Fix: structured evidence remains protected when a JSON object precedes a log tag, a severity-looking object contains additional fields, or adjacent arrays contain malformed numeric values.
 - Fix: uppercase `DEBUG: true`/`false` scalar settings no longer close configuration scope.
