@@ -379,11 +379,9 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 except (ValueError, RecursionError):
                     return ReportSelection(hint, text, 0, 0,
                                            'ambiguous or excessive JSON structure; original preserved', False)
-                over_limit_jsonl = (candidate_lines > max_records
-                                    and _valid_json_lines(text, candidate_lines, max_record_chars, max_fields))
-                if scan_budget_exhausted and not over_limit_jsonl:
+                if scan_budget_exhausted:
                     return ReportSelection(hint, text, 0, 0,
-                                           'JSON prefix scan limit reached; original preserved', False)
+                                           'JSON prefix scan record limit reached; original preserved', False)
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)

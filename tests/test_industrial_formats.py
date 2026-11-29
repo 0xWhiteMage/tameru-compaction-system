@@ -859,3 +859,22 @@ def test_malformed_graphql_error_object_before_logs_preserves_original():
     text = summary + "\n" + report + "\n" + logs
     result = compress_context(text, "checkout failed", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+
+def test_over_limit_ndjson_scan_stays_within_record_budget(monkeypatch):
+    import json as _json
+    source = "\n".join(_json.dumps({"id": index}) for index in range(5))
+    decode_calls = []
+    original_raw_decode = _json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, text, *args, **kwargs):
+        if text == source and not kwargs:
+            decode_calls.append(args[0] if args else 0)
+        return original_raw_decode(decoder, text, *args, **kwargs)
+
+    monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
+    result = adapt_format(source, "id 4", FormatLimits(max_records=4))
+    assert not result.applied
+    assert result.text == source
+    assert len(decode_calls) == 4
