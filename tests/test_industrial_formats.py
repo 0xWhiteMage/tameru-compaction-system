@@ -819,6 +819,19 @@ def test_json_scalar_before_pretty_notebook_preserves_original():
     assert result.compressed_text == text
 
 
+def test_banner_before_pretty_sarif_preserves_original():
+    import json as _json
+    summary = '{"failed": 1, "suite": "orders"}'
+    sarif = _json.dumps({
+        "version": "2.1.0",
+        "runs": [{"results": [{"message": "checkout failed"}]}],
+    }, indent=1)
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = summary + "\nbanner output\n" + sarif + "\n" + logs
+    result = compress_context(text, "failed suite", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
 def test_json_summary_before_report_and_long_logs_preserves_original():
     summary = '{"failed": 1, "suite": "orders"}'
     report = '{"errors":[{"message":"checkout failed"}],"data":null}'

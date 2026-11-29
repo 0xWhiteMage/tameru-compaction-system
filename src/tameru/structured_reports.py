@@ -383,6 +383,42 @@ def _evident_report_format(root: Any) -> str | None:
     return kind
 
 
+def _line_start_report_after(text: str, start: int, hint: str, max_records: int,
+                             already_scanned: int, max_fields: int) -> bool:
+    """True when a recognized report object starts a later line.
+
+    The contiguous prefix scan stops at prose. Report formats are atomic,
+    so probe only line-leading object openings after that stop, within the
+    same record budget; arbitrary braces inside log text are not decoded.
+    """
+    if hint == 'json' or already_scanned >= max_records:
+        return False
+    decoder = json.JSONDecoder(
+        object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
+        parse_constant=_reject_constant,
+    )
+    scanned = already_scanned
+    pos = start
+    while scanned < max_records and pos < len(text):
+        line_end = text.find('\n', pos)
+        if line_end < 0:
+            line_end = len(text)
+        line_start = pos
+        while line_start < line_end and text[line_start] in ' \t\r':
+            line_start += 1
+        if line_start < line_end and text[line_start] == '{':
+            scanned += 1
+            try:
+                root, _end = decoder.raw_decode(text, line_start)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if _evident_report_format(root) is not None:
+                    return True
+        pos = line_end + 1
+    return False
+
+
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
         return None
@@ -439,6 +475,10 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if scan_budget_exhausted:
                     return ReportSelection(hint, text, 0, 0,
                                            'JSON prefix scan record limit reached; original preserved', False)
+                if not report_in_prefix:
+                    report_in_prefix = _line_start_report_after(
+                        text, scan_pos, hint, max_records, scanned_values, max_fields
+                    )
                 if report_in_prefix:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
