@@ -256,6 +256,44 @@ def test_spaced_colon_veto_is_positional_and_conservative():
     assert not _superseded_spaced_colon_lines(original, ["LOG_LEVEL: trace"])
 
 
+    # A replacement copy under another scope cannot prove that the same-scope
+    # replacement survived: the rendered text does not say which copy it is.
+    original = "\n".join([
+        "database:",
+        "  gold_torus position: old",
+        "  gold_torus position: new",
+        "cache:",
+        "  gold_torus position: new",
+    ])
+    assert not _superseded_spaced_colon_lines(
+        original, ["  gold_torus position: new"],
+    )
+
+    # An identical literal in a fence is documentation, not another state
+    # assignment; deleting by text would alter the example too.
+    original = "\n".join([
+        "```",
+        "gold_torus position: old",
+        "```",
+        "gold_torus position: old",
+        "gold_torus position: new",
+    ])
+    assert not _superseded_spaced_colon_lines(
+        original, ["gold_torus position: new"],
+    )
+
+    # The value immediately before an error is failure evidence even when a
+    # later report corrects it.
+    original = "\n".join([
+        "gold_torus position: old",
+        "ERROR render failed",
+        "gold_torus position: new",
+    ])
+    assert not _superseded_spaced_colon_lines(
+        original, ["gold_torus position: new"],
+    )
+
+
 def test_value_contradiction_scanner_case_matrix():
     # The discriminator matrix the review loop established: traps must flag,
     # stream shapes must not. Each pair is (text, flagged).

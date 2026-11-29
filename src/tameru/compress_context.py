@@ -4369,18 +4369,20 @@ def _eq_assignment_line(ln: str) -> bool:
 def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) -> set[str]:
     """Exact stale lines for spaced colon assignments, using original positions.
 
-    Scene/state reports repeat fields such as ``gold_torus position: old``.
-    The line is distinctive enough to be a definition, but exact duplicates make
-    the string-keyed position/scope maps ambiguous. Walk the original document
-    once with the real scope state and drop an output line only when *every*
-    original occurrence of that exact line was reassigned by a different value
-    on a later surviving line. Single-word colon keys stay out: level fields in
-    event rows legitimately repeat, while spaced technical keys are the state
-    fields this line-level veto exists for.
+    Output lines no longer carry their source position, so this pass must prove
+    that position back rather than infer it from text. A stale line is dropped
+    only when every original occurrence of its exact text was a parsed live
+    assignment, none of those occurrences is error-context evidence, and each
+    has a later different-value assignment in the same scope whose replacement
+    text is itself unambiguous: every occurrence of that text is a parsed
+    assignment in that same scope and starts after the stale occurrence. Exact
+    copies in fences, strings, prose, or another scope make the match ambiguous
+    and are preserved.
     """
+    original_lines = (original_text or "").split("\n")
     entries: list[tuple[int, str, str, str]] = []
     state: list = ["", [], {}]
-    for pos, line in enumerate((original_text or "").split("\n")):
+    for pos, line in enumerate(original_lines):
         for scoped, value in _assignments_tracked(line, state).items():
             key_part = scoped.split("\x1f")[-1]
             try:
@@ -4390,23 +4392,52 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
             if op == ":" and " " in key.strip():
                 entries.append((pos, line, scoped, value))
     by_scoped: dict[str, list[tuple[int, int, str, str]]] = {}
+    by_line: dict[str, list[tuple[int, str]]] = {}
+    first_pos: dict[str, int] = {}
     for index, (pos, line, scoped, value) in enumerate(entries):
         by_scoped.setdefault(scoped, []).append((pos, index, line, value))
+        by_line.setdefault(line, []).append((pos, scoped))
+        first_pos[line] = min(pos, first_pos.get(line, pos))
+    original_counts = collections.Counter(original_lines)
+    line_is_unambiguous = {
+        line: original_counts[line] == len(positions)
+        for line, positions in by_line.items()
+    }
+    line_scopes = {
+        line: {scoped for _pos, scoped in positions}
+        for line, positions in by_line.items()
+    }
+    err_positions = {
+        i for i, line in enumerate(original_lines)
+        if _OUTCOME_ERR_NEAR_RE.search(line) or _OUTCOME_ANOMALY_RE.search(line)
+    }
+
+    def error_context(pos: int) -> bool:
+        return pos - 1 in err_positions or pos + 1 in err_positions or pos + 2 in err_positions
+
     kept_set = set(kept_lines)
     superseded_indices: set[int] = set()
-    for group in by_scoped.values():
+    for scoped, group in by_scoped.items():
         surviving_values: set[str] = set()
-        for _pos, index, line, value in reversed(group):
+        for pos, index, line, value in reversed(group):
             if len(surviving_values) > 1 or (surviving_values and value not in surviving_values):
                 superseded_indices.add(index)
-            if line in kept_set:
+            if (
+                line in kept_set
+                and pos == first_pos[line]
+                and line_is_unambiguous[line]
+                and line_scopes[line] == {scoped}
+            ):
                 surviving_values.add(value)
-    occurrences: dict[str, list[int]] = {}
-    for index, (_pos, line, _scoped, _value) in enumerate(entries):
-        occurrences.setdefault(line, []).append(index)
+    occurrences: dict[str, list[tuple[int, int]]] = {}
+    for index, (pos, line, _scoped, _value) in enumerate(entries):
+        occurrences.setdefault(line, []).append((pos, index))
     return {
-        line for line, indices in occurrences.items()
-        if indices and all(index in superseded_indices for index in indices)
+        line for line, indexed in occurrences.items()
+        if indexed
+        and line_is_unambiguous[line]
+        and not any(error_context(pos) for pos, _index in indexed)
+        and all(index in superseded_indices for _pos, index in indexed)
     }
 
 
