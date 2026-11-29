@@ -902,3 +902,11 @@ def test_quoted_error_count_before_logs_stays_compressible():
     result = compress_context(text, "order 79", ccr=False, citations=False)
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
+
+def test_graphql_error_message_before_logs_preserves_original():
+    report = '{"errors": "checkout failed", "data": {"order": 77}}'
+    logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
+    text = report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+

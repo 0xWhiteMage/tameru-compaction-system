@@ -308,8 +308,11 @@ def _json_share(text: str) -> float:
 
 def _evident_report_format(root: Any) -> str | None:
     kind = report_format(root)
-    if kind == 'graphql' and (not isinstance(root['errors'], (list, dict)) or root['errors'] == []):
-        return None
+    if kind == 'graphql':
+        errors = root['errors']
+        numeric_string = isinstance(errors, str) and re.fullmatch(r'[-+]?\d+(?:\.\d+)?', errors.strip())
+        if errors == [] or isinstance(errors, (int, float)) or numeric_string:
+            return None
     return kind
 
 
