@@ -4366,6 +4366,18 @@ def _eq_assignment_line(ln: str) -> bool:
     return eq >= 0 and (colon < 0 or eq < colon)
 
 
+def _rendered_assignment_scopes(lines: list[str]) -> dict[str, set[str]]:
+    """Assignment text → scoped keys as parseable live assignments in a render."""
+    scopes: dict[str, set[str]] = {}
+    state: list = ["", [], {}]
+    for line in lines:
+        if _marker_name(line) or re.fullmatch(r"\[.*\bomitted\b.*\]", line):
+            continue
+        for scoped in _assignments_tracked(line, state):
+            scopes.setdefault(line, set()).add(scoped)
+    return scopes
+
+
 def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) -> set[str]:
     """Exact stale lines for spaced colon assignments, using original positions.
 
@@ -4421,13 +4433,7 @@ def _superseded_spaced_colon_lines(original_text: str, kept_lines: list[str]) ->
     def error_context(pos: int) -> bool:
         return pos in err_positions or pos - 1 in err_positions or pos + 1 in err_positions or pos + 2 in err_positions
 
-    output_scopes: dict[str, set[str]] = {}
-    output_state: list = ["", [], {}]
-    for output_line in kept_lines:
-        if _marker_name(output_line) or re.fullmatch(r"\[.*\bomitted\b.*\]", output_line):
-            continue
-        for output_scoped in _assignments_tracked(output_line, output_state):
-            output_scopes.setdefault(output_line, set()).add(output_scoped)
+    output_scopes = _rendered_assignment_scopes(kept_lines)
     superseded_indices: set[int] = set()
     for scoped, group in by_scoped.items():
         surviving_values: set[str] = set()
@@ -4470,7 +4476,17 @@ def _drop_superseded_spaced_colon_lines(
     stale = _superseded_spaced_colon_lines(original_text, lines).difference(pinned_lines)
     if not stale:
         return compressed
-    return "\n".join(ln for ln in lines if ln not in stale)
+    filtered = [ln for ln in lines if ln not in stale]
+    before_scopes = _rendered_assignment_scopes(lines)
+    after_scopes = _rendered_assignment_scopes(filtered)
+    for line, scopes in before_scopes.items():
+        if line not in stale and after_scopes.get(line, set()) != scopes:
+            # The stale line can be structural whitespace in scope terms: its
+            # dedent ends a mapping for the retained lines after it. Removing
+            # it would silently rescope those lines, so preserving the stale
+            # value is safer than rewriting the document's structure.
+            return compressed
+    return "\n".join(filtered)
 
 
 def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int | None,

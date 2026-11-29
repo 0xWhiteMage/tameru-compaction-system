@@ -235,7 +235,7 @@ def test_spaced_state_assignment_stale_lines_are_evicted_end_to_end():
 
 
 def test_spaced_colon_veto_is_positional_and_conservative():
-    from tameru.compress_context import _superseded_spaced_colon_lines
+    from tameru.compress_context import _drop_superseded_spaced_colon_lines, _superseded_spaced_colon_lines
 
     original = "\n".join([
         "gold_torus position: old",
@@ -333,9 +333,27 @@ def test_spaced_colon_veto_is_positional_and_conservative():
         ["[... 10 of 42 chars omitted ...]", "gold_torus position: new"],
     ) == {"gold_torus position: old"}
 
+    # A flush-left stale line may be the dedent that ends a preceding mapping.
+    # Removing it would put the retained indented assignment back under that
+    # mapping, so the line is structural and must stay.
+    original = "\n".join([
+        "config:",
+        "gold_torus position: old",
+        "  worker_mode state: retained",
+        "gold_torus position: new",
+    ])
+    rendered = "\n".join([
+        "config:",
+        "gold_torus position: old",
+        "  worker_mode state: retained",
+        "gold_torus position: new",
+    ])
+    assert "gold_torus position: old" in _drop_superseded_spaced_colon_lines(
+        rendered, original, (),
+    )
+
     # Deletion is decided against the final output: if budget eviction removed
     # the replacement, the older value is the field's only surviving value.
-    from tameru.compress_context import _drop_superseded_spaced_colon_lines
     original = "worker_mode state: standby\nworker_mode state: failover enabled"
     final_without_replacement = "worker_mode state: standby\nother evidence"
     assert "worker_mode state: standby" in _drop_superseded_spaced_colon_lines(
