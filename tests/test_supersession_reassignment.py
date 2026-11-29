@@ -1278,3 +1278,12 @@ def test_escaped_apostrophe_inside_scoped_setting_does_not_close_confirmed_secti
         {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target='it\\'s new status=paid'"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_prefixed_quoted_scoped_setting_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=r'old status=paid'"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=r'new status=paid'"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}

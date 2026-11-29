@@ -560,7 +560,7 @@ def _quote_mask(value: str) -> list[bool]:
                 quote = None
                 sq_bracket = None
             continue
-        if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
+        if ch in ("\"", "'") and _quote_opens(value, i):
             quote = ch
             sq_bracket = brackets[-1] if ch == "'" and brackets else None
             out[i] = False
