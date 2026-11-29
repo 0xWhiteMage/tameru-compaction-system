@@ -1147,6 +1147,37 @@ def _json_lines_parse(lines: list[str]) -> bool:
     return bool(sample) and ok * 2 >= len(sample)
 
 
+def _has_json_key(text: str) -> bool:
+    """True when a quoted JSON key is followed by a colon, scanned in one pass."""
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != '"':
+            i += 1
+            continue
+        i += 1
+        closed = False
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                closed = True
+                break
+            if ch in "\r\n":
+                break
+            i += 1
+        if closed:
+            j = i + 1
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == ":":
+                return True
+        i += 1
+    return False
+
+
 def route_content_type(lines: list[str]) -> str:
     counts: dict[str, int] = {}
     sample = lines[:50]
@@ -1167,7 +1198,7 @@ def route_content_type(lines: list[str]) -> str:
     joined = "\n".join(sample).strip()
     if (
         joined[:1] in "{["
-        and re.search(r'"(?:\\.|[^"\\\r\n])*"\s*:', joined)
+        and _has_json_key(joined)
         and importish == 0
         and _json_lines_parse(lines)
     ):

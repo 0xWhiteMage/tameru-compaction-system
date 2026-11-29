@@ -18,6 +18,7 @@ What was quadratic in 1.3.0 (a 650 KB INFO/ERROR log took 28-35 s):
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
@@ -410,4 +411,20 @@ def test_yaml_subtree_adapter_scales_linearly():
         lambda: fa._adapt_yaml(small, ("needle",), None),
         lambda: fa._adapt_yaml(large, ("needle",), None),
         "_adapt_yaml",
+    )
+
+
+@pytest.mark.perf
+def test_json_key_probe_scales_linearly_over_escaped_exports():
+    def wrapped_csv(rows: int) -> str:
+        export = "a,b\n" + "".join(
+            f'"{"x" * 30}","{"y" * 30}"\n' for _ in range(rows)
+        )
+        return json.dumps([export])
+
+    small, large = wrapped_csv(250), wrapped_csv(1000)
+    assert_scales_linearly(
+        lambda: cc._has_json_key(small),
+        lambda: cc._has_json_key(large),
+        "JSON key probe over escaped export",
     )
