@@ -712,3 +712,9 @@ def test_json_line_probe_is_linear_on_padded_numeric_columns():
     for _ in range(100):
         assert not structured_reports._jsonish_line(line)
     assert time.perf_counter() - started < 1.0
+
+
+def test_jsonish_scalars_allow_space_before_commas():
+    from tameru import structured_reports
+    assert structured_reports._jsonish_line('"source line" ,')
+    assert structured_reports._jsonish_line('123 ,')

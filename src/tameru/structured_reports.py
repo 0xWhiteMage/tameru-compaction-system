@@ -254,7 +254,7 @@ _REPORT_JSON_SHARE = 0.5
 
 _JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 _JSON_SCALAR_LINE_RE = re.compile(
-    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null),?'
+    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\s*,?\s*'
 )
 
 
