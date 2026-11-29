@@ -876,6 +876,21 @@ def test_severity_prefixed_lines_are_not_settings():
         assert _assignments_tracked(line, _scope_state(None)) == {}
 
 
+def test_spaced_key_value_event_rows_are_not_settings():
+    """`payment_gateway order=991` is a structured event field, not a setting
+    named `payment_gateway order`; otherwise order history rewrites itself."""
+    from tameru.supersession import apply_supersession, _assignments_tracked, _scope_state
+    line = "payment_gateway order=991 status=paid"
+    assert _assignments_tracked(line, _scope_state(None)) == {}
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991 status=paid"},
+        {"id": 1, "text": "payment_gateway order=992 status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+    spaced_definition = "gold_torus position = (1, 2, 3)"
+    assert len(_assignments_tracked(spaced_definition, _scope_state(None))) == 1
+
+
 def test_severity_named_settings_still_supersede():
     """A setting may itself be named `debug`; the log-prefix screen applies to
     severity-prefixed event rows, not to a bare scalar assignment."""

@@ -544,6 +544,18 @@ def _advance(state: list, line: str) -> str | None:
     return None
 
 
+def _spaced_equals_event(m, line: str) -> bool:
+    """A spaced key joined directly to ``=`` is usually a key=value event.
+
+    ``payment_gateway order=991`` is a log row carrying an ``order`` field,
+    not a setting named ``payment_gateway order``. A spaced definition spells
+    the operator with separating whitespace (``gold_torus position = …``),
+    while the colon form used by state reports is unambiguous enough already.
+    """
+    return (m["op"] == "=" and " " in m["key"]
+            and not line[:m.start("op")].endswith((" ", "\t")))
+
+
 def _assignments_tracked(text: str, state: list, minted: list | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
@@ -569,7 +581,8 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None) -> 
         # scalar ``;``.
         val = m["val"].lstrip() if m else ""
         comment_val = val.startswith("#") or (val.startswith(";") and m["op"] == "=")
-        if m and not comment_val and _distinctive_key(m["key"], m["op"]):
+        if m and not _spaced_equals_event(m, line) and not comment_val \
+                and _distinctive_key(m["key"], m["op"]):
             if state[0] == _FENCED_SCOPE:
                 continue
             par = "/".join(p for _i, p in state[1])
@@ -952,7 +965,8 @@ def _pure_assignments(text: str) -> bool:
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
             continue
         m = _ASSIGN_RE.match(line)
-        if m and not m["val"].lstrip().startswith(("#", ";")) \
+        if m and not _spaced_equals_event(m, line) \
+                and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
             continue
         return False
