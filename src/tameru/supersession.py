@@ -384,12 +384,14 @@ def _advance(state: list, line: str) -> str | None:
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
     code_part = _code_part(line)
+    indent = len(line) - len(line.lstrip())
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
+        while state[1] and state[1][-1][0] >= indent:
+            state[1].pop()
         while len(state) <= 5:
             state.append(None)
         state[5] = _triple_state(None, code_part)
         return "str"
-    indent = len(line) - len(line.lstrip())
     # Match a bounded prefix rather than skipping long lines: a header
     # with a long trailing comment is still a header (the pattern's tail
     # accepts any comment text), and the bound keeps per-line regex cost.
@@ -720,6 +722,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     state: list = ["", [], {}]
     out: set[tuple] = set()
+    pending_multiline: tuple | None = None
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
@@ -728,11 +731,22 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             kind = _advance(state, line)
             m = _ASSIGN_RE.match(line)
             segment = _config_segment(state, line, kind, in_string)
-            if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
-                    and kind != "str"
-                    and _distinctive_key(m["key"], m["op"])
-                    and state[0] != _FENCED_SCOPE and segment is not None
-                    and (state[0] or state[1])):
+            settings_evidence = bool(
+                m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                and not _spaced_equals_event(m, line, True)
+                and _distinctive_key(m["key"], m["op"])
+                and state[0] != _FENCED_SCOPE and segment is not None
+                and (state[0] or state[1])
+            )
+            if kind == "str":
+                if in_string:
+                    if len(state) > 5 and state[5] is None and pending_multiline is not None:
+                        out.add(pending_multiline)
+                        pending_multiline = None
+                elif settings_evidence:
+                    pending_multiline = (_scope_identity(state), segment)
+                continue
+            if settings_evidence:
                 out.add((_scope_identity(state), segment))
     return out
 

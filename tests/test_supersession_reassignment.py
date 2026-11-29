@@ -1371,3 +1371,14 @@ def test_dedented_unfinished_multiline_does_not_confirm_mapping_events():
         {"id": 3, "text": "notes = \"\"\""},
     ]
     assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+
+def test_closed_multiline_assignment_can_confirm_its_section():
+    text = "[server]\nnotes = \"\"\"\nbody\n\"\"\""
+    assert supersession._confirmed_settings_scopes([text]) == {(("server", ()), 1)}
+
+
+def test_unclosed_multiline_assignment_does_not_confirm_its_section():
+    text = "[server]\nnotes = \"\"\"\nbody"
+    assert supersession._confirmed_settings_scopes([text]) == set()
