@@ -5711,6 +5711,34 @@ def _looks_indented_frame(line: str) -> bool:
     return False
 
 
+def _selector_in_json_value(value: Any, selector: re.Pattern[str]) -> bool | None:
+    """Whether ``selector`` appears in a JSON value; None when the scan is uncertain."""
+    stack = [value]
+    budget = 2048
+    while stack and budget > 0:
+        item = stack.pop()
+        budget -= 1
+        if isinstance(item, str):
+            if selector.search(item):
+                return True
+        elif isinstance(item, dict):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for key, child in item.items():
+                if selector.search(str(key)):
+                    return True
+                stack.append(child)
+        elif isinstance(item, list):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            stack.extend(item)
+        elif item is not None and selector.search(str(item)):
+            return True
+    return None if stack or budget <= 0 else False
+
+
 def _crush_value(
     val: Any,
     depth: int,
@@ -5756,19 +5784,52 @@ def _crush_value(
         items = list(val.items())
         omitted_items = 0
         matched_record_keys: set[Any] = set()
-        if query_selectors and len(items) > 1 and not _preserve_record:
-            matching_items = []
+        if (
+            query_selectors
+            and len(items) > 1
+            and not _preserve_record
+            and any(isinstance(child, (dict, list)) for _key, child in items)
+        ):
+            direct_matches = []
+            direct_selector_indexes: set[int] = set()
             for key, child in items:
-                # Object keys name the record. A nested field/value match is
-                # ambiguous evidence — it may be an attribute inside one record
-                # rather than a catalogue entry — so uncertainty keeps the
-                # object intact instead of cutting sibling evidence away.
-                if any(selector.search(str(key)) for selector in query_selectors):
-                    matching_items.append((key, child))
-            if matching_items and len(matching_items) < len(items):
-                omitted_items = len(items) - len(matching_items)
-                items = matching_items
-                matched_record_keys = {key for key, _child in matching_items}
+                matched_indexes = {
+                    index
+                    for index, selector in enumerate(query_selectors)
+                    if selector.search(str(key))
+                }
+                if matched_indexes:
+                    direct_matches.append((key, child))
+                    direct_selector_indexes.update(matched_indexes)
+            if direct_matches:
+                # A scalar-only object is one record (for example a value plus
+                # its unit), not a catalogue, so it is never cut apart here. In
+                # a record catalogue, another entry whose value mentions the
+                # same selected name is evidence too; if the scan cannot prove
+                # that either way, keep the object intact rather than guess.
+                matching_items = list(direct_matches)
+                direct_keys = {key for key, _child in direct_matches}
+                uncertain = False
+                for key, child in items:
+                    if key in direct_keys:
+                        continue
+                    child_matches = False
+                    for index in direct_selector_indexes:
+                        scan = _selector_in_json_value(child, query_selectors[index])
+                        if scan is None:
+                            uncertain = True
+                            break
+                        if scan:
+                            child_matches = True
+                            break
+                    if uncertain:
+                        break
+                    if child_matches:
+                        matching_items.append((key, child))
+                if not uncertain and len(matching_items) < len(items):
+                    omitted_items = len(items) - len(matching_items)
+                    items = matching_items
+                    matched_record_keys = {key for key, _child in matching_items}
         out: dict[str, Any] = {}
         for k, v in items:
             if k in matched_record_keys:

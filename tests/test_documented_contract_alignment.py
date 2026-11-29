@@ -85,6 +85,50 @@ def test_small_json_record_catalog_preserves_the_selected_record_body():
     assert '"enabled": true' in result.compressed_text
 
 
+def test_json_catalog_keeps_value_matched_record_when_key_match_is_incomplete():
+    services = {
+        "db-prod-01-backup": {"port": 15432},
+        "primary": {"service": "db-prod-01", "port": 5432},
+    }
+    services.update({f"host-{i}": {"port": 1000 + i} for i in range(100)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert '"db-prod-01-backup"' in result.compressed_text
+    assert '"primary"' in result.compressed_text
+    assert '"service": "db-prod-01"' in result.compressed_text
+    assert '"port": 5432' in result.compressed_text
+
+
+def test_json_field_lookup_keeps_scalar_record_unit():
+    text = json.dumps(
+        {
+            "timeout_ms": 5,
+            "unit": "milliseconds",
+            "service": "api",
+            "note": "x" * 300,
+        },
+        indent=2,
+    )
+
+    result = compress_context(
+        text,
+        "What timeout_ms is configured?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert '"timeout_ms": 5' in result.compressed_text
+    assert '"unit": "milliseconds"' in result.compressed_text
+
+
 def test_wide_json_record_selected_by_nested_name_keeps_all_fields():
     services = {
         f"service-{i}": {
