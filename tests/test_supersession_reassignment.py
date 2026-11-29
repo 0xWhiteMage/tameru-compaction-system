@@ -1287,3 +1287,13 @@ def test_prefixed_quoted_scoped_setting_does_not_close_confirmed_section():
         {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=r'new status=paid'"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_unterminated_url_apostrophe_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway request=?q=r's status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}

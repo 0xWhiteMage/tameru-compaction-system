@@ -549,6 +549,8 @@ def _quote_mask(value: str) -> list[bool]:
     escaped = False
     brackets: list[str] = []
     sq_bracket: str | None = None
+    quote_start: int | None = None
+    quote_prefixed = False
     for i, ch in enumerate(value):
         if quote is not None:
             out[i] = False
@@ -559,16 +561,25 @@ def _quote_mask(value: str) -> list[bool]:
             elif ch == quote and (quote == '"' or _single_quote_closes(value, i, sq_bracket)):
                 quote = None
                 sq_bracket = None
+                quote_start = None
+                quote_prefixed = False
             continue
         if ch in ("\"", "'") and _quote_opens(value, i):
             quote = ch
             sq_bracket = brackets[-1] if ch == "'" and brackets else None
+            quote_start = i
+            quote_prefixed = i > 0 and value[i - 1] in "rbufRBUF"
             out[i] = False
             continue
         if ch in "[{(":
             brackets.append(ch)
         elif ch in "]})" and brackets and _BRACKET_PAIRS[brackets[-1]] == ch:
             brackets.pop()
+    if quote is not None and quote_prefixed and quote_start is not None:
+        # An unterminated prefixed Python string is invalid; in a YAML/plain
+        # scalar its prefix and quote are ordinary text instead.
+        for i in range(quote_start, len(value)):
+            out[i] = True
     return out
 
 
