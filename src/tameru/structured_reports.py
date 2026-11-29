@@ -258,8 +258,18 @@ _JSON_SCALAR_VALUE_RE = re.compile(
 )
 _JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
 _JSON_NUMERIC_ARRAY_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
-_JSON_LOCALIZED_DATE_RE = re.compile(r'\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}(?=[\s,\]]|$)')
+_JSON_LOCALIZED_DATE_RE = re.compile(
+    r'\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}'
+    r'(?:\s*,?\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?=[\s\]]|$)'
+)
 _JSON_LOGCAT_EPOCH_RE = re.compile(r'\d{9,13}(?:\.\d+)?\s+\d+\s+\d+\s+[VDIWEA]\b')
+_JSON_HEX_ARRAY_RE = re.compile(r'[+-]?0x[0-9a-f]+', re.IGNORECASE)
+_JSON_MONTH_DATE_RE = re.compile(
+    r'\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|'
+    r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{2,4}'
+    r'(?:\s*,?\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?=[\s\]]|$)',
+    re.IGNORECASE,
+)
 
 
 def _json_literal_array_shape(rest: str) -> bool:
@@ -274,8 +284,17 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
+def _json_hex_array_shape(rest: str) -> bool:
+    match = _JSON_HEX_ARRAY_RE.match(rest)
+    if match is None:
+        return False
+    pos = match.end()
+    return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
+
+
 def _json_numeric_array_shape(rest: str) -> bool:
-    if _JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest):
+    if (_JSON_LOCALIZED_DATE_RE.match(rest) or _JSON_LOGCAT_EPOCH_RE.match(rest)
+            or _JSON_MONTH_DATE_RE.match(rest)):
         return False
     match = _JSON_NUMERIC_ARRAY_RE.match(rest)
     if match is None:
@@ -324,10 +343,12 @@ def _json_structured_suffix(text: str) -> bool:
     rest = stripped[1:].lstrip()
     if not rest:
         return True
-    if rest[0] in '{["\'}' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+    if rest[0] in '{["\'}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
     if _json_nonfinite_array_shape(rest) or _json_literal_array_shape(rest):
         return True
+    if _JSON_HEX_ARRAY_RE.match(rest):
+        return _json_hex_array_shape(rest)
     if _JSON_NUMERIC_ARRAY_RE.match(rest):
         return _json_numeric_array_shape(rest)
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
