@@ -1829,3 +1829,38 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert apply == {1}
     assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
     assert "example = \"\"\"" in scored[1]["text"]
+
+
+def test_uppercase_debug_colon_boolean_remains_configuration_setting():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_uppercase_debug_colon_message_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG: worker started",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
