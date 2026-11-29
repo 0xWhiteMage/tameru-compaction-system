@@ -1349,3 +1349,15 @@ def test_unterminated_multiline_assignment_does_not_confirm_events_as_settings()
         {"id": 3, "text": "notes = \"\"\""},
     ]
     assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+
+def test_event_multiline_payload_does_not_continue_settings_confirmation():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "payment_gateway order=991 payload=\"\"\""},
+        {"id": 2, "text": "\"\"\""},
+        {"id": 3, "text": "payment_gateway order=992"},
+        {"id": 4, "text": "payment_gateway order=993"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3, 4}) == {0, 1, 2, 3, 4}

@@ -683,7 +683,7 @@ def _config_segment_state(state: list) -> None:
         state[6] = 0
 
 
-def _config_segment(state: list, line: str, kind: str | None) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -695,7 +695,13 @@ def _config_segment(state: list, line: str, kind: str | None) -> int | None:
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
-    elif kind == "str" or stripped.startswith(("#", ";")):
+    elif kind == "str":
+        if not in_string:
+            m = _ASSIGN_RE.match(line)
+            if not (m and not _comment_only_value(m)
+                    and not _spaced_equals_event(m, line, True)):
+                state[7] = None
+    elif stripped.startswith(("#", ";")):
         pass
     else:
         m = _ASSIGN_RE.match(line)
@@ -721,7 +727,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
             m = _ASSIGN_RE.match(line)
-            segment = _config_segment(state, line, kind)
+            segment = _config_segment(state, line, kind, in_string)
             if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                     and kind != "str"
                     and _distinctive_key(m["key"], m["op"])
@@ -743,8 +749,9 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
+        in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
-        segment = _config_segment(state, line, kind)
+        segment = _config_segment(state, line, kind, in_string)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -1149,8 +1156,9 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         s = line.strip()
         if not s:
             continue
+        in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
-        segment = _config_segment(state, line, kind)
+        segment = _config_segment(state, line, kind, in_string)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
