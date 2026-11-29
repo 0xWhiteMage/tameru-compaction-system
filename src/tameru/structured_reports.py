@@ -246,6 +246,28 @@ def _valid_json_lines(text: str, max_records: int, max_record_chars: int, max_fi
 
 REPORT_FORMATS = frozenset({'sarif', 'notebook', 'graphql', 'lcov', 'junit'})
 
+# A document is a JSON report only when most of its lines are JSON records.
+# Below this share it merely LEADS with JSON (a summary line before a log
+# dump), and the report path must decline rather than fail the call open.
+_REPORT_JSON_SHARE = 0.5
+
+
+def _json_share(text: str) -> float:
+    """Fraction of non-blank lines that look like JSON (open a record).
+
+    A tool result can legitimately lead with one JSON object and then hold
+    prose or log rows (a summary line before a dump). Requiring the whole
+    document to *start* with ``{`` alone let a single caller-authored line
+    divert the entire document into the report path, where a "malformed JSON"
+    verdict fails the call open and returns the whole input — a savings DoS
+    from one line (``{"a": 1}`` at the head of a 17 KB log did it).
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return 0.0
+    jsonish = sum(1 for line in lines if line.lstrip().startswith(("{", "[")))
+    return jsonish / len(lines)
+
 
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
@@ -257,6 +279,12 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         root = json.loads(text, object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
                           parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
+        # A document that only LEADS with JSON is not a JSON report: decline so
+        # the ordinary extractive path compresses the rest. The share gate is
+        # only needed for malformed input; a complete pretty-printed document
+        # parses above even though most of its property lines are not braces.
+        if _json_share(text) < _REPORT_JSON_SHARE:
+            return None
         if exc.msg == 'Extra data':
             candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
             if candidate_lines > max_records:
@@ -267,6 +295,8 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             return ReportSelection(hint, text, 0, 0, 'malformed JSON record; original preserved', False)
         return ReportSelection(hint, text, 0, 0, 'unsafe JSON syntax; original preserved', False)
     except (ValueError, RecursionError):
+        if _json_share(text) < _REPORT_JSON_SHARE:
+            return None
         return ReportSelection(hint, text, 0, 0, 'ambiguous or excessive JSON structure; original preserved', False)
     kind = report_format(root)
     if kind == 'graphql' and root['errors'] == []:
