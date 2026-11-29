@@ -562,7 +562,7 @@ def _unquoted_field_boundary(value: str) -> bool:
             continue
         if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
             quote = ch
-        elif ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
+        elif ch in " \t,;" and _FIELD_START_RE.match(value, i + 1) is not None:
             return True
     return False
 
@@ -580,7 +580,10 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
         return False
     value = m["val"]
     comment = _code_comment_pos(line)
-    if comment is not None and comment > m.start("val"):
+    while (comment is not None and comment + 1 < len(line)
+           and not line[comment + 1].isspace()):
+        comment = _code_comment_pos(line, comment + 1)
+    if comment is not None and comment >= m.start("val"):
         value = line[m.start("val"):comment]
     return _unquoted_field_boundary(value) or not in_setting_scope
 

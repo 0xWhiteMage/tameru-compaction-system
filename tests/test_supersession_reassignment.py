@@ -1113,3 +1113,32 @@ def test_inline_comment_key_value_example_does_not_close_confirmed_section():
         {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_semicolon_field_separator_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 ;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_hash_reference_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 #42 status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_comment_only_setting_value_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target= # example status=paid"},
+        {"id": 2, "text": "[server]\nserver_port=8002\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {1, 2}
