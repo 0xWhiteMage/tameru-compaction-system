@@ -155,7 +155,16 @@ def test_scored_cache_rebuilds_text_without_retaining_it():
     expected = cc.score_blocks(blocks, "handler", content_type=None)
     first = cc._score_blocks_memo(lines, blocks, "handler", None, degraded=False)
     assert first == expected
-    key = content_key(cc.ENGINE_VERSION, "scored", "\0".join(lines), ("handler", None))
+    # The block shape is part of the key (a compact digest, so the key is not
+    # itself a copy of the input): segment_blocks splits a mixed-trust block,
+    # so a cache keyed on the line text alone could replay a pre-split score
+    # list onto post-split blocks.
+    import hashlib
+    shape = hashlib.sha256(
+        "\x00".join(b["text"] for b in blocks).encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:24]
+    key = content_key(cc.ENGINE_VERSION, "scored", "\0".join(lines),
+                      ("handler", None, shape))
     assert all("text" not in block for block in cc._SCORED.get(key))
     first[0]["text"] = "mutated"
     assert cc._score_blocks_memo(lines, blocks, "handler", None, degraded=False) == expected

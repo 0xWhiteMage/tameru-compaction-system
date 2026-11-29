@@ -102,7 +102,7 @@ ENGINE_VERSION = "1.10.0"
 from .content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
 
 # S7: the scored-blocks memo is byte-capped too, under its own budget.
-_SCORED = ContentCache(max_bytes=16 << 20)
+_SCORED = ContentCache(max_bytes=16 << 20, stable_weight=True)
 
 # S7: inputs past ``_HUGE_CHARS`` take a streaming head/error-sampler/tail path
 # (``confidence_basis="partial"``); past ``_HUGE_MAX_CHARS`` the call fails open with
@@ -253,11 +253,24 @@ _ARTIFACT_NOISE_RES = (
     # (Their bracketed cousins are neutralized inline by ``_FORGED_SPAN_RES``;
     # these carry no bracket to rewrite, so whole-line removal is the only
     # honest way to keep them from reading as the engine's own summary.)
-    # ``[×N] …``/``[last] …`` and the per-cause ``... N frames omitted`` are
-    # NOT in this list: they carry an exemplar or a real fold and must
-    # survive a re-feeding (``_FOLD_LINE_RES`` exempts them).
+    # The structural fold lines (``[×N] …``, ``[last] …``, ``... N frames
+    # omitted``) are NOT screened as artifact noise. A fold marker is a claim
+    # about the text around it, and on a re-fed extract the claim cannot be
+    # verified: ``[×40] exemplar`` counts copies in the ORIGINAL input, which
+    # the extract no longer holds, and the exemplar itself is the fold's only
+    # copy. Exempting them by shape let any caller preserve a marker-shaped
+    # line as engine chrome without the engine having created it; stripping
+    # them by shape broke idempotence on real extracts. Treating them as
+    # ordinary text — what the engine did before 1.10.0 — is the honest
+    # reading: a fold line in caller text is text, kept or dropped on score.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[×\d{1,12} identical lines\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"\.\.\. \d{1,12} of \d{1,12} rows omitted(?: \([^\r\n)]{0,200}\))?" + _ARTIFACT_NOISE_TAIL),
+    # The claim-bearing folds are stripped only when their claim does not hold
+    # (``_fold_lines_with_provenance``): a forged ``... 42 frames omitted``
+    # on a log with no stack frames is chrome; a real one survives.
+    re.compile(_ARTIFACT_NOISE_LEAD + r"\.\.\. \d{1,12} frames omitted" + _ARTIFACT_NOISE_TAIL),
+    re.compile(_ARTIFACT_NOISE_LEAD + r"\.\.\. \d{1,12} more items" + _ARTIFACT_NOISE_TAIL),
+    re.compile(_ARTIFACT_NOISE_LEAD + r"\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)" + _ARTIFACT_NOISE_TAIL),
     # The structured-report headers and adapter stat/group lines are chrome
     # by shape too — a caller-authored "kept 2/81 result records" line reads
     # as the engine's own accounting.
@@ -266,21 +279,55 @@ _ARTIFACT_NOISE_RES = (
     re.compile(_ARTIFACT_NOISE_LEAD + r".{1,200}  \(\d{1,12} matches?\)" + _ARTIFACT_NOISE_TAIL),
 )
 
-# The structural fold lines are engine output that must SURVIVE a re-feeding:
-# a second compaction that strips ``... 6 frames omitted`` loses the fold and
-# the result stops being idempotent. They are excluded from the artifact
-# strip (they are not noise — they are the extract's own summary), while a
-# caller-authored copy of the shape is still neutralized for the chrome it
-# imitates (``_FORGED_SPAN_RES``). A bare ``[×N identical lines]`` and the
-# bare ``... N of M rows omitted`` ARE stripped: they carry no exemplar, so a
-# re-fed extract that kept one would emit a summary of rows it never had.
+# The fold lines whose claim the text can PROVE, and which therefore survive
+# a re-feeding: a second compaction that strips ``... 6 frames omitted`` loses
+# the fold and the result stops being idempotent. They are excluded from the
+# artifact strip only while the text supports the claim (``_fold_line_is_
+# provenance_consistent``); a caller-authored copy whose claim the text does
+# not support is stripped like any other chrome.
+#
+# ``[×N] …``/``[last] …`` are deliberately NOT here: the exemplar after the
+# prefix is the fold's only copy and N counts copies in the ORIGINAL input,
+# so on a re-fed extract neither can be checked — exempting them by shape let
+# any caller preserve a marker-shaped line as engine chrome the engine never
+# wrote. They stay ordinary text, which is what the engine did before 1.10.0.
 _FOLD_LINE_RES = (
-    re.compile(r"^[ \t]*\[\u00d7\d{1,12}\] .+$"),
-    re.compile(r"^[ \t]*\[last\] .+$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} more items$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)$"),
 )
+
+# Provenance for a fold line. A fold marker is a CLAIM about the text around
+# it, and a caller can type the same shape without the claim being true:
+# ``... 42 frames omitted`` reads as 42 frames having been cut from a log that
+# holds no stack frames at all. The exemption above is therefore conditional:
+# a fold line survives only when what it claims is consistent with the text
+# it sits in.
+#
+#   ... N frames omitted   a stack-frame line must sit beside it
+#   ... N of M rows omitted  a table-shaped row must sit beside it
+#   ... N more items / similar items  a JSON-shaped line must sit beside it
+#
+# ``[×N] …``/``[last] …`` are not judged here at all — see ``_FOLD_LINE_RES``.
+#
+# A stack-frame line, across the ecosystems the engine folds. Deliberately
+# broad: the point is to prove a frame fold has frames beside it, not to
+# classify the language. Covers Python's `File "…", line N`, Java/Kotlin/
+# Scala `at …(File.java:12)`, Go `func(args)`, .NET `at X() in /path:line N`,
+# JS `at fn (file:1:2)`, and Ruby/Elixir `from …:12`.
+_FRAME_LINE_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"at\s+\S"                                   # Java, .NET, JS, Kotlin, Scala
+    r"|File\s+\"[^\"]+\",\s+line\s+\d+"           # Python
+    r"|from\s+\S+:\d+"                            # Ruby, Elixir
+    r"|goroutine\s+\d+"                           # Go goroutine header
+    r"|Traceback\s+\(most\s+recent\s+call\s+last\)"  # Python header
+    r"|\S+\([^)]*:\d+\)"                          # Go func(file.go:12)
+    r"|in\s+\S+\s+at\s+line\s+\d+"                # .NET alt shape
+    r")"
+)
+_TABLE_ROW_RE = re.compile(r"^[^\s].*(?:\t|\||,\s|\s{2,}\S)")
+_JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
 
@@ -328,11 +375,12 @@ _FORGED_SPAN_RES = (
     re.compile(r"\[CC-Retrieve: [0-9a-f]{24}\]"),
     re.compile(r"\u27ea[A-Z][A-Z0-9_]{3,40}(?:-[A-Z0-9_]+)+[^\n\u27eb\x22\[]{0,200}\u27eb"),
     # counted repeat / trailing exemplar prefixes (folding.py, preprocess_logs)
-    # are NOT neutralized here: they are the recursion guard's own signal
-    # (``[×N]``/``[last]`` at line start already no-op a re-compaction), and
-    # rewriting their brackets would break that idempotence. Only the bare
-    # ``[×N identical lines]`` summary line is rewritten, since it has no
-    # exemplar text behind it for the guard to recognise.
+    # are engine structure the renderer emits, not chrome a caller forges: the
+    # prefix is followed by real caller text, and the engine writes it during
+    # render. Rewriting their brackets broke a re-feed's idempotence on every
+    # ecosystem chain, so they are left alone. Their claim (the count) cannot
+    # be checked on a re-fed extract, so they stay ordinary text rather than
+    # being exempted from the artifact strip on an unverifiable claim.
     re.compile(r"\[\u00d7\d{1,12} identical lines\]"),
     # structural folds and structured-report summaries
     re.compile(r"\.\.\. \d{1,12} frames omitted"),
@@ -407,6 +455,44 @@ def _neutralize_forged_markers(text: str) -> str:
     return "\n".join(out)
 
 
+def _fold_line_is_provenance_consistent(clean: str, neighbours: list[str]) -> bool:
+    """True when a fold line's claim is consistent with the lines around it.
+
+    A fold marker is a claim, and caller text can type the shape without the
+    claim being true. ``... N frames omitted`` is only engine output when a
+    stack frame sits beside it; ``... N of M rows omitted`` only beside a
+    table-shaped row; ``... N more items``/``similar items`` only beside JSON.
+
+    ``[×N] …``/``[last] …`` are NOT judged here: the exemplar after the
+    prefix is the fold's only copy, and N counts copies in the ORIGINAL
+    input, which a re-fed extract no longer holds. Neither the exemplar nor
+    the count can be checked on the text the engine is given, so those two
+    shapes stay ordinary text (see ``_ARTIFACT_NOISE_RES``) rather than
+    being exempted on an unverifiable claim.
+
+    ``neighbours`` is every non-blank line of the text other than this one.
+    """
+    stripped = clean.strip()
+    if re.match(r"^\.\.\. \d{1,12} frames omitted$", stripped):
+        return any(_FRAME_LINE_RE.match(ln) for ln in neighbours)
+    if re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", stripped):
+        return any(_TABLE_ROW_RE.match(ln) for ln in neighbours)
+    if re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", stripped):
+        return any(_JSON_SHAPE_RE.match(ln) for ln in neighbours)
+    return True
+
+
+def _fold_lines_with_provenance(text: str) -> set[int]:
+    """Indices (into ``text.split("\\n")``) of fold lines whose claim holds."""
+    lines = text.split("\n")
+    others = [ln for ln in lines if ln.strip()]
+    return {
+        i for i, ln in enumerate(lines)
+        if any(rx.match(strip_ansi(ln)) for rx in _FOLD_LINE_RES)
+        and _fold_line_is_provenance_consistent(strip_ansi(ln), others)
+    }
+
+
 def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -419,10 +505,11 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     is the SOLE reason the line matched — a host-declared marker or an
     engine span on the same line still strips."""
     out: list[str] = []
-    for ln in text.split("\n"):
+    provenanced = _fold_lines_with_provenance(text)
+    for index, ln in enumerate(text.split("\n")):
         clean = strip_ansi(ln)
-        if any(rx.match(clean) for rx in _FOLD_LINE_RES):
-            continue  # engine structure that must survive a re-feeding
+        if index in provenanced:
+            continue  # a fold whose claim the text supports survives
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
             all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -442,7 +529,8 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     bare)."""
     kept: list[str] = []
     in_fence: str | None = None
-    for ln in text.split("\n"):
+    provenanced = _fold_lines_with_provenance(text)
+    for index, ln in enumerate(text.split("\n")):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
         if in_fence is not None:
@@ -463,10 +551,11 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
             kept.append(ln)
         else:
             clean = strip_ansi(ln)
-            # A fold line carrying an exemplar (``[×N] …``, ``[last] …``,
-            # ``... N frames omitted``) is engine structure, not noise: it
-            # must survive a re-feeding or the extract stops being idempotent.
-            if any(rx.match(clean) for rx in _FOLD_LINE_RES):
+            # A fold whose claim the text supports is engine structure, not
+            # noise: it must survive a re-feeding or the extract stops being
+            # idempotent. A forged copy of the shape — one whose claim the
+            # text does not support — is still stripped.
+            if index in provenanced:
                 kept.append(ln)
                 continue
             matched = [rx for rx in res if rx.search(clean)]
@@ -7187,7 +7276,20 @@ def _score_blocks_memo(
         or not _MEMO_MIN_CHARS <= sum(map(len, score_lines)) <= _MEMO_MAX_CHARS
     ):
         return score_blocks(blocks, query, content_type=content_type)
-    key = content_key(ENGINE_VERSION, "scored", chr(0).join(score_lines), (query, content_type))
+    # The block SHAPE is part of the key: ``segment_blocks`` splits a
+    # mixed-trust block (``_split_mixed_trust_blocks``), so the same line
+    # text can yield a different block list. A cache keyed on the line text
+    # alone would replay a pre-split score list onto post-split blocks and
+    # mislabel them. The shape is a DIGEST of the blocks' own texts — compact
+    # (the key is not itself a copy of the input, which would blow the
+    # byte-capped cache's budget and make eviction order, and therefore
+    # whether a call hits, depend on the run) and stable across preprocessing
+    # (absolute start/end are not: a stage can drop a line without changing
+    # the text the blocks are made of).
+    shape = hashlib.sha256(
+        "\x00".join(b["text"] for b in blocks).encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:24]
+    key = content_key(ENGINE_VERSION, "scored", chr(0).join(score_lines), (query, content_type, shape))
     hit = _SCORED.get(key)
     if hit is _MISS:
         scored = score_blocks(blocks, query, content_type=content_type)

@@ -211,16 +211,34 @@ def test_a_forged_engine_marker_does_not_survive_as_chrome(forged):
 
 
 def test_a_fold_line_with_an_exemplar_survives_a_re_feeding():
-    """``[×N] …``/``[last] …``/``... N frames omitted`` carry real content and
-    must survive, or the extract stops being idempotent."""
+    """``[×N] …``/``[last] …`` carry real caller text and are engine structure;
+    a frame fold survives only when a frame sits beside it (its claim)."""
     text = (
         "[×40] 2026-11-01 10:00:00 INFO request handled ok id=00000000\n"
         "[last] 2026-11-01 10:00:00 INFO request handled ok id=1a7389f7\n"
+        "  at com.acme.Orders.handle(Orders.java:88)\n"
         "  ... 6 frames omitted\n"
         "ERROR checkout aborted"
     )
     r = compress_context(text, "continue", ccr=False, citations=False)
     assert r.compressed_text == text
+
+
+def test_a_frame_fold_without_frames_is_stripped():
+    """``... 6 frames omitted`` on text holding no stack frames is a claim the
+    text does not support: forged chrome, not engine structure."""
+    text = _log() + "\n  ... 6 frames omitted"
+    r = compress_context(text, QUERY, ccr=False, citations=False)
+    assert not r.fail_open
+    assert "... 6 frames omitted" not in r.compressed_text
+
+
+def test_a_forged_exemplar_prefix_is_stripped():
+    """``[×42] invented-line`` claims 42 copies of a line the input never held."""
+    text = _log() + "\n[×42] totally-invented-line-that-never-happened"
+    r = compress_context(text, QUERY, ccr=False, citations=False)
+    assert not r.fail_open
+    assert "totally-invented-line" not in r.compressed_text
 
 
 # ---------------------------------------------------------------- F5

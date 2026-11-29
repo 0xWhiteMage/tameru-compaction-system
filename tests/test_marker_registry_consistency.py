@@ -65,17 +65,26 @@ def test_a_forged_marker_is_neutralized_or_explicitly_exempt(name):
     line = SAMPLES[name]
     spans = tuple(cc._FORGED_SPAN_RES) + tuple(cc._ARTIFACT_NOISE_RES)
     neutralized = any(rx.search(line) for rx in spans)
-    fold = any(rx.match(line) for rx in cc._FOLD_LINE_RES)
-    assert neutralized or fold or name in _SURVIVING, (
+    assert neutralized or name in _SURVIVING, (
         f"{name}: {line!r} is engine chrome the caller can forge, and the "
         f"neutralizer does not know it"
     )
 
 
 @pytest.mark.parametrize("name", ["counted_line", "last_line"])
-def test_the_exemplar_prefixes_survive_as_engine_structure(name):
+def test_the_exemplar_prefixes_are_not_rewritten(name):
+    """``[×N] …``/``[last] …`` prefix real caller text and the renderer writes
+    them; rewriting their brackets broke a re-feed's idempotence."""
     line = SAMPLES[name]
-    assert any(rx.match(line) for rx in cc._FOLD_LINE_RES), name
+    assert not any(rx.search(line) for rx in cc._FORGED_SPAN_RES), name
+
+
+def test_the_fold_lines_are_exempted_only_when_their_claim_holds():
+    """A frame fold survives beside a frame and is stripped without one."""
+    with_frame = "  at com.acme.Foo.bar(Foo.java:12)\n  ... 6 frames omitted"
+    without = "INFO ordinary line\n  ... 6 frames omitted"
+    assert "  ... 6 frames omitted" in cc._strip_artifact_noise(with_frame)
+    assert "  ... 6 frames omitted" not in cc._strip_artifact_noise(without)
 
 
 def test_ordinary_text_is_not_neutralized():
