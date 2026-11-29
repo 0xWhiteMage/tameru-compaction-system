@@ -107,16 +107,17 @@ def test_json_catalog_keeps_value_matched_record_when_key_match_is_incomplete():
     assert '"port": 5432' in result.compressed_text
 
 
-def test_json_field_lookup_keeps_scalar_record_unit():
-    text = json.dumps(
-        {
-            "timeout_ms": 5,
-            "unit": "milliseconds",
-            "service": "api",
-            "note": "x" * 300,
-        },
-        indent=2,
-    )
+@pytest.mark.parametrize("nested", [False, True])
+def test_json_field_lookup_keeps_scalar_record_unit(nested):
+    record = {
+        "timeout_ms": 5,
+        "unit": "milliseconds",
+        "service": "api",
+        "note": "x" * 300,
+    }
+    if nested:
+        record["options"] = {"retries": 3}
+    text = json.dumps(record, indent=2)
 
     result = compress_context(
         text,

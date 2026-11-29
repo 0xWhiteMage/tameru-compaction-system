@@ -5788,7 +5788,10 @@ def _crush_value(
             query_selectors
             and len(items) > 1
             and not _preserve_record
-            and any(isinstance(child, (dict, list)) for _key, child in items)
+            and (
+                all(isinstance(child, dict) for _key, child in items)
+                or all(isinstance(child, list) for _key, child in items)
+            )
         ):
             direct_matches = []
             direct_selector_indexes: set[int] = set()
@@ -5802,11 +5805,12 @@ def _crush_value(
                     direct_matches.append((key, child))
                     direct_selector_indexes.update(matched_indexes)
             if direct_matches:
-                # A scalar-only object is one record (for example a value plus
-                # its unit), not a catalogue, so it is never cut apart here. In
-                # a record catalogue, another entry whose value mentions the
-                # same selected name is evidence too; if the scan cannot prove
-                # that either way, keep the object intact rather than guess.
+                # A non-homogeneous object is one record (for example a value
+                # plus its unit), not a catalogue, so it is never cut apart
+                # here. In a record catalogue, another entry whose value
+                # mentions the same selected name is evidence too; if the scan
+                # cannot prove that either way, keep the object intact rather
+                # than guess.
                 matching_items = list(direct_matches)
                 direct_keys = {key for key, _child in direct_matches}
                 uncertain = False
