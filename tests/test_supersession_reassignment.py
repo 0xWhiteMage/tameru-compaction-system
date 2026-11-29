@@ -1771,18 +1771,30 @@ def test_prose_before_reopened_ini_heading_does_not_force_duplicate_restoration(
     assert scored[1]["text"] == "operator note\n[server]\nconnect_timeout_ms=5000"
 
 
+def _worker_scan_state():
+    state = ["", [(0, "server"), (2, "worker")], {}]
+    supersession._config_segment_state(state)
+    state[10][("", ("server",))] = 1
+    state[10][("", ("server", "worker"))] = 1
+    return state
+
+
+def _worker_element():
+    return ("par", "worker", "  worker:", 1)
+
+
 def test_opening_header_scan_ignores_dedented_sibling_settings():
     text = "  sibling_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
-    assert supersession._opens_with_header(text, "  worker:")
+    assert supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
     dependent = "    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
-    assert not supersession._opens_with_header(dependent, "  worker:")
+    assert not supersession._opens_with_header(dependent, _worker_element(), _worker_scan_state(), _worker_element())
 
 
 def test_opening_header_scan_resumes_after_nested_child_scope():
     text = "    backup:\n      mode=fast\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
-    assert not supersession._opens_with_header(text, "  worker:")
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
     nested = "    backup:\n      connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
-    assert not supersession._opens_with_header(nested, "  worker:")
+    assert not supersession._opens_with_header(nested, _worker_element(), _worker_scan_state(), _worker_element())
 
 
 def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
@@ -1800,9 +1812,9 @@ def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
 
 def test_opening_header_scan_ignores_triple_quoted_sample_headings():
     text = '    example = """\n  worker:  # sample\n"""\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000'
-    assert not supersession._opens_with_header(text, "  worker:")
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())
 
 
 def test_opening_header_scan_counts_triple_string_assignment_opener():
     text = '    example = """\\n    sample\\n"""\\n  worker:\\n    connect_timeout_ms=7000'
-    assert not supersession._opens_with_header(text, "  worker:")
+    assert not supersession._opens_with_header(text, _worker_element(), _worker_scan_state(), _worker_element())

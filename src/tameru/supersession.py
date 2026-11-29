@@ -5,6 +5,7 @@ compress_context (which consumes this module), so no import cycles.
 from __future__ import annotations
 
 import bisect
+import copy
 import re
 from typing import Any
 
@@ -1351,56 +1352,38 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     return True
 
 
-def _opens_with_header(text: str, header: str) -> bool:
-    """True when ``header`` appears before content needing its scope."""
-    header_indent = len(header) - len(header.lstrip())
-    yaml_target = not header.lstrip().startswith("[")
+def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple) -> bool:
+    """True when ``opener`` precedes content needing ``element``'s scope."""
+    header = opener[2]
     header_code = _code_part(header).rstrip()
-    scope_stack = [(header_indent, True)] if yaml_target else []
-    fence = None
-    triple = None
+    state = copy.deepcopy(scope_state)
     for line in (text or "").split("\n"):
-        stripped = line.strip()
-        lstripped = line.lstrip()
-        if fence is not None:
-            if lstripped.startswith(fence):
-                fence = None
+        if not line.strip():
             continue
-        if lstripped.startswith(("```", "~~~")):
-            marker = re.match(r"(`{3,}|~{3,})", lstripped)
-            fence = marker.group(0) if marker else lstripped[:3]
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line)
+        _config_segment(state, line, kind, in_string)
+        if kind:
+            if opener[0] == "sec" and kind == "ini" and state[0] == opener[1]:
+                return True
+            if (opener[0] == "par" and kind == "yaml"
+                    and (line == header or _code_part(line).rstrip() == header_code)):
+                return True
             continue
-        if triple is not None:
-            triple = _triple_state(triple, line)
+        if _ASSIGN_RE.match(line) is None:
             continue
-        if not stripped or stripped.startswith(("#", ";")):
-            continue
-        code = _code_part(line)
-        if _TQ_DELIM_RE.search(code):
-            opened = _triple_state(None, code)
-            indent = len(line) - len(line.lstrip())
-            if yaml_target:
-                while scope_stack and scope_stack[-1][0] >= indent:
-                    scope_stack.pop()
-            if (_ASSIGN_RE.match(line) is not None
-                    and (not yaml_target
-                         or any(is_target for _indent, is_target in scope_stack))):
+        if element[0] == "sec":
+            if state[0] == element[1]:
                 return False
-            if opened is not None:
-                triple = opened
-                continue
-        if line == header or code.rstrip() == header_code:
-            return True
-        indent = len(line) - len(line.lstrip())
-        if yaml_target:
-            while scope_stack and scope_stack[-1][0] >= indent:
-                scope_stack.pop()
-        if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line) is not None:
-            if yaml_target:
-                scope_stack.append((indent, False))
             continue
-        if _ASSIGN_RE.match(line) is not None:
-            if not yaml_target or any(is_target for _indent, is_target in scope_stack):
+        names = tuple(p for _indent, p in state[1])
+        for index, (_indent, parent) in enumerate(state[1]):
+            if parent != element[1]:
+                continue
+            occurrence = 1
+            if len(state) > 10:
+                occurrence = state[10].get((state[0], names[:index + 1]), 1)
+            if len(element) < 4 or occurrence == element[3]:
                 return False
     return False
 
@@ -1506,6 +1489,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     enters: dict[int, tuple] = {}
     segment_enters: dict[int, tuple[int, int | None, bool]] = {}
     string_enters: dict[int, str | None] = {}
+    scope_snapshots: dict[int, list] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
@@ -1516,6 +1500,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             for index in range(len(parent_names))
         )
         enters[i] = (scope_state[0], tuple(scope_state[1]), parent_occurrences)
+        scope_snapshots[i] = copy.deepcopy(scope_state)
         segment_enters[i] = (scope_state[6], scope_state[7],
                              bool(len(scope_state) > 8 and scope_state[8]),
                              scope_state[9] if len(scope_state) > 9 else None)
@@ -1581,7 +1566,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                        or enters[i][2][index] == element[3])
                                   for index, (_i, p) in enumerate(enters[i][1]))))
                  and not any(existing[0] == element[0] and existing[1] == element[1]
-                             and _opens_with_header(texts[i], existing[2])
+                             and _opens_with_header(texts[i], element, scope_snapshots[i], existing)
                              for existing in defines.get(i, ()))),
                 None,
             )
