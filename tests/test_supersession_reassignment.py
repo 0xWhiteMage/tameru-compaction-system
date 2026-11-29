@@ -1361,3 +1361,13 @@ def test_event_multiline_payload_does_not_continue_settings_confirmation():
         {"id": 4, "text": "payment_gateway order=993"},
     ]
     assert apply_supersession(scored, {0, 1, 2, 3, 4}) == {0, 1, 2, 3, 4}
+
+
+def test_dedented_unfinished_multiline_does_not_confirm_mapping_events():
+    scored = [
+        {"id": 0, "text": "database:"},
+        {"id": 1, "text": "  payment_gateway order=991"},
+        {"id": 2, "text": "  payment_gateway order=992"},
+        {"id": 3, "text": "notes = \"\"\""},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
