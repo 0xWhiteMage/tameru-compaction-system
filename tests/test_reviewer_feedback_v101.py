@@ -106,6 +106,17 @@ class FixedModeTrustGateTests(unittest.TestCase):
         self.assertEqual(stitched, set(range(35)))
 
 
+    def test_unrelated_trailing_json_opener_is_not_closed_as_answer_evidence(self):
+        blocks = [
+            _block(0, 'db-prod-01 uses port 5432\n"unrelated": {', block_type="json"),
+            _block(1, '"field": "value"', block_type="json"),
+        ]
+        blocks[0]["matched_entities"] = ["db-prod-01"]
+        blocks[0]["matched_terms"] = []
+
+        self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0})
+
+
 class FreezeDecisionContractTests(unittest.TestCase):
     def test_cached_keep_and_drop_decisions_are_enforced(self):
         text = "stable prefix"

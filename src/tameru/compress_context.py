@@ -8332,9 +8332,12 @@ def _score_one_block(
     entity_hits = 0
     term_hits = 0
     rare_term_hits = 0
+    matched_entities: list[str] = []
+    matched_terms: list[str] = []
     for e in entities:
         if _soft_has(b["text"], e):
             entity_hits += 1
+            matched_entities.append(e)
             df = entity_df.get(e, 1)
             score += 1.4 + 4.6 * math.log((n + 1) / (df + 1))
             reason = "query entity"
@@ -8365,6 +8368,7 @@ def _score_one_block(
             continue
         if term_test(lower):
             term_hits += 1
+            matched_terms.append(t)
             df = term_df.get(t, 1)
             if df <= max(2, int(0.2 * n)):
                 rare_term_hits += 1
@@ -8533,6 +8537,8 @@ def _score_one_block(
             "reason": reason,
             "entity_hits": entity_hits,
             "term_hits": term_hits,
+            "matched_entities": matched_entities,
+            "matched_terms": matched_terms,
             "rare_term_hits": rare_term_hits,
             "trust_risk": trust_risk,
             "error_exemplar": error_exemplar,
@@ -8831,6 +8837,13 @@ def _stitch_neighbors(blocks: list[dict[str, Any]], kept: set[int]) -> set[int]:
             continue
         tail = next((ln for ln in reversed(b["text"].split("\n")) if ln.strip()), "")
         if opener_re.match(tail) is None:
+            continue
+        evidence = list(b.get("matched_entities", ())) or list(b.get("matched_terms", ()))
+        if evidence and not any(_soft_has(tail, term) for term in evidence):
+            # A hit earlier in the block does not make an unrelated trailing
+            # opener part of the answer. Only close a record whose opener is
+            # itself query evidence; otherwise a bounded non-closure would
+            # correctly force the conservative fallback and defeat extraction.
             continue
         depth = brace_delta(tail)
         q = i + 1
