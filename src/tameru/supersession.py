@@ -1383,7 +1383,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     or element[1].startswith(anc[1] + ".")
                 ):
                     continue
-                if element[0] == "par" and anc[1] not in enters[first_dependent][1]:
+                if element[0] == "par" and not any(
+                    parent == anc[1] for _indent, parent in enters[first_dependent][1]
+                ):
                     continue
                 if any(j in kept_ids and j not in stale and j != bid
                        and j < first_dependent

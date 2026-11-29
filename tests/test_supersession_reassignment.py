@@ -411,6 +411,24 @@ def test_orphaned_subtable_drags_its_array_element():
     assert scored[2]["emit_prefix"] == ["[[servers]]", "[servers.tls]"]
 
 
+def test_orphaned_nested_yaml_keeps_outer_parent_when_repeated_later():
+    # A repeated parent header lower in the surviving block cannot scope the
+    # updated line above it, so the restored child header still needs its outer parent.
+    scored = [
+        {"id": 0, "text": "intro", "start": 0, "end": 0},
+        {
+            "id": 1,
+            "text": "database:\n  connection:\n    connect_timeout_ms: 30000",
+            "start": 1,
+            "end": 3,
+        },
+        {"id": 2, "text": "    connect_timeout_ms: 5000\ndatabase:", "start": 4, "end": 5},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert 1 not in kept
+    assert scored[2]["emit_prefix"] == ["database:", "  connection:"]
+
+
 def test_header_reemitted_when_decision_cache_dropped_the_stale_block():
     # A replayed frozen 'drop' removes the stale block before supersession
     # runs — without it in the analysis, the dependent loses its section
