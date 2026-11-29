@@ -707,7 +707,7 @@ def test_pretty_json_summary_before_logs_stays_compressible():
 def test_json_line_probe_is_linear_on_padded_numeric_columns():
     import time
     from tameru import structured_reports
-    line = '12345 ' * 2000 + 'next'
+    line = '12345' + ' ' * 8000 + ', next'
     started = time.perf_counter()
     for _ in range(100):
         assert not structured_reports._jsonish_line(line)

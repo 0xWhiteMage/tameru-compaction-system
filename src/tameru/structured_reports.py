@@ -253,8 +253,8 @@ _REPORT_JSON_SHARE = 0.5
 
 
 _JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
-_JSON_SCALAR_LINE_RE = re.compile(
-    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\s*,?\s*'
+_JSON_SCALAR_VALUE_RE = re.compile(
+    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
 
 
@@ -263,7 +263,9 @@ def _jsonish_line(line: str) -> bool:
     return bool(stripped) and (
         stripped[0] in '{}[]'
         or _JSON_KEY_LINE_RE.match(stripped) is not None
-        or _JSON_SCALAR_LINE_RE.fullmatch(stripped) is not None
+        or _JSON_SCALAR_VALUE_RE.fullmatch(
+            stripped[:-1].rstrip() if stripped.endswith(',') else stripped
+        ) is not None
     )
 
 
