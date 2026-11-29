@@ -823,10 +823,11 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
-        assignment_shape = bool(m and not _spaced_equals_event(m, line, in_setting_scope)
-                                and not comment_val
+        assignment_shape = bool(m and not comment_val
                                 and _distinctive_key(m["key"], m["op"])
                                 and state[0] != _FENCED_SCOPE)
+        value_shape = bool(assignment_shape
+                           and not _spaced_equals_event(m, line, in_setting_scope))
         par = "/".join(p for _i, p in state[1])
         parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
         if assignment_shape and parent and presence is not None:
@@ -834,7 +835,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             presence.setdefault(base, set()).add(parent)
         if len(state) > 8 and state[8]:
             continue
-        if assignment_shape:
+        if value_shape:
             if state[0] == _FENCED_SCOPE:
                 continue
             # '\x1f' can never appear inside a key or a quoted table name

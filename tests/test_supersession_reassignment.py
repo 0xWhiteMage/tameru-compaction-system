@@ -1584,3 +1584,12 @@ def test_log_hidden_section_assignment_still_counts_as_scope_ambiguity():
         "[beta]\nconnect_timeout_ms = 4000",
     )
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_hidden_compact_spaced_assignment_still_counts_as_scope_ambiguity():
+    scored = _scored(
+        "gold_torus position = 9000",
+        "[alpha]\ndebug output=console\ngold_torus position=3000",
+        "[beta]\ngold_torus position = 4000",
+    )
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
