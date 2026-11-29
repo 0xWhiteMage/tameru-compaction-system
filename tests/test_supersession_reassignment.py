@@ -1084,3 +1084,13 @@ def test_severity_prefixed_output_does_not_confirm_event_rows_as_settings():
         {"id": 1, "text": "[server]\nINFO server_port=8001\npayment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_non_string_scored_text_does_not_interrupt_scope_scan():
+    scored = [
+        {"id": 0, "text": {"unexpected": True}},
+        {"id": 1, "text": "connect_timeout_ms = 30000"},
+        {"id": 2, "text": "connect_timeout_ms = 5000"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}

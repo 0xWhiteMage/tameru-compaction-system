@@ -636,8 +636,10 @@ def _config_segment(state: list, line: str, kind: str | None) -> int | None:
         state[7] = state[6]
     elif stripped.startswith(("#", ";")):
         pass
-    elif kind is not None or _ASSIGN_RE.match(line) is None:
-        state[7] = None
+    else:
+        m = _ASSIGN_RE.match(line)
+        if kind is not None or m is None or not _distinctive_key(m["key"], m["op"]):
+            state[7] = None
     return state[7]
 
 
@@ -1193,7 +1195,10 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     # still scopes the settings that follow it. Every scored block is
     # walked in order, kept or not — a dropped header scopes just the same.
     scope_state: list = ["", [], {}]
-    confirmed_scopes = _confirmed_settings_scopes(scored[i].get("text", "") for i in range(len(scored)))
+    confirmed_scopes = _confirmed_settings_scopes(
+        scored[i].get("text", "") if isinstance(scored[i].get("text", ""), str) else ""
+        for i in range(len(scored))
+    )
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
     segment_enters: dict[int, tuple[int, int | None]] = {}
