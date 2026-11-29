@@ -13583,15 +13583,6 @@ def _apply_cost_gates(
             savings_gate = True
             kept_tokens = estimate_tokens(compressed)
 
-    if trust_filtered and compressed != caller_text and len(compressed) > len(caller_text):
-        # Screening is a security decision, not a compression-quality trade:
-        # never let its safe output grow beyond the payload it replaces.
-        compressed = _FLAGGED_BLOCK_WITHHELD
-        fail_open = True
-        risk = "high"
-        recall = 0.0
-        kept_tokens = estimate_tokens(compressed)
-
     pin_occurrences = collections.Counter(source_pin_texts)
     source_pin_loss = not fail_open and any(
         _count_pin_block_occurrences(compressed, part) < occurrences
