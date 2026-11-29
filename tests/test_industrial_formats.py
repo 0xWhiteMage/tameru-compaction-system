@@ -939,3 +939,19 @@ def test_scientific_error_count_before_logs_stays_compressible():
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
 
+
+def test_array_led_ndjson_detection_decodes_each_sample_once(monkeypatch):
+    import json as _json
+    from tameru import format_adapters
+    source = "\n".join("[%d,%d,\"row\"]" % (i, i) for i in range(4))
+    decode_calls = []
+    original_raw_decode = _json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, text, *args, **kwargs):
+        decode_calls.append(text)
+        return original_raw_decode(decoder, text, *args, **kwargs)
+
+    monkeypatch.setattr(_json.JSONDecoder, "raw_decode", counting_raw_decode)
+    assert format_adapters._looks_ndjson(source)
+    assert len(decode_calls) == 4
+
