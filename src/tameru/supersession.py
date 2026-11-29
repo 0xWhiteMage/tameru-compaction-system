@@ -1130,13 +1130,16 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
-                       start_segment_state: tuple[int, int | None] | None = None) -> bool:
+                       start_segment_state: tuple[int, int | None] | None = None,
+                       start_string_state: str | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
     A block holding a multiline ``\"\"\"``/``'''`` value is not pure either:
     its string lines are unanalysed content, and approving the block for
     deletion can strand half a value (an opener without its closer)."""
+    if start_string_state is not None:
+        return False
     state = _scope_state(scope)
     _config_segment_state(state)
     if start_segment_state is not None:
@@ -1266,12 +1269,14 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
     segment_enters: dict[int, tuple[int, int | None]] = {}
+    string_enters: dict[int, str | None] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
         enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
         segment_enters[i] = (scope_state[6], scope_state[7])
+        string_enters[i] = scope_state[5]
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes)
         defines[i] = minted
@@ -1307,7 +1312,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     for bid, keys in superseded_keys.items():
         if (keys and set(block_kv[bid]) <= keys
                 and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes,
-                                      segment_enters.get(bid))):
+                                      segment_enters.get(bid), string_enters.get(bid))):
             stale.add(bid)
 
     # A stale block still drops — but the scope elements it mints must not

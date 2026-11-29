@@ -1317,3 +1317,24 @@ def test_multiline_string_contents_do_not_confirm_a_settings_section():
         {"id": 2, "text": "payment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_block_closing_multiline_value_is_not_deleted_with_following_setting():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nnotes = \"\"\"\ninner text"},
+        {"id": 1, "text": "\"\"\"\nredirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+def test_deletion_check_rejects_block_starting_inside_multiline_string():
+    assert not supersession._pure_assignments(
+        "redirect_template target=old",
+        ("server", ()),
+        {(("server", ()), 1)},
+        (1, 1),
+        '"""',
+    )
