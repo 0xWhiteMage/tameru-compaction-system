@@ -272,11 +272,6 @@ def _json_share(text: str) -> float:
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
         return None
-    # A document that only LEADS with JSON is not a JSON report: decline so
-    # the ordinary extractive path compresses the rest. This is what keeps one
-    # caller-authored ``{"a": 1}`` line from failing the whole call open.
-    if _json_share(text) < _REPORT_JSON_SHARE:
-        return None
     hint = ('sarif' if '"runs"' in text and _SARIF_VERSION.search(text) else
             'notebook' if '"cells"' in text and ('"cell_type"' in text or '"nbformat"' in text) else
             'graphql' if '"errors"' in text and '"message"' in text else 'json')
@@ -284,6 +279,12 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         root = json.loads(text, object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
                           parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
+        # A document that only LEADS with JSON is not a JSON report: decline so
+        # the ordinary extractive path compresses the rest. The share gate is
+        # only needed for malformed input; a complete pretty-printed document
+        # parses above even though most of its property lines are not braces.
+        if _json_share(text) < _REPORT_JSON_SHARE:
+            return None
         if exc.msg == 'Extra data':
             candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
             if candidate_lines > max_records:
@@ -294,6 +295,8 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             return ReportSelection(hint, text, 0, 0, 'malformed JSON record; original preserved', False)
         return ReportSelection(hint, text, 0, 0, 'unsafe JSON syntax; original preserved', False)
     except (ValueError, RecursionError):
+        if _json_share(text) < _REPORT_JSON_SHARE:
+            return None
         return ReportSelection(hint, text, 0, 0, 'ambiguous or excessive JSON structure; original preserved', False)
     kind = report_format(root)
     if kind == 'graphql' and root['errors'] == []:
