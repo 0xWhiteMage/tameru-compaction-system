@@ -16266,7 +16266,7 @@ def compress_context(
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
-    if redact_secrets and not result.fail_open:
+    if redact_secrets and (not result.fail_open or getattr(result, "screened", False)):
         redacted = redact_secrets_in(result.compressed_text)
         if redacted is not result.compressed_text and redacted != result.compressed_text:
             result = replace(
