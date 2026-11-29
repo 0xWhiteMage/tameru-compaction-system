@@ -351,6 +351,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 bare_token = bare_match.group(1) if bare_match is not None else ""
                 bare_value = (
                     bare_match is not None
+                    and bare_token[0] not in '+-0123456789.'
                     and re.fullmatch(r"(?:true|false|null)", bare_token) is None
                     and re.fullmatch(r"[+-]?(?:nan|inf(?:inity)?)", bare_token,
                                      re.IGNORECASE) is None
