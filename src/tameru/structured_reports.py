@@ -226,12 +226,6 @@ def _preserve_graphql_records(text, root, matches, *, max_records, max_record_ch
         return ReportSelection('graphql', text, 0, 0, 'unsupported GraphQL response; original preserved', False)
 
 
-def _jsonl_candidate(text: str) -> bool:
-    """Compact JSONL remains line-shaped; a pretty JSON summary plus prose does not."""
-    lines = [line for line in text.splitlines() if line.strip()]
-    return len(lines) > 1 and all(line.lstrip().startswith('{') for line in lines)
-
-
 def _valid_json_lines(text: str, max_records: int, max_record_chars: int, max_fields: int) -> bool:
     """True when the whole text is a genuine JSONL document (validated, never rewritten here)."""
     lines = [line for line in text.splitlines() if line.strip()]
@@ -310,8 +304,9 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         except json.JSONDecodeError:
             pass
         else:
-            if (text[prefix_end:].strip() and report_format(prefix_root) is None
-                    and not _jsonl_candidate(text)):
+            trailing = text[prefix_end:]
+            if (trailing.strip() and report_format(prefix_root) is None
+                    and not trailing.lstrip().startswith(('{', '['))):
                 return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None

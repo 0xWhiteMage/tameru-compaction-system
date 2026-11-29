@@ -719,3 +719,15 @@ def test_jsonish_scalars_allow_space_before_commas():
     from tameru import structured_reports
     assert structured_reports._jsonish_line('"source line" ,')
     assert structured_reports._jsonish_line('123 ,')
+
+
+
+def test_json_summary_before_truncated_notebook_preserves_the_original():
+    import json as _json
+    summary = _json.dumps({"failed": 1, "suite": "orders"}, indent=1)
+    source, _ = _notebook()
+    notebook = _json.dumps(_json.loads(source), indent=1)
+    truncated = notebook[:len(notebook) - 50]
+    text = "\n  " + summary + "\n" + truncated
+    result = compress_context(text, "why did the cell fail", ccr=False, citations=False)
+    assert result.compressed_text == text
