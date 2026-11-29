@@ -27,7 +27,7 @@ from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
-from .structured_reports import select_report
+from .structured_reports import _unique_object, select_report
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
 
 
@@ -443,9 +443,7 @@ def _adapt_ndjson(
     flags: list[bool] = []
 
     def checked_object(pairs):
-        if len(pairs) > limits.max_fields:
-            raise ValueError("field limit exceeded")
-        return dict(pairs)
+        return _unique_object(pairs, limits.max_fields)
 
     def reject_constant(value):
         raise ValueError("non-finite JSON constant")
