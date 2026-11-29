@@ -959,3 +959,13 @@ def test_spaced_ini_option_still_supersedes_without_inline_event_fields():
         {"id": 1, "text": "[server]\nread_timeout ms=8000"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_spaced_option_value_may_contain_an_equals_sign():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nredirect_template target=old=value"},
+        {"id": 1, "text": "[server]\nredirect_template target=new=value"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
