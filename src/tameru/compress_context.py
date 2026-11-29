@@ -304,7 +304,6 @@ _FOLD_LINE_RES = (
     re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} more items$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)$"),
-    re.compile(r"^[ \t]*\.\.\. \d{1,12} of \d{1,12} rows omitted(?: \([^\r\n)]{1,200}\))?$"),
 )
 
 # Provenance for a fold line. A fold marker is a CLAIM about the text around
@@ -495,11 +494,7 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     ]
     if not folds:
         return set()
-    fold_indices = {i for i, _ in folds}
-    others = [
-        clean for i, clean in enumerate(cleaned)
-        if clean.strip() and i not in fold_indices
-    ]
+    others = [clean for clean in cleaned if clean.strip()]
     # The proof is a property of the whole text, not of each fold's position.
     # Compute each kind only when a fold claims it: ordinary padded logs never
     # pay the table-row scan merely because another artifact token was present.
@@ -507,11 +502,7 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     need_table = any(re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", clean.strip()) for _, clean in folds)
     need_json = any(re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", clean.strip()) for _, clean in folds)
     has_frame = need_frame and any(_FRAME_LINE_RE.match(ln) for ln in others)
-    # One comma or whitespace run is ordinary prose; a table claim needs a
-    # repeated row shape before it counts as provenance.
-    has_table_row = need_table and sum(
-        1 for ln in others if _TABLE_ROW_RE.match(ln)
-    ) >= 2
+    has_table_row = need_table and any(_TABLE_ROW_RE.match(ln) for ln in others)
     has_json_shape = need_json and any(_JSON_SHAPE_RE.match(ln) for ln in others)
     return {
         i for i, clean in folds
