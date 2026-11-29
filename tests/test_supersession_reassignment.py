@@ -979,3 +979,36 @@ def test_comma_delimited_spaced_key_value_events_are_not_settings():
         {"id": 1, "text": "payment_gateway order=992,status=failed"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_single_field_spaced_key_value_rows_are_preserved_when_unscoped():
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991"},
+        {"id": 1, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_single_field_spaced_ini_option_is_scoped_as_a_setting():
+    scored = [
+        {"id": 0, "text": "[server]\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_quoted_separator_does_not_make_a_scoped_option_an_event():
+    scored = [
+        {"id": 0, "text": '[server]\nredirect_template target="old,status=paid"'},
+        {"id": 1, "text": '[server]\nredirect_template target="new,status=paid"'},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_unquoted_separator_still_marks_a_multi_field_event_in_scope():
+    scored = [
+        {"id": 0, "text": "[server]\npayment_gateway order=991 status=paid"},
+        {"id": 1, "text": "[server]\npayment_gateway order=992 status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
