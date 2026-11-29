@@ -234,6 +234,15 @@ _DEFAULT_ELISION_LINE = re.compile(r'^[ \t]*\[…(?: [0-9]{1,12} [^\]\r\n]{1,120
 # diagnostic or the payload it carried.
 _ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:\[[ xX]\][ \t]*)?"
 _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
+# Grep regroup headers are path-shaped. The whitespace boundary matters: an
+# ordinary diagnostic can end in the same parenthesized count, and stripping
+# that sentence would defeat an explicit pin. Space-free filenames and paths
+# (including paths whose interior after a separator contains spaces) still
+# match; prose without a path slash or file extension does not.
+_GREP_GROUP_BODY = (
+    r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"  \(\d{1,12} matches?\)"
+)
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:
 # no host's banner is named here). Index 0 is the elision marker, which
@@ -276,7 +285,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    re.compile(_ARTIFACT_NOISE_LEAD + r".{1,200}  \(\d{1,12} matches?\)" + _ARTIFACT_NOISE_TAIL),
+    re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL),
 )
 
 # The fold lines whose claim the text can PROVE, and which therefore survive
@@ -343,7 +352,7 @@ _ARTIFACT_SHAPE_RE = re.compile(
     r"\.\.\. \d{1,12} (?:frames omitted|more items|similar items omitted|of \d{1,12} rows omitted)"
     r"|\[\u00d7\d{1,12} identical lines\]"
     r"|# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks"
-    r"|.{1,200}  \(\d{1,12} matches?\)"
+    r"|" + _GREP_GROUP_BODY +
     r")[ \t]*\r?$",
     re.MULTILINE,
 )
