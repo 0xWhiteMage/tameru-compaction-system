@@ -117,6 +117,37 @@ class FixedModeTrustGateTests(unittest.TestCase):
         self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0})
 
 
+    def test_requested_field_opener_is_closed_even_when_entity_is_present(self):
+        blocks = [
+            _block(0, '"db-prod-01": {\n"timeout": {', block_type="json"),
+            _block(1, '"seconds": 30\n}', block_type="json"),
+        ]
+        blocks[0]["matched_entities"] = ["db-prod-01"]
+        blocks[0]["matched_terms"] = ["timeout"]
+
+        self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0, 1})
+
+    def test_plural_query_evidence_matches_a_singular_field_opener(self):
+        blocks = [
+            _block(0, '"timeout": {', block_type="json"),
+            _block(1, '"seconds": 30\n}', block_type="json"),
+        ]
+        blocks[0]["matched_entities"] = []
+        blocks[0]["matched_terms"] = ["timeouts"]
+
+        self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0, 1})
+
+    def test_nested_generic_opener_inside_a_named_record_is_closed(self):
+        blocks = [
+            _block(0, '"db-prod-01": {\n"port": 5432,\n"options": {', block_type="json"),
+            _block(1, '"retries": 3\n}', block_type="json"),
+        ]
+        blocks[0]["matched_entities"] = ["db-prod-01"]
+        blocks[0]["matched_terms"] = []
+
+        self.assertEqual(cc._stitch_neighbors(blocks, {0}), {0, 1})
+
+
 class FreezeDecisionContractTests(unittest.TestCase):
     def test_cached_keep_and_drop_decisions_are_enforced(self):
         text = "stable prefix"

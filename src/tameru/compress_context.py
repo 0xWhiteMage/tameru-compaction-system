@@ -8838,12 +8838,41 @@ def _stitch_neighbors(blocks: list[dict[str, Any]], kept: set[int]) -> set[int]:
         tail = next((ln for ln in reversed(b["text"].split("\n")) if ln.strip()), "")
         if opener_re.match(tail) is None:
             continue
-        evidence = list(b.get("matched_entities", ())) or list(b.get("matched_terms", ()))
-        if evidence and not any(_soft_has(tail, term) for term in evidence):
+        matched_entities = list(b.get("matched_entities", ()))
+        matched_terms = list(b.get("matched_terms", ()))
+        term_tests = {term: _term_test(term) for term in matched_terms}
+
+        def line_has_evidence(line: str) -> bool:
+            lower = line.lower()
+            return any(_soft_has(line, entity) for entity in matched_entities) or any(
+                test(lower) for test in term_tests.values()
+            )
+
+        def inside_evidence_container(lines: list[str]) -> bool:
+            # Track evidence-bearing openers in the part of the record already
+            # present. A generic nested key such as ``"options": {`` is answer
+            # evidence when it opens inside the still-unclosed queried record.
+            depth = 0
+            evidence_depths: list[int] = []
+            for line in lines:
+                delta = brace_delta(line)
+                if delta > 0 and line_has_evidence(line):
+                    evidence_depths.extend(range(depth + 1, depth + delta + 1))
+                depth += delta
+                evidence_depths = [open_depth for open_depth in evidence_depths if depth >= open_depth]
+            return bool(evidence_depths)
+
+        lines = b["text"].split("\n")
+        tail_at = len(lines) - 1
+        while tail_at >= 0 and not lines[tail_at].strip():
+            tail_at -= 1
+        evidence = matched_entities or matched_terms
+        if evidence and not (
+            line_has_evidence(tail) or inside_evidence_container(lines[: max(0, tail_at)])
+        ):
             # A hit earlier in the block does not make an unrelated trailing
-            # opener part of the answer. Only close a record whose opener is
-            # itself query evidence; otherwise a bounded non-closure would
-            # correctly force the conservative fallback and defeat extraction.
+            # opener part of the answer. Close only an opener that is direct
+            # query evidence or is nested inside an unclosed evidence record.
             continue
         depth = brace_delta(tail)
         q = i + 1
