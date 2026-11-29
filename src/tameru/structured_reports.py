@@ -257,6 +257,15 @@ _JSON_SCALAR_VALUE_RE = re.compile(
     r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
 _JSON_NONFINITE_TOKEN_RE = re.compile(r'[+-]?(?:nan|inf(?:inity)?)', re.IGNORECASE)
+_JSON_NUMERIC_ARRAY_RE = re.compile(r'-?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d*)?|\.\d+)')
+
+
+def _json_numeric_array_shape(rest: str) -> bool:
+    match = _JSON_NUMERIC_ARRAY_RE.match(rest)
+    if match is None:
+        return False
+    return (match.end() == len(rest)
+            or rest[match.end()] in ' \t\r\n,]')
 
 
 def _json_nonfinite_array_shape(rest: str) -> bool:
@@ -299,7 +308,7 @@ def _json_structured_suffix(text: str) -> bool:
         return True
     if rest[0] in '{["}]' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
         return True
-    if _json_nonfinite_array_shape(rest):
+    if _json_nonfinite_array_shape(rest) or _json_numeric_array_shape(rest):
         return True
     scalar = _JSON_SCALAR_VALUE_RE.match(rest)
     if scalar is None:

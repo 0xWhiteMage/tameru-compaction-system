@@ -976,3 +976,18 @@ def test_pretty_nonfinite_array_at_scan_budget_preserves_original():
     result = compress_context(text, "order-77", ccr=False, citations=False, limits=limits)
     assert result.compressed_text == text
 
+
+def test_unfinished_numeric_array_rows_do_not_become_csv():
+    for token in ("1.", "1e", "1e+"):
+        source = "[0,0,0]\n" + "\n".join("[%s,%d,%d]" % (token, i, i) for i in range(1, 30))
+        result = adapt_format(source, "29")
+        assert result.format == "ndjson", token
+        assert not result.applied, token
+        assert result.text == source, token
+
+
+def test_bracketed_timestamps_are_not_ndjson_candidates():
+    from tameru import format_adapters
+    source = "[0,0,0]\n" + "\n".join("[2024-01-%02d] event" % i for i in range(1, 30))
+    assert not format_adapters._looks_ndjson(source)
+
