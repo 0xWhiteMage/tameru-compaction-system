@@ -8055,8 +8055,14 @@ def _bounded_tool_meta(meta: dict) -> dict:
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
+    outcome_keys = {"exit_code", "exitcode", "returncode", "status", "success", "ok", "error"}
+    indexed = enumerate(meta.items())
+    ordered = sorted(
+        indexed,
+        key=lambda item: (item[1][0].lower() not in outcome_keys, item[0]),
+    )
     out: dict = {}
-    for key, value in meta.items():
+    for key, value in (item[1] for item in ordered):
         if _tool_meta_value_is_directive(value):
             out[key] = _TOOL_META_OMITTED
             continue
