@@ -1049,3 +1049,21 @@ def test_split_ini_section_still_scopes_a_confirmed_spaced_option():
         {"id": 3, "text": "redirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1, 2, 3}) == {2, 3}
+
+
+
+def test_settings_evidence_does_not_cross_ordinary_output_into_repeated_heading():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "ordinary startup output\n[server]\npayment_gateway order=991"},
+        {"id": 2, "text": "[server]\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_comment_only_assignment_is_not_settings_evidence():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port= ; fill in\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port= ; fill in\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}

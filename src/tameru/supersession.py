@@ -615,8 +615,39 @@ def _scope_identity(state: list) -> tuple:
     return (state[0], tuple(p for _i, p in state[1]))
 
 
+def _config_segment_state(state: list) -> None:
+    while len(state) <= 7:
+        state.append(0 if len(state) == 6 else None)
+    if state[6] is None:
+        state[6] = 0
+
+
+def _config_segment(state: list, line: str, kind: str | None) -> int | None:
+    """Current contiguous configuration-section generation.
+
+    Blank lines and comments do not end a section; ordinary output does.
+    Each new INI/YAML heading starts a new generation so evidence from an
+    earlier occurrence of the same scope name cannot validate later rows.
+    """
+    _config_segment_state(state)
+    stripped = line.strip()
+    if kind in {"ini", "yaml"}:
+        state[6] += 1
+        state[7] = state[6]
+    elif stripped.startswith(("#", ";")):
+        pass
+    elif kind is not None or _ASSIGN_RE.match(line) is None:
+        state[7] = None
+    return state[7]
+
+
+def _comment_only_value(m) -> bool:
+    val = m["val"].lstrip()
+    return val.startswith("#") or (val.startswith(";") and m["op"] == "=")
+
+
 def _confirmed_settings_scopes(texts) -> set[tuple]:
-    """Scopes containing independent, unambiguous assignment evidence."""
+    """Contiguous scopes containing independent, unambiguous settings."""
     state: list = ["", [], {}]
     out: set[tuple] = set()
     for text in texts:
@@ -624,12 +655,12 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             if not line.strip():
                 continue
             kind = _advance(state, line)
-            if kind:
-                continue
             m = _ASSIGN_RE.match(line)
-            if m and _unambiguous_setting_line(m, line) and state[0] != _FENCED_SCOPE:
-                if state[0] or state[1]:
-                    out.add(_scope_identity(state))
+            segment = _config_segment(state, line, kind)
+            if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and state[0] != _FENCED_SCOPE and segment is not None
+                    and (state[0] or state[1])):
+                out.add((_scope_identity(state), segment))
     return out
 
 
@@ -646,6 +677,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         if not line.strip():
             continue
         kind = _advance(state, line)
+        segment = _config_segment(state, line, kind)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -661,7 +693,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         val = m["val"].lstrip() if m else ""
         comment_val = val.startswith("#") or (val.startswith(";") and m["op"] == "=")
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
-        in_setting_scope = (scoped and _scope_identity(state) in confirmed_scopes
+        in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
         if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
                 and _distinctive_key(m["key"], m["op"]):
@@ -1030,7 +1062,8 @@ def _supersedes(
 _MAX_SUPERSESSION_TOKENS = 120
 
 
-def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None) -> bool:
+def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
+                       start_segment: int | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
@@ -1038,12 +1071,15 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     its string lines are unanalysed content, and approving the block for
     deletion can strand half a value (an opener without its closer)."""
     state = _scope_state(scope)
+    _config_segment_state(state)
+    state[7] = start_segment
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
         if not s:
             continue
         kind = _advance(state, line)
+        segment = _config_segment(state, line, kind)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1053,7 +1089,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         m = _ASSIGN_RE.match(line)
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
-        in_setting_scope = (scoped and _scope_identity(state) in confirmed_scopes
+        in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
@@ -1158,10 +1194,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     confirmed_scopes = _confirmed_settings_scopes(scored[i].get("text", "") for i in range(len(scored)))
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
+    segment_enters: dict[int, int | None] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
         enters[i] = (scope_state[0], tuple(scope_state[1]))
+        _config_segment_state(scope_state)
+        segment_enters[i] = scope_state[7]
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes)
         defines[i] = minted
@@ -1196,7 +1235,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             seen.setdefault(k, []).append((i, v, k))
     for bid, keys in superseded_keys.items():
         if (keys and set(block_kv[bid]) <= keys
-                and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes)):
+                and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes,
+                                      segment_enters.get(bid))):
             stale.add(bid)
 
     # A stale block still drops — but the scope elements it mints must not
