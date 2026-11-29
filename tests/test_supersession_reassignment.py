@@ -950,3 +950,12 @@ def test_function_keyword_is_part_of_the_scope():
         {"id": 1, "text": "method worker:\n  worker_count: 5"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_spaced_ini_option_still_supersedes_without_inline_event_fields():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nread_timeout ms=5000"},
+        {"id": 1, "text": "[server]\nread_timeout ms=8000"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}

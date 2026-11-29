@@ -553,7 +553,8 @@ def _spaced_equals_event(m, line: str) -> bool:
     while the colon form used by state reports is unambiguous enough already.
     """
     return (m["op"] == "=" and " " in m["key"]
-            and not line[:m.start("op")].endswith((" ", "\t")))
+            and not line[:m.start("op")].endswith((" ", "\t"))
+            and "=" in m["val"])
 
 
 def _assignments_tracked(text: str, state: list, minted: list | None = None) -> dict[str, str]:
