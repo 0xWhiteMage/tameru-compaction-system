@@ -323,8 +323,15 @@ def _json_object_scan(text: str) -> tuple[int | None, bool]:
 def _json_tail_shape(tail: str) -> bool | None:
     """Classify a same-line structural tail; None means another candidate."""
     tail = tail.lstrip()
-    if not tail or tail.startswith((',', ']', '}')):
+    if not tail or tail.startswith((']', '}')):
         return True
+    if tail.startswith(','):
+        following = tail[1:].lstrip()
+        if not following or following.startswith((',', ']', '}')):
+            return True
+        if following.startswith(('[', '{')):
+            return None
+        return False
     if tail.startswith(('[', '{')):
         return None
     return False

@@ -1405,6 +1405,8 @@ def test_dotted_logger_and_numeric_thread_tags_do_not_block_compaction():
         '[0x%04x] {INFO:worker.alpha} heartbeat',
         '[0x%04x] {INFO:worker/alpha} heartbeat',
         '[0x%04x] [INFO] [1234] heartbeat',
+        '[0x%04x] [INFO] [1234], heartbeat',
+        '[0x%04x] {INFO:worker.alpha}, heartbeat',
     )
     for row in rows:
         assert not _json_structured_suffix(row % 1)
