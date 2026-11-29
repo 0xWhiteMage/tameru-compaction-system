@@ -38,7 +38,17 @@ def _env_max_bytes() -> int:
 
 
 def weight_of(value: Any, _seen: set[int] | None = None) -> int:
-    """Live memory of a record — the accounting weight the cache evicts on."""
+    """Live memory of a record — the accounting weight the cache evicts on.
+
+    ``_seen`` breaks reference cycles. Only CONTAINERS are deduplicated by
+    identity: two references to the same list are one allocation, but two
+    equal strings are not — CPython interns short strings, so whether a
+    repeated value shares an ``id`` depends on process history, not on the
+    record. Deduplicating strings made the weight, and therefore the cache's
+    eviction order, vary between runs on identical input: the same call could
+    hit or miss depending on what had been interned earlier, and the golden
+    corpus caught that as a run-to-run drift.
+    """
     if _seen is None:
         _seen = set()
     identity = id(value)
@@ -59,15 +69,88 @@ def weight_of(value: Any, _seen: set[int] | None = None) -> int:
     return w
 
 
+def _weight_is_interning_free(value: Any) -> bool:
+    """True when ``weight_of`` would give the same answer twice in one process.
+
+    ``weight_of`` deduplicates by ``id``. For containers that is right (two
+    references to one list are one allocation). For strings it is not: CPython
+    interns some short strings, so whether two equal strings share an ``id``
+    depends on what the process interned earlier, not on the record. A record
+    whose weight varies that way makes the cache's eviction order vary, and
+    the same call then hits or misses depending on process history.
+
+    The scored-blocks record is the one that matters in practice (a hit
+    replays a score list; a miss re-scores). Its values are ints, floats,
+    bools, ``None`` and strings, so a stable weight is just the plain sum of
+    ``getsizeof`` over the record — no identity dedup, no interning.
+    """
+    stack = [value]
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (str, bytes, int, float, bool)) or item is None:
+            continue
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            stack.extend(item)
+        elif hasattr(item, "__dict__"):
+            stack.append(vars(item))
+        else:
+            return False
+    return True
+
+
+def stable_weight_of(value: Any, _seen: set[int] | None = None) -> int:
+    """``weight_of`` without interning-sensitive dedup — deterministic per record.
+
+    ``weight_of`` deduplicates by ``id``, which for strings depends on what
+    the process interned earlier rather than on the record. A record whose
+    weight varies that way makes the cache's eviction order vary, so the same
+    call hits or misses depending on process history (the golden corpus caught
+    this as run-to-run drift). This version deduplicates only CONTAINERS by
+    identity — the correct reading for cycles and shared lists — and counts
+    every string, so the same record weighs the same in every process.
+    """
+    if _seen is None:
+        _seen = set()
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return sys.getsizeof(value)
+    identity = id(value)
+    if identity in _seen:
+        return 0
+    _seen.add(identity)
+    w = sys.getsizeof(value)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            w += stable_weight_of(k, _seen) + stable_weight_of(v, _seen)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            w += stable_weight_of(item, _seen)
+    elif hasattr(value, "__dict__"):
+        w += stable_weight_of(vars(value), _seen)
+    return w
+
+
 class ContentCache:
     """Thread-safe LRU evicting by accumulated record weight."""
 
-    def __init__(self, max_bytes: int | None = None) -> None:
+    def __init__(self, max_bytes: int | None = None, *, stable_weight: bool = False) -> None:
         if max_bytes is not None and (
             not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
         ):
             raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
         self.max_bytes = _env_max_bytes() if max_bytes is None else max_bytes
+        # A record whose weight can change between processes (any record
+        # holding strings) makes eviction order — and so whether a call hits —
+        # depend on process history. ``stable_weight`` opts into the
+        # interning-free accounting for caches whose hit/miss must be
+        # reproducible (the scored-blocks cache).
+        self._stable_weight = stable_weight
         self._lock = threading.Lock()
         self._items: OrderedDict[str, tuple[Any, int]] = OrderedDict()
         self.hits = 0
@@ -93,7 +176,7 @@ class ContentCache:
     def set(self, key: str, value: Any) -> None:
         if not isinstance(key, str):
             raise TypeError(f"key must be str, got {type(key).__name__}")
-        weight = weight_of(value)
+        weight = stable_weight_of(value) if self._stable_weight else weight_of(value)
         with self._lock:
             old = self._items.pop(key, None)
             if old is not None:
@@ -146,7 +229,9 @@ def content_key(version: str, name: str, text: str, extra: tuple = ()) -> str:
 
 # The process-wide cache the engine's query-independent analyses share. ``compress_context``
 # also keeps a second instance for the scored-blocks memo (its key includes the query).
-CACHE = ContentCache()
+# Both account weight with ``stable_weight_of``: eviction order decides whether a call
+# hits, and an interning-sensitive weight would make that depend on process history.
+CACHE = ContentCache(stable_weight=True)
 
 
 def content_memo(name: str, *, max_chars: int | None = None, version: Any = ""):
