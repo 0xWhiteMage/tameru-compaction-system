@@ -339,6 +339,12 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
             trailing = text[prefix_end:]
             try:
                 structured_suffix = _json_structured_suffix(trailing)
+                suffix_root = None
+                stripped_suffix = trailing.lstrip()
+                if stripped_suffix.startswith(('{', '[')):
+                    suffix_root, _suffix_end = json.JSONDecoder().raw_decode(stripped_suffix, 0)
+            except json.JSONDecodeError:
+                suffix_root = None
             except (ValueError, RecursionError):
                 return ReportSelection(hint, text, 0, 0,
                                        'ambiguous or excessive JSON structure; original preserved', False)
@@ -347,7 +353,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                 if (candidate_lines <= max_records
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
                     return None  # retain the existing JSONL path
-                if report_format(prefix_root) is not None:
+                if report_format(prefix_root) is not None or report_format(suffix_root) is not None:
                     return ReportSelection(hint, text, 0, 0,
                                            'recognized report has trailing output; original preserved', False)
                 if not structured_suffix:

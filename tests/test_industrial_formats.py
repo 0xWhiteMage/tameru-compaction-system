@@ -806,3 +806,13 @@ def test_malformed_object_suffix_with_hyphenated_key_preserves_original():
             '  {"cell_type":"code","source":["print(1)"]}\n')
     result = compress_context(text, "which cell", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+
+def test_json_summary_before_report_and_long_logs_preserves_original():
+    summary = '{"failed": 1, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
