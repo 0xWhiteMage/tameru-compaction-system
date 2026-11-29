@@ -122,6 +122,24 @@ def _odd_backslashes(text: str, pos: int) -> bool:
     return n % 2 == 1
 
 
+def _single_quote_closes(line: str, i: int, bracket: str | None) -> bool:
+    """Whether a single quote at ``i`` closes its literal."""
+    if not _odd_backslashes(line, i):
+        return True
+    j = i + 1
+    while j < len(line) and line[j] in " \t":
+        j += 1
+    nxt = line[j] if j < len(line) else ""
+    return (
+        j >= len(line) or nxt in "#;"
+        or (line.find("'", j) < 0 and (
+            (nxt == "]" and bracket == "[")
+            or (nxt == "}" and bracket == "{")
+            or (nxt == ")" and bracket == "(")
+            or (nxt == "," and bracket in "[{")))
+    )
+
+
 def _code_comment_pos(line: str, pos: int = 0) -> int | None:
     """Offset of the ``#``/``;`` that starts a comment — at column 0 or
     right after whitespace — or ``None``. Single- and double-quoted
@@ -144,32 +162,7 @@ def _code_comment_pos(line: str, pos: int = 0) -> int | None:
                 prefixed_at = None
         elif sq:
             if c == "'":
-                close = True
-                if _odd_backslashes(line, i):
-                    # ``\'`` escapes only where a Python string could keep
-                    # going: the next non-whitespace char must be content,
-                    # not a comment start or EOL — ``'C:\dir\' # c`` and
-                    # ``path = 'C:\dir\'`` close the literal (TOML/YAML
-                    # literals never escape) while ``'it\'s'``/``'a\' b'``
-                    # read as escaped apostrophes. Inside a ``[``/``{``
-                    # container a terminator (``]``/``}``/``,``) closes it
-                    # too — ``['C:\dir\']`` is a valid array — but only
-                    # when no ``'`` remains: a later quote lets the Python
-                    # string complete (``['a\'] # b'`` is one string), and
-                    # cutting there would hide a real ``"""`` opener past
-                    # its end.
-                    j = i + 1
-                    while j < len(line) and line[j] in " \t":
-                        j += 1
-                    nxt = line[j] if j < len(line) else ""
-                    close = (
-                        j >= len(line) or nxt in "#;"
-                        or (line.find("'", j) < 0 and (
-                            (nxt == "]" and sq_bracket == "[")
-                            or (nxt == "}" and sq_bracket == "{")
-                            or (nxt == ")" and sq_bracket == "(")
-                            or (nxt == "," and sq_bracket in "[{")))
-                    )
+                close = _single_quote_closes(line, i, sq_bracket)
                 if close:
                     sq = False
                     sq_bracket = None
@@ -391,12 +384,14 @@ def _advance(state: list, line: str) -> str | None:
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
     code_part = _code_part(line)
+    indent = len(line) - len(line.lstrip())
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
+        while state[1] and state[1][-1][0] >= indent:
+            state[1].pop()
         while len(state) <= 5:
             state.append(None)
         state[5] = _triple_state(None, code_part)
         return "str"
-    indent = len(line) - len(line.lstrip())
     # Match a bounded prefix rather than skipping long lines: a header
     # with a long trailing comment is still a header (the pattern's tail
     # accepts any comment text), and the bound keeps per-line regex cost.
@@ -544,17 +539,233 @@ def _advance(state: list, line: str) -> str | None:
     return None
 
 
-def _assignments_tracked(text: str, state: list, minted: list | None = None) -> dict[str, str]:
+_FIELD_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./-]*=")
+_EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_./-]*=")
+_NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;:])")
+
+
+def _quote_mask(value: str) -> list[bool]:
+    """Offsets outside single/double quoted literals in a scalar value."""
+    out = [True] * len(value)
+    quote = None
+    escaped = False
+    brackets: list[str] = []
+    sq_bracket: str | None = None
+    quote_start: int | None = None
+    quote_prefixed = False
+    for i, ch in enumerate(value):
+        if quote is not None:
+            out[i] = False
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote and (quote == '"' or _single_quote_closes(value, i, sq_bracket)):
+                quote = None
+                sq_bracket = None
+                quote_start = None
+                quote_prefixed = False
+            continue
+        if ch in ("\"", "'") and _quote_opens(value, i):
+            quote = ch
+            sq_bracket = brackets[-1] if ch == "'" and brackets else None
+            quote_start = i
+            quote_prefixed = i > 0 and value[i - 1] in "rbufRBUF"
+            out[i] = False
+            continue
+        if ch in "[{(":
+            brackets.append(ch)
+        elif ch in "]})" and brackets and _BRACKET_PAIRS[brackets[-1]] == ch:
+            brackets.pop()
+    if quote is not None and quote_prefixed and quote_start is not None:
+        # An unterminated prefixed Python string is invalid; in a YAML/plain
+        # scalar its prefix and quote are ordinary text instead.
+        for i in range(quote_start, len(value)):
+            out[i] = True
+    return out
+
+
+def _unquoted_spelling(value: str) -> str:
+    """Value text with quoted contents blanked at the same offsets."""
+    mask = _quote_mask(value)
+    return "".join(ch if mask[i] else " " for i, ch in enumerate(value))
+
+
+def _unquoted_field_boundary(value: str) -> bool:
+    """A whitespace/comma key=value boundary outside quoted value text."""
+    mask = _quote_mask(value)
+    unquoted_equals = False
+    unquoted_url = False
+    unquoted_tail = ""
+    for i, ch in enumerate(value):
+        if not mask[i]:
+            unquoted_tail = ""
+            continue
+        if ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
+            return True
+        if (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
+                and (i == 0 or value[i - 1] in " \t,"
+                     or not (unquoted_equals or unquoted_url))):
+            return True
+        if ch == "=":
+            unquoted_equals = True
+        elif ch == "/" and unquoted_tail == ":/":
+            unquoted_url = True
+        unquoted_tail = (unquoted_tail + ch)[-2:]
+    return False
+
+
+def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
+    """A spaced key joined directly to ``=`` is usually a key=value event.
+
+    Multiple unquoted fields are strong event evidence. A single field is
+    ambiguous: inside an INI/TOML/YAML setting scope it can still be a spaced
+    option, while an unscoped row is preserved as an event rather than
+    risking a destructive reassignment decision.
+    """
+    if not (m["op"] == "=" and " " in m["key"]
+            and not line[:m.start("op")].endswith((" ", "\t"))):
+        return False
+    value = m["val"]
+    comment = _code_comment_pos(line)
+    while (comment is not None
+           and ((line[comment] == ";" and _EVENT_SEMICOLON_FIELD_RE.match(line, comment + 1) is not None)
+                or (line[comment] == "#" and _NUMERIC_HASH_REF_RE.match(line, comment + 1) is not None))):
+        comment = _code_comment_pos(line, comment + 1)
+    if comment is not None and comment >= m.start("val"):
+        value = line[m.start("val"):comment]
+    hash_comment = re.search(r"#[0-9]+:", _unquoted_spelling(value))
+    if hash_comment is not None:
+        field_start = hash_comment.end()
+        while field_start < len(value) and value[field_start].isspace():
+            field_start += 1
+        if _FIELD_START_RE.match(value, field_start) is None:
+            value = value[:hash_comment.start()]
+    return _unquoted_field_boundary(value) or not in_setting_scope
+
+
+def _unambiguous_setting_line(m, line: str) -> bool:
+    """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
+    return bool(m and (m["op"] == ":" or " " not in m["key"]
+                       or line[:m.start("op")].endswith((" ", "\t"))))
+
+
+def _positive_settings_context(text: str) -> bool:
+    """The fragment has independent settings evidence near a heading.
+
+    The ambiguous spaced rows themselves do not count as evidence; mixed log
+    output can carry a bracketed heading and rows of the same shape. A pure
+    INI/YAML control must instead include an unambiguous assignment (or use
+    the colon/whitespace-separated spelling) before reassignment is enabled.
+    """
+    header = evidence = False
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        stripped = line.strip()
+        if stripped.startswith(("#", ";")):
+            continue
+        if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
+            header = True
+            continue
+        m = _ASSIGN_RE.match(line)
+        if m and _unambiguous_setting_line(m, line):
+            evidence = True
+    return header and evidence
+
+
+def _scope_identity(state: list) -> tuple:
+    return (state[0], tuple(p for _i, p in state[1]))
+
+
+def _config_segment_state(state: list) -> None:
+    while len(state) <= 7:
+        state.append(0 if len(state) == 6 else None)
+    if state[6] is None:
+        state[6] = 0
+
+
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+    """Current contiguous configuration-section generation.
+
+    Blank lines and comments do not end a section; ordinary output does.
+    Each new INI/YAML heading starts a new generation so evidence from an
+    earlier occurrence of the same scope name cannot validate later rows.
+    """
+    _config_segment_state(state)
+    stripped = line.strip()
+    if kind in {"ini", "yaml"}:
+        state[6] += 1
+        state[7] = state[6]
+    elif kind == "str":
+        if not in_string:
+            m = _ASSIGN_RE.match(line)
+            if not (m and not _comment_only_value(m)
+                    and not _spaced_equals_event(m, line, True)):
+                state[7] = None
+    elif stripped.startswith(("#", ";")):
+        pass
+    else:
+        m = _ASSIGN_RE.match(line)
+        if (kind is not None or m is None or not _distinctive_key(m["key"], m["op"])
+                or _spaced_equals_event(m, line, True)):
+            state[7] = None
+    return state[7]
+
+
+def _comment_only_value(m) -> bool:
+    val = m["val"].lstrip()
+    return val.startswith("#") or (val.startswith(";") and m["op"] == "=")
+
+
+def _confirmed_settings_scopes(texts) -> set[tuple]:
+    """Contiguous scopes containing independent, unambiguous settings."""
+    state: list = ["", [], {}]
+    out: set[tuple] = set()
+    pending_multiline: tuple | None = None
+    for text in texts:
+        for line in (text or "").split("\n"):
+            if not line.strip():
+                continue
+            in_string = len(state) > 5 and state[5] is not None
+            kind = _advance(state, line)
+            m = _ASSIGN_RE.match(line)
+            segment = _config_segment(state, line, kind, in_string)
+            settings_evidence = bool(
+                m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                and not _spaced_equals_event(m, line, True)
+                and _distinctive_key(m["key"], m["op"])
+                and state[0] != _FENCED_SCOPE and segment is not None
+                and (state[0] or state[1])
+            )
+            if kind == "str":
+                if in_string:
+                    if len(state) > 5 and state[5] is None and pending_multiline is not None:
+                        out.add(pending_multiline)
+                        pending_multiline = None
+                elif settings_evidence:
+                    pending_multiline = (_scope_identity(state), segment)
+                continue
+            if settings_evidence:
+                out.add((_scope_identity(state), segment))
+    return out
+
+
+def _assignments_tracked(text: str, state: list, minted: list | None = None,
+                        confirmed_scopes: set[tuple] | None = None) -> dict[str, str]:
     """Like ``_assignments`` but the scope walk lives in the caller's
     ``state`` = ``[section, parents, arrays, fence]``, so a header in an
     earlier block scopes this block's settings the way it does in the
     document. ``minted``, when given, collects each scope element the
     text's own headers define: ``('sec', name)`` or ``('par', name)``."""
     out: dict[str, str] = {}
+    positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
+        in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
+        segment = _config_segment(state, line, kind, in_string)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -569,7 +780,11 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None) -> 
         # scalar ``;``.
         val = m["val"].lstrip() if m else ""
         comment_val = val.startswith("#") or (val.startswith(";") and m["op"] == "=")
-        if m and not comment_val and _distinctive_key(m["key"], m["op"]):
+        scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
+                            if confirmed_scopes is not None else positive_settings and scoped)
+        if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
+                and _distinctive_key(m["key"], m["op"]):
             if state[0] == _FENCED_SCOPE:
                 continue
             par = "/".join(p for _i, p in state[1])
@@ -935,24 +1150,42 @@ def _supersedes(
 _MAX_SUPERSESSION_TOKENS = 120
 
 
-def _pure_assignments(text: str) -> bool:
+def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
+                       start_segment_state: tuple[int, int | None] | None = None,
+                       start_string_state: str | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
     A block holding a multiline ``\"\"\"``/``'''`` value is not pure either:
     its string lines are unanalysed content, and approving the block for
     deletion can strand half a value (an opener without its closer)."""
+    if start_string_state is not None:
+        return False
+    state = _scope_state(scope)
+    _config_segment_state(state)
+    if start_segment_state is not None:
+        state[6], state[7] = start_segment_state
+    positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
         if not s:
             continue
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line)
+        segment = _config_segment(state, line, kind, in_string)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
             continue
+        if kind in {"ini", "yaml"}:
+            continue
         m = _ASSIGN_RE.match(line)
-        if m and not m["val"].lstrip().startswith(("#", ";")) \
+        scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
+        in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
+                            if confirmed_scopes is not None else positive_settings and scoped)
+        if m and not _spaced_equals_event(m, line, in_setting_scope) \
+                and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
             continue
         return False
@@ -1051,13 +1284,23 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     # still scopes the settings that follow it. Every scored block is
     # walked in order, kept or not — a dropped header scopes just the same.
     scope_state: list = ["", [], {}]
+    confirmed_scopes = _confirmed_settings_scopes(
+        scored[i].get("text", "") if isinstance(scored[i].get("text", ""), str) else ""
+        for i in range(len(scored))
+    )
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
+    segment_enters: dict[int, tuple[int, int | None]] = {}
+    string_enters: dict[int, str | None] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
-        enters[i] = (scope_state[0], tuple(p for _i, p in scope_state[1]))
-        kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted)
+        enters[i] = (scope_state[0], tuple(scope_state[1]))
+        _config_segment_state(scope_state)
+        segment_enters[i] = (scope_state[6], scope_state[7])
+        string_enters[i] = scope_state[5]
+        kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
+                                  confirmed_scopes)
         defines[i] = minted
         if i in kept_set or i in frozen_dropped:
             if len(terms_by_id.get(i, ())) <= _MAX_SUPERSESSION_TOKENS:
@@ -1089,7 +1332,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                 superseded_keys.setdefault(prev_id, set()).add(prev_key)
             seen.setdefault(k, []).append((i, v, k))
     for bid, keys in superseded_keys.items():
-        if keys and set(block_kv[bid]) <= keys and _pure_assignments(texts[bid]):
+        if (keys and set(block_kv[bid]) <= keys
+                and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes,
+                                      segment_enters.get(bid), string_enters.get(bid))):
             stale.add(bid)
 
     # A stale block still drops — but the scope elements it mints must not
@@ -1104,7 +1349,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  if i not in stale
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
-                      or (element[0] == "par" and element[1] in enters[i][1]))
+                      or (element[0] == "par"
+                          and any(p == element[1] for _i, p in enters[i][1])))
                  and element not in defines.get(i, ())),
                 None,
             )

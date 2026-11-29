@@ -424,6 +424,17 @@ class NotebookRecordTests(unittest.TestCase):
         self.assertEqual(adapted.text, source)
         self.assertEqual((adapted.total_records, adapted.kept_records), (63, 63))
 
+    def test_truncated_pretty_notebook_preserves_the_original(self):
+        import json as _json
+        source, _ = _notebook()
+        pretty = _json.dumps(_json.loads(source), indent=1)
+        truncated = pretty[:len(pretty) - 50]
+        adapted = adapt_format(truncated, "why did the cell fail")
+        self.assertEqual(adapted.text, truncated)
+        self.assertFalse(adapted.structurally_valid)
+        engine = compress_context(truncated, "why did the cell fail", ccr=False, citations=False)
+        self.assertEqual(engine.compressed_text, truncated)
+
     def test_malformed_notebook_structures_preserve_the_original(self):
         source, _ = _notebook()
         variants = (
@@ -681,3 +692,148 @@ class TabIndentedNotYamlTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pretty_json_summary_before_logs_stays_compressible():
+    import json
+    summary = json.dumps({"failed": 2, "suite": "orders"}, indent=1)
+    logs = "\n".join(f"INFO worker processed order={i}" for i in range(20))
+    for leading in ("", "\n", "  ", "\n  "):
+        text = leading + summary + "\n" + logs
+        result = compress_context(text, "which orders processed", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert "order=19" in result.compressed_text
+
+
+def test_json_line_probe_is_linear_on_padded_numeric_columns():
+    import time
+    from tameru import structured_reports
+    line = '12345' + ' ' * 8000 + ', next'
+    started = time.perf_counter()
+    for _ in range(100):
+        assert not structured_reports._jsonish_line(line)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_jsonish_scalars_allow_space_before_commas():
+    from tameru import structured_reports
+    assert structured_reports._jsonish_line('"source line" ,')
+    assert structured_reports._jsonish_line('123 ,')
+
+
+
+def test_json_summary_before_truncated_notebook_preserves_the_original():
+    import json as _json
+    summary = _json.dumps({"failed": 1, "suite": "orders"}, indent=1)
+    source, _ = _notebook()
+    notebook = _json.dumps(_json.loads(source), indent=1)
+    truncated = notebook[:len(notebook) - 50]
+    text = "\n  " + summary + "\n" + truncated
+    result = compress_context(text, "why did the cell fail", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+
+def test_json_summary_before_bracketed_logs_is_still_json_leading_text():
+    summary = '{\n "failed": 1,\n "suite": "orders"\n}'
+    logs = "\n".join(
+        "[INFO] order=%d processed by worker-alpha" % i for i in range(20)
+    ) + "\n" + "\n".join(
+        "[2024-01-02T03:04:%02dZ] order=%d processed by worker-alpha" % (i, i) for i in range(20)
+    ) + "\n[2024-01-02T03:05:00Z] [ERROR] order=19 failed checkout total"
+    result = compress_context(summary + "\n" + logs, "which order failed", ccr=False, citations=False)
+    assert result.compressed_text != summary + "\n" + logs
+    assert "order=19" in result.compressed_text
+
+
+
+def test_json_decoder_limit_in_structured_suffix_preserves_original_through_adapter():
+    text = '{"failed": 1}\n[' + '9' * 5000 + ']'
+    result = adapt_format(text, "which failed")
+    assert not result.applied
+    assert result.text == text
+
+
+def test_malformed_object_suffix_with_unquoted_first_key_preserves_original():
+    text = ('{"failed": 1}\n'
+            '{nbformat: 4,\n'
+            ' "cells": [\n'
+            '  {"cell_type":"code","source":["print(1)"]}\n')
+    result = compress_context(text, "which cell", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+
+def test_recognized_report_prefix_with_long_log_tail_preserves_original():
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_malformed_array_exponent_suffix_preserves_original():
+    text = '{"failed": 1}\n[1e, 2, 3]\n' + "\n".join(
+        '"detail": %d,' % i for i in range(20)
+    )
+    result = compress_context(text, "detail", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_json_summary_before_brace_tagged_logs_is_still_json_leading_text():
+    summary = '{\n "failed": 1,\n "suite": "orders"\n}'
+    logs = "\n".join("{INFO} order=%d processed" % i for i in range(30))
+    logs += "\n{ERROR} order=19 failed checkout total"
+    result = compress_context(summary + "\n" + logs, "which order failed", ccr=False, citations=False)
+    assert result.compressed_text != summary + "\n" + logs
+    assert "order=19" in result.compressed_text
+
+
+
+def test_jsonl_first_record_with_report_shape_still_uses_ndjson_path():
+    first = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    rest = "\n".join('{"message":"quiet %d"}' % i for i in range(30))
+    text = first + "\n" + rest
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "checkout failed" in result.compressed_text
+
+
+def test_malformed_object_suffix_with_hyphenated_key_preserves_original():
+    text = ('{"failed": 1}\n'
+            '{report-id: 7,\n'
+            ' "cells": [\n'
+            '  {"cell_type":"code","source":["print(1)"]}\n')
+    result = compress_context(text, "which cell", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+
+def test_json_summary_before_report_and_long_logs_preserves_original():
+    summary = '{"failed": 1, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = summary + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+
+def test_two_json_summaries_before_report_and_long_logs_preserve_original():
+    first = '{"failed": 1, "suite": "orders"}'
+    second = '{"passed": 18, "suite": "orders"}'
+    report = '{"errors":[{"message":"checkout failed"}],"data":null}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + report + "\n" + logs
+    result = compress_context(text, "checkout failed", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_error_count_summaries_before_logs_stay_compressible():
+    first = '{"errors": 0, "suite": "orders"}'
+    second = '{"errors": 0, "data": {"checked": 18}}'
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = first + "\n" + second + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "order=79" in result.compressed_text

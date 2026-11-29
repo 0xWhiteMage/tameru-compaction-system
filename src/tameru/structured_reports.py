@@ -252,21 +252,72 @@ REPORT_FORMATS = frozenset({'sarif', 'notebook', 'graphql', 'lcov', 'junit'})
 _REPORT_JSON_SHARE = 0.5
 
 
-def _json_share(text: str) -> float:
-    """Fraction of non-blank lines that look like JSON (open a record).
+_JSON_KEY_LINE_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
+_JSON_SCALAR_VALUE_RE = re.compile(
+    r'(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
+)
 
-    A tool result can legitimately lead with one JSON object and then hold
-    prose or log rows (a summary line before a dump). Requiring the whole
-    document to *start* with ``{`` alone let a single caller-authored line
-    divert the entire document into the report path, where a "malformed JSON"
-    verdict fails the call open and returns the whole input — a savings DoS
-    from one line (``{"a": 1}`` at the head of a 17 KB log did it).
+
+def _jsonish_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and (
+        stripped[0] in '{}[]'
+        or _JSON_KEY_LINE_RE.match(stripped) is not None
+        or _JSON_SCALAR_VALUE_RE.fullmatch(
+            stripped[:-1].rstrip() if stripped.endswith(',') else stripped
+        ) is not None
+    )
+
+
+def _json_structured_suffix(text: str) -> bool:
+    """True when a suffix plausibly opens another JSON document.
+
+    A leading bracket alone is not enough: log levels and timestamps use the
+    same spelling. Complete JSON is decisive. For truncated JSON, the first
+    token after the opener still has JSON shape; a bracketed log word does
+    not, so concatenated truncated reports fall through validation while
+    ordinary logs remain prose.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith(('{', '[')):
+        return False
+    try:
+        json.JSONDecoder().raw_decode(stripped, 0)
+        return True
+    except json.JSONDecodeError:
+        pass
+    rest = stripped[1:].lstrip()
+    if not rest:
+        return True
+    if rest[0] in '{["' or (stripped[0] == '{' and re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)):
+        return True
+    scalar = _JSON_SCALAR_VALUE_RE.match(rest)
+    if scalar is None:
+        return False
+    return (scalar.end() == len(rest) or rest[scalar.end()] in ' \t\r\n,]}'
+            or rest[scalar.end()].isalpha())
+
+
+def _json_share(text: str) -> float:
+    """Fraction of non-blank lines shaped like JSON structure.
+
+    Pretty-printed property lines open with a quoted key rather than a brace,
+    so counting only ``{``/``[`` mistakes a truncated notebook or SARIF report
+    for JSON-leading prose. Scalar and key lines count only when they are
+    JSON-shaped; ordinary numbered or quoted prose remains prose.
     """
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return 0.0
-    jsonish = sum(1 for line in lines if line.lstrip().startswith(("{", "[")))
+    jsonish = sum(1 for line in lines if _jsonish_line(line))
     return jsonish / len(lines)
+
+
+def _evident_report_format(root: Any) -> str | None:
+    kind = report_format(root)
+    if kind == 'graphql' and (not isinstance(root.get('errors'), list) or not root['errors']):
+        return None
+    return kind
 
 
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
@@ -279,10 +330,48 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         root = json.loads(text, object_pairs_hook=lambda pairs: _unique_object(pairs, max_fields),
                           parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
-        # A document that only LEADS with JSON is not a JSON report: decline so
-        # the ordinary extractive path compresses the rest. The share gate is
-        # only needed for malformed input; a complete pretty-printed document
-        # parses above even though most of its property lines are not braces.
+        # A complete JSON document followed by prose or logs is JSON-leading
+        # text, not a malformed report. Decode the prefix directly; the line
+        # share below is only for input whose JSON itself is incomplete or
+        # malformed.
+        try:
+            first = len(text) - len(text.lstrip())
+            prefix_root, prefix_end = json.JSONDecoder().raw_decode(text, first)
+        except json.JSONDecodeError:
+            pass
+        except (ValueError, RecursionError):
+            return ReportSelection(hint, text, 0, 0,
+                                   'ambiguous or excessive JSON structure; original preserved', False)
+        else:
+            trailing = text[prefix_end:]
+            try:
+                structured_suffix = _json_structured_suffix(trailing)
+                prefix_values = [prefix_root]
+                scan_pos = prefix_end
+                decoder = json.JSONDecoder()
+                while len(prefix_values) < max_records:
+                    while scan_pos < len(text) and text[scan_pos].isspace():
+                        scan_pos += 1
+                    if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                        break
+                    try:
+                        suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
+                    except json.JSONDecodeError:
+                        break
+                    prefix_values.append(suffix_root)
+            except (ValueError, RecursionError):
+                return ReportSelection(hint, text, 0, 0,
+                                       'ambiguous or excessive JSON structure; original preserved', False)
+            if trailing.strip():
+                candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
+                if (candidate_lines <= max_records
+                        and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
+                    return None  # retain the existing JSONL path
+                if any(_evident_report_format(value) is not None for value in prefix_values):
+                    return ReportSelection(hint, text, 0, 0,
+                                           'recognized report has trailing output; original preserved', False)
+                if not structured_suffix:
+                    return None
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
         if exc.msg == 'Extra data':

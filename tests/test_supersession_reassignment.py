@@ -876,6 +876,21 @@ def test_severity_prefixed_lines_are_not_settings():
         assert _assignments_tracked(line, _scope_state(None)) == {}
 
 
+def test_spaced_key_value_event_rows_are_not_settings():
+    """`payment_gateway order=991` is a structured event field, not a setting
+    named `payment_gateway order`; otherwise order history rewrites itself."""
+    from tameru.supersession import apply_supersession, _assignments_tracked, _scope_state
+    line = "payment_gateway order=991 status=paid"
+    assert _assignments_tracked(line, _scope_state(None)) == {}
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991 status=paid"},
+        {"id": 1, "text": "payment_gateway order=992 status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+    spaced_definition = "gold_torus position = (1, 2, 3)"
+    assert len(_assignments_tracked(spaced_definition, _scope_state(None))) == 1
+
+
 def test_severity_named_settings_still_supersede():
     """A setting may itself be named `debug`; the log-prefix screen applies to
     severity-prefixed event rows, not to a bare scalar assignment."""
@@ -935,3 +950,435 @@ def test_function_keyword_is_part_of_the_scope():
         {"id": 1, "text": "method worker:\n  worker_count: 5"},
     ]
     assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_spaced_ini_option_still_supersedes_without_inline_event_fields():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nread_timeout ms=5000"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nread_timeout ms=8000"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_spaced_option_value_may_contain_an_equals_sign():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old=value"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new=value"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_comma_delimited_spaced_key_value_events_are_not_settings():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991,status=paid"},
+        {"id": 1, "text": "payment_gateway order=992,status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_single_field_spaced_key_value_rows_are_preserved_when_unscoped():
+    scored = [
+        {"id": 0, "text": "payment_gateway order=991"},
+        {"id": 1, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_single_field_spaced_ini_option_is_scoped_as_a_setting():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_quoted_separator_does_not_make_a_scoped_option_an_event():
+    scored = [
+        {"id": 0, "text": '[server]\nserver_port=8000\nredirect_template target="old,status=paid"'},
+        {"id": 1, "text": '[server]\nserver_port=8001\nredirect_template target="new,status=paid"'},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_unquoted_separator_still_marks_a_multi_field_event_in_scope():
+    scored = [
+        {"id": 0, "text": "[server]\npayment_gateway order=991 status=paid"},
+        {"id": 1, "text": "[server]\npayment_gateway order=992 status=failed"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_yaml_reassignment_across_header_only_blocks_does_not_crash():
+    scored = [
+        {"id": 0, "text": "database:"},
+        {"id": 1, "text": "  host_setting: a"},
+        {"id": 2, "text": "  host_setting: b"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+def test_mixed_output_section_heading_does_not_make_single_field_events_settings():
+    scored = [
+        {"id": 0, "text": "[server]\nworker started\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\nworker started\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_heading_only_single_field_event_rows_do_not_supersede():
+    scored = [
+        {"id": 0, "text": "[server]\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_split_ini_section_still_scopes_a_confirmed_spaced_option():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "redirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {2, 3}
+
+
+
+def test_settings_evidence_does_not_cross_ordinary_output_into_repeated_heading():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "ordinary startup output\n[server]\npayment_gateway order=991"},
+        {"id": 2, "text": "[server]\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_comment_only_assignment_is_not_settings_evidence():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port= ; fill in\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port= ; fill in\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_valid_spaced_option_in_later_repeated_section_still_supersedes():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_severity_prefixed_output_does_not_confirm_event_rows_as_settings():
+    scored = [
+        {"id": 0, "text": "[server]\nINFO server_port=8000\npayment_gateway order=991"},
+        {"id": 1, "text": "[server]\nINFO server_port=8001\npayment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+
+def test_non_string_scored_text_does_not_interrupt_scope_scan():
+    scored = [
+        {"id": 0, "text": {"unexpected": True}},
+        {"id": 1, "text": "connect_timeout_ms = 30000"},
+        {"id": 2, "text": "connect_timeout_ms = 5000"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+
+def test_multi_field_event_breaks_confirmed_section_before_later_event_blocks():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_inline_comment_key_value_example_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old  # example status=paid"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_semicolon_field_separator_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 ;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_hash_reference_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 #42 status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_comment_only_setting_value_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target= # example status=paid"},
+        {"id": 2, "text": "[server]\nserver_port=8002\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {1, 2}
+
+
+
+def test_compact_hash_comment_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #TODO: use status=paid"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_spaced_semicolon_field_separator_is_not_a_comment_in_event_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 ; status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_semicolon_inside_connection_string_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[db]\nserver_port=8000\ndatabase_primary connection=Host=old;Port=5432"},
+        {"id": 1, "text": "[db]\nserver_port=8001\ndatabase_primary connection=Host=new;Port=5432"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_empty_event_field_before_semicolon_separator_preserves_order_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order= ; status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_compact_semicolon_event_separator_preserves_order_rows():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_numbered_reference_with_colon_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 #42: status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_jdbc_url_semicolon_property_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[db]\nserver_port=8000\ndatabase_primary url=jdbc:postgresql://old/db;databaseName=orders"},
+        {"id": 1, "text": "[db]\nserver_port=8001\ndatabase_primary url=jdbc:postgresql://new/db;databaseName=orders"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+def test_numbered_comment_prose_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #42: use databaseName=orders"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_quoted_ticket_label_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 \"#42: pending\" status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_semicolon_after_quoted_url_is_still_an_event_separator():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=\"jdbc:postgresql://old/db\";status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_quoted_prose_in_numbered_comment_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=old #42: \"use\" status=paid"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_unquoted_field_boundary_scales_linearly_on_long_compound_values():
+    import time
+
+    def elapsed(chars):
+        unit = "x=" + "a" * 20 + ";status=paid"
+        value = (unit * (chars // len(unit) + 1))[:chars]
+        samples = []
+        for _ in range(4):
+            start = time.perf_counter()
+            supersession._unquoted_field_boundary(value)
+            samples.append(time.perf_counter() - start)
+        return min(samples)
+
+    short = elapsed(20_000)
+    long = elapsed(80_000)
+    assert long < max(short * 8, short + 0.02)
+
+
+
+def test_url_detection_does_not_cross_quoted_text():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=foo:\"bar\"//host;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_escaped_apostrophe_inside_scoped_setting_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target='it\\'s old status=paid'"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target='it\\'s new status=paid'"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_prefixed_quoted_scoped_setting_does_not_close_confirmed_section():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nredirect_template target=r'old status=paid'"},
+        {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=r'new status=paid'"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_unterminated_url_apostrophe_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway request=?q=r's status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_multiline_value_keeps_section_active_for_scoped_replacement():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nnotes = \"\"\"\ninner text\n\"\"\""},
+        {"id": 1, "text": "redirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 2, 3}
+
+
+def test_multiline_string_contents_do_not_confirm_a_settings_section():
+    scored = [
+        {"id": 0, "text": "[server]\nx = \"\"\"\nserver_port=8000\n\"\"\"\nredirect_template target=old"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_block_closing_multiline_value_is_not_deleted_with_following_setting():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nnotes = \"\"\"\ninner text"},
+        {"id": 1, "text": "\"\"\"\nredirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+def test_deletion_check_rejects_block_starting_inside_multiline_string():
+    assert not supersession._pure_assignments(
+        "redirect_template target=old",
+        ("server", ()),
+        {(("server", ()), 1)},
+        (1, 1),
+        '"""',
+    )
+
+
+
+def test_unterminated_multiline_assignment_does_not_confirm_events_as_settings():
+    scored = [
+        {"id": 0, "text": "[server]"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+        {"id": 3, "text": "notes = \"\"\""},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+
+def test_event_multiline_payload_does_not_continue_settings_confirmation():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "payment_gateway order=991 payload=\"\"\""},
+        {"id": 2, "text": "\"\"\""},
+        {"id": 3, "text": "payment_gateway order=992"},
+        {"id": 4, "text": "payment_gateway order=993"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3, 4}) == {0, 1, 2, 3, 4}
+
+
+def test_dedented_unfinished_multiline_does_not_confirm_mapping_events():
+    scored = [
+        {"id": 0, "text": "database:"},
+        {"id": 1, "text": "  payment_gateway order=991"},
+        {"id": 2, "text": "  payment_gateway order=992"},
+        {"id": 3, "text": "notes = \"\"\""},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}
+
+
+
+def test_closed_multiline_assignment_can_confirm_its_section():
+    text = "[server]\nnotes = \"\"\"\nbody\n\"\"\""
+    assert supersession._confirmed_settings_scopes([text]) == {(("server", ()), 1)}
+
+
+def test_unclosed_multiline_assignment_does_not_confirm_its_section():
+    text = "[server]\nnotes = \"\"\"\nbody"
+    assert supersession._confirmed_settings_scopes([text]) == set()
