@@ -1918,3 +1918,21 @@ def test_severity_prefixed_boolean_message_still_closes_configuration_scope():
     result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "alpha:",
+        "  node:",
+        "    timeout_ms: 1000",
+        "",
+        "    endpoints:",
+        "  another:",
+        "    other: 1",
+        "",
+        "alpha timeout_ms is now 2000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "alpha endpoints", ccr=False, citations=False)
+    assert "  node:\n    endpoints:" in result.compressed_text

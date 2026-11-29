@@ -1445,6 +1445,10 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
                 if opener[1] == element[1] or not depends_on_element():
                     return True
                 continue
+            if (kind == "yaml" and element[0] == "par" and len(element) > 5
+                    and len(state[1]) > len(element[4])
+                    and _yaml_scope_depends(tuple(state[1]), (), element, state)):
+                return False
             if (opener[0] == "par" and kind == "yaml"
                     and (line == header or _code_part(line).rstrip() == header_code)
                     and (len(opener) < 5
