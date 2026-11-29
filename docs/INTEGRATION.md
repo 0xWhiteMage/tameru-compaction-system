@@ -212,4 +212,7 @@ Whatever the harness, follow the rules below and the [repository guide](REPOSITO
   `screened` is independent of fallback status: trust screening removed
   instruction-shaped content and the engine returned bounded safe text rather than the
   original. Adapters may retain that screened result even when it is not an ordinary
-  compression win; they must not replace it with the unscreened original.
+  compression win; they must not replace it with the unscreened original. Each host
+  still owns its final replacement limit: when the engine's safe text does not fit the
+  host's row or message budget, the host must use its bounded withholding form or
+  decline explicitly rather than enlarging the replacement or restoring the original.
