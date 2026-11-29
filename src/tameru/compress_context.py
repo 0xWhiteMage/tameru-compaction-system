@@ -336,7 +336,7 @@ _FRAME_LINE_RE = re.compile(
     r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}"         # PHP numbered frame
     r")"
 )
-_TABLE_ROW_RE = re.compile(r"^[^\s].*(?:\t|\||,\s|\s{2,}\S)")
+_TABLE_ROW_RE = re.compile(r"^[^\s](?=[^\r\n]*?(?:\t|\||,\s|\s{2,}\S))")
 _JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
@@ -487,18 +487,27 @@ def _fold_line_is_provenance_consistent(
 def _fold_lines_with_provenance(text: str) -> set[int]:
     """Indices (into ``text.split("\\n")``) of fold lines whose claim holds."""
     lines = text.split("\n")
-    others = [strip_ansi(ln) for ln in lines if ln.strip()]
+    cleaned = [strip_ansi(ln) for ln in lines]
+    folds = [
+        (i, clean) for i, clean in enumerate(cleaned)
+        if clean.strip() and any(rx.match(clean) for rx in _FOLD_LINE_RES)
+    ]
+    if not folds:
+        return set()
+    others = [clean for clean in cleaned if clean.strip()]
     # The proof is a property of the whole text, not of each fold's position.
-    # Compute it once: rescanning every ordinary record for every fold made
-    # combined logs quadratic in the number of folds.
-    has_frame = any(_FRAME_LINE_RE.match(ln) for ln in others)
-    has_table_row = any(_TABLE_ROW_RE.match(ln) for ln in others)
-    has_json_shape = any(_JSON_SHAPE_RE.match(ln) for ln in others)
+    # Compute each kind only when a fold claims it: ordinary padded logs never
+    # pay the table-row scan merely because another artifact token was present.
+    need_frame = any(re.match(r"^\.\.\. \d{1,12} frames omitted$", clean.strip()) for _, clean in folds)
+    need_table = any(re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", clean.strip()) for _, clean in folds)
+    need_json = any(re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", clean.strip()) for _, clean in folds)
+    has_frame = need_frame and any(_FRAME_LINE_RE.match(ln) for ln in others)
+    has_table_row = need_table and any(_TABLE_ROW_RE.match(ln) for ln in others)
+    has_json_shape = need_json and any(_JSON_SHAPE_RE.match(ln) for ln in others)
     return {
-        i for i, ln in enumerate(lines)
-        if any(rx.match(strip_ansi(ln)) for rx in _FOLD_LINE_RES)
-        and _fold_line_is_provenance_consistent(
-            strip_ansi(ln),
+        i for i, clean in folds
+        if _fold_line_is_provenance_consistent(
+            clean,
             has_frame=has_frame,
             has_table_row=has_table_row,
             has_json_shape=has_json_shape,
