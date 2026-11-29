@@ -1417,3 +1417,23 @@ def test_closed_multiline_assignment_can_confirm_its_section():
 def test_unclosed_multiline_assignment_does_not_confirm_its_section():
     text = "[server]\nnotes = \"\"\"\nbody"
     assert supersession._confirmed_settings_scopes([text]) == set()
+
+
+def test_closed_section_log_line_does_not_scope_later_telemetry_events():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nINFO: worker running"},
+        {"id": 1, "text": "telemetry_reading=41"},
+        {"id": 2, "text": "telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_live_section_without_log_interruption_still_supersedes():
+    from tameru.supersession import apply_supersession
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000"},
+        {"id": 1, "text": "telemetry_reading=41"},
+        {"id": 2, "text": "telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 2}

@@ -296,6 +296,15 @@ _GENERIC_EQ_KEYS = frozenset(
 )
 
 
+def _severity_prefixed_key(key: str) -> bool:
+    """True when an assignment-shaped line opens as a log severity."""
+    first = key.split(None, 1)[0] if key.split() else ""
+    severities = {"info", "error", "warn", "warning", "debug", "trace",
+                  "fatal", "critical", "panic", "notice"}
+    return ((first.isupper() and first.casefold() in severities)
+            or (" " in key and first.casefold() in severities))
+
+
 def _distinctive_key(key: str, op: str) -> bool:
     """A key specific enough that two different values for it cannot both
     be current. Short and generic words (``note``, ``result``, ``value``)
@@ -312,11 +321,7 @@ def _distinctive_key(key: str, op: str) -> bool:
     # severities get the same reading only when the token prefixes a longer
     # spaced key: `debug = true` remains a setting, while
     # `debug core_loop: iteration 5` remains a log event.
-    first = key.split(None, 1)[0] if key.split() else ""
-    severities = {"info", "error", "warn", "warning", "debug", "trace",
-                  "fatal", "critical", "panic", "notice"}
-    if ((first.isupper() and first.casefold() in severities)
-            or (" " in key and first.casefold() in severities)):
+    if _severity_prefixed_key(key):
         return False
     # A spaced key is prose unless it carries technical punctuation —
     # `gold_torus position` is a state-report field, but the word run in
@@ -679,8 +684,13 @@ def _scope_identity(state: list) -> tuple:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 7:
-        state.append(0 if len(state) == 6 else None)
+    while len(state) <= 8:
+        if len(state) == 6:
+            state.append(0)
+        elif len(state) == 8:
+            state.append(False)
+        else:
+            state.append(None)
     if state[6] is None:
         state[6] = 0
 
@@ -697,17 +707,23 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
+        state[8] = False
     elif kind == "str":
         if not in_string:
             m = _ASSIGN_RE.match(line)
             if not (m and not _comment_only_value(m)
+                    and not _severity_prefixed_key(m["key"])
                     and not _spaced_equals_event(m, line, True)):
                 state[7] = None
     elif stripped.startswith(("#", ";")):
         pass
     else:
         m = _ASSIGN_RE.match(line)
-        if kind is not None or m is None or _spaced_equals_event(m, line, True):
+        if m is not None and _severity_prefixed_key(m["key"]):
+            if state[7] is not None and (state[0] or state[1]):
+                state[8] = True
+            state[7] = None
+        elif kind is not None or m is None or _spaced_equals_event(m, line, True):
             state[7] = None
     return state[7]
 
@@ -782,6 +798,8 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
+        if len(state) > 8 and state[8]:
+            continue
         if m and not _spaced_equals_event(m, line, in_setting_scope) and not comment_val \
                 and _distinctive_key(m["key"], m["op"]):
             if state[0] == _FENCED_SCOPE:
@@ -1160,7 +1178,7 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
-                       start_segment_state: tuple[int, int | None] | None = None,
+                       start_segment_state: tuple[int, int | None, bool] | tuple[int, int | None] | None = None,
                        start_string_state: str | None = None) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
@@ -1173,7 +1191,9 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     state = _scope_state(scope)
     _config_segment_state(state)
     if start_segment_state is not None:
-        state[6], state[7] = start_segment_state
+        state[6], state[7] = start_segment_state[:2]
+        if len(start_segment_state) > 2:
+            state[8] = start_segment_state[2]
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()
@@ -1193,6 +1213,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
+        if len(state) > 8 and state[8]:
+            return False
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
@@ -1299,14 +1321,15 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     )
     defines: dict[int, list[tuple[str, str]]] = {}
     enters: dict[int, tuple] = {}
-    segment_enters: dict[int, tuple[int, int | None]] = {}
+    segment_enters: dict[int, tuple[int, int | None, bool]] = {}
     string_enters: dict[int, str | None] = {}
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
         enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
-        segment_enters[i] = (scope_state[6], scope_state[7])
+        segment_enters[i] = (scope_state[6], scope_state[7],
+                             bool(len(scope_state) > 8 and scope_state[8]))
         string_enters[i] = scope_state[5]
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes)
