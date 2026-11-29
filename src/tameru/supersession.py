@@ -587,9 +587,11 @@ def _unquoted_field_boundary(value: str) -> bool:
                 escaped = True
             elif ch == quote:
                 quote = None
+                unquoted_tail = ""
             continue
         if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
             quote = ch
+            unquoted_tail = ""
             continue
         if ch in " \t," and _FIELD_START_RE.match(value, i + 1) is not None:
             return True

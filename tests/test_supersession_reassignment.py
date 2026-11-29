@@ -1260,3 +1260,13 @@ def test_unquoted_field_boundary_scales_linearly_on_long_compound_values():
     short = elapsed(20_000)
     long = elapsed(80_000)
     assert long < max(short * 8, short + 0.02)
+
+
+
+def test_url_detection_does_not_cross_quoted_text():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=foo:\"bar\"//host;status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
