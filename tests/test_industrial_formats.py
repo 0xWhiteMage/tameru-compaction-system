@@ -1334,6 +1334,7 @@ def test_adjacent_bracketed_log_levels_do_not_block_compaction():
     from tameru.structured_reports import _json_structured_suffix
     assert not _json_structured_suffix("[0xABCD] [INFO] worker started")
     assert not _json_structured_suffix("[nan] [INFO] worker started")
+    assert not _json_structured_suffix("[0xABCD] [0xABCE] worker started")
     text = ('{"status":"OK"}\n'
             + "\n".join("[0x1234] [INFO] processed batch %d" % i for i in range(100))
             + "\nERROR: task rolled back")
@@ -1352,3 +1353,18 @@ def test_malformed_unquoted_object_after_hex_array_fails_open_end_to_end():
                         for i in range(100)))
     result = compress_context(text, "status", ccr=False, citations=False)
     assert result.compressed_text == text
+
+
+def test_colon_delimited_log_tags_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_adjacent_array_shape
+    assert not _json_adjacent_array_shape('{INFO:worker-alpha} heartbeat received')
+    assert _json_adjacent_array_shape('{status: "pending"} trailing')
+    text = ('{"status":"OK"}\n'
+            + "\n".join("[0x%04x] {INFO:worker-alpha} heartbeat received" % i
+                        for i in range(100))
+            + "\nERROR: task rolled back")
+    result = compress_context(text, "rolled back", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert len(result.compressed_text) < len(text)
+    assert "ERROR: task rolled back" in result.compressed_text

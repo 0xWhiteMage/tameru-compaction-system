@@ -284,26 +284,96 @@ def _json_literal_array_shape(rest: str) -> bool:
     return pos == len(rest) or rest[pos] in ',]' or rest[pos].isspace()
 
 
+def _json_object_close(text: str) -> int | None:
+    """Lexically locate the closing brace of a same-line object candidate."""
+    depth = 0
+    quote = None
+    escaped = False
+    for pos, ch in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return pos
+    return None
+
+
 def _json_adjacent_array_shape(text: str) -> bool:
-    """Bounded lexical shape check for an adjacent array/object candidate."""
-    if not text.startswith(('[', '{')):
-        return False
-    rest = text[1:].lstrip()
-    if not rest:
-        return True
-    if (rest[0] in '{["\'}]'
-            or (text[0] == '{' and (
-                _JSON_KEY_LINE_RE.match(rest)
-                or re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*:", rest)))):
-        return True
-    nonfinite = _JSON_NONFINITE_TOKEN_RE.match(rest)
-    if nonfinite is not None:
-        pos = nonfinite.end()
-        return pos == len(rest) or rest[pos] in ',] \t\r\n'
-    if _JSON_HEX_ARRAY_RE.match(rest):
-        return True
-    return (_json_literal_array_shape(rest)
-            or _json_numeric_array_shape(rest))
+    """Bounded lexical shape check for adjacent array/object candidates."""
+    current = text
+    scans = 0
+    while current.startswith(('[', '{')) and scans < 8:
+        scans += 1
+        rest = current[1:].lstrip()
+        if not rest:
+            return True
+        if current[0] == '{':
+            key_match = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\s*:", rest)
+            if not (rest[0] in '{["\'}]'
+                    or _JSON_KEY_LINE_RE.match(rest) or key_match):
+                return False
+            log_key = (key_match is not None
+                       and key_match.group(1).isupper()
+                       and key_match.group(1).casefold()
+                       in {"info", "error", "warn", "warning", "debug", "trace",
+                           "fatal", "critical", "panic", "notice"})
+            close = _json_object_close(current)
+            if close is None:
+                return True
+            tail = current[close + 1:].lstrip()
+            if not tail or tail.startswith((',', ']')):
+                return True
+            if tail.startswith(('[', '{')):
+                current = tail
+                continue
+            return not log_key
+        if rest[0] in '{["\'}]':
+            return True
+        token = _JSON_HEX_ARRAY_RE.match(rest)
+        is_hex = token is not None
+        if token is None:
+            token = _JSON_NONFINITE_TOKEN_RE.match(rest)
+        if token is not None:
+            pos = token.end()
+            if pos == len(rest) or rest[pos] == ',':
+                return True
+            if rest[pos] == ']':
+                tail = rest[pos + 1:].lstrip()
+                if not tail or tail.startswith((',', ']')):
+                    return True
+                if tail.startswith(('[', '{')):
+                    current = tail
+                    continue
+                return False
+            if not rest[pos].isspace():
+                return False
+            while pos < len(rest) and rest[pos] in ' \t':
+                pos += 1
+            if pos == len(rest) or rest[pos] == ',':
+                return True
+            if rest[pos] == ']':
+                tail = rest[pos + 1:].lstrip()
+                if not tail or tail.startswith((',', ']')):
+                    return True
+                if tail.startswith(('[', '{')):
+                    current = tail
+                    continue
+                return False
+            return is_hex
+        return (_json_literal_array_shape(rest)
+                or _json_numeric_array_shape(rest))
+    return True
 
 
 def _json_closing_array_tail_shape(tail: str) -> bool:
