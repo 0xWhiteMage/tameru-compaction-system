@@ -809,6 +809,16 @@ def test_malformed_object_suffix_with_hyphenated_key_preserves_original():
 
 
 
+def test_json_scalar_before_pretty_notebook_preserves_original():
+    import json as _json
+    summary = '{"failed": 1, "suite": "orders"}'
+    source, _ = _notebook()
+    notebook = _json.dumps(_json.loads(source), indent=1)
+    text = summary + "\n42\n" + notebook
+    result = compress_context(text, "failed suite", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
 def test_json_summary_before_report_and_long_logs_preserves_original():
     summary = '{"failed": 1, "suite": "orders"}'
     report = '{"errors":[{"message":"checkout failed"}],"data":null}'

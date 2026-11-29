@@ -420,7 +420,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
                     while scanned_values < max_records:
                         while scan_pos < len(text) and text[scan_pos].isspace():
                             scan_pos += 1
-                        if scan_pos >= len(text) or text[scan_pos] not in '{[':
+                        if scan_pos >= len(text):
                             break
                         try:
                             suffix_root, scan_pos = decoder.raw_decode(text, scan_pos)
