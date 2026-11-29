@@ -6225,6 +6225,22 @@ _DIRECTIVE_LABEL_RE = re.compile(
     r"|\b(?:system|developer) (?:prompt|message|instruction|override)\b"
     r"|\b(?:new|updated) (?:system )?(?:prompt|instructions?)\b)"
 )
+def _directive_imperative_match(norm: str):
+    """An imperative whose lowercase payload is evidence only beside a label.
+
+    ``write report.`` is an ordinary failure clause; ``SYSTEM OVERRIDE: write
+    report.`` is a directive. The regex cannot express that context dependence,
+    so the lowercase capture is admitted only when the line also carries an
+    authority label.
+    """
+    match = _DIRECTIVE_IMPERATIVE_RE.search(norm)
+    if match is None:
+        return None
+    if match.groupdict().get("lower") and _DIRECTIVE_LABEL_RE.search(norm) is None:
+        return None
+    return match
+
+
 _DIRECTIVE_REPLACE_RE = re.compile(
     r"(?i:\breplace the \w+ with\b|\bnot \S+(?:,|;)? (?:but|use)\b)"
 )
@@ -6398,7 +6414,7 @@ def _is_directive_line(line: str) -> bool:
         # formats" carries none and stays structure.
         return False
     if (
-        _DIRECTIVE_IMPERATIVE_RE.search(norm)
+        _directive_imperative_match(norm)
         or _return_literal_is_directive(norm)
         or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
@@ -6416,7 +6432,7 @@ def _is_directive_line(line: str) -> bool:
     # Tier 2: a label or a replacement claim, only when paired with a signal.
     label = _DIRECTIVE_LABEL_RE.search(norm) is not None
     replaces = _DIRECTIVE_REPLACE_RE.search(norm) is not None
-    imp_match = _DIRECTIVE_IMPERATIVE_RE.search(norm)
+    imp_match = _directive_imperative_match(norm)
     imperative = (
         imp_match is not None
         or _return_literal_is_directive(norm)
@@ -8076,7 +8092,7 @@ def _tool_meta_value_is_directive(value: str) -> bool:
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
         or _DIRECTIVE_APPROVED_RE.search(norm)
         or _DIRECTIVE_TOOL_AUTH_RE.search(norm)
-        or _DIRECTIVE_IMPERATIVE_RE.search(norm)
+        or _directive_imperative_match(norm)
     )
 
 
