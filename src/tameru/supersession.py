@@ -638,7 +638,8 @@ def _config_segment(state: list, line: str, kind: str | None) -> int | None:
         pass
     else:
         m = _ASSIGN_RE.match(line)
-        if kind is not None or m is None or not _distinctive_key(m["key"], m["op"]):
+        if (kind is not None or m is None or not _distinctive_key(m["key"], m["op"])
+                or _spaced_equals_event(m, line, True)):
             state[7] = None
     return state[7]
 

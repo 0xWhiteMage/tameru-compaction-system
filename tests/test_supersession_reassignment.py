@@ -1094,3 +1094,13 @@ def test_non_string_scored_text_does_not_interrupt_scope_scan():
         {"id": 2, "text": "connect_timeout_ms = 5000"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 2}
+
+
+
+def test_multi_field_event_breaks_confirmed_section_before_later_event_blocks():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
