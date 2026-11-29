@@ -861,7 +861,10 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
             elif minted is not None and kind == "yaml":
-                minted.append(("par", state[1][-1][1], line))
+                occurrence = 1
+                if len(state) > 10:
+                    occurrence = state[10].get(_scope_identity(state), 1)
+                minted.append(("par", state[1][-1][1], line, occurrence))
             continue
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
@@ -1443,8 +1446,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     for i in range(len(scored)):
         text = scored[i].get("text", "")
         minted: list[tuple[str, str]] = []
-        enters[i] = (scope_state[0], tuple(scope_state[1]))
         _config_segment_state(scope_state)
+        parent_names = tuple(p for _indent, p in scope_state[1])
+        parent_occurrences = tuple(
+            scope_state[10].get((scope_state[0], parent_names[:index + 1]), 1)
+            for index in range(len(parent_names))
+        )
+        enters[i] = (scope_state[0], tuple(scope_state[1]), parent_occurrences)
         segment_enters[i] = (scope_state[6], scope_state[7],
                              bool(len(scope_state) > 8 and scope_state[8]),
                              scope_state[9] if len(scope_state) > 9 else None)
@@ -1504,7 +1512,11 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
                       or (element[0] == "par"
-                          and any(p == element[1] for _i, p in enters[i][1])))
+                          and any(p == element[1]
+                                  and (len(element) < 4
+                                       or len(enters[i]) < 3
+                                       or enters[i][2][index] == element[3])
+                                  for index, (_i, p) in enumerate(enters[i][1]))))
                  and element not in defines.get(i, ())),
                 None,
             )

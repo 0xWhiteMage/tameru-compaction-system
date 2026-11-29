@@ -1692,3 +1692,15 @@ def test_reopened_yaml_scope_cannot_cross_log_boundary_but_reassigns_inside():
     assert "connect_timeout_ms=3000" in result.compressed_text
     assert "connect_timeout_ms=5000" not in result.compressed_text
     assert "connect_timeout_ms=7000" in result.compressed_text
+
+
+def test_reopened_yaml_header_restored_for_its_own_occurrence():
+    scored = _scored(
+        "server:\n  worker:\n    connect_timeout_ms=3000\n    INFO worker_id=worker01",
+        "  worker:\n    connect_timeout_ms=5000",
+        "    connect_timeout_ms=7000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {0, 2}
+    assert scored[2]["text"].startswith("  worker:\n")
+    assert scored[2]["emit_prefix"] == ["  worker:"]
