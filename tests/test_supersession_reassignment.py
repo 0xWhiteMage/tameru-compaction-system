@@ -1213,3 +1213,22 @@ def test_numbered_comment_prose_does_not_close_confirmed_section():
         {"id": 1, "text": "[server]\nserver_port=8001\nredirect_template target=new"},
     ]
     assert apply_supersession(scored, {0, 1}) == {1}
+
+
+
+def test_quoted_ticket_label_does_not_hide_event_fields():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=990 \"#42: pending\" status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_semicolon_after_quoted_url_is_still_an_event_separator():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\npayment_gateway order=\"jdbc:postgresql://old/db\";status=paid"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}

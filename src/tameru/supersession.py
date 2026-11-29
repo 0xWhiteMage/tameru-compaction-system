@@ -549,6 +549,29 @@ _EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_./-]*=")
 _NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;:])")
 
 
+def _unquoted_spelling(value: str) -> str:
+    """Value text with quoted contents blanked at the same offsets."""
+    out = []
+    quote = None
+    escaped = False
+    for i, ch in enumerate(value):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            out.append(" ")
+            continue
+        if ch in ("\"", "'") and (i == 0 or value[i - 1] in _QUOTE_OPENERS):
+            quote = ch
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _unquoted_field_boundary(value: str) -> bool:
     """A whitespace/comma key=value boundary outside quoted value text."""
     quote = None
@@ -568,7 +591,7 @@ def _unquoted_field_boundary(value: str) -> bool:
             return True
         elif (ch == ";" and _EVENT_SEMICOLON_FIELD_RE.match(value, i + 1) is not None
               and (i == 0 or value[i - 1] in " \t,"
-                   or ("=" not in value[:i] and "://" not in value[:i]))):
+                   or ("=" not in _unquoted_spelling(value[:i]) and "://" not in _unquoted_spelling(value[:i])))):
             return True
     return False
 
@@ -592,7 +615,7 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
         comment = _code_comment_pos(line, comment + 1)
     if comment is not None and comment >= m.start("val"):
         value = line[m.start("val"):comment]
-    hash_comment = re.search(r"#[0-9]+:\s*", value)
+    hash_comment = re.search(r"#[0-9]+:\s*", _unquoted_spelling(value))
     if (hash_comment is not None
             and _FIELD_START_RE.match(value, hash_comment.end()) is None):
         value = value[:hash_comment.start()]
