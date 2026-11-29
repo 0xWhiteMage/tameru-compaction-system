@@ -1352,17 +1352,28 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
 
 
 def _opens_with_header(text: str, header: str) -> bool:
-    """True when ``header`` appears before any content line in ``text``."""
+    """True when ``header`` appears before content needing its scope."""
+    header_indent = len(header) - len(header.lstrip())
+    yaml_target = not header.lstrip().startswith("[")
+    header_code = _code_part(header).rstrip()
+    scope_stack = [(header_indent, True)] if yaml_target else []
     for line in (text or "").split("\n"):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")):
             continue
-        if line == header:
+        if line == header or _code_part(line).rstrip() == header_code:
             return True
+        indent = len(line) - len(line.lstrip())
+        if yaml_target:
+            while scope_stack and scope_stack[-1][0] >= indent:
+                scope_stack.pop()
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line) is not None:
+            if yaml_target:
+                scope_stack.append((indent, False))
             continue
         if _ASSIGN_RE.match(line) is not None:
-            return False
+            if not yaml_target or (scope_stack and scope_stack[-1][1]):
+                return False
     return False
 
 

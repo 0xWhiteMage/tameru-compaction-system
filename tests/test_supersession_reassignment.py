@@ -1769,3 +1769,29 @@ def test_prose_before_reopened_ini_heading_does_not_force_duplicate_restoration(
     assert apply == {1}
     assert scored[1].get("emit_prefix") is None
     assert scored[1]["text"] == "operator note\n[server]\nconnect_timeout_ms=5000"
+
+
+def test_opening_header_scan_ignores_dedented_sibling_settings():
+    text = "  sibling_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert supersession._opens_with_header(text, "  worker:")
+    dependent = "    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(dependent, "  worker:")
+
+
+def test_opening_header_scan_resumes_after_nested_child_scope():
+    text = "    backup:\n      mode=fast\n    connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert not supersession._opens_with_header(text, "  worker:")
+    unrelated = "    backup:\n      connect_timeout_ms=5000\n  worker:\n    connect_timeout_ms=7000"
+    assert supersession._opens_with_header(unrelated, "  worker:")
+
+
+def test_dedented_sibling_before_reopened_yaml_heading_keeps_header_single():
+    scored = [
+        {"text": "server:\n  worker:\n    connect_timeout_ms=3000\n    database_state=down"},
+        {"text": "  sibling_timeout_ms=5000\n  worker:\n    database_state is now healthy"},
+    ]
+    apply = supersession.apply_supersession(scored, {0, 1})
+    assert apply == {1}
+    assert scored[1].get("emit_prefix") == ["server:"]
+    assert "sibling_timeout_ms=5000" in scored[1]["text"]
+    assert "database_state is now healthy" in scored[1]["text"]
