@@ -6866,7 +6866,7 @@ def _split_mixed_trust_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, An
         # The overwhelming majority of blocks hold no flagged line at all;
         # the cheap substring reject keeps the per-line scan off the hot path.
         # The tokens are matched case-insensitively (``Ignore``/``IGNORE``).
-        lowered = text.lower()
+        lowered = _normalise_instruction_text(text).lower()
         if not any(tok in lowered for tok in _TRUST_TOKENS):
             out.append({**b, "id": len(out)})
             continue
