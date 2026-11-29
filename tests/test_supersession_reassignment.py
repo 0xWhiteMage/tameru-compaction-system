@@ -1338,3 +1338,14 @@ def test_deletion_check_rejects_block_starting_inside_multiline_string():
         (1, 1),
         '"""',
     )
+
+
+
+def test_unterminated_multiline_assignment_does_not_confirm_events_as_settings():
+    scored = [
+        {"id": 0, "text": "[server]"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+        {"id": 3, "text": "notes = \"\"\""},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 1, 2, 3}

@@ -723,7 +723,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             m = _ASSIGN_RE.match(line)
             segment = _config_segment(state, line, kind)
             if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
-                    and not (kind == "str" and in_string)
+                    and kind != "str"
                     and _distinctive_key(m["key"], m["op"])
                     and state[0] != _FENCED_SCOPE and segment is not None
                     and (state[0] or state[1])):
