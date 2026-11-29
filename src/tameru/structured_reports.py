@@ -246,9 +246,36 @@ def _valid_json_lines(text: str, max_records: int, max_record_chars: int, max_fi
 
 REPORT_FORMATS = frozenset({'sarif', 'notebook', 'graphql', 'lcov', 'junit'})
 
+# A document is a JSON report only when most of its lines are JSON records.
+# Below this share it merely LEADS with JSON (a summary line before a log
+# dump), and the report path must decline rather than fail the call open.
+_REPORT_JSON_SHARE = 0.5
+
+
+def _json_share(text: str) -> float:
+    """Fraction of non-blank lines that look like JSON (open a record).
+
+    A tool result can legitimately lead with one JSON object and then hold
+    prose or log rows (a summary line before a dump). Requiring the whole
+    document to *start* with ``{`` alone let a single caller-authored line
+    divert the entire document into the report path, where a "malformed JSON"
+    verdict fails the call open and returns the whole input — a savings DoS
+    from one line (``{"a": 1}`` at the head of a 17 KB log did it).
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return 0.0
+    jsonish = sum(1 for line in lines if line.lstrip().startswith(("{", "[")))
+    return jsonish / len(lines)
+
 
 def select_report(text, matches, *, max_records, max_record_chars, max_fields, gap_marker=None):
     if not text.lstrip().startswith('{'):
+        return None
+    # A document that only LEADS with JSON is not a JSON report: decline so
+    # the ordinary extractive path compresses the rest. This is what keeps one
+    # caller-authored ``{"a": 1}`` line from failing the whole call open.
+    if _json_share(text) < _REPORT_JSON_SHARE:
         return None
     hint = ('sarif' if '"runs"' in text and _SARIF_VERSION.search(text) else
             'notebook' if '"cells"' in text and ('"cell_type"' in text or '"nbformat"' in text) else
