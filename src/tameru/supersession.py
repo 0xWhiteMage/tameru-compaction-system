@@ -692,6 +692,27 @@ def _scope_within(scope: tuple, boundary: tuple) -> bool:
     return section == b_section and parents[:len(b_parents)] == b_parents
 
 
+def _log_boundary_list(state: list) -> list:
+    """Active log-boundary scopes, accepting older single-scope state."""
+    if len(state) <= 9 or state[9] is None:
+        return []
+    return list(state[9]) if isinstance(state[9], list) else [state[9]]
+
+
+def _set_log_boundaries(state: list, boundaries: list) -> None:
+    if len(state) > 8:
+        state[8] = bool(boundaries)
+    if len(state) > 9:
+        state[9] = boundaries or None
+
+
+def _active_log_boundaries(state: list) -> list:
+    """Log boundaries whose scope subtree still contains the current line."""
+    current = _scope_identity(state)
+    return [b for b in _log_boundary_list(state)
+            if _scope_within(current, b)]
+
+
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
@@ -735,18 +756,12 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
-        inherited = (kind == "yaml" and len(state) > 9 and state[8]
-                     and state[9] is not None
-                     and _scope_within(_scope_identity(state), state[9]))
-        if not inherited:
-            state[8] = False
-            if len(state) > 9:
-                state[9] = None
+        # A nested YAML mapping remains inside any active ancestor boundary;
+        # a sibling mapping or a new INI section is outside those scopes.
+        boundaries = _active_log_boundaries(state) if kind == "yaml" else []
+        _set_log_boundaries(state, boundaries)
     else:
-        if len(state) > 9 and state[8] and state[9] is not None \
-                and not _scope_within(_scope_identity(state), state[9]):
-            state[8] = False
-            state[9] = None
+        _set_log_boundaries(state, _active_log_boundaries(state))
         if kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
@@ -760,14 +775,15 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             m = _ASSIGN_RE.match(line)
             if m is not None and _severity_log_assignment(m):
                 if state[0] or state[1]:
-                    state[8] = True
-                    if len(state) > 9:
-                        state[9] = _scope_identity(state)
+                    boundaries = _active_log_boundaries(state)
+                    current = _scope_identity(state)
+                    if current not in boundaries:
+                        boundaries.append(current)
+                    _set_log_boundaries(state, boundaries)
                 state[7] = None
             elif kind is not None or m is None or _spaced_equals_event(m, line, True):
                 state[7] = None
     return state[7]
-
 
 def _comment_only_value(m) -> bool:
     val = m["val"].lstrip()
@@ -900,7 +916,7 @@ def _scope_state(scope) -> list:
         if len(scope) > 4:
             state[9] = scope[4]
         elif state[8]:
-            state[9] = _scope_identity(state)
+            state[9] = [_scope_identity(state)]
     return state
 
 
@@ -1267,7 +1283,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         if len(start_segment_state) > 3:
             state[9] = start_segment_state[3]
         elif state[8]:
-            state[9] = _scope_identity(state)
+            state[9] = [_scope_identity(state)]
     positive_settings = _positive_settings_context(text)
     for line in (text or "").split("\n"):
         s = line.strip()

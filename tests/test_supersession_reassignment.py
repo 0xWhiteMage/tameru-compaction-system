@@ -1612,7 +1612,7 @@ def test_nested_log_boundary_pops_with_its_scope():
     assert new in result.compressed_text
 
 
-def test_outer_log_boundary_survives_nested_scope():
+def test_outer_log_boundary_survives_nested_log_scope():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms=3000"
     new = "connect_timeout_ms=5000"
@@ -1620,7 +1620,7 @@ def test_outer_log_boundary_survives_nested_scope():
         "server:",
         "  INFO worker_id=worker01",
         "  worker:",
-        "    ordinary nested row",
+        "    ERROR worker_id=worker02",
         "  " + old,
         "  " + new,
         *("ordinary filler row %d" % i for i in range(100)),
