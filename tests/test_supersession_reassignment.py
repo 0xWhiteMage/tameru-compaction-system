@@ -1628,3 +1628,17 @@ def test_outer_log_boundary_survives_nested_log_scope():
     result = compress_context(doc, "connect_timeout_ms", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_lowercase_log_with_space_after_equals_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "[server]",
+        "info worker_id= worker01",
+        "telemetry_reading=41",
+        "telemetry_reading=42",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text

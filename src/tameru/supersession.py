@@ -721,14 +721,14 @@ def _severity_log_assignment(m) -> bool:
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True
-    # Lowercase multiword INI options usually space the operator (`debug
-    # output = console`); compact key=value text is the ambiguous log shape.
+    # Lowercase multiword INI options usually space before the operator
+    # (`debug output = console`); compact key=value text is the ambiguous log
+    # shape. Whitespace after the operator is value spacing, not an INI cue.
     # Treat the compact lowercase form as a log boundary because mistaking a
     # real log for settings can delete independent telemetry, while the
     # reverse only preserves more text.
-    op_start, op_end = m.start("op"), m.end("op")
-    compact = (op_start == 0 or not m.string[op_start - 1].isspace()) \
-        and (op_end >= len(m.string) or not m.string[op_end].isspace())
+    op_start = m.start("op")
+    compact = op_start == 0 or not m.string[op_start - 1].isspace()
     return compact and _severity_prefixed_key(m["key"])
 
 
