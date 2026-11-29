@@ -10331,6 +10331,10 @@ def _render(
     probe_lines = content_lines if content_lines is not None else lines
     inline_short = _inlines_short(marker_fn) if marker_fn is not None else False
     wants_kind = marker_fn is not None and gap_accepts_kind(getattr(marker_fn, "fn", marker_fn))
+    unemitted_trust_spans = tuple(
+        (b["start"], b["end"]) for b in blocks
+        if b.get("trust_risk") and b["id"] not in kept
+    )
 
     # A kept line may not be unbounded: a hostile 1MB single line used to
     # pass through byte for byte and saved nothing. Bound it to
@@ -10421,6 +10425,11 @@ def _render(
         # 1.4.1 opt-in: only InliningGapMarker emits the dropped lines
         # verbatim when the rendered marker is not shorter than the span.
         if inline_short and span_text is not None and len(marker) >= len(span_text):
+            # Inlining is a rendering convenience, not a way back across the
+            # trust boundary: a screened block must stay absent even when its
+            # span is shorter than the marker that replaces it.
+            if any(start < hi and end >= lo for start, end in unemitted_trust_spans):
+                return [marker]
             inlined_gap = lines[lo:hi]
             return inlined_gap
         return [marker]
