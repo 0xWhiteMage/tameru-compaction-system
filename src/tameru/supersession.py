@@ -695,7 +695,7 @@ def _config_segment(state: list, line: str, kind: str | None) -> int | None:
     if kind in {"ini", "yaml"}:
         state[6] += 1
         state[7] = state[6]
-    elif stripped.startswith(("#", ";")):
+    elif kind == "str" or stripped.startswith(("#", ";")):
         pass
     else:
         m = _ASSIGN_RE.match(line)
@@ -718,10 +718,12 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
+            in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
             m = _ASSIGN_RE.match(line)
             segment = _config_segment(state, line, kind)
             if (m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and not (kind == "str" and in_string)
                     and _distinctive_key(m["key"], m["op"])
                     and state[0] != _FENCED_SCOPE and segment is not None
                     and (state[0] or state[1])):

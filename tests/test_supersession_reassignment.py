@@ -1297,3 +1297,23 @@ def test_unterminated_url_apostrophe_does_not_hide_event_fields():
         {"id": 2, "text": "payment_gateway order=992"},
     ]
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+
+def test_multiline_value_keeps_section_active_for_scoped_replacement():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port=8000\nnotes = \"\"\"\ninner text\n\"\"\""},
+        {"id": 1, "text": "redirect_template target=old"},
+        {"id": 2, "text": "[server]\nserver_port=8001"},
+        {"id": 3, "text": "redirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2, 3}) == {0, 2, 3}
+
+
+def test_multiline_string_contents_do_not_confirm_a_settings_section():
+    scored = [
+        {"id": 0, "text": "[server]\nx = \"\"\"\nserver_port=8000\n\"\"\"\nredirect_template target=old"},
+        {"id": 1, "text": "payment_gateway order=991"},
+        {"id": 2, "text": "payment_gateway order=992"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
