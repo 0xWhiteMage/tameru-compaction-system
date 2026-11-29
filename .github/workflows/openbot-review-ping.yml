@@ -21,8 +21,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${WEBHOOK_SECRET}" ]; then
-            echo "OPENBOT_WEBHOOK_SECRET is not set on this repository."
-            exit 1
+            echo "::warning::OPENBOT_WEBHOOK_SECRET is not set; skipping the review ping."
+            exit 0
           fi
           python3 - <<'PY'
           import hashlib, hmac, json, os, time, urllib.request
