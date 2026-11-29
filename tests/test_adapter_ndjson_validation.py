@@ -41,3 +41,12 @@ def test_null_records_keep_the_existing_safe_decline():
     result = adapt_format(text, "needle", format_name="ndjson", allow_reports=False)
     assert not result.applied
     assert result.text == text
+
+
+def test_ndjson_duplicate_keys_preserve_the_original_stream():
+    text = '{"quiet":1}\n{"needle":1,"needle":2}\n{"quiet":3}'
+    for allow_reports in (True, False):
+        result = adapt_format(text, "needle", format_name="ndjson", allow_reports=allow_reports)
+        assert not result.applied
+        assert not result.structurally_valid
+        assert result.text == text
