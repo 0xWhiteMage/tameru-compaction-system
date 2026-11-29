@@ -296,11 +296,13 @@ _GENERIC_EQ_KEYS = frozenset(
 )
 
 
-def _severity_prefixed_key(key: str) -> bool:
+def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
     """True when an assignment-shaped line opens as a log severity."""
     first = key.split(None, 1)[0] if key.split() else ""
     severities = {"info", "error", "warn", "warning", "debug", "trace",
                   "fatal", "critical", "panic", "notice"}
+    if uppercase:
+        return first.isupper() and first.casefold() in severities
     return ((first.isupper() and first.casefold() in severities)
             or (" " in key and first.casefold() in severities))
 
@@ -685,8 +687,11 @@ def _scope_identity(state: list) -> tuple:
 
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
-    return (_severity_prefixed_key(m["key"])
-            and (m["op"] == ":" or " " in m["key"]))
+    if m["op"] == ":":
+        return _severity_prefixed_key(m["key"])
+    # Equals-shaped INI options commonly use lowercase words (`debug output
+    # = console`); only an uppercase severity token is strong log evidence.
+    return " " in m["key"] and _severity_prefixed_key(m["key"], uppercase=True)
 
 
 def _config_segment_state(state: list) -> None:
