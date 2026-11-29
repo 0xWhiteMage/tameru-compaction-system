@@ -1443,3 +1443,12 @@ def test_concatenated_integer_arrays_scan_iteratively_and_extra_braces_fail_open
         text = '{"status":"OK"}\n' + "\n".join(row % i for i in range(100))
         result = compress_context(text, "status", ccr=False, citations=False)
         assert result.compressed_text == text, row
+
+
+def test_comma_run_after_scalar_tag_scans_without_quadratic_copies():
+    import time
+    from tameru.structured_reports import _json_structured_suffix
+    text = '[0x0001] [2024-01-02]' + ',' * 200000 + ' heartbeat'
+    started = time.monotonic()
+    assert not _json_structured_suffix(text)
+    assert time.monotonic() - started < 1.0

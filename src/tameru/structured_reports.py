@@ -442,9 +442,11 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return True
         close = current.find(']')
         if close >= 0:
-            tail = current[close + 1:].lstrip()
-            while tail.startswith(','):
-                tail = tail[1:].lstrip()
+            tail = current[close + 1:]
+            pos = 0
+            while pos < len(tail) and (tail[pos] == ',' or tail[pos].isspace()):
+                pos += 1
+            tail = tail[pos:]
             if tail.startswith(('[', '{')):
                 current = tail
                 continue
