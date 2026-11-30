@@ -476,6 +476,71 @@ def test_json_catalog_preserves_source_spelling_pins(pin_pattern):
     assert "host-0" not in retained
 
 
+def test_block_anchored_json_pin_loss_fails_open():
+    services = {"db-prod-01": {"port": 5432}}
+    services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=[r'"host-1": \{$'],
+    )
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_pin_inside_json_record_preserves_the_complete_record():
+    record = {
+        "name": "db-prod-01",
+        "port": 5432,
+        "details": {"token": "pinned-token", "nullable": None, "empty": []},
+        "spec": {"replicas": 3, "nullable": None, "empty": []},
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert not result.fail_open
+    assert json.loads(result.compressed_text)["record"] == record
+
+
+def test_two_entry_json_catalog_preserves_complete_value_matched_record():
+    wanted = {
+        "host": "db-prod-01",
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+        "nested": {"enabled": True},
+    }
+    catalogue = {
+        "first": wanted,
+        "second": {"host": "cache-01", "port": 6379, "nullable": None, "empty": []},
+    }
+    text = json.dumps({"services": catalogue}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["first"] == wanted
+    assert "second" not in retained
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {

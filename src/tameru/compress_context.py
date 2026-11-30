@@ -5868,6 +5868,21 @@ def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
     )
 
 
+def _json_pin_selection_container(value: Any) -> bool:
+    """Whether a composite value should be descended into for pin selection."""
+    if isinstance(value, list):
+        return True
+    if not isinstance(value, dict) or len(value) <= 1:
+        return False
+    items = list(value.items())
+    homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
+        isinstance(child, list) for child in value.values()
+    )
+    return homogeneous and not any(
+        str(key) in _JSON_RECORD_SECTION_KEYS for key in value
+    ) and _json_catalog_entries_share_schema(items)
+
+
 _JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
 
 
@@ -5996,11 +6011,7 @@ def _crush_value(
             # than guess.
             matching_items = list(direct_matches)
             direct_keys = {key for key, _child in direct_matches}
-            scan_items = (
-                items
-                if direct_matches or pin_selectors or _json_catalog_entries_share_schema(items)
-                else []
-            )
+            scan_items = items
             uncertain = False
             for key, child in scan_items:
                 if key in direct_keys:
@@ -6040,6 +6051,15 @@ def _crush_value(
                 out[k] = _crush_value(
                     v, depth + 1, query_needles, query_selectors, True, pin_selectors
                 )
+                continue
+            pin_scan = _pin_match_json_value(v, pin_selectors)
+            if pin_scan is None or (
+                pin_scan and not _json_pin_selection_container(v)
+            ):
+                # A pin inside one non-catalogue value makes that value evidence
+                # as a whole; dropping its null or empty-list siblings would
+                # leave the pinned record incomplete.
+                out[k] = v
                 continue
             if v is None:
                 continue
@@ -8016,6 +8036,15 @@ def _pin_line_parts(view_text: str) -> tuple[list[tuple[int, int]], list[str]]:
     line_bounds.append((line_start, len(view_text)))
     logical_lines.append(view_text[line_start:])
     return line_bounds, logical_lines
+
+
+def _count_pin_pattern_block_matches(text: str, expression: re.Pattern[str]) -> int:
+    """Count caller blocks matched by a pin under block-local regex semantics."""
+    return sum(
+        1
+        for block in _segment_blocks_memo(text.split("\n"))
+        if expression.search(block["text"])
+    )
 
 
 def _count_pin_block_occurrences(text: str, part: str) -> int:
@@ -14165,8 +14194,8 @@ def _apply_cost_gates(
         compiled_pins = compile_pin_patterns(list(pin_texts)) if pin_texts else ()
         if compiled_pins:
             source_pin_loss = any(
-                len(list(expr.finditer(compressed)))
-                < len(list(expr.finditer(caller_text)))
+                _count_pin_pattern_block_matches(compressed, expr)
+                < _count_pin_pattern_block_matches(caller_text, expr)
                 for expr in compiled_pins
             )
     if source_pin_loss:
@@ -14590,7 +14619,7 @@ def _split_into_lines(
         lines, content_type = preprocess(text, query or "", content_hint=route_hint)
         if industrial.applied:
             content_type = industrial.profile.format
-        if content_type == "json":
+        if content_type == "json" and _json_lines_parse(lines):
             # Whole-document JSON selection is structural or fail-open. Even
             # when this pass made no further reduction (notably a re-fed
             # extract), re-scoring its lines could keep a record opener while
