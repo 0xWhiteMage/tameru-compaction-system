@@ -10592,7 +10592,7 @@ def _render(
     # header would mint a second TOML entry.
     inlined_gap: list[str] = []
     emitted_sequence_prefixes: dict[Any, dict] = {}
-    sequence_source_end = {b["id"]: b["end"] for b in blocks}
+    sequence_source_end = {b["id"]: b["end"] for b in blocks if b["id"] in kept}
 
     def _gap(lo: int, hi: int) -> list[str] | None:
         nonlocal inlined_gap
