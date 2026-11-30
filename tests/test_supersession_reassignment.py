@@ -2370,3 +2370,52 @@ def test_missing_outer_sequence_prefix_precedes_surviving_inner_bullet():
     kept = apply_supersession(scored, {1, 2, 3})
     rendered = _render(lines, scored, kept)
     assert rendered.startswith("- outer\n  - inner\n    timeout_ms = 100")
+
+
+def test_frozen_dropped_sequence_label_still_frames_cached_dependent():
+    from tameru.compress_context import _render
+
+    lines = ["- example", "  timeout_ms = 100"]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 2, "score": 1,
+         "freeze_decision": "drop"},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
+    ]
+    kept = apply_supersession(scored, {1})
+    assert kept == {1}
+    assert _render(lines, scored, kept) == "- example\n  timeout_ms = 100"
+
+
+def test_recall_expansion_restores_sequence_provenance():
+    from tameru.compress_context import _render_and_check_recall
+
+    lines = ["- example", "  timeout_ms = 100"]
+    text = "\n".join(lines)
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 2, "score": 1},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
+    ]
+    apply_supersession(scored, set(), provenance_ids={1})
+    compressed, kept, fail_open, _risk, _recall, _structural = _render_and_check_recall(
+        adapter_info=None, ambiguity_fail_open=False, caller_text=text,
+        citations=False, decision_cache=None, fail_open=False, gap_marker=None,
+        kept=set(), lines=lines, original_text=text, query="timeout_ms",
+        recall_base=text, _reorder=False, risk="low", score_lines=lines,
+        scored=scored,
+    )
+    assert not fail_open
+    assert kept == {1}
+    assert compressed == "- example\n  timeout_ms = 100"
+
+
+def test_cached_sequence_label_drop_does_not_lose_example_context():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("ordinary filler row %d" % i for i in range(100))
+    doc = "\n".join(("- example", "", "  timeout_ms = 100", filler))
+    cache = {}
+    compress_context(doc, "timeout_ms", ccr=False, citations=False, decision_cache=cache)
+    label_key = next(key for key in cache["decisions"] if key.startswith("list:0:"))
+    cache["decisions"][label_key] = "drop"
+    result = compress_context(doc, "timeout_ms", ccr=False, citations=False, decision_cache=cache)
+    assert result.compressed_text.startswith("- example\n  timeout_ms = 100")

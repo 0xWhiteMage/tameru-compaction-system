@@ -13991,7 +13991,17 @@ def _reconcile_selection(
         # comment in a LATER function would evict the very function asked
         # about — and the hint exists so function bodies survive.
         if not code_hint:
-            kept = apply_supersession(scored, kept)
+            recall_candidate_ids = set()
+            recall_keys = _extract_entities(query or "") + _extract_terms(query or "")
+            if recall_keys:
+                recall_candidate_ids = {
+                    b["id"]
+                    for b in scored
+                    if b["id"] not in kept
+                    and not b.get("trust_risk")
+                    and any(_soft_has(b["text"], key) for key in recall_keys)
+                }
+            kept = apply_supersession(scored, kept, provenance_ids=recall_candidate_ids)
         # v1.4.0 (E3) safety net: neither a frozen drop nor supersession may
         # evict the one exemplar block of a level-tagged log error.
         kept |= {

@@ -1600,7 +1600,8 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
     return False
 
 
-def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]:
+def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
+                       provenance_ids: set[int] | None = None) -> set[int]:
     """Drop kept blocks that a later kept block explicitly supersedes.
 
     Mutates and returns the caller's ``kept`` set. Runs after selection so
@@ -1611,6 +1612,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     ``emit_prefix`` — it renders beside the lines that need it rather than
     at the dead block's old position (which would mislabel intervening
     settings as belonging to the restored section).
+
+    ``provenance_ids`` are dropped blocks a later recall pass may rescue;
+    they receive sequence metadata only and are not retained by this pass.
 
     Performance: terms are tokenised once per block and an inverted
     term→id index proposes candidate pairs (shared vocabulary), so cost is
@@ -1632,11 +1636,17 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         and b.get("freeze_decision") == "drop"
         and b["id"] not in kept_set
     }
-    if not kept_set:
+    extra_provenance_ids = {
+        i for i in (provenance_ids or ())
+        if isinstance(i, int) and 0 <= i < len(scored) and i not in kept_set
+    }
+    if not kept_set and not extra_provenance_ids:
         return kept
     analysis_ids = sorted(kept_set | frozen_dropped)
+    dependency_ids = sorted(kept_set | extra_provenance_ids)
+    text_ids = sorted(set(analysis_ids) | extra_provenance_ids)
 
-    texts = {i: scored[i].get("text", "") for i in analysis_ids}
+    texts = {i: scored[i].get("text", "") for i in text_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
@@ -1763,8 +1773,12 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     dependency_enters = {
         i: _dependency_entry(enters[i], texts[i], segment_enters[i],
                              string_enters[i], parser_enters[i], confirmed_scopes)
-        for i in kept_ids
+        for i in dependency_ids
         if i in texts and i in enters
+        and (i in kept_set
+             or re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
+             or any(parent.startswith(_PROSE_SEQUENCE_PARENT)
+                    for _indent, parent in enters[i][1]))
     }
 
     uncertain_sequence_blocks = {
@@ -1858,8 +1872,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                 provenance_by_key.setdefault(key, []).append((j, element))
     if provenance_by_key:
         unframed = set()
-        for i in kept_ids:
-            if i not in kept or i not in dependency_enters:
+        for i in dependency_ids:
+            if i not in dependency_enters or (i in kept_set and i not in kept):
                 continue
             parents = dependency_enters[i][1]
             occurrences = dependency_enters[i][2]
@@ -1882,8 +1896,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     chain[index] = max(candidates, key=lambda item: item[0])
             if first_sequence not in chain:
                 continue
-            if any(scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop"
-                   for j, _element in chain.values()):
+            if any(scored[j].get("trust_risk") for j, _element in chain.values()):
                 unframed.add(i)
                 continue
             root = chain[first_sequence][1]
@@ -1905,6 +1918,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     ((element[1], element[4], element[5]), element[2])
                 )
             for target, prefix in prefix_targets.items():
-                scored[target].setdefault("sequence_prefix", []).extend(prefix)
+                existing_prefix = scored[target].setdefault("sequence_prefix", [])
+                for item in prefix:
+                    if item not in existing_prefix:
+                        existing_prefix.append(item)
         kept -= unframed
     return kept
