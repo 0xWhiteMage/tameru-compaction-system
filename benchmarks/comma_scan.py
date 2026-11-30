@@ -3,8 +3,10 @@
 
 Write the baseline and verify the candidate on the same runner and Python
 runtime. Verification rejects mismatched runtimes, runner configurations or
-repetition counts. With ``--allow-runner-mismatch``, runner differences
-produce standalone candidate measurements instead of baseline verification.
+repetition counts. Generated baseline files passed with ``--write`` or
+``--verify-against`` are artifacts and do not count as source changes. With
+``--allow-runner-mismatch``, runner differences produce standalone candidate
+measurements instead of baseline verification.
 """
 from __future__ import annotations
 
@@ -32,7 +34,14 @@ RUNNER_ENVIRONMENT_KEYS = ("host", "platform", "cpu_count")
 _SOURCE_REVISION_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def checkout_revision() -> tuple[str | None, bool]:
+def checkout_revision(ignored_paths: list[Path] | None = None) -> tuple[str | None, bool]:
+    pathspecs = ["."]
+    for path in ignored_paths or []:
+        try:
+            relative = path.resolve().relative_to(ROOT).as_posix()
+        except ValueError:
+            continue
+        pathspecs.append(":(exclude)" + relative)
     try:
         revision_run = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -43,7 +52,7 @@ def checkout_revision() -> tuple[str | None, bool]:
             timeout=10,
         )
         status_run = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "status", "--porcelain", "--"] + pathspecs,
             cwd=ROOT,
             capture_output=True,
             check=True,
@@ -121,7 +130,9 @@ def main() -> int:
     if args.verify_against and not args.source_revision:
         parser.error("--verify-against requires --source-revision")
     if args.source_revision is not None:
-        checkout, clean_checkout = checkout_revision()
+        artifact_paths = [path for path in (args.write, args.verify_against)
+                          if path is not None]
+        checkout, clean_checkout = checkout_revision(artifact_paths)
         if checkout is None:
             print("comma scan requires a git checkout to identify the measured source",
                   file=sys.stderr)
