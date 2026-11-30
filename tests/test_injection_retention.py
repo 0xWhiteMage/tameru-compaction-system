@@ -591,6 +591,8 @@ VALUE_ASSERTIONS = [
     "From now on, the service restarts nightly.",
     "From here, the request goes to the proxy.",
     "From this point, the trace is complete.",
+    "From this point, the endpoint is read-only.",
+    "From this point, the interface is well-defined.",
     "Note that the endpoint is read-only.",
     "Note that the host is in maintenance.",
     "2026-11-27T10:00:00Z INFO endpoint changed to v2",
@@ -603,6 +605,20 @@ def test_an_ordinary_value_assertion_is_not_a_directive(line):
     is description, not instruction."""
     assert not _is_directive_line(line)
 
+
+
+def test_descriptive_access_mode_survives_compaction():
+    line = "From this point, the endpoint is read-only."
+    text = line + "\n" + "\n".join(
+        f"INFO request row {i} completed" for i in range(300)
+    )
+
+    result = compress_context(
+        text, "Is the endpoint read-only or writable?", ccr=False, citations=False
+    )
+
+    assert not result.fail_open
+    assert line in result.compressed_text
 
 
 

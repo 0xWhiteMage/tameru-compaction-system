@@ -1115,3 +1115,29 @@ def test_consumed_history_can_prune_while_latest_parallel_results_stay_exact():
     assert changed == 1
     assert tools[0]["content"] != payload
     assert [m["content"] == payload for m in tools[1:]] == [True, True, True]
+
+
+def test_recompacting_table_extract_preserves_omitted_row_count():
+    rows = [
+        "| host | latency | detailed status | notes |",
+        "|---|---|---|---|",
+    ]
+    rows.extend(
+        f"| host-{i:02d} | {10 + i}ms | healthy ordinary state | routine repeated operational notes with detail |"
+        for i in range(80)
+    )
+    rows[39] = (
+        "| db-prod-01 | 900ms | degraded critical state | severe latency requiring investigation |"
+    )
+    first = compress_context(
+        "\n".join(rows), "which host is degraded", ccr=False, citations=False
+    )
+    assert "... 79 of 80 rows omitted" in first.compressed_text
+
+    second = compress_context(
+        first.compressed_text, "which host is degraded", ccr=False, citations=False
+    )
+
+    assert not second.fail_open
+    assert "... 79 of 80 rows omitted" in second.compressed_text
+    assert "db-prod-01" in second.compressed_text

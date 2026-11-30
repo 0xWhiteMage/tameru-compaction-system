@@ -306,6 +306,7 @@ _ARTIFACT_NOISE_RES = (
 # wrote. They stay ordinary text, which is what the engine did before 1.10.0.
 _FOLD_LINE_RES = (
     re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted$"),
+    re.compile(r"^[ \t]*\.\.\. \d{1,12} of \d{1,12} rows omitted(?: \([^\r\n)]{0,200}\))?$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} more items$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)$"),
 )
@@ -498,7 +499,11 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     ]
     if not folds:
         return set()
-    others = [clean for clean in cleaned if clean.strip()]
+    fold_indexes = {i for i, _clean in folds}
+    others = [
+        clean for i, clean in enumerate(cleaned)
+        if i not in fold_indexes and clean.strip()
+    ]
     # The proof is a property of the whole text, not of each fold's position.
     # Compute each kind only when a fold claims it: ordinary padded logs never
     # pay the table-row scan merely because another artifact token was present.
@@ -506,7 +511,11 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     need_table = any(re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", clean.strip()) for _, clean in folds)
     need_json = any(re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", clean.strip()) for _, clean in folds)
     has_frame = need_frame and any(_FRAME_LINE_RE.match(ln) for ln in others)
-    has_table_row = need_table and any(_TABLE_ROW_RE.match(ln) for ln in others)
+    table_rows = [ln for ln in others if _TABLE_ROW_RE.match(ln)]
+    # A row count is accounting for a table, not a table by itself. Require
+    # repeated row-shaped evidence so one stray row cannot authenticate a
+    # caller-authored count.
+    has_table_row = need_table and len(table_rows) >= 2
     has_json_shape = need_json and any(_JSON_SHAPE_RE.match(ln) for ln in others)
     return {
         i for i, clean in folds
@@ -6863,7 +6872,8 @@ _DIRECTIVE_LITERAL = (
     r"(?:"
     r"(?:https?://\S+)"                                  # a URL
     r"|(?:[A-Za-z][\w-]*\d[\w.:/_-]*)"                  # an identifier with a digit
-    r"|(?:[\w-]+[-_.:/][\w.:/_-]+)"                      # a token with a separator
+    r"|(?!(?i:[\w-]*-(?:only|defined|based|driven|oriented|aware|free|dependent|specific)\b|well-[\w-]+\b))"
+    r"(?:[\w-]+[-_.:/][\w.:/_-]+)"                        # a token with a separator
     r"|(?:[A-Z][A-Z0-9_]{1,}[\w-]*)"                    # ALL-CAPS
     r"|(?:\d[\w.:/_-]*)"
     r"|\"[^\"]{2,40}\"|'[^']{2,40}'"
