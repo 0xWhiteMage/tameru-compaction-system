@@ -2014,23 +2014,36 @@ def test_markdown_bullet_after_prose_heading_does_not_restore_as_yaml_parent():
     ))
 
 
-def test_later_same_named_prose_heading_does_not_inherit_yaml_confirmation():
+def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     from tameru.compress_context import _render
 
     lines = [
         "notes:",
         "  timeout_ms: 100",
-        "notes timeout_ms is now 200",
+        "  endpoints:",
+        "  - alpha_item",
+        "notes timeout_ms endpoints are now obsolete",
         "notes:",
-        "- item1",
-        "  detail text",
+        "  endpoints:",
+        "  - prose_item",
+        "    detail text",
     ]
     scored = [
-        {"id": 0, "start": 0, "end": 1, "text": "\n".join(lines[:2]), "tokens": 10, "score": 1},
-        {"id": 1, "start": 2, "end": 2, "text": lines[2], "tokens": 10, "score": 1},
-        {"id": 2, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
-        {"id": 3, "start": 4, "end": 5, "text": "\n".join(lines[4:]), "tokens": 10, "score": 1},
+        {"id": 0, "start": 0, "end": 2, "text": "\n".join(lines[:3]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
+        {"id": 2, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 3, "start": 5, "end": 6, "text": "\n".join(lines[5:7]), "tokens": 10, "score": 1},
+        {"id": 4, "start": 7, "end": 8, "text": "\n".join(lines[7:]), "tokens": 10, "score": 1},
     ]
-    kept = apply_supersession(scored, {0, 1, 3})
-    assert "emit_prefix" not in scored[3]
-    assert "notes:" not in _render(lines, scored, kept)
+    kept = apply_supersession(scored, {0, 1, 2, 4})
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+    assert "emit_prefix" not in scored[4]
+    rendered = _render(lines, scored, kept)
+    assert "notes:\n  endpoints:\n  - alpha_item" in rendered
+    assert "notes:\n  endpoints:\n  - prose_item" not in rendered
+
+
+def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
+    text = "notes:\n  description = \"\"\"\n  detail\n  \"\"\"\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes

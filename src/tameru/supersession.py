@@ -349,22 +349,11 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     if not confirmed_scopes or not state[1]:
         return False
     path = tuple(p for _indent, p in state[1])
-    while len(state) <= 11:
-        state.append({})
-    cache = state[11]
-    if not isinstance(cache, dict):
-        cache = {}
-        state[11] = cache
-    key = (id(confirmed_scopes), state[0], path)
-    if key in cache:
-        return cache[key]
-    result = any(
+    return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
         for depth in range(1, len(path) + 1)
     ) if len(state) > 10 else False
-    cache[key] = result
-    return result
 
 
 def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
@@ -866,10 +855,15 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             if kind == "str":
                 if in_string:
                     if len(state) > 5 and state[5] is None and pending_multiline is not None:
-                        out.add(pending_multiline)
+                        identity, pending_segment, occurrence = pending_multiline
+                        out.add((identity, pending_segment))
+                        if identity[1]:
+                            out.add(("yamlseq", identity[0], identity[1], occurrence))
                         pending_multiline = None
                 elif settings_evidence:
-                    pending_multiline = (_scope_identity(state), segment)
+                    identity = _scope_identity(state)
+                    occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
+                    pending_multiline = (identity, segment, occurrence)
                 continue
             if settings_evidence:
                 identity = _scope_identity(state)
