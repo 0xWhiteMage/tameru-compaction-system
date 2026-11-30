@@ -10769,6 +10769,7 @@ def _render(
                     )
                 )
                 if context_is_contiguous:
+                    emitted[occurrence_key] = end
                     continue
                 if prefix_line not in prefix_lines:
                     prefix_lines.append(prefix_line)
