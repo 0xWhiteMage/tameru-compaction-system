@@ -5812,7 +5812,6 @@ def _crush_value(
                     break
                 if scan:
                     nested_match = True
-                    break
             if uncertain:
                 break
             if direct_match:
@@ -5893,10 +5892,11 @@ def _crush_value(
                         break
                     if child_matches:
                         matching_items.append((key, child))
-                if not uncertain and len(matching_items) < len(items):
-                    omitted_items = len(items) - len(matching_items)
-                    items = matching_items
+                if not uncertain and matching_items:
                     matched_record_keys = {key for key, _child in matching_items}
+                    if len(matching_items) < len(items):
+                        omitted_items = len(items) - len(matching_items)
+                        items = matching_items
         out: dict[str, Any] = {}
         for k, v in items:
             if k in matched_record_keys:

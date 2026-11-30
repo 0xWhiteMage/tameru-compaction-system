@@ -229,6 +229,29 @@ def test_selected_json_record_is_retained_complete():
     assert retained == record
 
 
+def test_json_catalog_records_stay_complete_when_every_entry_matches():
+    records = {
+        "db-prod-01-a": {
+            "port": 5432,
+            "nullable": None,
+            "empty": [],
+            "details": [{"name": "first"}],
+        },
+        "db-prod-01-b": {
+            "port": 5433,
+            "nullable": None,
+            "empty": [],
+            "details": [{"name": "second"}],
+        },
+    }
+    text = json.dumps({"services": records}, indent=2)
+
+    result = compress_context(text, "db-prod-01", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert json.loads(result.compressed_text)["services"] == records
+
+
 def test_json_array_keeps_nested_only_hits_beside_direct_hits():
     items = [
         {"id": "direct", "name": "db-prod-01", "value": 1},
@@ -252,6 +275,32 @@ def test_json_array_keeps_nested_only_hits_beside_direct_hits():
         if isinstance(item, dict)
     ]
     assert retained_ids == ["direct", "nested"]
+
+
+def test_later_direct_json_selector_preserves_the_whole_parent_record():
+    parent = {
+        "name": "zzz-parent",
+        "nullable": None,
+        "empty": [],
+        "children": [{"name": "aaa-nested"}],
+    }
+    items = [parent]
+    items.extend(
+        {"name": f"other-{i}", "children": [{"name": "x"}]}
+        for i in range(20)
+    )
+    text = json.dumps({"items": items}, indent=2)
+
+    result = compress_context(
+        text,
+        "aaa-nested zzz-parent",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["items"][0]
+    assert retained == parent
 
 
 def test_json_array_filters_containers_when_only_nested_records_match():
