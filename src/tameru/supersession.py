@@ -909,6 +909,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                     and scan_state[0] != _FENCED_SCOPE
                     and not _TQ_DELIM_RE.search(m["val"])
                     and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and not _operational_reading_key(m["key"])
                     and not _spaced_equals_event(m, line, True)
                     and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))):
                 identity = _scope_identity(scan_state)

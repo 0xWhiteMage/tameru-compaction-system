@@ -1972,6 +1972,28 @@ def test_nested_log_heading_does_not_confirm_boolean_log_readings_end_to_end():
     assert ("yamlmap", ("", ("server",)), 1) not in supersession._confirmed_settings_scopes([doc])
 
 
+def test_operational_key_does_not_corroborate_boolean_yaml_mapping_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        "  request_id: abc",
+        "  INFO: false",
+        "  telemetry_reading=41",
+        filler,
+        "  telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server",)), 1) not in supersession._confirmed_settings_scopes([doc])
+
+    positive = "server:\n  server_port: 8000\n  retry_limit: 3"
+    assert ("yamlmap", ("", ("server",)), 1) in supersession._confirmed_settings_scopes([positive])
+
+
 def test_yaml_block_scalar_still_confirms_indentless_sequence_scope():
     text = "notes:\n  description: |\n    detail\n  endpoints:\n  - item"
     scopes = supersession._confirmed_settings_scopes([text])
