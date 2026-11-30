@@ -1632,7 +1632,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         and b.get("freeze_decision") == "drop"
         and b["id"] not in kept_set
     }
-    if len(kept_set | frozen_dropped) < 2:
+    if not kept_set:
         return kept
     analysis_ids = sorted(kept_set | frozen_dropped)
 

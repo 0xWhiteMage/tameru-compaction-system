@@ -2341,3 +2341,16 @@ def test_sequence_provenance_group_survives_reordered_rendering():
     rendered = _render(lines, scored, kept, reorder_best=True)
     assert rendered.startswith("- example\n  timeout_ms = 100\n  retries = 3")
     assert rendered.count("- example") == 1
+
+
+def test_sole_sequence_dependent_restores_source_bullet():
+    from tameru.compress_context import _render
+
+    lines = ["- example", "  timeout_ms = 100"]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 3, "score": 1},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
+    ]
+    kept = apply_supersession(scored, {1})
+    assert kept == {0, 1}
+    assert _render(lines, scored, kept) == "- example\n  timeout_ms = 100"
