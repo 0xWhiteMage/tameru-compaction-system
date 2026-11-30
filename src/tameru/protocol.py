@@ -267,6 +267,8 @@ def validate_request(request: Mapping[str, Any]) -> dict[str, Any]:
     if set(request) - ALL_FIELDS:
         raise ProtocolError("unknown_field")
     declared = _declared_protocol(request, (1, 2, 3))
+    if "op" in request and request["op"] != "compress":
+        raise ProtocolError("bad_op")
     if declared == 1 and (set(request) & V2_FIELDS) - {"protocol"}:
         raise ProtocolError("field_needs_protocol_2")
     if declared <= 2 and set(request) & V3_FIELDS:
@@ -310,7 +312,7 @@ def validate_request(request: Mapping[str, Any]) -> dict[str, Any]:
         # the engine's range is [0, 1): _number's inclusive cap would let 1 through to a ValueError there
         options["min_savings_ratio"] = _number(request["min_savings_ratio"], 0.0, math.nextafter(1.0, 0.0), "bad_min_savings_ratio")
     if "pin_recent" in request:
-        options["pin_recent"] = int(_number(request["pin_recent"], 0, MAX_PIN_RECENT, "bad_pin_recent"))
+        options["pin_recent"] = _integer(request["pin_recent"], 0, MAX_PIN_RECENT, "bad_pin_recent")
     for flag in _BOOL_FIELDS:
         if flag in request:
             if not isinstance(request[flag], bool):

@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: transcript pruning treats tool results as unconsumed until a later assistant turn exists, so trailing parallel results remain byte-exact even when only some are covered by `protect_last_tool`.
 - Fix: tool-envelope unwrapping preserves nested and list metadata as well as scalars; bounded output still withholds instruction-shaped metadata at any nesting depth.
 - Fix: the integration guide now reports the worker protocol's current additive result schema 5 instead of the older schema 3.
+- Fix: worker protocol validation now rejects a non-compress `op` instead of treating a misdispatched request as compression, and rejects non-integer `pin_recent` wire values instead of truncating them, matching the Python API and CLI count semantics.
 - Fix: semicolon-corrupted numeric JSONL records now count as bounded NDJSON candidates, so strict validation declines with the original text instead of missing the format and applying destructive text compaction.
 - Fix: retained YAML sequence items in positively confirmed settings scopes, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
 - Fix: YAML scope paths whose mapping keys contain slashes are now joined unambiguously, so indentless list settings under `services`/`api/targets` cannot be mistaken for settings under `services/api`/`targets`.
