@@ -819,6 +819,25 @@ def test_catalogue_entry_named_requests_does_not_disable_selection():
     assert "host-0" not in retained
 
 
+def test_attribute_term_does_not_displace_dotted_record_identifier():
+    wanted = {"name": "api.v", "description": "wanted answer"}
+    other = {"name": "other", "description": "api.v wrong answer"}
+    services = {"wanted": wanted, "other": other}
+    services.update({f"host-{i}": {"name": f"host-{i}", "description": "noise"} for i in range(8)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is api.v description?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["wanted"] == wanted
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {

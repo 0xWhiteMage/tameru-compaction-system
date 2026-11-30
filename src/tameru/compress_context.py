@@ -6202,6 +6202,7 @@ def _json_query_needles(query: str) -> list[str]:
         if any(ch.isdigit() for ch in term)
         or "-" in term
         or "_" in term
+        or "." in term
         or len(term) >= 8
     }
     # Non-Latin names do not carry the length signal Latin words do. Han
