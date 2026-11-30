@@ -2294,10 +2294,24 @@ def _fact_variant_present(
     span the floor exists to protect has to survive inside it. Without this
     check the floors re-append the whole oversized line on top of its bounded
     form; a too-weak check drops the fact entirely."""
+    want = tuple(unicodedata.normalize("NFKD", s) for s in must)
+    if len(ln) > 200:
+        # ``_crush_value`` intentionally shortens unselected long JSON scalar
+        # values as ``... [N more chars]``. That bounded variant is the
+        # selected output, not a lost fact line; restoring the full value
+        # would undo the reduction.
+        head = min(len(ln), 100)
+        for k in kept_lines:
+            if (
+                k != ln
+                and k.startswith(ln[:head])
+                and re.search(r"\.\.\. \[\d{1,12} more chars\]", k)
+                and (not want or _span_present(unicodedata.normalize("NFKD", k), want[0]))
+            ):
+                return True
     if len(ln) <= _MAX_KEPT_LINE_CHARS:
         return False
     head = max(64, _MAX_KEPT_LINE_CHARS // 4)
-    want = tuple(unicodedata.normalize("NFKD", s) for s in must)
     for k in kept_lines:
         if k == ln or not k.startswith(ln[:head]):
             continue
@@ -5846,6 +5860,10 @@ _JSON_RECORD_SECTION_KEYS = frozenset({
     "spec",
     "specification",
     "status",
+    "details",
+    "resources",
+    "limits",
+    "requests",
     "config",
     "configuration",
     "settings",
@@ -6138,12 +6156,21 @@ def _crush_value(
                 continue
             if not _preserve_container and isinstance(v, list) and not v:
                 continue
+            if (
+                _preserve_container
+                and isinstance(v, (dict, list))
+                and str(k) in _JSON_RECORD_SECTION_KEYS
+            ):
+                # Record sections are part of the pinned record's identity;
+                # unrelated report sections remain compressible below.
+                out[k] = v
+                continue
             if isinstance(v, str) and not re.search(r"\s", v):
                 # Opaque values are commonly hashes, tokens or identifiers;
                 # shortening or dropping them destroys their exact meaning.
                 out[k] = v
                 continue
-            if not _preserve_container and isinstance(v, str) and len(v) > 200:
+            if isinstance(v, str) and len(v) > 200:
                 if (query_selectors and any(
                     selector.search(v) for selector in query_selectors
                 )) or (pin_selectors and any(
@@ -6167,7 +6194,7 @@ def _crush_value(
                 query_selectors,
                 _preserve_record,
                 pin_selectors,
-                _preserve_container or pin_scan is True,
+                pin_scan is True,
             )
         if omitted_items:
             marker = "..."

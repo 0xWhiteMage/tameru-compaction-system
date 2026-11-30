@@ -704,6 +704,49 @@ def test_pin_in_nested_json_array_filters_the_inner_array():
     assert "alias-0" not in aliases
 
 
+def test_pinned_resource_limits_keep_matching_requests():
+    record = {
+        "name": "db-prod-01",
+        "resources": {
+            "limits": {"cpu": "pinned-cpu", "memory": "1Gi"},
+            "requests": {"cpu": "100m", "memory": "128Mi"},
+        },
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is db-prod-01?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-cpu"],
+    )
+
+    assert not result.fail_open
+    assert json.loads(result.compressed_text)["record"] == record
+
+
+def test_pin_preservation_does_not_freeze_unpinned_long_sections():
+    report = {
+        "title": "incident-db-001 report",
+        "incident": {"id": "incident-db-001", "token": "pinned-token", "status": "open"},
+        "notes": {"detail": "routine filler sentence with ordinary facts. " * 20},
+    }
+    text = json.dumps(report, indent=2)
+
+    result = compress_context(
+        text,
+        "What is incident-db-001 status?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert not result.fail_open
+    assert len(result.compressed_text) < len(text) * 0.6
+    assert "pinned-token" in result.compressed_text
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {
