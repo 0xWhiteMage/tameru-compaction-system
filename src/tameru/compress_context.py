@@ -2000,7 +2000,7 @@ def _output_value_contradictions(text: str) -> int:
         multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
         boolean_expression = bool(
             multi_field
-            and re.search(r"(?:^|[\s)])(?:and|or)(?:[\s(]|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
+            and re.search(r"(?:^|[\s)])(?:and|or)(?:\s|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
         )
         if (
             multi_field
