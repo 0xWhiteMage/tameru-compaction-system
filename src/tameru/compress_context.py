@@ -2295,20 +2295,6 @@ def _fact_variant_present(
     check the floors re-append the whole oversized line on top of its bounded
     form; a too-weak check drops the fact entirely."""
     want = tuple(unicodedata.normalize("NFKD", s) for s in must)
-    if len(ln) > 200:
-        # ``_crush_value`` intentionally shortens unselected long JSON scalar
-        # values as ``... [N more chars]``. That bounded variant is the
-        # selected output, not a lost fact line; restoring the full value
-        # would undo the reduction.
-        head = min(len(ln), 100)
-        for k in kept_lines:
-            if (
-                k != ln
-                and k.startswith(ln[:head])
-                and re.search(r"\.\.\. \[\d{1,12} more chars\]", k)
-                and (not want or _span_present(unicodedata.normalize("NFKD", k), want[0]))
-            ):
-                return True
     if len(ln) <= _MAX_KEPT_LINE_CHARS:
         return False
     head = max(64, _MAX_KEPT_LINE_CHARS // 4)
@@ -5912,7 +5898,7 @@ def _json_selectable_catalogue(value: Any) -> bool:
     homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
         isinstance(child, list) for child in value.values()
     )
-    return homogeneous and not any(
+    return homogeneous and not all(
         str(key) in _JSON_RECORD_SECTION_KEYS for key in value
     )
 
@@ -6068,7 +6054,7 @@ def _crush_value(
                 all(isinstance(child, dict) for _key, child in items)
                 or all(isinstance(child, list) for _key, child in items)
             )
-            and not any(
+            and not all(
                 str(key) in _JSON_RECORD_SECTION_KEYS
                 for key, child in items
                 if isinstance(child, (dict, list))
@@ -6160,6 +6146,7 @@ def _crush_value(
                 _preserve_container
                 and isinstance(v, (dict, list))
                 and str(k) in _JSON_RECORD_SECTION_KEYS
+                and pin_scan is not True
             ):
                 # Record sections are part of the pinned record's identity;
                 # unrelated report sections remain compressible below.
@@ -6172,7 +6159,8 @@ def _crush_value(
                 continue
             if isinstance(v, str) and len(v) > 200:
                 if (query_selectors and any(
-                    selector.search(v) for selector in query_selectors
+                    selector.search(str(k)) or selector.search(v)
+                    for selector in query_selectors
                 )) or (pin_selectors and any(
                     selector.search(v) for selector in pin_selectors
                 )):
@@ -6232,7 +6220,7 @@ def _json_query_needles(query: str) -> list[str]:
         if target_han:
             han = target_han
     for term in _extract_terms(query):
-        if term in han or (
+        if term in han or len(term) >= 8 or (
             len(term) >= 4
             and not term.isascii()
             and not any(ch in _KANA_STOP for ch in term)

@@ -747,6 +747,78 @@ def test_pin_preservation_does_not_freeze_unpinned_long_sections():
     assert "pinned-token" in result.compressed_text
 
 
+def test_truncated_variant_does_not_count_as_a_protected_fact():
+    from tameru.compress_context import _fact_variant_present
+
+    original = '      "detail": "' + ("diagnostic value " * 30) + '"'
+    truncated = original[:100] + "... [300 more chars]"
+
+    assert not _fact_variant_present(original, [truncated], ("detail", "diagnostic value"))
+
+
+def test_requested_long_field_is_not_truncated_in_pinned_record():
+    answer = "answer-after-the-cutoff"
+    record = {
+        "name": "db-prod-01",
+        "aliases": ["pinned-alias", "alias-0", "alias-1"],
+        "description": "introductory filler words. " * 12 + answer,
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is db-prod-01 description?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-alias"],
+    )
+
+    assert not result.fail_open
+    assert answer in result.compressed_text
+
+
+def test_pinned_section_array_still_filters_unmatched_items():
+    record = {
+        "name": "db-prod-01",
+        "details": ["pinned-item"] + [f"item-{i}" for i in range(10)],
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is db-prod-01?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-item"],
+    )
+
+    assert not result.fail_open
+    details = json.loads(result.compressed_text)["record"]["details"]
+    assert details[0] == "pinned-item"
+    assert "item-0" not in details
+
+
+def test_catalogue_entry_named_requests_does_not_disable_selection():
+    services = {
+        "requests": {"host": "cache-01", "port": 6379},
+        "db-prod-01": {"host": "db-prod-01", "port": 5432},
+    }
+    services.update({f"host-{i}": {"host": f"host-{i}", "port": 1000 + i} for i in range(10)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["db-prod-01"]["port"] == 5432
+    assert "host-0" not in retained
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {
