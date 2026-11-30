@@ -1448,17 +1448,19 @@ def test_concatenated_integer_arrays_scan_iteratively_and_extra_braces_fail_open
 def test_comma_separated_braced_log_decorations_resume_at_next_candidate():
     from tameru.compress_context import compress_context
     from tameru.structured_reports import _json_structured_suffix
-    row = '[0x%04x] {INFO:worker.alpha}, {WARN:worker.beta} heartbeat'
-    assert not _json_structured_suffix(row % 1)
-    assert not _json_structured_suffix(
-        '[0x0001] {INFO:worker.alpha}, {WARN} heartbeat')
-    text = ('{"status":"OK"}\n'
-            + "\n".join(row % i for i in range(100))
-            + "\nERROR: task rolled back")
-    result = compress_context(text, "rolled back", ccr=False, citations=False)
-    assert result.compressed_text != text
-    assert len(result.compressed_text) < len(text)
-    assert "ERROR: task rolled back" in result.compressed_text
+    log_rows = (
+        '[0x%04x] {INFO:worker.alpha}, {WARN:worker.beta} heartbeat',
+        '[0x%04x] {INFO:worker.alpha}, {WARN}',
+    )
+    for row in log_rows:
+        assert not _json_structured_suffix(row % 1)
+        text = ('{"status":"OK"}\n'
+                + "\n".join(row % i for i in range(100))
+                + "\nERROR: task rolled back")
+        result = compress_context(text, "rolled back", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert len(result.compressed_text) < len(text)
+        assert "ERROR: task rolled back" in result.compressed_text
 
     structured_rows = (
         '[0x%04x] {INFO:worker.alpha}, [1,2]',

@@ -394,9 +394,12 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return True
             if not log_key or multi_field:
                 return True
-            shape = _json_tail_shape(current[close + 1:])
+            tail = current[close + 1:]
+            if not tail.strip():
+                return False
+            shape = _json_tail_shape(tail)
             if shape is None:
-                current = _json_candidate_tail(current[close + 1:])
+                current = _json_candidate_tail(tail)
                 continue
             return shape
         if rest[0] in '{["\'}]':
