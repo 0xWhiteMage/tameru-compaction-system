@@ -344,6 +344,60 @@ def test_json_catalog_shared_attribute_key_does_not_select_every_sibling():
     assert "host-0" not in retained
 
 
+def test_json_catalog_retains_outer_and_nested_record_key_matches():
+    outer_record = {
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+    }
+    nested_record = {
+        "port": 6379,
+        "nullable": None,
+        "empty": [],
+    }
+    group = {"nodes": {"cache-redis-01": nested_record}}
+    records = {"db-prod-01": outer_record, "group-a": group}
+    records.update({f"host-{i}": {"port": 1000 + i} for i in range(30)})
+    text = json.dumps({"services": records}, indent=2)
+
+    result = compress_context(
+        text,
+        "What ports do db-prod-01 and cache-redis-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["db-prod-01"] == outer_record
+    assert retained["group-a"] == group
+
+
+def test_json_record_sections_are_not_split_as_a_catalogue():
+    record = {
+        "metadata": {
+            "name": "db-prod-01",
+            "note": "ordinary padding words " * 20,
+        },
+        "spec": {
+            "replicas": 3,
+            "note": "ordinary padding words " * 20,
+        },
+    }
+    text = json.dumps(record, indent=2)
+
+    result = compress_context(
+        text,
+        "How many replicas does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)
+    assert retained["spec"]["replicas"] == 3
+
+
 def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
     selected = {
         "port": 5432,

@@ -5714,7 +5714,7 @@ def _looks_indented_frame(line: str) -> bool:
 def _selector_in_json_value(
     value: Any,
     selector: re.Pattern[str],
-    include_keys: bool = True,
+    key_mode: str = "all",
 ) -> bool | None:
     """Whether ``selector`` appears in a JSON value; None when the scan is uncertain."""
     stack = [value]
@@ -5730,7 +5730,10 @@ def _selector_in_json_value(
                 return None
             budget -= len(item)
             for key, child in item.items():
-                if include_keys and selector.search(str(key)):
+                if (
+                    key_mode == "all"
+                    or (key_mode == "record" and isinstance(child, (dict, list)))
+                ) and selector.search(str(key)):
                     return True
                 stack.append(child)
         elif isinstance(item, list):
@@ -5774,6 +5777,37 @@ def _selector_in_own_json_fields(value: Any, selector: re.Pattern[str]) -> bool 
         elif item is not None and selector.search(str(item)):
             return True
     return None if stack or budget <= 0 else False
+
+
+# Common object-valued sections of one record. Treating those sections as
+# catalogue entries can cut a record apart merely because its name lives in
+# metadata; when in doubt the reducer keeps the record intact instead.
+_JSON_RECORD_SECTION_KEYS = frozenset({
+    "metadata",
+    "meta",
+    "spec",
+    "specification",
+    "status",
+    "config",
+    "configuration",
+    "settings",
+    "properties",
+    "attributes",
+    "data",
+})
+
+
+def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
+    """Whether homogeneous entries repeat a field shape often enough to look like records."""
+    counts: dict[Any, int] = {}
+    for _key, child in items:
+        if not isinstance(child, dict):
+            continue
+        for field in child:
+            counts[field] = counts.get(field, 0) + 1
+    return len(items) >= 3 and any(
+        count >= max(2, len(items) // 2) for count in counts.values()
+    )
 
 
 def _crush_value(
@@ -5858,6 +5892,11 @@ def _crush_value(
                 all(isinstance(child, dict) for _key, child in items)
                 or all(isinstance(child, list) for _key, child in items)
             )
+            and not any(
+                str(key) in _JSON_RECORD_SECTION_KEYS
+                for key, child in items
+                if isinstance(child, (dict, list))
+            )
         ):
             direct_matches = []
             for key, child in items:
@@ -5876,13 +5915,18 @@ def _crush_value(
             # than guess.
             matching_items = list(direct_matches)
             direct_keys = {key for key, _child in direct_matches}
+            scan_items = (
+                items
+                if direct_matches or _json_catalog_entries_share_schema(items)
+                else []
+            )
             uncertain = False
-            for key, child in items:
+            for key, child in scan_items:
                 if key in direct_keys:
                     continue
                 child_matches = False
                 for selector in query_selectors:
-                    scan = _selector_in_json_value(child, selector, include_keys=False)
+                    scan = _selector_in_json_value(child, selector, key_mode="record")
                     if scan is None:
                         uncertain = True
                         break
