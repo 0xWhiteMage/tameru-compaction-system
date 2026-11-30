@@ -745,6 +745,7 @@ _SECRET_FOLDED_LITERALS = (
     "pgpassword", "rediscliauth", "rediscli_auth", "rediscli-auth",
     "redis-cli", "machine ", "login ",
 )
+_SECRET_LITERALS_CASEFOLDED = tuple(lit.lower() for lit in _SECRET_LITERALS)
 
 
 def _secret_scan(text: str) -> bool:
@@ -1276,6 +1277,25 @@ def _is_progress_bar(line: str) -> bool:
 # run (base64 blob, minified bundle) must not make backtracking regexes
 # quadratic. The full line is still kept/emitted by callers.
 _RX_LINE_CAP = 2000
+
+
+def _search_capped_windows(rx: re.Pattern[str], text: str, overlap: int) -> re.Match[str] | None:
+    """Search all of ``text`` while no regex invocation sees more than
+    ``_RX_LINE_CAP`` characters. ``overlap`` must cover the longest prefix a
+    pattern needs for detection so evidence crossing a window edge is visible."""
+    if len(text) <= _RX_LINE_CAP:
+        return rx.search(text)
+    step = _RX_LINE_CAP - overlap
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + _RX_LINE_CAP)
+        hit = rx.search(text, start, end)
+        if hit is not None:
+            return hit
+        if end == len(text):
+            return None
+        start += step
+    return None
 
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
@@ -4953,8 +4973,10 @@ _OUTCOME_SECRET_LINE_RE = re.compile(
 _OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
 # A decorated header ("=== warnings summary ===") or a docs pointer line
 # ("-- Docs: https://...") is furniture even when its text holds a warning
-# word — the failure vocabulary wants events, not framing.
-_OUTCOME_FRAME_RE = re.compile(r"^\s*[-=*_+#~]{3}.*[-=*_+#~]{3}\s*$")
+# word — the failure vocabulary wants events, not framing. Frame edges are
+# checked directly because regex edge quantifiers on a raw hostile line are a
+# needless backtracking hazard.
+_OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
 # Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
 # pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
@@ -4963,11 +4985,32 @@ _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:ere
 _OUTCOME_ERR_ANY_RE = re.compile(
     _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
 )
-# FRAME and DOC_LINK both "match" guards on the same lines — one alternation.
-_OUTCOME_NOT_ERR_RE = re.compile(
-    _OUTCOME_FRAME_RE.pattern + "|" + _OUTCOME_DOC_LINK_RE.pattern.replace("(?i)", "", 1),
-    re.IGNORECASE,
-)
+# A match may span a chunk edge, so bounded probes overlap by more than the
+# vocabulary prefix needed to detect one. Each regex invocation still sees at
+# most _RX_LINE_CAP characters, while the windows cover the whole original line.
+_OUTCOME_ERR_SCAN_OVERLAP = 64
+
+
+def _outcome_is_frame_line(ln: str) -> bool:
+    """True when the first and last three non-whitespace characters are frame
+    glyphs and the two edges do not overlap — the linear form of the former
+    frame regex, checked against the real ends of the original line."""
+    stripped = ln.strip()
+    return (
+        len(stripped) >= 6
+        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[:3])
+        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[-3:])
+    )
+
+
+def _outcome_is_error_line(ln: str) -> bool:
+    if _outcome_is_frame_line(ln) or _OUTCOME_DOC_LINK_RE.match(ln[:_RX_LINE_CAP]):
+        return False
+    return _search_capped_windows(
+        _OUTCOME_ERR_ANY_RE, ln, _OUTCOME_ERR_SCAN_OVERLAP
+    ) is not None
+
+
 # A run of 8+ box/block-drawing glyphs at line start is a download/progress
 # bar ("   ━━━━ 119.0/119.0 kB"), never failure context — _is_progress_bar
 # misses shapes that carry no % or /.
@@ -5038,9 +5081,14 @@ def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
     if _is_trust_risk_line(ln) or _is_sink_noise(ln) or _TEST_FILE_NOISE_RE.search(ln):
         return False
     probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
-    if _OUTCOME_SECRET_LINE_RE.search(probe):
+    folded = probe.lower()
+    if any(lit in folded for lit in _SECRET_LITERALS_CASEFOLDED) and _search_capped_windows(
+        _OUTCOME_SECRET_LINE_RE, probe, 512
+    ):
         return False
-    if _OUTCOME_CRED_RE.search(probe):
+    if any(lit in folded for lit in _SECRET_FOLDED_LITERALS) and _search_capped_windows(
+        _OUTCOME_CRED_RE, probe, 128
+    ):
         return False
     em = _env_match(probe)
     return em is None or not _env_is_sensitive(em.group(1), em.group(2))
@@ -5059,12 +5107,7 @@ def _outcome_lines_scan(lines: list[str]) -> tuple[tuple[int, str, str, str], ..
     # re-running the same four patterns on every line.
     is_err = [False] * len(lines)
     for i in nb_i:
-        # Hostile tool output can carry a single enormous line. Bound the
-        # regex probe without clipping the caller-visible line retained below.
-        probe = lines[i][:_RX_LINE_CAP]
-        is_err[i] = bool(
-            _OUTCOME_ERR_ANY_RE.search(probe) and not _OUTCOME_NOT_ERR_RE.match(probe)
-        )
+        is_err[i] = _outcome_is_error_line(lines[i])
     err_near = [False] * len(lines)
     for i in nb_i:
         if is_err[i]:

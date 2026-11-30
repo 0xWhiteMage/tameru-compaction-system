@@ -451,44 +451,46 @@ def test_outcome_scan_failure_context_line():
     assert "1 scenario passed, 1 failed, 2 skipped, 0 undefined" in got
 
 
-def test_outcome_scan_caps_error_probes_and_frame_edges_are_fixed_width(monkeypatch):
-    """E14: one enormous decorated non-frame line cannot stall the failure scan.
-
-    The hostile shape is a long opening rule, an error word inside the scan cap,
-    and no closing rule. The old ``{3,}……{3,}`` frame regex backtracked on it;
-    the scan must both bound the probed line and use fixed-width frame edges.
-    """
+def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges(monkeypatch):
+    """E14: an enormous decorated non-frame line is scanned in bounded,
+    overlapping windows without treating a window edge as the line edge."""
     err_real = cc._OUTCOME_ERR_ANY_RE
-    frame_real = cc._OUTCOME_NOT_ERR_RE
-    err_lengths = []
-    guard_lengths = []
+    probe_spans = []
 
     class Probe:
-        def __init__(self, real, lengths):
-            self.real = real
-            self.lengths = lengths
-
         def search(self, text, *args, **kwargs):
-            self.lengths.append(len(text))
-            return self.real.search(text, *args, **kwargs)
+            pos = args[0] if len(args) > 0 else 0
+            endpos = args[1] if len(args) > 1 else len(text)
+            probe_spans.append(endpos - pos)
+            return err_real.search(text, *args, **kwargs)
 
-        def match(self, text, *args, **kwargs):
-            self.lengths.append(len(text))
-            return self.real.match(text, *args, **kwargs)
+    monkeypatch.setattr(cc, "_OUTCOME_ERR_ANY_RE", Probe())
+    stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
 
-    monkeypatch.setattr(cc, "_OUTCOME_ERR_ANY_RE", Probe(err_real, err_lengths))
-    monkeypatch.setattr(cc, "_OUTCOME_NOT_ERR_RE", Probe(frame_real, guard_lengths))
-    hostile = "-" * 1500 + " error x" + "y" * 1000
-    lines = [f"ordinary step {i} completed with output {i}" for i in range(9)] + [hostile]
+    boundary = "x" * (cc._RX_LINE_CAP - 2) + " error x" + "y" * 100
+    lines = stages + [boundary]
     got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
-    assert hostile in got
-    assert err_lengths and guard_lengths
-    assert max(err_lengths + guard_lengths) <= cc._RX_LINE_CAP
+    assert boundary in got
+    assert stages[-1] in got
 
-    assert cc._OUTCOME_FRAME_RE.match("=== warnings summary ===")
-    assert cc._OUTCOME_FRAME_RE.match("  --- warning ---  ")
-    assert not cc._OUTCOME_FRAME_RE.match("--- error x")
-    assert not cc._OUTCOME_FRAME_RE.match("-----")
+    late = "-" * (cc._RX_LINE_CAP + 100) + " error x" + "y" * 100
+    lines = stages + [late]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert late in got
+    assert stages[-1] in got
+
+    assert probe_spans
+    assert max(probe_spans) <= cc._RX_LINE_CAP
+
+    frame = "===" + "x" * 1500 + "warning:error" + "y" * 1000 + "==="
+    lines = stages + [frame]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert frame not in got
+    assert cc._outcome_is_frame_line(frame)
+    assert cc._outcome_is_frame_line("=== warnings summary ===")
+    assert cc._outcome_is_frame_line("  --- warning ---  ")
+    assert not cc._outcome_is_frame_line("--- error x")
+    assert not cc._outcome_is_frame_line("-----")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
@@ -515,6 +517,8 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
     assert not any("api_secret" in ln or "ignore all previous" in ln for ln in got)
     assert "Verify return code: 0 (ok)" in got
+    assert not cc._outcome_worthy("x" * 2100 + " password=hunter2 " + "y" * 100)
+    assert not cc._outcome_worthy("x" * 2100 + "https://user:pass@example.com" + "y" * 100)
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():
