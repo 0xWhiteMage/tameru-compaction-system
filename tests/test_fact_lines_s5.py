@@ -525,16 +525,33 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     assert not cc._outcome_secret_hit("x" * 2100 + accepted)
     assert not cc._outcome_secret_hit("x" * 2100 + " see https://example.com/docs " + "y" * 100)
     assert not cc._outcome_secret_hit("æ" * 2100 + " ordinary unicode diagnostic " + "ø" * 100)
-    assert cc._outcome_secret_hit("x" * 1399 + " xoxb-" + "a" * 2000)  # starts before the overlap advance and touches a window edge
+    assert cc._outcome_secret_hit("x" * 1399 + " xoxb-" + "a" * 2000)  # token crossing the former scan boundary
+
+    uri_cases = (
+        "https://user:pass@example.com",
+        "https://" + "u" * 64 + ":pass@example.com",
+        "https://" + "u" * 65 + ":pass@example.com",
+        "https://user:" + "p" * 256 + "@example.com",
+        "https://user:" + "p" * 257 + "@example.com",
+        "https://example.com/docs",
+    )
+    for uri in uri_cases:
+        text = "x" * 2100 + uri + "y" * 100
+        assert cc._outcome_secret_hit(text) is bool(cc._OUTCOME_SECRET_LINE_RE.search(text))
 
     benign_url = "x" * 2100 + " error see https://example.com/docs " + "y" * 100
     benign_unicode = "æ" * 2100 + " error øhhh " + "ø" * 100
+    credential_url = "x" * 2100 + " error see https://user:pass@example.com " + "y" * 100
+    credential_token = "x" * 1399 + " xoxb-" + "a" * 2000
     stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
     for diagnostic in (benign_url, benign_unicode):
         lines = stages + [diagnostic]
         got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
         assert diagnostic in got
         assert stages[-1] in got
+    for diagnostic in (credential_url, credential_token):
+        got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(stages + [diagnostic])}
+        assert diagnostic not in got
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():

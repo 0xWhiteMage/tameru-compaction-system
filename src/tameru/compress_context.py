@@ -1279,30 +1279,6 @@ def _is_progress_bar(line: str) -> bool:
 _RX_LINE_CAP = 2000
 
 
-def _search_capped_windows(rx: re.Pattern[str], text: str, overlap: int) -> re.Match[str] | None:
-    """Search an unanchored pattern across all of ``text`` while each regex
-    invocation sees at most ``_RX_LINE_CAP`` characters."""
-    if len(text) <= _RX_LINE_CAP:
-        return rx.search(text)
-    step = _RX_LINE_CAP - overlap
-    start = 0
-    while start < len(text):
-        end = min(len(text), start + _RX_LINE_CAP)
-        hit = rx.search(text, start, end)
-        # ``endpos`` looks like end-of-string to a trailing ``\b``. Defer a
-        # hit touching a non-final window edge; the overlapping next window
-        # classifies it with the following real character in scope.
-        if hit is not None and (hit.end() < end or end == len(text) or hit.start() < start + step):
-            # A hit starting before the next window's first position cannot be rediscovered
-            # after ``start`` advances. Classify it now: a boundary false positive only
-            # rejects the line, while dropping it could miss credential material.
-            return hit
-        if end == len(text):
-            return None
-        start += step
-    return None
-
-
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
 # must not by itself make a line "critical" (E1) or a "critical line" for the
@@ -4973,6 +4949,68 @@ _OUTCOME_SECRET_LINE_RE = re.compile(
     r"|[a-z][a-z0-9+.-]*://[^\s/:]{1,64}:[^\s@]{1,256}@",
     re.IGNORECASE,
 )
+
+# The token alternatives above are linear in practice: every unbounded body is
+# anchored behind a fixed literal, so a long matching run is itself a hit. The
+# connection-string alternative is the exception because a long run of scheme
+# characters can end without ``://``; it is checked by the exact linear parser
+# below instead of by regex search.
+_OUTCOME_SECRET_TOKEN_RE = re.compile(
+    r"-----BEGIN |\bAKIA[0-9A-Z]{8,}|\bgh[pousr]_\w{8,}|github_pat_\w+|\bxox[baprs]?-\w+"
+    r"|\bsk-[\w-]{8,}|\beyJ[\w-]{8,}|\bAIza[\w-]{8,}|\bya29\.\w+|\bhf_[\w-]{8,}"
+    r"|\bnpm_\w{8,}|pypi-AgE|SG\.[\w-]{8,}\.[\w-]{8,}|glpat-\w+|dckr_pat_\w+|xapp-\w+"
+    r"|hooks\.slack\.com|/api/webhooks/|whsec_\w+|dop_v1_\w+|sshpass\b|1//0[\w-]{6,}",
+    re.IGNORECASE,
+)
+_OUTCOME_SCHEME_EXTRA_ALPHA = frozenset("İıſK")
+
+
+def _outcome_scheme_alpha(ch: str) -> bool:
+    return "a" <= ch <= "z" or "A" <= ch <= "Z" or ch in _OUTCOME_SCHEME_EXTRA_ALPHA
+
+
+def _outcome_scheme_char(ch: str) -> bool:
+    return _outcome_scheme_alpha(ch) or "0" <= ch <= "9" or ch in "+.-"
+
+
+def _outcome_uri_credential_hit(text: str) -> bool:
+    """Exact linear scan for ``scheme://user:password@`` as specified by
+    ``_OUTCOME_SECRET_LINE_RE``. ``://`` positions split scheme-character runs,
+    so the backward scans are disjoint and each forward user/password probe is
+    bounded by the pattern's own limits."""
+    pos = text.find("://")
+    while pos != -1:
+        end = pos
+        start = end - 1
+        while start >= 0 and _outcome_scheme_char(text[start]):
+            start -= 1
+        if any(_outcome_scheme_alpha(ch) for ch in text[start + 1:end]):
+            at = pos + 3
+            user_end = at
+            limit = min(len(text), at + 65)
+            while (
+                user_end < limit
+                and text[user_end] != ":"
+                and not text[user_end].isspace()
+                and text[user_end] != "/"
+            ):
+                user_end += 1
+            if user_end < len(text) and text[user_end] == ":" and 1 <= user_end - at <= 64:
+                pw_start = user_end + 1
+                pw_end = pw_start
+                limit = min(len(text), pw_start + 257)
+                while pw_end < limit and text[pw_end] != "@" and not text[pw_end].isspace():
+                    pw_end += 1
+                if (
+                    pw_end < len(text)
+                    and text[pw_end] == "@"
+                    and 1 <= pw_end - pw_start <= 256
+                ):
+                    return True
+        pos = text.find("://", pos + 3)
+    return False
+
+
 # "???" in a result row is an unresolved/failed record (an mtr hop that never
 # answered, a missing field) — failure evidence even without an error word.
 # "!<word>!" is the same unresolved-marker idiom ("!missing!").
@@ -5081,17 +5119,17 @@ _OUTCOME_TABLE_HEADS = frozenset(
 
 
 def _outcome_secret_hit(probe: str) -> bool:
-    """Outcome secret screen with three-way reasoning collapsed to the safe
-    output decision: no necessary literal is certainly clean; a capped-window
-    regex hit is confirmed risk; otherwise the bounded windows cover every
-    position and the line is clean. Secret token shapes need far less than the
-    512-character overlap for detection, while boundary-only false positives
-    can only reject a line, never expose credential material."""
+    """Exact outcome secret screen. The fixed-prefix token regex and the
+    linear connection-string parser together preserve the reference whole-line
+    decision without running the backtracking-prone URI regex."""
     if probe.isascii() and not any(
         lit in probe.lower() for lit in _SECRET_LITERALS_CASEFOLDED
     ):
         return False
-    return _search_capped_windows(_OUTCOME_SECRET_LINE_RE, probe, 512) is not None
+    return (
+        _OUTCOME_SECRET_TOKEN_RE.search(probe) is not None
+        or _outcome_uri_credential_hit(probe)
+    )
 
 
 def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
