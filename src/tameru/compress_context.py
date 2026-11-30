@@ -8918,13 +8918,26 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # Array items can be fragments of one string, while object fields are
         # independent named metadata. Aggregate only within each array scope so
         # an operation/path pair cannot accidentally read as one command.
+        def bounded_join(parts: list[str], separator: str) -> str:
+            chunks: list[str] = []
+            used = 0
+            for part in parts:
+                for piece in ((separator if chunks else ""), part):
+                    remaining = _TOOL_META_MAX_CHARS - used
+                    if remaining <= 0:
+                        return "".join(chunks)
+                    piece = piece[:remaining]
+                    chunks.append(piece)
+                    used += len(piece)
+            return "".join(chunks)
+
         part_sequences = list(array_parts.values())
         if key_parts:
             part_sequences.append(key_parts)
         for parts in part_sequences:
             if len(parts) > 1 and (
-                _tool_meta_value_is_directive(" ".join(parts))
-                or _tool_meta_value_is_directive("".join(parts))
+                _tool_meta_value_is_directive(bounded_join(parts, " "))
+                or _tool_meta_value_is_directive(bounded_join(parts, ""))
             ):
                 return True
         return False
