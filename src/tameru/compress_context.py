@@ -5762,7 +5762,10 @@ def _selector_in_own_json_fields(value: Any, selector: re.Pattern[str]) -> bool 
                 return None
             budget -= len(item)
             for key, child in item.items():
-                if selector.search(str(key)):
+                # Scalar object keys are field names, not record identity. A
+                # key can identify a nested record only when it names that
+                # record's container.
+                if isinstance(child, (dict, list)) and selector.search(str(key)):
                     return True
                 stack.append(child)
         elif isinstance(item, list):
@@ -5844,7 +5847,7 @@ def _crush_value(
                 if scan:
                     direct_match = True
                     break
-                scan = _selector_in_json_value(item, selector)
+                scan = _selector_in_json_value(item, selector, key_mode="record")
                 if scan is None:
                     uncertain = True
                     break

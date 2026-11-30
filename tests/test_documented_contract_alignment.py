@@ -450,6 +450,38 @@ def test_json_array_keeps_nested_only_hits_beside_direct_hits():
     assert retained_ids == ["direct", "nested"]
 
 
+def test_json_array_shared_attribute_key_does_not_select_every_record():
+    selected = {
+        "name": "db-prod-01",
+        "tls_version": "1.3",
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+    }
+    items = [selected]
+    items.extend(
+        {
+            "name": f"host-{i}",
+            "tls_version": "1.2",
+            "port": 1000 + i,
+        }
+        for i in range(30)
+    )
+    text = json.dumps({"items": items}, indent=2)
+
+    result = compress_context(
+        text,
+        "What tls_version does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["items"]
+    assert retained[0] == selected
+    assert all(not isinstance(item, dict) or item == selected for item in retained)
+
+
 def test_later_direct_json_selector_preserves_the_whole_parent_record():
     parent = {
         "name": "zzz-parent",
