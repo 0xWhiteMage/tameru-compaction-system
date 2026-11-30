@@ -2031,6 +2031,29 @@ def test_operational_identity_colon_field_preserves_log_readings_end_to_end():
     assert "worker_status state=new" in result.compressed_text
 
 
+def test_telemetry_named_yaml_block_scalar_still_confirms_indentless_sequence_scope():
+    text = "notes:\n  message: |\n    detail\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  message: |",
+        "    detail",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
 def test_one_colon_setting_confirms_spaced_ini_options():
     scored = [
         {"id": 0, "text": "[server]\nserver_port: 8000\nredirect_template target=old"},

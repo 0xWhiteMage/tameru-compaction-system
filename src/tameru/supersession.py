@@ -707,6 +707,16 @@ def _operational_reading_key(key: str) -> bool:
     return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
 
 
+def _independent_settings_key(m) -> bool:
+    """Telemetry-shaped scalar keys do not independently prove configuration.
+
+    A block-scalar header is different: ``message: |`` is explicit YAML structure,
+    not a one-line log field, so it remains settings evidence even when its key
+    is also a common telemetry noun.
+    """
+    return bool(m and (not _operational_reading_key(m["key"]) or _yaml_block_scalar_header(m)))
+
+
 def _unambiguous_setting_line(m, line: str) -> bool:
     """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
     return bool(m and (m["op"] == ":" or " " not in m["key"]
@@ -732,7 +742,7 @@ def _positive_settings_context(text: str) -> bool:
             header = True
             continue
         m = _ASSIGN_RE.match(line)
-        if m and _unambiguous_setting_line(m, line) and not _operational_reading_key(m["key"]):
+        if m and _unambiguous_setting_line(m, line) and _independent_settings_key(m):
             evidence = True
     return header and evidence
 
@@ -922,7 +932,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             segment = _config_segment(state, line, kind, in_string)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
-                and not _operational_reading_key(m["key"])
+                and _independent_settings_key(m)
                 and not _spaced_equals_event(m, line, True)
                 and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
                 and state[0] != _FENCED_SCOPE and segment is not None
