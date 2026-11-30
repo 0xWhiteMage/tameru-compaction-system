@@ -1998,9 +1998,16 @@ def _output_value_contradictions(text: str) -> int:
         # expression (`country = US AND stock = 1`) rather than separate
         # event fields; absent that operator the row stays stream-safe.
         multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
+        boolean_re = r"(?:^|[\s)])(?:and|or)(?:\s|$)|&&|\|\|"
         boolean_expression = bool(
             multi_field
-            and re.search(r"(?:^|[\s)])(?:and|or)(?:\s|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
+            and (
+                re.search(boolean_re, value[: multi_field.start()], re.IGNORECASE)
+                or (
+                    key in {"filter", "query", "where", "condition", "predicate"}
+                    and re.search(boolean_re, value, re.IGNORECASE)
+                )
+            )
         )
         if (
             multi_field
