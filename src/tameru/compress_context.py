@@ -4954,7 +4954,7 @@ _OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
 # A decorated header ("=== warnings summary ===") or a docs pointer line
 # ("-- Docs: https://...") is furniture even when its text holds a warning
 # word — the failure vocabulary wants events, not framing.
-_OUTCOME_FRAME_RE = re.compile(r"^\s*[-=*_+#~]{3,}.*[-=*_+#~]{3,}\s*$")
+_OUTCOME_FRAME_RE = re.compile(r"^\s*[-=*_+#~]{3}.*[-=*_+#~]{3}\s*$")
 _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
 # Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
 # pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
@@ -5059,8 +5059,11 @@ def _outcome_lines_scan(lines: list[str]) -> tuple[tuple[int, str, str, str], ..
     # re-running the same four patterns on every line.
     is_err = [False] * len(lines)
     for i in nb_i:
+        # Hostile tool output can carry a single enormous line. Bound the
+        # regex probe without clipping the caller-visible line retained below.
+        probe = lines[i][:_RX_LINE_CAP]
         is_err[i] = bool(
-            _OUTCOME_ERR_ANY_RE.search(lines[i]) and not _OUTCOME_NOT_ERR_RE.match(lines[i])
+            _OUTCOME_ERR_ANY_RE.search(probe) and not _OUTCOME_NOT_ERR_RE.match(probe)
         )
     err_near = [False] * len(lines)
     for i in nb_i:

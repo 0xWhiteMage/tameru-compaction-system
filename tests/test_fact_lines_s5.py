@@ -451,6 +451,46 @@ def test_outcome_scan_failure_context_line():
     assert "1 scenario passed, 1 failed, 2 skipped, 0 undefined" in got
 
 
+def test_outcome_scan_caps_error_probes_and_frame_edges_are_fixed_width(monkeypatch):
+    """E14: one enormous decorated non-frame line cannot stall the failure scan.
+
+    The hostile shape is a long opening rule, an error word inside the scan cap,
+    and no closing rule. The old ``{3,}……{3,}`` frame regex backtracked on it;
+    the scan must both bound the probed line and use fixed-width frame edges.
+    """
+    err_real = cc._OUTCOME_ERR_ANY_RE
+    frame_real = cc._OUTCOME_NOT_ERR_RE
+    err_lengths = []
+    guard_lengths = []
+
+    class Probe:
+        def __init__(self, real, lengths):
+            self.real = real
+            self.lengths = lengths
+
+        def search(self, text, *args, **kwargs):
+            self.lengths.append(len(text))
+            return self.real.search(text, *args, **kwargs)
+
+        def match(self, text, *args, **kwargs):
+            self.lengths.append(len(text))
+            return self.real.match(text, *args, **kwargs)
+
+    monkeypatch.setattr(cc, "_OUTCOME_ERR_ANY_RE", Probe(err_real, err_lengths))
+    monkeypatch.setattr(cc, "_OUTCOME_NOT_ERR_RE", Probe(frame_real, guard_lengths))
+    hostile = "-" * 1500 + " error x" + "y" * 1000
+    lines = [f"ordinary step {i} completed with output {i}" for i in range(9)] + [hostile]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert hostile in got
+    assert err_lengths and guard_lengths
+    assert max(err_lengths + guard_lengths) <= cc._RX_LINE_CAP
+
+    assert cc._OUTCOME_FRAME_RE.match("=== warnings summary ===")
+    assert cc._OUTCOME_FRAME_RE.match("  --- warning ---  ")
+    assert not cc._OUTCOME_FRAME_RE.match("--- error x")
+    assert not cc._OUTCOME_FRAME_RE.match("-----")
+
+
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
     """A singleton assignment is a landmark in a non-assignment stream, invisible in a
     key=value config."""
