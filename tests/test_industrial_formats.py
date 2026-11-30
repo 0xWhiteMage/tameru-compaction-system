@@ -1381,6 +1381,8 @@ def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
         '[0x%04x] {ERROR:disk full} recovery failed',
         '[0x%04x] {INFO:true} heartbeat',
         '[0x%04x] {DEBUG: True}',
+        '[0x%04x] {DEBUG: None}',
+        '[0x%04x] {INFO:undefined} heartbeat',
         '[0x%04x] {INFO:1e} heartbeat',
         '[0x%04x] {INFO:{worker: "alpha"}} heartbeat',
         '[0x%04x] {INFO:"worker-alpha"} heartbeat',
