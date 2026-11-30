@@ -1829,3 +1829,110 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert apply == {1}
     assert scored[1].get("emit_prefix") == ["server:", "  worker:"]
     assert "example = \"\"\"" in scored[1]["text"]
+
+
+def test_uppercase_debug_colon_boolean_remains_configuration_setting():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_uppercase_debug_colon_message_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "DEBUG: worker started",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_same_named_yaml_branch_does_not_restore_stale_header_in_other_branch():
+    """A dropped alpha/node header must not be replayed inside beta/node."""
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "beta:\n  node:\n    endpoint_url: https://example.test",
+        "    cache_size_mb: 64",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 2, 3})
+    assert kept == {2, 3}
+    assert scored[2].get("emit_prefix") is None
+    assert "node:" not in scored[2]["text"]
+
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "beta:\n  node:\n    endpoint_url: https://example.test",
+        "    cache_size_mb: 64",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2, 3})
+    assert kept == {1, 2, 3}
+    assert scored[1].get("emit_prefix") is None
+    assert scored[2].get("emit_prefix") is None
+
+
+def test_nested_yaml_header_inside_stale_scope_is_not_a_branch_boundary():
+    """A child mapping within the stale branch does not replace its ancestors."""
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000",
+        "    child:\n      endpoint_url: https://example.test",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["alpha:", "  node:"]
+
+
+
+def test_severity_prefixed_boolean_message_still_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "INFO feature_enabled: true",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "alpha:",
+        "  node:",
+        "    timeout_ms: 1000",
+        "",
+        "    endpoints:",
+        "  another:",
+        "    other: 1",
+        "",
+        "alpha timeout_ms is now 2000",
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "alpha endpoints", ccr=False, citations=False)
+    assert "  node:\n    endpoints:" in result.compressed_text
