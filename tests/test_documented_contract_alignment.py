@@ -698,6 +698,72 @@ def test_pin_verifier_peak_memory_at_state_cap():
     assert peak < 32 * 1024 * 1024
 
 
+def test_pin_verification_end_to_end_at_and_above_state_cap():
+    rest = "\n\n".join(
+        f"B{i} start\n"
+        + "\n".join(f"B{i} detail {j} routine output text" for j in range(8))
+        for i in range(400)
+    )
+
+    outcomes = []
+    for width in (_PIN_VERIFY_MAX_STATES - 1, _PIN_VERIFY_MAX_STATES):
+        pinned = "P" + "x" * (width - 1)
+        text = pinned + "\n\n" + rest
+        result = compress_context(
+            text,
+            "What happened in B7?",
+            ccr=False,
+            citations=False,
+            pin_patterns=["Pxxx"],
+            min_savings_ratio=0.0,
+        )
+        outcomes.append((result, text, pinned))
+
+    at_cap, _, at_cap_pin = outcomes[0]
+    above_cap, above_text, _ = outcomes[1]
+    assert not at_cap.fail_open
+    assert at_cap_pin in at_cap.compressed_text
+    assert above_cap.fail_open
+    assert above_cap.compressed_text == above_text
+
+
+def test_pin_verification_end_to_end_at_and_above_work_cap(monkeypatch):
+    blocks = []
+    for i in range(30):
+        blocks.append(
+            f"BLOCK{i} start\n"
+            + "\n".join(f"BLOCK{i} detail {j} routine output text" for j in range(8))
+        )
+    text = "\n\n".join(blocks)
+    kwargs = {
+        "ccr": False,
+        "citations": False,
+        "pin_patterns": ["BLOCK0 start"],
+    }
+    control = compress_context(text, "What happened in BLOCK7?", **kwargs)
+    assert not control.fail_open
+
+    low, high = 0, 100_000
+    while low < high:
+        middle = (low + high) // 2
+        if _count_pin_block_occurrences_many(
+            control.compressed_text, (blocks[0],), middle, 1000
+        ) is None:
+            low = middle + 1
+        else:
+            high = middle
+
+    monkeypatch.setattr("tameru.compress_context._PIN_VERIFY_MAX_WORK", low)
+    at_cap = compress_context(text, "What happened in BLOCK7?", **kwargs)
+    assert not at_cap.fail_open
+    assert at_cap.compressed_text == control.compressed_text
+
+    monkeypatch.setattr("tameru.compress_context._PIN_VERIFY_MAX_WORK", low - 1)
+    above_cap = compress_context(text, "What happened in BLOCK7?", **kwargs)
+    assert above_cap.fail_open
+    assert above_cap.compressed_text == text
+
+
 def test_pin_verification_work_bound_fails_open(monkeypatch):
     blocks = []
     for i in range(30):
