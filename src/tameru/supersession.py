@@ -413,15 +413,30 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
     if lstripped.startswith(("#", ";")):
+        # Markdown headings are prose structure even though '#' is also a
+        # config comment marker: an uncertain bullet never scopes across one.
+        if re.match(r"#{1,6}(?:\s|$)", lstripped):
+            indent = len(line) - len(line.lstrip())
+            sequence_end = next(
+                (index for index, (parent_indent, parent) in enumerate(state[1])
+                 if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
+                None,
+            )
+            if sequence_end is not None:
+                del state[1][sequence_end:]
         # Indentationless comments do not dedent YAML-style mappings. Leaving
         # the parent stack intact also keeps scoped log boundaries active for
         # indented rows after the comment.
         return None
     code_part = _code_part(line)
     indent = len(line) - len(line.lstrip())
-    while (state[1] and state[1][-1][1] == _PROSE_SEQUENCE_PARENT
-           and state[1][-1][0] >= indent):
-        state[1].pop()
+    sequence_end = next(
+        (index for index, (parent_indent, parent) in enumerate(state[1])
+         if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
+        None,
+    )
+    if sequence_end is not None:
+        del state[1][sequence_end:]
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
         while state[1] and state[1][-1][0] >= indent:
             state[1].pop()
@@ -823,6 +838,12 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             boundaries = [b for b in boundaries if b != current]
         _set_log_boundaries(state, boundaries)
     else:
+        indent = len(line) - len(line.lstrip())
+        if (kind is None and re.match(r"\s*-(?:\s|$)", line)
+                and state[1] and state[1][-1][0] == indent
+                and state[1][-1][1].startswith(_PROSE_SEQUENCE_PARENT)):
+            current_identity = _scope_identity(state)
+            state[10][current_identity] = state[10].get(current_identity, 0) + 1
         _set_log_boundaries(state, _active_log_boundaries(state))
         if kind == "str":
             if not in_string:
@@ -935,7 +956,8 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                 state[10].get((state[0], path[:index + 1]), 1)
                 for index in range(len(path))
             ) if len(state) > 10 else ()
-            minted.append(("par", state[1][-1][1], line, 1, path, occurrences))
+            occurrence = state[10].get(_scope_identity(state), 1) if len(state) > 10 else 1
+            minted.append(("par", state[1][-1][1], line, occurrence, path, occurrences))
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
         # two such lines differ only in their comment text and must never
@@ -1493,7 +1515,8 @@ def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | 
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")):
             continue
-        _advance(state, line, confirmed_scopes)
+        kind = _advance(state, line, confirmed_scopes)
+        _config_segment(state, line, kind, in_string)
         break
     names = tuple(p for _indent, p in state[1])
     occurrences = tuple(
@@ -1501,6 +1524,28 @@ def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | 
         for index in range(len(names))
     ) if len(state) > 10 else ()
     return (state[0], tuple(state[1]), occurrences)
+
+
+def _has_uncertain_sequence_assignment(text: str, entry: tuple, segment: tuple,
+                                       in_string: str | None, parser_state: tuple,
+                                       confirmed_scopes=None) -> bool:
+    """True when assignment-shaped rows occur inside an uncertain bullet scope."""
+    state = _entry_scope_state(entry, segment, in_string, parser_state)
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        line_in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line, confirmed_scopes)
+        _config_segment(state, line, kind, line_in_string)
+        if stripped.startswith(("#", ";")):
+            continue
+        m = _ASSIGN_RE.match(line)
+        if (m and _in_prose_sequence(state)
+                and not _comment_only_value(m)
+                and _distinctive_key(m["key"], m["op"])):
+            return True
+    return False
 
 
 def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple,
@@ -1723,10 +1768,10 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     uncertain_sequence_blocks = {
         i for i in kept_ids
-        if (i in enters and any(p.startswith(_PROSE_SEQUENCE_PARENT)
-                                for _indent, p in enters[i][1]))
-        or any(element[0] == "par" and element[1].startswith(_PROSE_SEQUENCE_PARENT)
-               for element in defines.get(i, ()))
+        if i in enters and re.search(r"(?m)^\s*-(?:\s|$)", texts[i])
+        and _has_uncertain_sequence_assignment(
+            texts[i], enters[i], segment_enters[i], string_enters[i],
+            parser_enters[i], confirmed_scopes)
     }
     stale -= uncertain_sequence_blocks
 
@@ -1801,16 +1846,43 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     if stale:
         kept -= stale
 
-    for i in kept_ids:
-        if i not in dependency_enters:
-            continue
-        for j, elements in defines.items():
-            if j >= i or j in stale or j in kept:
+    provenance_by_key = {}
+    for j, elements in defines.items():
+        for element in elements:
+            if (element[0] == "par" and len(element) > 5
+                    and element[1].startswith(_PROSE_SEQUENCE_PARENT)):
+                key = (element[1], element[4], element[5])
+                provenance_by_key.setdefault(key, []).append((j, element))
+    if provenance_by_key:
+        unframed = set()
+        for i in kept_ids:
+            if i not in kept or i not in dependency_enters:
                 continue
-            if any(element[0] == "par"
-                   and element[1].startswith(_PROSE_SEQUENCE_PARENT)
-                   and _yaml_scope_depends(dependency_enters[i][1],
-                                           dependency_enters[i][2], element)
-                   for element in elements):
-                kept.add(j)
+            parents = dependency_enters[i][1]
+            occurrences = dependency_enters[i][2]
+            path = tuple(parent for _indent, parent in parents)
+            candidates = []
+            for index in range(len(path) - 1, -1, -1):
+                if not path[index].startswith(_PROSE_SEQUENCE_PARENT):
+                    continue
+                key = (path[index], path[:index + 1], occurrences[:index + 1])
+                candidates.extend(
+                    (j, element) for j, element in provenance_by_key.get(key, ())
+                    if j < i and j not in stale and j not in kept
+                )
+                if candidates:
+                    break
+            if not candidates:
+                continue
+            j, element = max(candidates, key=lambda item: item[0])
+            if scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop":
+                unframed.add(i)
+                continue
+            opener = element[2]
+            if opener not in scored[i].get("text", ""):
+                scored[i]["text"] = opener + "\n" + scored[i].get("text", "")
+            prefix_lines = scored[i].setdefault("emit_prefix", [])
+            if opener not in prefix_lines:
+                prefix_lines.append(opener)
+        kept -= unframed
     return kept
