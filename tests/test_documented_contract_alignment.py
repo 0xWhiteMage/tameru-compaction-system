@@ -531,6 +531,30 @@ def test_pinned_log_preprocessing_keeps_unpinned_repeat_counts(pin_kind):
     assert "recovered after retry" in result.compressed_text
 
 
+@pytest.mark.parametrize("pin_kind", ["pattern", "recent"])
+def test_csv_pins_survive_structured_row_reduction(pin_kind):
+    text = "id,name,amount,region\n" + "\n".join(
+        f'{i},cust{i},{i * 3.5:.2f},{["eu", "us", "ap"][i % 3]}'
+        for i in range(300)
+    )
+    kwargs = {"pin_patterns": ["299,cust299"]} if pin_kind == "pattern" else {"pin_recent": 1}
+
+    result = compress_context(
+        text,
+        "customer cust42 amount",
+        ccr=False,
+        citations=False,
+        **kwargs,
+    )
+
+    assert not result.fail_open
+    assert "42,cust42,147.00,eu" in result.compressed_text
+    assert "299,cust299,1046.50,ap" in result.compressed_text
+    if pin_kind == "recent":
+        assert "0,cust0,0.00,eu" in result.compressed_text
+    assert len(result.compressed_text) < len(text)
+
+
 def test_block_anchored_json_pin_loss_fails_open():
     services = {"db-prod-01": {"port": 5432}}
     services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})

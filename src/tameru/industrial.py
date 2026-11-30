@@ -200,6 +200,7 @@ def industrial_preprocess(
     gap_marker: Callable[[int, int], str] | None = None,
     allow_reports: bool = True,
     reports_only: bool = False,
+    preserve_pins: bool = False,
 ) -> IndustrialResult:
     value = str(text or "")
     resolved = _coerce_limits(limits) or IndustrialLimits()
@@ -224,7 +225,13 @@ def industrial_preprocess(
         return fail_open("malformed surrogate code point detected")
     if profile.format == 'yaml' and yaml_requires_original(value):
         return fail_open('YAML anchors and aliases require the original document')
-    if reports_only:
+    if preserve_pins:
+        # Caller-pinned blocks are positional source evidence. Row/report
+        # adapters select and re-emit records before block pinning runs, so
+        # even a correct adapter can erase the exact block it was asked to
+        # preserve; leave structured reduction to the pin-aware line path.
+        format_result = None
+    elif reports_only:
         format_result = (adapt_report(value, query, resolved.format_limits(), gap_marker=gap_marker)
                          if allow_reports else None)
     else:
@@ -255,5 +262,9 @@ def industrial_preprocess(
         profile=profile,
         limits=resolved,
         format_result=format_result,
-        reason=format_result.reason if format_result is not None else 'no recognized structured report',
+        reason=(
+            'format adaptation disabled for pinned input'
+            if preserve_pins
+            else format_result.reason if format_result is not None else 'no recognized structured report'
+        ),
     )

@@ -14741,11 +14741,12 @@ def _reconcile_selection(
             for b in scored
             if b.get("error_exemplar") and not b.get("trust_risk")
         }
-        if pin_recent_ids:
+        pinned_ids = {b["id"] for b in scored if b.get("pinned")}
+        if pinned_ids:
             # Pins are never touched: a score-999 boost alone cannot reach
             # kept when a selector path ignores raw scores (needle-only),
             # and neither freeze nor supersession may evict a pin.
-            kept |= pin_recent_ids
+            kept |= pinned_ids
     if adapter_info is not None and scored and not ambiguity_fail_open:
         # v1.4.0 (E5): the format adapter already chose what to keep (every
         # header, whole hunks, grouped matches); block scoring must not drop a
@@ -15026,7 +15027,12 @@ def _preprocess_for_selectors(
     # Destructive preprocess (JSON crush / later log collapse) only when
     # the query names something specific. Generic/empty queries must not
     # delete array tails or fingerprint-collapse logs before scoring.
-    if query_has_distinctive_selectors(query or "") and not code_hint and not adapter_info:
+    if (
+        query_has_distinctive_selectors(query or "")
+        and not code_hint
+        and not adapter_info
+        and not _PINNED_LINES.get()
+    ):
         # (content_hint code/numbered_code: source code with commas or JSON
         # literals is not a table to crush; function bodies must survive.)
         if route_content_type(_norm_newlines(text).split("\n")) != "json":
@@ -15068,7 +15074,7 @@ def _select_format_adapter(
             "reason": report_result.reason,
         }
     _pre_test_text = text
-    if adapter_info is None:
+    if adapter_info is None and not _PINNED_LINES.get():
         text = preprocess_test_runner(
             text, query or "", content_hint=content_hint, gap_marker=adapter_gap
         )
@@ -15108,6 +15114,7 @@ def _select_format_adapter(
         adapter_info is None
         and route_hint not in _CODE_HINTS
         and route_hint not in ("log", "json", "text")
+        and not _PINNED_LINES.get()
     ):
         text, adapter_info = apply_agent_adapters(
             text,
@@ -15385,6 +15392,7 @@ def _industrial_preflight(
     industrial_query,
     limits,
     no_table,
+    preserve_pins=False,
     query,
 ):
     """Run the industrial preflight (size and safety limits, format adapters), degrading to a bounded scoring view when allowed, and preflight any wrapped tool payload. Returns ``(industrial, degraded, payload_industrial)``. ``analysis_text`` is the noise-free copy used for format detection when sparse artifact markers were stripped; hard limits still judge ``caller_text``."""
@@ -15401,7 +15409,7 @@ def _industrial_preflight(
     industrial = industrial_preprocess(
         _neutralize_forged_markers(vetted),
         industrial_query, limits, gap_marker=adapter_gap,
-        allow_reports=not no_table,
+        allow_reports=not no_table, preserve_pins=preserve_pins,
     )
     if (
         (
@@ -15477,6 +15485,7 @@ def _industrial_preflight(
                 _neutralize_forged_markers(candidate_payload.inner),
                 industrial_query, industrial.limits,
                 gap_marker=adapter_gap, allow_reports=not no_table, reports_only=True,
+                preserve_pins=preserve_pins,
             )
             if payload_industrial.hard_fail_open:
                 industrial = replace(
@@ -16050,7 +16059,7 @@ def _compress_context_impl(
         adapter_gap=adapter_gap, analysis_text=analysis_text,
         caller_text=caller_text, degraded=degraded,
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
-        no_table=no_table, query=query,
+        no_table=no_table, preserve_pins=bool(pin_patterns or pin_recent), query=query,
     )
     if industrial.hard_fail_open:
         return _preflight_fail_open_result(
