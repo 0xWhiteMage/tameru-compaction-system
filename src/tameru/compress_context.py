@@ -10588,6 +10588,7 @@ def _render(
     # header would mint a second TOML entry.
     inlined_gap: list[str] = []
     emitted_sequence_prefixes: dict[Any, set] = {}
+    sequence_source_end = {b["id"]: b["end"] for b in blocks}
 
     def _gap(lo: int, hi: int) -> list[str] | None:
         nonlocal inlined_gap
@@ -10751,7 +10752,13 @@ def _render(
         if group is not None:
             emitted = emitted_sequence_prefixes.setdefault(group, set())
             for occurrence_key, prefix_line in b.get("sequence_prefix") or ():
-                if occurrence_key[0] in kept or occurrence_key in emitted:
+                source_end = sequence_source_end.get(occurrence_key[0])
+                source_is_contiguous = (
+                    occurrence_key[0] in kept
+                    and (source_end is None
+                         or not any(ln.strip() for ln in probe_lines[source_end + 1:start]))
+                )
+                if source_is_contiguous or occurrence_key in emitted:
                     continue
                 emitted.add(occurrence_key)
                 if prefix_line not in prefix_lines:
