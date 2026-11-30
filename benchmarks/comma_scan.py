@@ -3,8 +3,8 @@
 
 Write the baseline and verify the candidate on the same runner and Python
 runtime. Verification rejects mismatched runtimes, runner configurations or
-repetition counts unless runner differences are explicitly downgraded with
-``--allow-runner-mismatch``.
+repetition counts. With ``--allow-runner-mismatch``, runner differences
+produce standalone candidate measurements instead of baseline verification.
 """
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def main() -> int:
     parser.add_argument(
         "--allow-runner-mismatch",
         action="store_true",
-        help="warn instead of failing when host, platform or CPU count differs",
+        help="report standalone measurements when host, platform or CPU count differs",
     )
     args = parser.parse_args()
     if args.write and not args.source_revision:
@@ -128,6 +128,8 @@ def main() -> int:
                       file=sys.stderr)
                 return 1
             print("warning: " + message, file=sys.stderr)
+            print("baseline verification skipped; reporting standalone candidate measurements")
+            return 0
         baseline_ratio = baseline["large_to_small_ratio"]
         allowed = min(RATIO_CEILING, baseline_ratio * 2.0)
         print("baseline large_to_small_ratio: %.3f" % baseline_ratio)
