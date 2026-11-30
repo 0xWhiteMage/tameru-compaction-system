@@ -1065,6 +1065,17 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         assert adapt_format(text, "999").format != "csv", row
 
 
+def test_semicolon_corrupted_numeric_jsonl_declines_unchanged():
+    lines = ["[0]"] + ["[1];"] * 20
+    text = "\n".join(lines)
+    result = adapt_format(text, "999")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == text
+    assert not result.structurally_valid
+    assert result.reason == "malformed JSON record"
+
+
 def test_nested_report_shaped_object_does_not_count_as_later_report():
     import json as _json
     from tameru.structured_reports import select_report
