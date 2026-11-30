@@ -351,6 +351,16 @@ def _in_prose_sequence(state: list) -> bool:
     return any(p.startswith(_PROSE_SEQUENCE_PARENT) for _indent, p in state[1])
 
 
+def _close_ended_prose_sequences(state: list, indent: int) -> None:
+    sequence_end = next(
+        (index for index, (parent_indent, parent) in enumerate(state[1])
+         if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
+        None,
+    )
+    if sequence_end is not None:
+        del state[1][sequence_end:]
+
+
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     """A strict ancestor has positive settings evidence for this occurrence."""
     if not confirmed_scopes or not state[1]:
@@ -380,6 +390,9 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     Lines inside a ```/~~~ fenced block are documentation, not settings:
     a config example's ``k = v`` never redefines the live ``k = v``."""
     lstripped = line.lstrip()
+    indent = len(line) - len(line.lstrip())
+    if lstripped.startswith(("```", "~~~")):
+        _close_ended_prose_sequences(state, indent)
     fence = state[3] if len(state) > 3 else None
     if fence is not None:
         if lstripped.startswith(fence):
@@ -416,27 +429,13 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         # Markdown headings are prose structure even though '#' is also a
         # config comment marker: an uncertain bullet never scopes across one.
         if re.match(r"#{1,6}(?:\s|$)", lstripped):
-            indent = len(line) - len(line.lstrip())
-            sequence_end = next(
-                (index for index, (parent_indent, parent) in enumerate(state[1])
-                 if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
-                None,
-            )
-            if sequence_end is not None:
-                del state[1][sequence_end:]
+            _close_ended_prose_sequences(state, indent)
         # Indentationless comments do not dedent YAML-style mappings. Leaving
         # the parent stack intact also keeps scoped log boundaries active for
         # indented rows after the comment.
         return None
     code_part = _code_part(line)
-    indent = len(line) - len(line.lstrip())
-    sequence_end = next(
-        (index for index, (parent_indent, parent) in enumerate(state[1])
-         if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
-        None,
-    )
-    if sequence_end is not None:
-        del state[1][sequence_end:]
+    _close_ended_prose_sequences(state, indent)
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
         while state[1] and state[1][-1][0] >= indent:
             state[1].pop()
@@ -1768,7 +1767,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     uncertain_sequence_blocks = {
         i for i in kept_ids
-        if i in enters and re.search(r"(?m)^\s*-(?:\s|$)", texts[i])
+        if i in enters and re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
         and _has_uncertain_sequence_assignment(
             texts[i], enters[i], segment_enters[i], string_enters[i],
             parser_enters[i], confirmed_scopes)

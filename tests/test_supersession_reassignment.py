@@ -2226,3 +2226,15 @@ def test_markdown_heading_closes_uncertain_sequence_scope():
     kind = supersession._advance(state, "### Next section")
     supersession._config_segment(state, "### Next section", kind)
     assert not supersession._in_prose_sequence(state)
+
+
+def test_dedented_fence_closes_uncertain_sequence_scope():
+    state = ["", [], {}]
+    supersession._config_segment_state(state)
+    for line in ("- example", "  timeout_ms = 100"):
+        kind = supersession._advance(state, line)
+        supersession._config_segment(state, line, kind)
+    assert supersession._in_prose_sequence(state)
+    kind = supersession._advance(state, "```powershell")
+    supersession._config_segment(state, "```powershell", kind)
+    assert not supersession._in_prose_sequence(state)
