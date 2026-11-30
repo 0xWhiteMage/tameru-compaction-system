@@ -5813,6 +5813,9 @@ def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
     )
 
 
+_JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
+
+
 def _crush_value(
     val: Any,
     depth: int,
@@ -5834,6 +5837,11 @@ def _crush_value(
     if isinstance(val, list):
         if not val:
             return []
+        if any(
+            isinstance(item, str) and _JSON_OMITTED_ITEMS_RE.fullmatch(item)
+            for item in val
+        ):
+            return val
         matching = []
         uncertain = False
         for item in val:
@@ -5884,6 +5892,11 @@ def _crush_value(
             for x in val
         ]
     if isinstance(val, dict):
+        if any(
+            isinstance(child, str) and _JSON_OMITTED_ITEMS_RE.fullmatch(child)
+            for child in val.values()
+        ):
+            return val
         items = list(val.items())
         omitted_items = 0
         matched_record_keys: set[Any] = set()

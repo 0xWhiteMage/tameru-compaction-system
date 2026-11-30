@@ -425,6 +425,26 @@ def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
     assert retained == selected
 
 
+def test_recompacting_json_extract_preserves_selected_record_fields():
+    services = {
+        "db-prod-01": {
+            "port": 5432,
+            "enabled": True,
+            "nullable": None,
+            "empty": [],
+        }
+    }
+    services.update({f"host-{i}": {"port": 1000 + i} for i in range(30)})
+    query = "What port does db-prod-01 use?"
+    first = compress_context(json.dumps({"services": services}, indent=2), query, ccr=False, citations=False)
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert not first.fail_open
+    assert not second.fail_open
+    assert second.compressed_text == first.compressed_text
+
+
 def test_json_array_keeps_nested_only_hits_beside_direct_hits():
     items = [
         {"id": "direct", "name": "db-prod-01", "value": 1},
