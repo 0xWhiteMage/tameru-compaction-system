@@ -1725,9 +1725,6 @@ def _fold_trace_run(
                 if not _is_framework_frame(run[a]):
                     keep.add(j)  # the first frame outside the framework (the caller's own code)
                     break
-            for j, (a, b) in enumerate(span):
-                if any(src[pos] in pinned_src for pos in range(a, b)):
-                    keep.add(j)
             room = min(_FRAME_FOLD_MIN - 1 - len(keep), _FRAME_HIT_SLOTS)  # query-matching frames kept
             if room > 0:
                 for j, (a, _b) in enumerate(span):
@@ -1736,6 +1733,12 @@ def _fold_trace_run(
                     if j not in keep and idx[a] in hits:
                         keep.add(j)
                         room -= 1
+            # Pins are additional forced keeps, not consumers of the bounded
+            # query-hit slots: a pinned frame elsewhere in the trace must not
+            # displace the frame the caller asked about.
+            for j, (a, b) in enumerate(span):
+                if any(src[pos] in pinned_src for pos in range(a, b)):
+                    keep.add(j)
         dropped = 0
         drop_start = 0
         for j, (a, b) in enumerate(span):
@@ -7501,10 +7504,16 @@ def _compact_progress_lines(
 ) -> list[str]:
     """``_compact_progress_line`` over unprotected ``lines`` (the same list object when no line qualifies)."""
     if any(len(ln) >= 40 and _PROGRESS_GLYPH_RE.match(ln) for ln in lines):
-        return [
-            ln if index in protected_indices else _compact_progress_line(ln)
-            for index, ln in enumerate(lines)
-        ]
+        out = []
+        multiline_state = None
+        for index, ln in enumerate(lines):
+            inside_multiline = multiline_state is not None
+            if index in protected_indices or inside_multiline:
+                out.append(ln)
+            else:
+                out.append(_compact_progress_line(ln))
+            multiline_state = _advance_multiline_state(ln, multiline_state)
+        return out
     return lines
 
 
@@ -8310,19 +8319,11 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
     """Count occurrences of a whole pinned block at caller-visible line edges."""
     if not part:
         return 0
-    count = 0
-    pos = 0
-    while True:
-        pos = text.find(part, pos)
-        if pos < 0:
-            return count
-        end = pos + len(part)
-        line_end = end == len(text) or text[end] == "\n" or text.startswith("\r\n", end)
-        if (pos == 0 or text[pos - 1] == "\n") and line_end:
-            count += 1
-        # Line-boundary occurrences cannot overlap another valid occurrence;
-        # rescanning from the next byte made repeated pinned blocks quadratic.
-        pos = end
+    # Regex scanning does not consume partial non-boundary matches, so an
+    # overlapping lookalike cannot hide a valid later start; it also avoids
+    # the quadratic byte-by-byte rescan of repeated pinned blocks.
+    expression = re.compile(r"^(?:" + re.escape(part) + r")(?=\r?\n|$)", re.MULTILINE)
+    return sum(1 for _ in expression.finditer(text))
 
 
 def _source_pin_texts(

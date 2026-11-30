@@ -1371,11 +1371,28 @@ class GauntletFormatFidelityTests(unittest.TestCase):
     def test_explicit_pins_cannot_be_dropped_by_later_paths(self):
         from tameru.compress_context import compress_context
         text, _span = self._sarif()
-        for kwargs in ({"pin_patterns": ["style.rule20"]}, {"pin_recent": 1}):
-            result = compress_context(text, "style.rule0", ccr=False, citations=False, **kwargs)
-            self.assertTrue(result.fail_open)
-            self.assertEqual(result.compressed_text, text)
-            self.assertIn("original pinned blocks could not be preserved", result.reasons)
+
+        exact = compress_context(
+            text, "style.rule0", ccr=False, citations=False,
+            pin_patterns=["style.rule20"],
+        )
+        self.assertFalse(exact.fail_open)
+        self.assertIn("style.rule0", exact.compressed_text)
+        self.assertIn("style.rule20", exact.compressed_text)
+        self.assertNotIn("style.rule1", exact.compressed_text)
+        rows = json.loads(exact.compressed_text)["runs"][0]["results"]
+        pinned = next(
+            row for row in rows
+            if isinstance(row, dict) and row.get("ruleId") == "style.rule20"
+        )
+        self.assertEqual(pinned["message"], {"text": "café forbidden waiver"})
+
+        positional = compress_context(
+            text, "style.rule0", ccr=False, citations=False, pin_recent=1,
+        )
+        self.assertTrue(positional.fail_open)
+        self.assertEqual(positional.compressed_text, text)
+        self.assertIn("original pinned blocks could not be preserved", positional.reasons)
 
     def test_ordinary_pin_behavior_is_not_blanket_disabled(self):
         from tameru.compress_context import compress_context

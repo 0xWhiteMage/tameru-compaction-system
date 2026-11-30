@@ -200,7 +200,7 @@ def _delimited_has_multiline_records(value: str, format_name: str) -> bool:
         return False
     try:
         rows = csv.reader(
-            io.StringIO(value),
+            io.StringIO(value.replace("\r\n", "\n").replace("\r", "\n")),
             delimiter="," if format_name == "csv" else "	",
         )
         return any(

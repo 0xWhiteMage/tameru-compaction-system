@@ -5,7 +5,9 @@ import pytest
 
 from tameru.compress_context import (
     _compact_progress_lines,
+    _count_pin_block_occurrences,
     _fold_repeated_sentences,
+    _fold_trace_run,
     compress_context,
     preprocess_logs,
     route_content_type,
@@ -607,6 +609,59 @@ def test_multiline_csv_record_fails_open_with_pins():
     assert result.fail_open
     assert result.compressed_text == text
     assert "pinned multiline delimited records" in result.reasons[0]
+
+
+def test_trace_pins_do_not_consume_query_frame_slots():
+    run = [
+        f'  File "/x/site-packages/fw{i}.py", line {i}, in fw'
+        for i in range(12)
+    ]
+
+    folded, _ = _fold_trace_run(
+        run,
+        list(range(12)),
+        list(range(12)),
+        {5},
+        pinned_src=frozenset({2, 3}),
+    )
+
+    assert '  File "/x/site-packages/fw5.py", line 5, in fw' in folded
+    assert '  File "/x/site-packages/fw2.py", line 2, in fw' in folded
+
+
+def test_progress_compaction_preserves_toml_multiline_value_lines():
+    divider = "." * 50
+    lines = ['key = """', divider, '"""', divider]
+
+    got = _compact_progress_lines(lines)
+
+    assert got[1] == divider
+    assert got[3].startswith("[progress x50:")
+
+
+def test_pin_occurrence_count_requires_whole_line_blocks():
+    assert _count_pin_block_occurrences("xab\nab", "ab") == 1
+    assert _count_pin_block_occurrences("abx\nab", "ab") == 1
+    assert _count_pin_block_occurrences("ab\nab", "ab") == 2
+    # The first ``a\na`` in ``xa\na`` is a partial mid-line lookalike;
+    # skipping past it must not hide the intact pinned block after it.
+    assert _count_pin_block_occurrences("xa\na\na", "a\na") == 1
+
+
+def test_carriage_return_csv_with_pins_still_compresses_single_line_records():
+    rows = ["id,name"] + [f"{i},cust{i}" for i in range(200)]
+
+    result = compress_context(
+        "\r".join(rows),
+        "customer cust42",
+        pin_patterns=["199,cust199"],
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    assert "42,cust42" in result.compressed_text
+    assert "199,cust199" in result.compressed_text
 
 
 def test_block_anchored_json_pin_loss_fails_open():
