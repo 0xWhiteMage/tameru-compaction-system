@@ -8881,19 +8881,19 @@ def _bounded_tool_meta(meta: dict) -> dict:
     out: dict = {}
 
     def contains_directive(value) -> bool:
-        stack = [(value, 0)]
+        stack = [(value, ())]
         budget = 1024
         key_parts: list[str] = []
         array_parts: dict[int, list[str]] = {}
         arrays = 0
         while stack and budget > 0:
-            item, array_scope = stack.pop()
+            item, array_scopes = stack.pop()
             budget -= 1  # visiting this node
             if isinstance(item, str):
                 if _tool_meta_value_is_directive(item):
                     return True
-                if array_scope:
-                    array_parts.setdefault(array_scope, []).append(item)
+                for scope in array_scopes:
+                    array_parts.setdefault(scope, []).append(item)
             elif isinstance(item, dict):
                 if len(item) > budget:
                     return True
@@ -8904,14 +8904,15 @@ def _bounded_tool_meta(meta: dict) -> dict:
                         return True
                     key_parts.append(key_text)
                 for child in reversed(tuple(item.values())):
-                    stack.append((child, array_scope))
+                    stack.append((child, array_scopes))
             elif isinstance(item, list):
                 if len(item) > budget:
                     return True
                 budget -= len(item)
                 arrays += 1
+                child_scopes = array_scopes + (arrays,)
                 for child in reversed(item):
-                    stack.append((child, arrays))
+                    stack.append((child, child_scopes))
         if stack or budget <= 0:
             return True
         # Array items can be fragments of one string, while object fields are
