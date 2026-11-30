@@ -534,7 +534,10 @@ def _json_numeric_array_shape(rest: str) -> bool:
         return True
     if rest[pos] == ']':
         if re.fullmatch(r'[+-]?\d+', match.group()):
-            return _json_closing_array_tail_shape(rest[pos + 1:])
+            tail = rest[pos + 1:]
+            if tail.strip() == ';':
+                return True
+            return _json_closing_array_tail_shape(tail)
         return True
     return rest[pos].isspace()
 

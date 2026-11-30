@@ -28,6 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security: artifact-marker screening stays harness-agnostic — the engine no longer names a host's banner; callers declare their own via the new `artifact_markers` option and get the same sparse-strip, dominant-no-op treatment. ANSI escapes inside a marker can no longer hide it from the scan gate, internal samples screen every marker except the sampler's own elision separators, and a record-boundary fact line is never restored without its record body.
 
 ### Fixed
+- Fix: semicolon-corrupted numeric JSONL records now count as bounded NDJSON candidates, so strict validation declines with the original text instead of missing the format and applying destructive text compaction.
+- Fix: retained YAML sequence items in positively confirmed settings scopes, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
+- Fix: YAML scope paths whose mapping keys contain slashes are now joined unambiguously, so indentless list settings under `services`/`api/targets` cannot be mistaken for settings under `services/api`/`targets`.
+- Fix: YAML sequence confirmation is tied to the active mapping occurrence, including evidence introduced by multiline settings, so repeated prose headings cannot inherit an earlier mapping’s confirmation.
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
 - Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.

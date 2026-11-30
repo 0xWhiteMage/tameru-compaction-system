@@ -131,6 +131,24 @@ def test_fully_superseded_block_still_drops():
     assert kept == {1}
 
 
+
+
+def test_indentless_lists_under_different_slash_key_paths_do_not_collide():
+    older = (
+        "services:\n"
+        "  api/targets:\n"
+        "  - name: alpha\n"
+        "    timeout_ms: 100"
+    )
+    newer = (
+        "services/api:\n"
+        "  targets:\n"
+        "  - name: beta\n"
+        "    timeout_ms: 200"
+    )
+    assert not _supersedes(newer, older)
+
+
 def test_literal_slash_key_no_collision():
     # "a/b = 1" is one setting, not key b under parent a.
     older = "a:\n  b_longkey = 1"
@@ -1936,3 +1954,114 @@ def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
     ))
     result = compress_context(doc, "alpha endpoints", ccr=False, citations=False)
     assert "  node:\n    endpoints:" in result.compressed_text
+
+
+def test_yaml_list_items_render_with_dropped_parent_before_sibling():
+    from tameru.compress_context import _render
+
+    lines = [
+        "alpha:",
+        "  node:",
+        "    timeout_ms: 1000",
+        "    endpoints:",
+        "    - item1",
+        "    - item2",
+        "  another:",
+        "    other: 1",
+        "alpha timeout_ms is now 2000",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 7, "text": "\n".join(lines[4:8]), "tokens": 10, "score": 1},
+        {"id": 2, "start": 8, "end": 8, "text": lines[8], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["alpha:", "  node:", "    endpoints:"]
+    assert _render(lines, scored, kept) == "\n".join((
+        "alpha:",
+        "  node:",
+        "    endpoints:",
+        "    - item1",
+        "    - item2",
+        "  another:",
+        "    other: 1",
+        "alpha timeout_ms is now 2000",
+    ))
+
+
+def test_markdown_bullet_after_prose_heading_does_not_restore_as_yaml_parent():
+    from tameru.compress_context import _render
+
+    lines = [
+        "Notes: # alpha omega",
+        "- item1",
+        "  detail text",
+        "notes alpha omega are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 10, "score": 1},
+        {"id": 1, "start": 1, "end": 2, "text": "\n".join(lines[1:3]), "tokens": 10, "score": 1},
+        {"id": 2, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert "emit_prefix" not in scored[1]
+    assert _render(lines, scored, kept) == "\n".join((
+        "- item1",
+        "  detail text",
+        "notes alpha omega are now obsolete",
+    ))
+
+
+def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
+    from tameru.compress_context import _render
+
+    lines = [
+        "notes:",
+        "  timeout_ms: 100",
+        "  endpoints:",
+        "  - alpha_item",
+        "notes timeout_ms endpoints are now obsolete",
+        "notes:",
+        "  endpoints:",
+        "  - prose_item",
+        "    detail text",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 2, "text": "\n".join(lines[:3]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
+        {"id": 2, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 3, "start": 5, "end": 6, "text": "\n".join(lines[5:7]), "tokens": 10, "score": 1},
+        {"id": 4, "start": 7, "end": 8, "text": "\n".join(lines[7:]), "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2, 4})
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+    assert "emit_prefix" not in scored[4]
+    rendered = _render(lines, scored, kept)
+    assert "notes:\n  endpoints:\n  - alpha_item" in rendered
+    assert "notes:\n  endpoints:\n  - prose_item" not in rendered
+
+
+def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
+    text = "notes:\n  description = \"\"\"\n  detail\n  \"\"\"\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  description = \"\"\"",
+        "  detail",
+        "  \"\"\"",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 4, "text": "\n".join(lines[:5]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+        {"id": 2, "start": 6, "end": 6, "text": lines[6], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
