@@ -2504,3 +2504,29 @@ def test_recalled_nested_bullets_do_not_repeat_outer_before_assignment():
     )
     assert kept == {0, 1, 2}
     assert compressed == "- timeout outer\n  - timeout inner\n    timeout_ms = 100"
+
+
+def test_sequence_prefix_repeats_for_later_dependent_after_real_gap():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- example",
+        "  timeout_ms = 100",
+        "  omitted note",
+        "  retries = 3",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 2, "score": 1},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
+        {"id": 2, "start": 2, "end": 2, "text": lines[2], "tokens": 3, "score": 1},
+        {"id": 3, "start": 3, "end": 3, "text": lines[3], "tokens": 3, "score": 1},
+    ]
+    kept = apply_supersession(scored, {1, 3})
+    assert kept == {1, 3}
+    assert _render(lines, scored, kept) == (
+        "- example\n"
+        "  timeout_ms = 100\n"
+        "[…]\n"
+        "- example\n"
+        "  retries = 3"
+    )

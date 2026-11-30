@@ -10591,7 +10591,7 @@ def _render(
     # next kept block must not repeat them — a duplicated `[[array]]`
     # header would mint a second TOML entry.
     inlined_gap: list[str] = []
-    emitted_sequence_prefixes: dict[Any, set] = {}
+    emitted_sequence_prefixes: dict[Any, dict] = {}
     sequence_source_end = {b["id"]: b["end"] for b in blocks}
 
     def _gap(lo: int, hi: int) -> list[str] | None:
@@ -10754,24 +10754,25 @@ def _render(
         prefix_lines = list(b.get("emit_prefix") or ())
         group = b.get("sequence_group")
         if group is not None:
-            emitted = emitted_sequence_prefixes.setdefault(group, set())
+            emitted = emitted_sequence_prefixes.setdefault(group, {})
             for occurrence_key, prefix_line in b.get("sequence_prefix") or ():
-                source_end = sequence_source_end.get(occurrence_key[0])
-                source_is_contiguous = (
-                    occurrence_key[0] in kept
-                    and (source_end is None
-                         or not any(
-                             ln.strip() and not rendered_line_positions[position]
-                             for position, ln in enumerate(
-                                 probe_lines[source_end + 1:start], source_end + 1
-                             )
-                         ))
+                evidence_end = emitted.get(occurrence_key)
+                if evidence_end is None and occurrence_key[0] in kept:
+                    evidence_end = sequence_source_end.get(occurrence_key[0])
+                context_is_contiguous = (
+                    evidence_end is not None
+                    and not any(
+                        ln.strip() and not rendered_line_positions[position]
+                        for position, ln in enumerate(
+                            probe_lines[evidence_end + 1:start], evidence_end + 1
+                        )
+                    )
                 )
-                if source_is_contiguous or occurrence_key in emitted:
+                if context_is_contiguous:
                     continue
-                emitted.add(occurrence_key)
                 if prefix_line not in prefix_lines:
                     prefix_lines.append(prefix_line)
+                emitted[occurrence_key] = end
         if inlined_gap or prefix_lines:
             # The restored prefix (or an inlined gap) supplies the block's
             # scope — but only mark the positions whose header text was
