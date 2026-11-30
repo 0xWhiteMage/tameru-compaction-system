@@ -1279,6 +1279,27 @@ def _is_progress_bar(line: str) -> bool:
 _RX_LINE_CAP = 2000
 
 
+def _search_capped_windows(rx: re.Pattern[str], text: str, overlap: int) -> re.Match[str] | None:
+    """Search an unanchored pattern across all of ``text`` while each regex
+    invocation sees at most ``_RX_LINE_CAP`` characters."""
+    if len(text) <= _RX_LINE_CAP:
+        return rx.search(text)
+    step = _RX_LINE_CAP - overlap
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + _RX_LINE_CAP)
+        hit = rx.search(text, start, end)
+        # ``endpos`` looks like end-of-string to a trailing ``\b``. Defer a
+        # hit touching a non-final window edge; the overlapping next window
+        # classifies it with the following real character in scope.
+        if hit is not None and (hit.end() < end or end == len(text)):
+            return hit
+        if end == len(text):
+            return None
+        start += step
+    return None
+
+
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
 # must not by itself make a line "critical" (E1) or a "critical line" for the
@@ -5057,17 +5078,17 @@ _OUTCOME_TABLE_HEADS = frozenset(
 
 
 def _outcome_secret_hit(probe: str) -> bool:
-    """Conservative outcome secret screen. Short lines keep the exact regex
-    decision. Long ASCII lines with no necessary secret literal are certainly
-    clean; any remaining long line is treated as unsafe rather than running a
-    backtracking-prone regex or risking a boundary-dependent false negative."""
-    if len(probe) <= _RX_LINE_CAP:
-        return _OUTCOME_SECRET_LINE_RE.search(probe) is not None
+    """Outcome secret screen with three-way reasoning collapsed to the safe
+    output decision: no necessary literal is certainly clean; a capped-window
+    regex hit is confirmed risk; otherwise the bounded windows cover every
+    position and the line is clean. Secret token shapes need far less than the
+    512-character overlap for detection, while boundary-only false positives
+    can only reject a line, never expose credential material."""
     if probe.isascii() and not any(
         lit in probe.lower() for lit in _SECRET_LITERALS_CASEFOLDED
     ):
         return False
-    return True
+    return _search_capped_windows(_OUTCOME_SECRET_LINE_RE, probe, 512) is not None
 
 
 def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:

@@ -523,6 +523,17 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     for text in (accepted, rejected_short, rejected_long):
         assert cc._outcome_secret_hit(text) is bool(cc._OUTCOME_SECRET_LINE_RE.search(text))
     assert not cc._outcome_secret_hit("x" * 2100 + accepted)
+    assert not cc._outcome_secret_hit("x" * 2100 + " see https://example.com/docs " + "y" * 100)
+    assert not cc._outcome_secret_hit("æ" * 2100 + " ordinary unicode diagnostic " + "ø" * 100)
+
+    benign_url = "x" * 2100 + " error see https://example.com/docs " + "y" * 100
+    benign_unicode = "æ" * 2100 + " error øhhh " + "ø" * 100
+    stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
+    for diagnostic in (benign_url, benign_unicode):
+        lines = stages + [diagnostic]
+        got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+        assert diagnostic in got
+        assert stages[-1] in got
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():
