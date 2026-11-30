@@ -2017,6 +2017,24 @@ def test_yaml_block_scalar_still_confirms_indentless_sequence_scope():
     assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
 
 
+def test_yaml_block_scalar_assignments_are_content_not_settings():
+    scored = [
+        {"id": 0, "text": "notes:\n  message: |"},
+        {"id": 1, "text": "    telemetry_reading=41"},
+        {"id": 2, "text": "    telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_bracketed_log_block_scalar_does_not_confirm_spaced_readings():
+    scored = [
+        {"id": 0, "text": "[server]\nmessage: |"},
+        {"id": 1, "text": "worker_status state=old"},
+        {"id": 2, "text": "worker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
 def test_operational_identity_colon_field_does_not_confirm_spaced_readings():
     from tameru.supersession import apply_supersession
 

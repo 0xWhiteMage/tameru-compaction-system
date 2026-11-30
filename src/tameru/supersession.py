@@ -372,6 +372,12 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     its own table too.
     Lines inside a ```/~~~ fenced block are documentation, not settings:
     a config example's ``k = v`` never redefines the live ``k = v``."""
+    line_indent = len(line) - len(line.lstrip())
+    scalar_indent = state[11] if len(state) > 11 else None
+    if scalar_indent is not None:
+        if line_indent > scalar_indent:
+            return "yamlscalar"
+        state[11] = None
     lstripped = line.lstrip()
     fence = state[3] if len(state) > 3 else None
     if fence is not None:
@@ -571,6 +577,12 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         kind = "cls" if kw == "class" else "fn " + kw
         state[1].append((indent, kind + " " + fm.group("fn")))
         return "func"
+    assignment = _ASSIGN_RE.match(line)
+    if (assignment and _yaml_block_scalar_header(assignment)
+            and (not state[0] or state[1])):
+        while len(state) <= 11:
+            state.append(None)
+        state[11] = indent
     return None
 
 
@@ -707,14 +719,15 @@ def _operational_reading_key(key: str) -> bool:
     return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
 
 
-def _independent_settings_key(m) -> bool:
+def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
     """Telemetry-shaped scalar keys do not independently prove configuration.
 
-    A block-scalar header is different: ``message: |`` is explicit YAML structure,
-    not a one-line log field, so it remains settings evidence even when its key
-    is also a common telemetry noun.
+    A block-scalar header is different inside YAML: ``message: |`` is explicit
+    YAML structure, not a one-line log field. Under a bracketed INI/log heading
+    it remains ambiguous, so it does not receive that exemption there.
     """
-    return bool(m and (not _operational_reading_key(m["key"]) or _yaml_block_scalar_header(m)))
+    return bool(m and (not _operational_reading_key(m["key"])
+                       or (block_scalar_structure and _yaml_block_scalar_header(m))))
 
 
 def _unambiguous_setting_line(m, line: str) -> bool:
@@ -824,7 +837,7 @@ def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 10:
+    while len(state) <= 11:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
@@ -864,7 +877,9 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         _set_log_boundaries(state, boundaries)
     else:
         _set_log_boundaries(state, _active_log_boundaries(state))
-        if kind == "str":
+        if kind == "yamlscalar":
+            pass
+        elif kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
@@ -905,7 +920,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             kind = _advance(scan_state, line)
             scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
             m = _ASSIGN_RE.match(line)
-            if (kind != "fence" and not scan_in_string and m and m["op"] == ":"
+            if (kind not in {"fence", "yamlscalar"} and not scan_in_string and m and m["op"] == ":"
                     and scan_state[0] != _FENCED_SCOPE
                     and not _TQ_DELIM_RE.search(m["val"])
                     and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
@@ -933,10 +948,10 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             segment = _config_segment(state, line, kind, in_string)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
-                and _independent_settings_key(m)
+                and _independent_settings_key(m, not state[0] or bool(state[1]))
                 and not _spaced_equals_event(m, line, True)
                 and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
-                and state[0] != _FENCED_SCOPE and segment is not None
+                and state[0] != _FENCED_SCOPE and kind != "yamlscalar" and segment is not None
                 and (state[0] or state[1])
             )
             if kind == "str":
@@ -1481,7 +1496,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             return False
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
             continue
-        if kind in {"ini", "yaml"}:
+        if kind in {"ini", "yaml", "yamlscalar"}:
             continue
         m = _ASSIGN_RE.match(line)
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
@@ -1540,6 +1555,8 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     """Reconstruct the parser state captured at a scored block boundary."""
     state = [entry[0], list(entry[1]), {}, parser_state[0], parser_state[1], in_string]
     _config_segment_state(state)
+    if len(parser_state) > 2:
+        state[11] = parser_state[2]
     state[6] = segment[0]
     state[7] = segment[1]
     state[8] = bool(segment[2])
@@ -1742,7 +1759,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                              scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
         parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
-                            scope_state[4] if len(scope_state) > 4 else None)
+                            scope_state[4] if len(scope_state) > 4 else None,
+                            scope_state[11] if len(scope_state) > 11 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)
         defines[i] = minted
