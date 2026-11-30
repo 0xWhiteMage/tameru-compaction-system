@@ -10989,7 +10989,7 @@ def _apply_freeze(
 def _enforce_frozen_decisions(
     scored: list[dict[str, Any]], kept: set[int]
 ) -> set[int]:
-    """Apply cached decisions without allowing them to bypass trust or pins."""
+    """Apply cached decisions without allowing them to bypass trust, sequence provenance, or pins."""
     enforced = set(kept)
     for b in scored:
         bid = b["id"]
@@ -10999,7 +10999,7 @@ def _enforce_frozen_decisions(
         decision = b.get("freeze_decision")
         if decision == "drop":
             enforced.discard(bid)
-        elif decision == "keep" and not b.get("trust_risk"):
+        elif decision == "keep" and not b.get("trust_risk") and not b.get("sequence_unframed"):
             enforced.add(bid)
     return enforced
 
