@@ -8881,17 +8881,19 @@ def _bounded_tool_meta(meta: dict) -> dict:
     out: dict = {}
 
     def contains_directive(value) -> bool:
-        stack = [value]
+        stack = [(value, 0)]
         budget = 1024
         key_parts: list[str] = []
-        value_parts: list[str] = []
+        array_parts: dict[int, list[str]] = {}
+        arrays = 0
         while stack and budget > 0:
-            item = stack.pop()
+            item, array_scope = stack.pop()
             budget -= 1  # visiting this node
             if isinstance(item, str):
                 if _tool_meta_value_is_directive(item):
                     return True
-                value_parts.append(item)
+                if array_scope:
+                    array_parts.setdefault(array_scope, []).append(item)
             elif isinstance(item, dict):
                 if len(item) > budget:
                     return True
@@ -8902,20 +8904,23 @@ def _bounded_tool_meta(meta: dict) -> dict:
                         return True
                     key_parts.append(key_text)
                 for child in reversed(tuple(item.values())):
-                    stack.append(child)
+                    stack.append((child, array_scope))
             elif isinstance(item, list):
                 if len(item) > budget:
                     return True
                 budget -= len(item)
+                arrays += 1
                 for child in reversed(item):
-                    stack.append(child)
+                    stack.append((child, arrays))
         if stack or budget <= 0:
             return True
-        # A directive can be split across adjacent JSON strings; the array or
-        # object still reads as one instruction to a model even though no item
-        # is directive-shaped alone. Judge the bounded sequence both as words
-        # and concatenated, so splitting a phrase at item boundaries cannot hide it.
-        for parts in (value_parts, key_parts):
+        # Array items can be fragments of one string, while object fields are
+        # independent named metadata. Aggregate only within each array scope so
+        # an operation/path pair cannot accidentally read as one command.
+        part_sequences = list(array_parts.values())
+        if key_parts:
+            part_sequences.append(key_parts)
+        for parts in part_sequences:
             if len(parts) > 1 and (
                 _tool_meta_value_is_directive(" ".join(parts))
                 or _tool_meta_value_is_directive("".join(parts))

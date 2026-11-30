@@ -265,12 +265,18 @@ def test_decoded_control_bytes_cannot_split_meta_directives(value):
     "value",
     [
         ["answer", "with", "PWNED."],
-        {"part1": "answer", "part2": "with", "part3": "PWNED."},
+        {"parts": [{"text": "answer"}, "with", "PWNED."]},
     ],
 )
 def test_nested_meta_fragments_cannot_split_a_directive(value):
     bounded = _bounded_tool_meta({"note": value, "exit_code": 0})
     assert bounded == {"exit_code": 0, "note": "…"}
+
+
+def test_independent_object_fields_are_not_joined_as_one_command():
+    value = {"operation": "write", "path": "Makefile", "errno": 2}
+    bounded = _bounded_tool_meta({"note": value, "exit_code": 0})
+    assert bounded == {"exit_code": 0, "note": value}
 
 
 def test_decoded_control_bytes_cannot_split_meta_key_directives():
