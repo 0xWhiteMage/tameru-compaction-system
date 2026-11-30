@@ -687,6 +687,26 @@ def _yaml_block_scalar_header(m) -> bool:
     return bool(m and m["op"] == ":" and _YAML_BLOCK_SCALAR_RE.match(_code_part(m["val"]).strip()))
 
 
+_OPERATIONAL_FIELD_SUFFIXES = frozenset({
+    "id", "uuid", "guid", "trace", "span", "request", "response", "correlation",
+    "transaction", "event", "status", "method", "path", "latency", "duration",
+    "level", "message", "error",
+})
+
+
+def _operational_reading_key(key: str) -> bool:
+    """A key shaped like per-event telemetry rather than a durable setting.
+
+    Such a row can appear in structured logs under a bracketed component heading,
+    so it is not independent proof that the surrounding scope is configuration.
+    A second durable setting can still confirm the scope; refusing telemetry keys
+    only preserves more text when the evidence is ambiguous.
+    """
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    parts = [part for part in re.split(r"[_.\-/ ]+", separated.casefold()) if part]
+    return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
+
+
 def _unambiguous_setting_line(m, line: str) -> bool:
     """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
     return bool(m and (m["op"] == ":" or " " not in m["key"]
@@ -712,7 +732,7 @@ def _positive_settings_context(text: str) -> bool:
             header = True
             continue
         m = _ASSIGN_RE.match(line)
-        if m and _unambiguous_setting_line(m, line):
+        if m and _unambiguous_setting_line(m, line) and not _operational_reading_key(m["key"]):
             evidence = True
     return header and evidence
 
@@ -902,6 +922,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             segment = _config_segment(state, line, kind, in_string)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                and not _operational_reading_key(m["key"])
                 and not _spaced_equals_event(m, line, True)
                 and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
                 and state[0] != _FENCED_SCOPE and segment is not None

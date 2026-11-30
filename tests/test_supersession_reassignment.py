@@ -1995,6 +1995,42 @@ def test_yaml_block_scalar_still_confirms_indentless_sequence_scope():
     assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
 
 
+def test_operational_identity_colon_field_does_not_confirm_spaced_readings():
+    from tameru.supersession import apply_supersession
+
+    scored = [
+        {"id": 0, "text": "[server]\nrequest_id: abc\nworker_status state=old"},
+        {"id": 1, "text": "[server]\nrequest_id: def\nworker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_camel_case_operational_identity_field_does_not_confirm_spaced_readings():
+    from tameru.supersession import apply_supersession
+
+    scored = [
+        {"id": 0, "text": "[server]\nrequestId: abc\nworker_status state=old"},
+        {"id": 1, "text": "[server]\nrequestId: def\nworker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_operational_identity_colon_field_preserves_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "[server]",
+        "request_id: abc",
+        "worker_status state=old",
+        filler,
+        "worker_status state=new",
+    ))
+    result = compress_context(doc, "worker_status", ccr=False, citations=False)
+    assert "worker_status state=old" in result.compressed_text
+    assert "worker_status state=new" in result.compressed_text
+
+
 def test_one_colon_setting_confirms_spaced_ini_options():
     scored = [
         {"id": 0, "text": "[server]\nserver_port: 8000\nredirect_template target=old"},
