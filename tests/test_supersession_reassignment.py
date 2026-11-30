@@ -2106,10 +2106,10 @@ def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     assert "notes:\n  endpoints:\n  - prose_item" not in rendered
 
 
-def test_indented_boolean_under_colon_log_heading_remains_a_boundary():
+def test_final_retention_preserves_readings_under_colon_log_heading():
     from tameru.compress_context import compress_context
-    old = "  state = false"
-    new = "  state = true"
+    old = "  worker_ready = false"
+    new = "  worker_ready = true"
     doc = "\n".join((
         "worker_log:",
         "  INFO: false",
@@ -2117,7 +2117,7 @@ def test_indented_boolean_under_colon_log_heading_remains_a_boundary():
         new,
         *("ordinary filler row %d" % i for i in range(100)),
     ))
-    result = compress_context(doc, "state", ccr=False, citations=False)
+    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
     assert old in result.compressed_text
     assert new in result.compressed_text
 

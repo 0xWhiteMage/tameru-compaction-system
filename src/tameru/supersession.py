@@ -1021,12 +1021,14 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str) -> dict[str, tuple]:
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
     but an open pre-boundary assignment occurrence is preferred over a later
     log-closed echo."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
@@ -1035,8 +1037,8 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             continue
         prev_opener = state[4] if len(state) > 4 else None
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
-        segment = _config_segment(state, line, kind, in_string)
+        kind = _advance(state, line, confirmed_scopes)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
