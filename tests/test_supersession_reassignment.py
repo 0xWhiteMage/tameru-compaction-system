@@ -2032,6 +2032,65 @@ def test_populated_mapping_bullet_does_not_scope_example_setting():
     assert "timeout_ms: 200" in result.compressed_text
 
 
+def test_uncertain_sequence_examples_keep_provenance_and_live_settings():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("ordinary filler row %d" % i for i in range(100))
+    dedent = "\n".join((
+        "other:",
+        "  timeout_ms: 900",
+        "settings:",
+        "  ordinary output line",
+        "",
+        "  timeout_ms: 100",
+        "  child:",
+        "    retries_max: 1",
+        "    nested:",
+        "- example",
+        "  timeout_ms: 200",
+        filler,
+    ))
+    result = compress_context(dedent, "timeout_ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+    bullet = "\n".join((
+        "Notes:",
+        "- example for clients",
+        "",
+        "  timeout_ms = 100",
+        "[server]",
+        "  server_port = 8080",
+        "  timeout_ms = 200",
+        filler,
+    ))
+    result = compress_context(bullet, "timeout_ms", ccr=False, citations=False)
+    assert "- example for clients" in result.compressed_text
+    assert "timeout_ms = 100" in result.compressed_text
+    assert "timeout_ms = 200" in result.compressed_text
+
+
+def test_uncertain_nested_sequence_preserves_original_header_block():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("ordinary filler row %d" % i for i in range(100))
+    doc = "\n".join((
+        "services:",
+        "  - name: api",
+        "    config:",
+        "      timeout_ms: 100",
+        "      endpoints:",
+        "      - host1",
+        "      - host2",
+        "The config timeout_ms for endpoints is now 200.",
+        filler,
+    ))
+    result = compress_context(doc, "host1 host2 endpoints config timeout_ms", ccr=False, citations=False)
+    assert "config:" in result.compressed_text
+    assert "endpoints:" in result.compressed_text
+    assert "timeout_ms: 100" in result.compressed_text
+
+
 def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     from tameru.compress_context import _render
 

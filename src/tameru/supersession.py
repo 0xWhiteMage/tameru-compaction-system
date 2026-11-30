@@ -1721,6 +1721,15 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         if i in texts and i in enters
     }
 
+    uncertain_sequence_blocks = {
+        i for i in kept_ids
+        if (i in enters and any(p.startswith(_PROSE_SEQUENCE_PARENT)
+                                for _indent, p in enters[i][1]))
+        or any(element[0] == "par" and element[1].startswith(_PROSE_SEQUENCE_PARENT)
+               for element in defines.get(i, ()))
+    }
+    stale -= uncertain_sequence_blocks
+
     # A stale block still drops — but the scope elements it mints must not
     # go with it: '[database]\nctm = 30000' superseded by a later bare
     # 'ctm = 5000' leaves that line identified only by the dropped header.
@@ -1791,4 +1800,17 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     if stale:
         kept -= stale
+
+    for i in sorted(kept):
+        if i not in dependency_enters:
+            continue
+        for j, elements in defines.items():
+            if j >= i or j in stale or j in kept:
+                continue
+            if any(element[0] == "par"
+                   and element[1].startswith(_PROSE_SEQUENCE_PARENT)
+                   and _yaml_scope_depends(dependency_enters[i][1],
+                                           dependency_enters[i][2], element)
+                   for element in elements):
+                kept.add(j)
     return kept
