@@ -10476,6 +10476,11 @@ def _render(
         best, second = ranked[0], ranked[1]
         rest = [b for b in order if b["id"] not in {best["id"], second["id"]}]
         order = [best, *rest, second]
+        group_members = {}
+        for block in order:
+            group = block.get("sequence_group")
+            if group is not None:
+                group_members.setdefault(group, []).append(block)
         grouped_order = []
         emitted_groups = set()
         for block in order:
@@ -10484,8 +10489,7 @@ def _render(
                 grouped_order.append(block)
             elif group not in emitted_groups:
                 grouped_order.extend(sorted(
-                    (member for member in order if member.get("sequence_group") == group),
-                    key=lambda member: member["start"],
+                    group_members[group], key=lambda member: member["start"]
                 ))
                 emitted_groups.add(group)
         order = grouped_order
