@@ -8527,7 +8527,7 @@ def _term_test(term: str) -> Callable[[str], bool]:
             # three alternatives: a 1-3 digit octet after the dot.
             search = _compiled_term_pattern(
                 rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)"
+                rf"(?<!\.)\b{re.escape(term)}\b(?!\.\d)(?!:\d)"
             ).search
         elif term.isalpha():
             # Treat underscore as a boundary for short alphabetic terms
@@ -8572,7 +8572,7 @@ def _term_in_text(term: str, lower: str) -> bool:
         if term.isdigit():
             base = re.search(
                 rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)",
+                rf"(?<!\.)\b{re.escape(term)}\b(?!\.\d)(?!:\d)",
                 lower,
             ) is not None
         elif term.isalpha():

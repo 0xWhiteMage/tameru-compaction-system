@@ -18,6 +18,20 @@ def test_numeric_term_matches_port_after_letter_colon():
     assert _term_test("8080")("listening on localhost:8080")
 
 
+def test_numeric_term_does_not_match_decimal_or_version_components():
+    t = _term_test("123")
+    assert not t("value 3.123")
+    assert not t("value 123.45")
+    assert not t("version 1.123.0")
+    assert not t("timestamp 12:13:123.456")
+    assert t("error code 123")
+    assert t("error code 123.")
+
+
+def test_numeric_term_still_matches_ip_port_after_dotted_quad():
+    assert _term_test("8080")("connecting to 127.0.0.1:8080")
+
+
 def test_compress_context_keeps_error_and_drops_note_timestamps():
     text = (
         "\n".join(
