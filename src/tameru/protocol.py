@@ -312,12 +312,10 @@ def validate_request(request: Mapping[str, Any]) -> dict[str, Any]:
         # the engine's range is [0, 1): _number's inclusive cap would let 1 through to a ValueError there
         options["min_savings_ratio"] = _number(request["min_savings_ratio"], 0.0, math.nextafter(1.0, 0.0), "bad_min_savings_ratio")
     if "pin_recent" in request:
-        pin_recent = request["pin_recent"]
-        # JSON numbers do not distinguish 2 from 2.0 on many workers; keep
-        # accepting integral wire floats while rejecting fractional counts.
-        if isinstance(pin_recent, float) and pin_recent.is_integer():
-            pin_recent = int(pin_recent)
-        options["pin_recent"] = _integer(pin_recent, 0, MAX_PIN_RECENT, "bad_pin_recent")
+        # Existing wire protocols accepted JSON numbers here and converted the
+        # count with int(); preserve that conversion rather than tightening the
+        # wire contract in place.
+        options["pin_recent"] = int(_number(request["pin_recent"], 0, MAX_PIN_RECENT, "bad_pin_recent"))
     for flag in _BOOL_FIELDS:
         if flag in request:
             if not isinstance(request[flag], bool):
