@@ -451,20 +451,9 @@ def test_outcome_scan_failure_context_line():
     assert "1 scenario passed, 1 failed, 2 skipped, 0 undefined" in got
 
 
-def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges(monkeypatch):
-    """E14: an enormous decorated non-frame line is scanned in bounded,
-    overlapping windows without treating a window edge as the line edge."""
-    err_real = cc._OUTCOME_ERR_ANY_RE
-    probe_spans = []
-
-    class Probe:
-        def search(self, text, *args, **kwargs):
-            pos = args[0] if len(args) > 0 else 0
-            endpos = args[1] if len(args) > 1 else len(text)
-            probe_spans.append(endpos - pos)
-            return err_real.search(text, *args, **kwargs)
-
-    monkeypatch.setattr(cc, "_OUTCOME_ERR_ANY_RE", Probe())
+def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges():
+    """E14: an enormous decorated non-frame line keeps whole-line error,
+    frame and screening semantics without regex backtracking stalls."""
     stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
 
     boundary = "x" * (cc._RX_LINE_CAP - 2) + " error x" + "y" * 100
@@ -479,9 +468,6 @@ def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges
     assert late in got
     assert stages[-1] in got
 
-    assert probe_spans
-    assert max(probe_spans) <= cc._RX_LINE_CAP
-
     frame = "===" + "x" * 1500 + "warning:error" + "y" * 1000 + "==="
     lines = stages + [frame]
     got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
@@ -491,6 +477,13 @@ def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges
     assert cc._outcome_is_frame_line("  --- warning ---  ")
     assert not cc._outcome_is_frame_line("--- error x")
     assert not cc._outcome_is_frame_line("-----")
+
+    boundary_word = "x" * (cc._RX_LINE_CAP - 2) + " bug " + "y" * 100
+    boundary_partial = "x" * (cc._RX_LINE_CAP - 2) + " bugfix " + "y" * 100
+    assert cc._outcome_is_error_line(boundary_word)
+    assert not cc._outcome_is_error_line(boundary_partial)
+    assert cc._outcome_is_doc_link_line(" " * 3000 + "--- Docs: https://example.invalid")
+    assert not cc._outcome_is_error_line(" " * 3000 + "--- Docs: https://example.invalid error")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
@@ -519,6 +512,8 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     assert "Verify return code: 0 (ok)" in got
     assert not cc._outcome_worthy("x" * 2100 + " password=hunter2 " + "y" * 100)
     assert not cc._outcome_worthy("x" * 2100 + "https://user:pass@example.com" + "y" * 100)
+    assert not cc._outcome_worthy("x" * 2100 + "password" + " " * 1500 + "=hunter2")
+    assert not cc._outcome_worthy("x" * 2100 + "sıgnıng=hunter2")
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():

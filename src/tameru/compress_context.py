@@ -4985,12 +4985,6 @@ _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:ere
 _OUTCOME_ERR_ANY_RE = re.compile(
     _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
 )
-# A match may span a chunk edge, so bounded probes overlap by more than the
-# vocabulary prefix needed to detect one. Each regex invocation still sees at
-# most _RX_LINE_CAP characters, while the windows cover the whole original line.
-_OUTCOME_ERR_SCAN_OVERLAP = 64
-
-
 def _outcome_is_frame_line(ln: str) -> bool:
     """True when the first and last three non-whitespace characters are frame
     glyphs and the two edges do not overlap — the linear form of the former
@@ -5003,12 +4997,24 @@ def _outcome_is_frame_line(ln: str) -> bool:
     )
 
 
+def _outcome_is_doc_link_line(ln: str) -> bool:
+    """Direct form of the documentation-link guard; no backtracking whitespace
+    regex is needed for this anchored prefix test."""
+    text = ln.lstrip()
+    dashes = 0
+    while dashes < len(text) and text[dashes] == "-" and dashes < 3:
+        dashes += 1
+    text = text[dashes:].lstrip().lower()
+    for word in ("doc", "docs", "see also", "ref", "reference", "link"):
+        if text.startswith(word) and text[len(word):].lstrip().startswith(":"):
+            return True
+    return False
+
+
 def _outcome_is_error_line(ln: str) -> bool:
-    if _outcome_is_frame_line(ln) or _OUTCOME_DOC_LINK_RE.match(ln[:_RX_LINE_CAP]):
+    if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
         return False
-    return _search_capped_windows(
-        _OUTCOME_ERR_ANY_RE, ln, _OUTCOME_ERR_SCAN_OVERLAP
-    ) is not None
+    return _OUTCOME_ERR_ANY_RE.search(ln) is not None
 
 
 # A run of 8+ box/block-drawing glyphs at line start is a download/progress
@@ -5082,13 +5088,10 @@ def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
         return False
     probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
     folded = probe.lower()
-    if any(lit in folded for lit in _SECRET_LITERALS_CASEFOLDED) and _search_capped_windows(
-        _OUTCOME_SECRET_LINE_RE, probe, 512
-    ):
+    secret_hint = not probe.isascii() or any(lit in folded for lit in _SECRET_LITERALS_CASEFOLDED)
+    if secret_hint and _search_capped_windows(_OUTCOME_SECRET_LINE_RE, probe, 512):
         return False
-    if any(lit in folded for lit in _SECRET_FOLDED_LITERALS) and _search_capped_windows(
-        _OUTCOME_CRED_RE, probe, 128
-    ):
+    if _OUTCOME_CRED_RE.search(probe):
         return False
     em = _env_match(probe)
     return em is None or not _env_is_sensitive(em.group(1), em.group(2))
