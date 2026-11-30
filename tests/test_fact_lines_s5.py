@@ -484,6 +484,7 @@ def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges
     assert not cc._outcome_is_error_line(boundary_partial)
     assert cc._outcome_is_doc_link_line(" " * 3000 + "--- Docs: https://example.invalid")
     assert cc._outcome_is_doc_link_line("LİNK: https://example.invalid")
+    assert not cc._outcome_is_doc_link_line("---- Link: uplink handshake refused")
     assert not cc._outcome_is_error_line(" " * 3000 + "--- Docs: https://example.invalid error")
 
 

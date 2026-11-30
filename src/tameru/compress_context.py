@@ -4978,6 +4978,7 @@ _OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
 # needless backtracking hazard.
 _OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
+_OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
 # Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
 # pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
 # either case already, so ERR_NEAR's leading `(?i)` changes nothing for it).
@@ -5005,7 +5006,7 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
     while dashes < len(text) and text[dashes] == "-" and dashes < 3:
         dashes += 1
     text = text[dashes:].lstrip()
-    return _OUTCOME_DOC_LINK_RE.match(text) is not None
+    return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
 
 
 def _outcome_is_error_line(ln: str) -> bool:
