@@ -41,7 +41,7 @@ def checkout_revision(ignored_paths: list[Path] | None = None) -> tuple[str | No
             relative = path.resolve().relative_to(ROOT).as_posix()
         except ValueError:
             continue
-        pathspecs.append(":(exclude)" + relative)
+        pathspecs.append(":(exclude,literal)" + relative)
     try:
         revision_run = subprocess.run(
             ["git", "rev-parse", "HEAD"],
