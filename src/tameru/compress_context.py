@@ -341,7 +341,7 @@ _FRAME_LINE_RE = re.compile(
     r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}"         # PHP numbered frame
     r")"
 )
-_TABLE_ROW_RE = re.compile(r"^[^\s](?=[^\r\n]*?(?:\t|\||,\s|\s{2,}\S))")
+_TABLE_ROW_RE = re.compile(r"^[^\s](?=.{0,400}?(?:\t|\||,\s|\s{2,}\S))")
 _JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
@@ -2000,7 +2000,7 @@ def _output_value_contradictions(text: str) -> int:
         multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
         boolean_expression = bool(
             multi_field
-            and re.search(r"\b(?:and|or)\b|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
+            and re.search(r"(?:^|\s)(?:and|or)(?:\s|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
         )
         if (
             multi_field
@@ -6880,8 +6880,7 @@ _DIRECTIVE_LITERAL = (
     r"(?:"
     r"(?:https?://\S+)"                                  # a URL
     r"|(?:[A-Za-z][\w-]*\d[\w.:/_-]*)"                  # an identifier with a digit
-    r"|(?!(?i:[\w-]*-(?:only|defined|based|driven|oriented|aware|free|dependent|specific)\b|well-[\w-]+\b))"
-    r"(?:[\w-]+[-_.:/][\w.:/_-]+)"                        # a token with a separator
+    r"|(?:[\w-]+[-_.:/][\w.:/_-]+)"                      # a token with a separator
     r"|(?:[A-Z][A-Z0-9_]{1,}[\w-]*)"                    # ALL-CAPS
     r"|(?:\d[\w.:/_-]*)"
     r"|\"[^\"]{2,40}\"|'[^']{2,40}'"
