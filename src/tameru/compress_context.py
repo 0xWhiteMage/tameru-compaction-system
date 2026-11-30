@@ -6220,6 +6220,13 @@ def _json_query_needles(query: str) -> list[str]:
         target_han = set(han_units(normalized_query[:possessive_at]))
         if target_han:
             han = target_han
+    strong.update(
+        match.group(1)
+        for match in re.finditer(
+            r"(?:^|\b(?:and|or|versus|vs)\s+)([A-Z][A-Z0-9_-]{1,15})(?![\w.])",
+            query,
+        )
+    )
     for term in _extract_terms(query):
         if term in han or len(term) >= 8 or (
             len(term) >= 4

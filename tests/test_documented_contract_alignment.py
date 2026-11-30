@@ -838,6 +838,27 @@ def test_attribute_term_does_not_displace_dotted_record_identifier():
     assert retained["wanted"] == wanted
 
 
+def test_comparison_query_retains_short_uppercase_json_identifier():
+    services = {
+        "api": {"name": "api.v", "port": 5432},
+        "db": {"name": "DB", "port": 6432},
+    }
+    services.update({f"host-{i}": {"name": f"host-{i}", "port": 1000 + i} for i in range(8)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "Compare the ports for api.v and DB",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["api"]["port"] == 5432
+    assert retained["db"]["port"] == 6432
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {
