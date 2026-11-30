@@ -14903,7 +14903,19 @@ def _split_into_lines(
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
     elif query_has_distinctive_selectors(query or ""):
-        lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        # Pinned source blocks are located and verified in the original line
+        # structure. Log/text preprocessing folds repeated templates before
+        # block selection, which can erase a pinned block even when selection
+        # itself keeps it; leave those routes unfolded and let scoring select
+        # from the caller-visible lines. Whole-document JSON remains the
+        # exception because its structural selector is pin-aware.
+        raw_lines = text.split("\n")
+        raw_content_type = _HINT_ROUTES.get(route_hint) or route_content_type(raw_lines)
+        if _PINNED_LINES.get() and raw_content_type != "json":
+            lines = raw_lines
+            content_type = raw_content_type
+        else:
+            lines, content_type = preprocess(text, query or "", content_hint=route_hint)
         if industrial.applied:
             content_type = industrial.profile.format
         if content_type == "json" and _json_lines_parse(lines):

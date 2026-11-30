@@ -477,6 +477,33 @@ def test_json_catalog_preserves_source_spelling_pins(pin_pattern):
     assert "host-0" not in retained
 
 
+@pytest.mark.parametrize("pin_kind", ["pattern", "recent"])
+def test_repeated_log_preprocessing_does_not_fold_pinned_blocks(pin_kind):
+    blocks = []
+    for i in range(30):
+        blocks.append(
+            f"BLOCK{i} start\n"
+            + "\n".join(f"BLOCK{i} detail {j} routine output text" for j in range(8))
+        )
+    text = "\n\n".join(blocks)
+    kwargs = {"pin_patterns": ["BLOCK0 start"]} if pin_kind == "pattern" else {"pin_recent": 1}
+
+    result = compress_context(
+        text,
+        "What happened in BLOCK7?",
+        ccr=False,
+        citations=False,
+        **kwargs,
+    )
+
+    assert not result.fail_open
+    assert blocks[0] in result.compressed_text
+    assert blocks[7] in result.compressed_text
+    if pin_kind == "recent":
+        assert blocks[-1] in result.compressed_text
+    assert "BLOCK1 start" not in result.compressed_text
+
+
 def test_block_anchored_json_pin_loss_fails_open():
     services = {"db-prod-01": {"port": 5432}}
     services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})
