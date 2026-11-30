@@ -679,6 +679,14 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     return _unquoted_field_boundary(value) or not in_setting_scope
 
 
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:\d[+-]?|[+-]\d?)?\s*(?:#.*)?$")
+
+
+def _yaml_block_scalar_header(m) -> bool:
+    """A colon-form YAML block-scalar header (``key: |`` or ``key: >``)."""
+    return bool(m and m["op"] == ":" and _YAML_BLOCK_SCALAR_RE.match(_code_part(m["val"]).strip()))
+
+
 def _unambiguous_setting_line(m, line: str) -> bool:
     """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
     return bool(m and (m["op"] == ":" or " " not in m["key"]
@@ -857,9 +865,7 @@ def _comment_only_value(m) -> bool:
 def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     texts = list(texts)
-    yaml_values: dict[tuple, set[str]] = {}
-    structural_evidence: dict[tuple, set[str]] = {}
-    seen_segments: dict[tuple, int] = {}
+    yaml_values: dict[tuple, dict[str, set[str]]] = {}
     scan_state: list = ["", [], {}]
     for text in texts:
         for line in (text or "").split("\n"):
@@ -868,35 +874,21 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
             kind = _advance(scan_state, line)
             scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
-            scan_identity = _scope_identity(scan_state)
-            seen_segments[scan_identity] = scan_segment
-            structural = None
-            if kind != "fence" and not scan_in_string:
-                if kind == "yaml" and scan_identity[1]:
-                    structural = "\x1fchild:" + scan_identity[1][-1]
-                elif re.match(r"\s*-(?:\s|$)", line):
-                    structural = "\x1fsequence"
-            if structural is not None and scan_identity[1]:
-                path = scan_identity[1]
-                deepest = len(path) if structural == "\x1fsequence" else len(path) - 1
-                for depth in range(1, deepest + 1):
-                    ancestor = (scan_identity[0], path[:depth])
-                    ancestor_segment = seen_segments.get(ancestor)
-                    if ancestor_segment is None:
-                        continue
-                    ancestor_occurrence = scan_state[10].get(ancestor, 1) if len(scan_state) > 10 else 1
-                    structural_evidence.setdefault((ancestor, ancestor_segment, ancestor_occurrence), set()).add(structural)
             m = _ASSIGN_RE.match(line)
             if (kind != "fence" and not scan_in_string and m and m["op"] == ":"
                     and scan_state[0] != _FENCED_SCOPE
                     and not _TQ_DELIM_RE.search(m["val"])
                     and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                     and not _spaced_equals_event(m, line, True)
-                    and _distinctive_key(m["key"], m["op"])):
+                    and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))):
                 identity = _scope_identity(scan_state)
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
-                key = (identity, scan_segment, occurrence, m["key"])
-                yaml_values.setdefault(key, set()).add(_norm_assign_value(m["val"]))
+                scope = (identity, scan_segment, occurrence)
+                yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
+    yaml_single_key_counts = {
+        scope: sum(1 for values in by_key.values() if len(values) == 1)
+        for scope, by_key in yaml_values.items()
+    }
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
@@ -911,7 +903,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                 and not _spaced_equals_event(m, line, True)
-                and _distinctive_key(m["key"], m["op"])
+                and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
                 and state[0] != _FENCED_SCOPE and segment is not None
                 and (state[0] or state[1])
             )
@@ -931,25 +923,22 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             if settings_evidence:
                 identity = _scope_identity(state)
                 occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
-                confirmed = True
                 if m["op"] == ":":
-                    distinct_keys = {
-                        key for key_identity, key_segment, key_occurrence, key in yaml_values
-                        if key_identity == identity and key_segment == segment and key_occurrence == occurrence
-                        and len(yaml_values[(key_identity, key_segment, key_occurrence, key)]) == 1
-                    }
-                    distinct_keys.update(structural_evidence.get((identity, segment, occurrence), ()))
-                    # One colon-form row is also a common log field shape. Only corroborated
-                    # scalar or structural evidence in the same contiguous mapping occurrence —
-                    # distinct keys, nested mappings or sequences, not repeated readings of one
-                    # key — proves the mapping is configuration.
-                    confirmed = len(distinct_keys) >= 2
-                    if confirmed:
+                    # One colon-form row is also a common log field shape, and nested
+                    # colon headings can be log structure too. Only distinct scalar keys
+                    # in the same contiguous mapping occurrence — not repeated readings
+                    # of one key — prove the mapping strongly enough to admit the
+                    # boolean-setting exception.
+                    corroborated = yaml_single_key_counts.get((identity, segment, occurrence), 0) >= 2
+                    if corroborated:
                         out.add(("yamlmap", identity, segment))
-                if confirmed:
-                    out.add((identity, segment))
-                    if identity[1] and len(state) > 10:
-                        out.add(("yamlseq", identity[0], identity[1], occurrence))
+                # Singular unambiguous evidence still confirms the scope for ordinary
+                # settings tracking: INI sections use it for spaced options, and YAML
+                # mappings use it to restore indentless sequence parents. The stricter
+                # corroboration gate above is only for boolean severity rows.
+                out.add((identity, segment))
+                if identity[1] and len(state) > 10:
+                    out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
 

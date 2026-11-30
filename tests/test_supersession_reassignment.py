@@ -1952,6 +1952,57 @@ def test_one_off_colon_field_does_not_confirm_boolean_log_readings_end_to_end():
     assert ("yamlmap", ("", ("server", "worker")), 2) in positive_scopes
 
 
+def test_nested_log_heading_does_not_confirm_boolean_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  request_id: abc",
+        "  INFO: false",
+        "  telemetry_reading=41",
+        "  worker:",
+        "    host: alpha",
+        filler,
+        "  telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server",)), 1) not in supersession._confirmed_settings_scopes([doc])
+
+
+def test_yaml_block_scalar_still_confirms_indentless_sequence_scope():
+    text = "notes:\n  description: |\n    detail\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  description: |",
+        "    detail",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
+def test_one_colon_setting_confirms_spaced_ini_options():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port: 8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port: 8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
+
+
 def test_uppercase_debug_colon_message_still_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"
