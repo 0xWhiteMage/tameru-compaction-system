@@ -1929,6 +1929,29 @@ def test_fenced_boolean_log_example_does_not_hide_later_settings_updates():
     assert new in result.compressed_text
 
 
+def test_one_off_colon_field_does_not_confirm_boolean_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("    ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    request_id: abc",
+        "    INFO: false",
+        "    telemetry_reading=41",
+        filler,
+        "    telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server", "worker")), 2) not in supersession._confirmed_settings_scopes([doc])
+
+    positive = "server:\n  worker:\n    connect_timeout_ms: 3000\n    retry_limit: 3"
+    positive_scopes = supersession._confirmed_settings_scopes([positive])
+    assert ("yamlmap", ("", ("server", "worker")), 2) in positive_scopes
+
+
 def test_uppercase_debug_colon_message_still_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"

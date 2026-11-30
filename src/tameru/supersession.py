@@ -858,6 +858,8 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     texts = list(texts)
     yaml_values: dict[tuple, set[str]] = {}
+    structural_evidence: dict[tuple, set[str]] = {}
+    seen_segments: dict[tuple, int] = {}
     scan_state: list = ["", [], {}]
     for text in texts:
         for line in (text or "").split("\n"):
@@ -865,7 +867,25 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 continue
             scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
             kind = _advance(scan_state, line)
-            _config_segment(scan_state, line, kind, scan_in_string)
+            scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
+            scan_identity = _scope_identity(scan_state)
+            seen_segments[scan_identity] = scan_segment
+            structural = None
+            if kind != "fence" and not scan_in_string:
+                if kind == "yaml" and scan_identity[1]:
+                    structural = "\x1fchild:" + scan_identity[1][-1]
+                elif re.match(r"\s*-(?:\s|$)", line):
+                    structural = "\x1fsequence"
+            if structural is not None and scan_identity[1]:
+                path = scan_identity[1]
+                deepest = len(path) if structural == "\x1fsequence" else len(path) - 1
+                for depth in range(1, deepest + 1):
+                    ancestor = (scan_identity[0], path[:depth])
+                    ancestor_segment = seen_segments.get(ancestor)
+                    if ancestor_segment is None:
+                        continue
+                    ancestor_occurrence = scan_state[10].get(ancestor, 1) if len(scan_state) > 10 else 1
+                    structural_evidence.setdefault((ancestor, ancestor_segment, ancestor_occurrence), set()).add(structural)
             m = _ASSIGN_RE.match(line)
             if (kind != "fence" and not scan_in_string and m and m["op"] == ":"
                     and scan_state[0] != _FENCED_SCOPE
@@ -875,7 +895,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                     and _distinctive_key(m["key"], m["op"])):
                 identity = _scope_identity(scan_state)
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
-                key = (identity, occurrence, m["key"])
+                key = (identity, scan_segment, occurrence, m["key"])
                 yaml_values.setdefault(key, set()).add(_norm_assign_value(m["val"]))
     state: list = ["", [], {}]
     out: set[tuple] = set()
@@ -910,13 +930,25 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 continue
             if settings_evidence:
                 identity = _scope_identity(state)
-                out.add((identity, segment))
-                if identity[1]:
-                    if (m["op"] == ":"
-                            and len(yaml_values.get((identity, state[10].get(identity, 1) if len(state) > 10 else 1, m["key"]), ())) <= 1):
+                occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
+                confirmed = True
+                if m["op"] == ":":
+                    distinct_keys = {
+                        key for key_identity, key_segment, key_occurrence, key in yaml_values
+                        if key_identity == identity and key_segment == segment and key_occurrence == occurrence
+                        and len(yaml_values[(key_identity, key_segment, key_occurrence, key)]) == 1
+                    }
+                    distinct_keys.update(structural_evidence.get((identity, segment, occurrence), ()))
+                    # One colon-form row is also a common log field shape. Only corroborated
+                    # scalar or structural evidence in the same contiguous mapping occurrence —
+                    # distinct keys, nested mappings or sequences, not repeated readings of one
+                    # key — proves the mapping is configuration.
+                    confirmed = len(distinct_keys) >= 2
+                    if confirmed:
                         out.add(("yamlmap", identity, segment))
-                    if len(state) > 10:
-                        occurrence = state[10].get(identity, 1)
+                if confirmed:
+                    out.add((identity, segment))
+                    if identity[1] and len(state) > 10:
                         out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
