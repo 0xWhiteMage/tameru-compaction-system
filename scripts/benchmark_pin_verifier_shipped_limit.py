@@ -24,11 +24,13 @@ def make_text(count):
 def worker(count):
     text = make_text(count)
     original_counter = cc._count_pin_block_occurrences_many
-    decision = {"exhausted": False}
+    decision = {"reached": False, "state_limit_exceeded": False, "exhausted": False}
 
-    def probe(*args):
-        counts = original_counter(*args)
-        if counts is None:
+    def probe(text_arg, parts_arg, max_work_arg, max_states_arg):
+        decision["reached"] = True
+        decision["state_limit_exceeded"] = sum(map(len, parts_arg)) + 1 > max_states_arg
+        counts = original_counter(text_arg, parts_arg, max_work_arg, max_states_arg)
+        if counts is None and not decision["state_limit_exceeded"]:
             decision["exhausted"] = True
         return counts
 
@@ -45,6 +47,8 @@ def worker(count):
         "target_lines": count,
         "elapsed_seconds": round(elapsed, 3),
         "peak_memory_bytes": peak,
+        "verifier_reached": decision["reached"],
+        "state_limit_exceeded": decision["state_limit_exceeded"],
         "work_limit_exhausted": decision["exhausted"],
         "original_returned": result.compressed_text == text,
         "fail_open": result.fail_open,
@@ -62,6 +66,8 @@ def main():
         )
         row = json.loads(completed.stdout)
         expected = count >= 7000
+        assert row["verifier_reached"], row
+        assert not row["state_limit_exceeded"], row
         assert row["work_limit_exhausted"] is expected, row
         assert row["original_returned"] is expected, row
         print(json.dumps(row, sort_keys=True))
