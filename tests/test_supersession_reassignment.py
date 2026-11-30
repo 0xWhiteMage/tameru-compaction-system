@@ -2048,6 +2048,23 @@ def test_yaml_scalar_text_keeps_otherwise_superseded_block():
     assert apply_supersession(control, {0, 1, 2}) == {0, 2}
 
 
+def test_valid_yaml_block_scalar_survives_final_compaction():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        "  message: |",
+        "    narrative text",
+        filler,
+    ))
+    result = compress_context(doc, "server_port", ccr=False, citations=False)
+    assert "server_port: 8000" in result.compressed_text
+    assert "message: |" in result.compressed_text
+    assert "narrative text" in result.compressed_text
+
+
 def test_bracketed_log_block_scalar_does_not_confirm_spaced_readings():
     scored = [
         {"id": 0, "text": "[server]\nmessage: |"},
