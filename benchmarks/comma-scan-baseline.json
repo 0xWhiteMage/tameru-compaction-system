@@ -7,17 +7,17 @@
     "python_implementation": "CPython",
     "python_version": "3.12.16"
   },
-  "large_to_small_ratio": 10.442360953104034,
+  "large_to_small_ratio": 10.192512435085286,
   "ratio_ceiling": 30.0,
   "repetitions": 5,
   "seconds": {
-    "100000": 0.007435009989421815,
-    "1000000": 0.07763905799947679
+    "100000": 0.007498310005757958,
+    "1000000": 0.0764266179758124
   },
   "sizes": [
     100000,
     1000000
   ],
-  "source_revision": "3e4936d2e245e265c97c1c541ad60d19e3834638",
+  "source_revision": "f371c8e162e0b943f706c970f7ed57a9da7dd8cb",
   "version": 2
 }
