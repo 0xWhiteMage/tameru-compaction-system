@@ -5868,19 +5868,26 @@ def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
     )
 
 
-def _json_pin_selection_container(value: Any) -> bool:
+def _json_pin_selection_container(value: Any, _depth: int = 0) -> bool:
     """Whether a composite value should be descended into for pin selection."""
     if isinstance(value, list):
         return True
     if not isinstance(value, dict) or len(value) <= 1:
         return False
-    items = list(value.items())
     homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
         isinstance(child, list) for child in value.values()
     )
-    return homogeneous and not any(
+    if homogeneous and not any(
         str(key) in _JSON_RECORD_SECTION_KEYS for key in value
-    ) and _json_catalog_entries_share_schema(items)
+    ):
+        return True
+    if _depth >= 6:
+        return False
+    return any(
+        isinstance(child, dict)
+        and _json_pin_selection_container(child, _depth + 1)
+        for child in value.values()
+    )
 
 
 _JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
@@ -6277,7 +6284,11 @@ def preprocess_json(text: str, query: str) -> str:
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not isinstance(query, str):
         raise TypeError(f"query must be str, got {type(query).__name__}")
-    return _restore_fact_lines(text, _crush_json_text(text, query))
+    crushed = _crush_json_text(text, query)
+    restored = _restore_fact_lines(text, crushed)
+    if restored != crushed and not _json_lines_parse(restored.split("\n")):
+        return text
+    return restored
 
 
 def _crush_json_text(text: str, query: str) -> str:
@@ -8038,13 +8049,15 @@ def _pin_line_parts(view_text: str) -> tuple[list[tuple[int, int]], list[str]]:
     return line_bounds, logical_lines
 
 
-def _count_pin_pattern_block_matches(text: str, expression: re.Pattern[str]) -> int:
-    """Count caller blocks matched by a pin under block-local regex semantics."""
-    return sum(
-        1
-        for block in _segment_blocks_memo(text.split("\n"))
-        if expression.search(block["text"])
-    )
+def _pin_pattern_block_match_counts(
+    text: str, expression: re.Pattern[str]
+) -> collections.Counter[str]:
+    """Count each exact pin span under block-local regex semantics."""
+    counts: collections.Counter[str] = collections.Counter()
+    for block in _segment_blocks_memo(text.split("\n")):
+        for match in expression.finditer(block["text"]):
+            counts[match.group(0)] += 1
+    return counts
 
 
 def _count_pin_block_occurrences(text: str, part: str) -> int:
@@ -14193,11 +14206,16 @@ def _apply_cost_gates(
         pin_texts = _PIN_PATTERN_TEXTS.get()
         compiled_pins = compile_pin_patterns(list(pin_texts)) if pin_texts else ()
         if compiled_pins:
-            source_pin_loss = any(
-                _count_pin_pattern_block_matches(compressed, expr)
-                < _count_pin_pattern_block_matches(caller_text, expr)
-                for expr in compiled_pins
-            )
+            def pin_span_loss(expr: re.Pattern[str]) -> bool:
+                compressed_counts = _pin_pattern_block_match_counts(compressed, expr)
+                return any(
+                    compressed_counts[span] < count
+                    for span, count in _pin_pattern_block_match_counts(
+                        caller_text, expr
+                    ).items()
+                )
+
+            source_pin_loss = any(pin_span_loss(expr) for expr in compiled_pins)
     if source_pin_loss:
         if trust_filtered:
             # Pin recovery and trust screening cannot both be satisfied from

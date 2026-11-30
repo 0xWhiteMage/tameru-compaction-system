@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -539,6 +540,57 @@ def test_two_entry_json_catalog_preserves_complete_value_matched_record():
     retained = json.loads(result.compressed_text)["services"]
     assert retained["first"] == wanted
     assert "second" not in retained
+
+
+def test_pin_in_two_entry_json_catalogue_omits_the_unmatched_sibling():
+    text = json.dumps(
+        {
+            "outer": {
+                "name": "db-prod-01",
+                "services": {
+                    "first": {"token": "pinned-token", "nullable": None},
+                    "second": {"token": "x", "nullable": None},
+                },
+            }
+        },
+        indent=2,
+    )
+
+    result = compress_context(
+        text,
+        "What is db-prod-01?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert not result.fail_open
+    services = json.loads(result.compressed_text)["outer"]["services"]
+    assert services["first"] == {"token": "pinned-token", "nullable": None}
+    assert "second" not in services
+
+
+def test_block_local_pin_count_counts_repeated_matches():
+    from tameru.compress_context import _pin_pattern_block_match_counts
+
+    text = "    \"host-1\": {\n      \"token\": \"same\"\n    },\n    \"host-2\": {"
+    counts = _pin_pattern_block_match_counts(text, re.compile(r"host-\d"))
+
+    assert counts == {"host-1": 1, "host-2": 1}
+
+
+def test_block_local_pin_spans_are_not_interchangeable():
+    from tameru.compress_context import _pin_pattern_block_match_counts
+
+    expression = re.compile(r"host-\d")
+    source = "    \"host-1\": {\n      \"token\": \"same\"\n    },\n    \"host-2\": {"
+    compressed = "    \"host-1\": {\n      \"token\": \"same\"\n    },\n    \"host-3\": {"
+    compressed_counts = _pin_pattern_block_match_counts(compressed, expression)
+
+    assert any(
+        compressed_counts[span] < count
+        for span, count in _pin_pattern_block_match_counts(source, expression).items()
+    )
 
 
 def test_recompacting_json_extract_preserves_selected_record_fields():
