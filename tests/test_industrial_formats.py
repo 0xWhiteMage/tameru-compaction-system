@@ -1065,6 +1065,38 @@ def test_malformed_scalar_array_rows_do_not_become_csv():
         assert adapt_format(text, "999").format != "csv", row
 
 
+def test_semicolon_corrupted_numeric_jsonl_declines_unchanged():
+    lines = ["[0]"] + ["[1];"] * 20
+    text = "\n".join(lines)
+    result = adapt_format(text, "999")
+    assert result.format == "ndjson"
+    assert not result.applied
+    assert result.text == text
+    assert not result.structurally_valid
+    assert result.reason == "malformed JSON record"
+
+
+def test_semicolon_tsv_cells_do_not_become_jsonl_candidates():
+    lines = ["[1; 2]\talpha"] * 10 + ["[]\t"]
+    text = "\n".join(lines)
+    result = adapt_format(text, "alpha")
+    assert result.format == "tsv"
+    assert result.applied
+    assert "[1; 2]\talpha" in result.text
+
+
+
+def test_semicolon_log_rows_with_valid_array_stay_on_log_path():
+    lines = ["[0]"] + [
+        f"[{i}]; INFO worker heartbeat {i};" for i in range(1, 80)
+    ]
+    text = "\n".join(lines)
+    assert detect_format(text) == "code"
+    result = compress_context(text, "heartbeat 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "[79]; INFO worker heartbeat 79;" in result.compressed_text
+
+
 def test_nested_report_shaped_object_does_not_count_as_later_report():
     import json as _json
     from tameru.structured_reports import select_report
@@ -1296,3 +1328,191 @@ def test_same_line_object_does_not_consume_report_probe_slot():
         assert not selection.safe
         assert selection.text == prefixed
         assert selection.reason == 'recognized report has trailing output; original preserved'
+
+
+def test_hex_array_extra_closer_and_concatenated_json_are_structured_evidence():
+    from tameru.structured_reports import _json_structured_suffix
+    assert _json_structured_suffix("[0xABCD]]")
+    assert _json_structured_suffix("[0xABCD] [1,2]")
+    assert _json_structured_suffix('[0xABCD] {"ok": 1}')
+    assert not _json_structured_suffix("[0xABCD] INFO worker started")
+
+
+def test_malformed_hex_rows_stay_json_shaped_and_fail_open_end_to_end():
+    from tameru.compress_context import compress_context
+    text = ('{"status":"deployed"}\n'
+            + "\n".join("[0x%04x]]" % (0x1000 + i) for i in range(100)))
+    adapted = adapt_format(text, "status")
+    assert adapted.format == "json"
+    assert adapted.text == text
+    result = compress_context(text, "status", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_concatenated_hex_array_after_json_prefix_is_preserved():
+    from tameru.structured_reports import select_report
+    rows = "\n\n".join("[0x%04x] [1,2,3]" % i for i in range(1, 8))
+    text = '{"status":"OK"}\n\n' + rows
+    selection = select_report(text, ["status"], max_records=20,
+                              max_record_chars=1000, max_fields=100)
+    assert selection is not None
+    assert not selection.safe
+    assert selection.text == text
+    assert selection.reason == "malformed JSON record; original preserved"
+
+
+def test_adjacent_bracketed_log_levels_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    assert not _json_structured_suffix("[0xABCD] [INFO] worker started")
+    assert not _json_structured_suffix("[nan] [INFO] worker started")
+    assert not _json_structured_suffix("[0xABCD] [0xABCE] worker started")
+    text = ('{"status":"OK"}\n'
+            + "\n".join("[0x1234] [INFO] processed batch %d" % i for i in range(100))
+            + "\nERROR: task rolled back")
+    result = compress_context(text, "rolled back", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert len(result.compressed_text) < len(text)
+    assert "ERROR: task rolled back" in result.compressed_text
+
+
+def test_malformed_unquoted_object_after_hex_array_fails_open_end_to_end():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    assert _json_structured_suffix('[0xABCD] {status: "pending"}')
+    text = ('{"status":"deployed"}\n'
+            + "\n".join('[0x%04x] {status: "pending"}' % (0x1000 + i)
+                        for i in range(100)))
+    result = compress_context(text, "status", ccr=False, citations=False)
+    assert result.compressed_text == text
+
+
+def test_colon_delimited_log_tags_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_adjacent_array_shape
+    assert not _json_adjacent_array_shape('{INFO:worker-alpha} heartbeat received')
+    assert _json_adjacent_array_shape('{status: "pending"} trailing')
+    text = ('{"status":"OK"}\n'
+            + "\n".join("[0x%04x] {INFO:worker-alpha} heartbeat received" % i
+                        for i in range(100))
+            + "\nERROR: task rolled back")
+    result = compress_context(text, "rolled back", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert len(result.compressed_text) < len(text)
+    assert "ERROR: task rolled back" in result.compressed_text
+
+
+def test_adjacent_structured_evidence_survives_log_tags_and_malformed_numbers():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    rows = (
+        '[0x%04x] {"status":"ok"} [INFO] heartbeat',
+        '[0x%04x] [INFO] {"status":"ok"} heartbeat',
+        '[0x%04x] {ERROR:disk full, code: 42} recovery failed',
+        '[0x%04x] {ERROR:disk full code: 42} recovery failed',
+        '[0x%04x] {ERROR:disk full} recovery failed',
+        '[0x%04x] {INFO:true} heartbeat',
+        '[0x%04x] {DEBUG: True}',
+        '[0x%04x] {DEBUG: None}',
+        '[0x%04x] {INFO:undefined} heartbeat',
+        '[0x%04x] {INFO:1e} heartbeat',
+        '[0x%04x] {INFO:{worker: "alpha"}} heartbeat',
+        '[0x%04x] {INFO:"worker-alpha"} heartbeat',
+        '[0x%04x] [NaN 49]',
+        '[0x%04x] [NaN123]',
+        '[0x%04x] [0x1.8p+2, 49]',
+        '[0x%04x] [0x1e+2, 49]',
+        '[0x%04x] [1234], 42',
+        '[0x%04x] [12:34:56] [1,2]',
+        '[0x%04x] [123abc] [1,2]',
+        '[0x%04x] [2024-01-02] [1,2]',
+        '[0x%04x] [2024-01-02], [1,2]',
+    )
+    for row in rows:
+        sample = row % 1
+        assert _json_structured_suffix(sample), sample
+        text = '{"status":"OK"}\n' + "\n".join(row % i for i in range(100))
+        result = compress_context(text, "status", ccr=False, citations=False)
+        assert result.compressed_text == text, sample
+    assert not _json_structured_suffix(
+        '[0x0001] {INFO:worker-alpha} heartbeat received')
+
+
+def test_dotted_logger_and_numeric_thread_tags_do_not_block_compaction():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    rows = (
+        '[0x%04x] {INFO:worker.alpha} heartbeat',
+        '[0x%04x] {INFO:worker/alpha} heartbeat',
+        '[0x%04x] [INFO] [1234] heartbeat',
+        '[0x%04x] [INFO] [1234], heartbeat',
+        '[0x%04x] [12:34:56] heartbeat',
+        '[0x%04x] [2024-01-02] heartbeat',
+        '[0x%04x] {INFO:worker.alpha}, heartbeat',
+    )
+    for row in rows:
+        assert not _json_structured_suffix(row % 1)
+        text = ('{"status":"OK"}\n'
+                + "\n".join(row % i for i in range(100))
+                + "\nERROR: task rolled back")
+        result = compress_context(text, "rolled back", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert len(result.compressed_text) < len(text)
+        assert "ERROR: task rolled back" in result.compressed_text
+    assert _json_structured_suffix('[0x0001] [1234] [1,2]')
+    assert _json_structured_suffix('[0x0001] [1234,2] worker')
+    assert _json_structured_suffix('[0x0001] [12.5] worker')
+
+
+def test_concatenated_integer_arrays_scan_iteratively_and_extra_braces_fail_open():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    chain = " ".join("[1234]" for _ in range(300))
+    assert _json_structured_suffix("[0x0001] " + chain)
+    rows = (
+        '[0x%04x] [1234]}',
+        '[0x%04x] {INFO:worker.alpha}}',
+    )
+    for row in rows:
+        assert _json_structured_suffix(row % 1)
+        text = '{"status":"OK"}\n' + "\n".join(row % i for i in range(100))
+        result = compress_context(text, "status", ccr=False, citations=False)
+        assert result.compressed_text == text, row
+
+
+def test_comma_separated_braced_log_decorations_resume_at_next_candidate():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    log_rows = (
+        '[0x%04x] {INFO:worker.alpha}, {WARN:worker.beta} heartbeat',
+        '[0x%04x] {INFO:worker.alpha}, {WARN}',
+    )
+    for row in log_rows:
+        assert not _json_structured_suffix(row % 1)
+        text = ('{"status":"OK"}\n'
+                + "\n".join(row % i for i in range(100))
+                + "\nERROR: task rolled back")
+        result = compress_context(text, "rolled back", ccr=False, citations=False)
+        assert result.compressed_text != text
+        assert len(result.compressed_text) < len(text)
+        assert "ERROR: task rolled back" in result.compressed_text
+
+    structured_rows = (
+        '[0x%04x] {INFO:worker.alpha}, [1,2]',
+        '[0x%04x] {INFO:worker.alpha}, {"status":"ok"}',
+        '[0x%04x] {INFO:worker.alpha}, {WARN} [1,2]',
+    )
+    for structured_row in structured_rows:
+        sample = structured_row % 1
+        assert _json_structured_suffix(sample), sample
+        structured_text = ('{"status":"OK"}\n'
+                           + "\n".join(structured_row % i for i in range(100)))
+        structured_result = compress_context(
+            structured_text, "status", ccr=False, citations=False)
+        assert structured_result.compressed_text == structured_text, sample
+
+
+def test_comma_run_after_scalar_tag_remains_log_shaped():
+    from tameru.structured_reports import _json_structured_suffix
+    text = '[0x0001] [2024-01-02]' + ',' * 2000 + ' heartbeat'
+    assert not _json_structured_suffix(text)

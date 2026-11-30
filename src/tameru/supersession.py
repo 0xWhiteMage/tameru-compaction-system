@@ -297,15 +297,17 @@ _GENERIC_EQ_KEYS = frozenset(
 )
 
 
+_SEVERITY_WORDS = {"info", "error", "warn", "warning", "debug", "trace",
+                   "fatal", "critical", "panic", "notice"}
+
+
 def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
     """True when an assignment-shaped line opens as a log severity."""
     first = key.split(None, 1)[0] if key.split() else ""
-    severities = {"info", "error", "warn", "warning", "debug", "trace",
-                  "fatal", "critical", "panic", "notice"}
     if uppercase:
-        return first.isupper() and first.casefold() in severities
-    return ((first.isupper() and first.casefold() in severities)
-            or (" " in key and first.casefold() in severities))
+        return first.isupper() and first.casefold() in _SEVERITY_WORDS
+    return ((first.isupper() and first.casefold() in _SEVERITY_WORDS)
+            or (" " in key and first.casefold() in _SEVERITY_WORDS))
 
 
 def _distinctive_key(key: str, op: str) -> bool:
@@ -342,7 +344,19 @@ def _norm_assign_value(val: str) -> str:
     return " ".join(v.casefold().split())
 
 
-def _advance(state: list, line: str) -> str | None:
+def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
+    """The current parent chain has positive settings evidence in an ancestor."""
+    if not confirmed_scopes or not state[1]:
+        return False
+    path = tuple(p for _indent, p in state[1])
+    return any(
+        ("yamlseq", state[0], path[:depth],
+         state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
+        for depth in range(1, len(path) + 1)
+    ) if len(state) > 10 else False
+
+
+def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     """Fold one non-blank line into ``state`` = ``[section, parents, arrays, fence]``.
 
     Returns ``"ini"``/``"yaml"``/``"fence"`` when the line was a header or
@@ -518,7 +532,14 @@ def _advance(state: list, line: str) -> str | None:
                 state[0] = name
         state[1].clear()
         return "ini"
+    # YAML permits an indentless sequence as a mapping value (`key:\n- item`):
+    # the marker at the key's own indentation still belongs to that key.
+    sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
     while state[1] and state[1][-1][0] >= indent:
+        if (sequence_item and state[1][-1][0] == indent
+                and not state[1][-1][1].startswith(("fn ", "cls "))
+                and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
+            break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
     # admitted, `class Widget:` is parent-shaped, and reading it as YAML
@@ -722,6 +743,11 @@ def _active_log_boundaries(state: list) -> list:
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
+        value = _code_part(m["val"]).strip().casefold()
+        key = m["key"].strip()
+        if (value in {"true", "false"} and key.isupper()
+                and key.casefold() in _SEVERITY_WORDS):
+            return False
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
         return False
@@ -829,13 +855,22 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             if kind == "str":
                 if in_string:
                     if len(state) > 5 and state[5] is None and pending_multiline is not None:
-                        out.add(pending_multiline)
+                        identity, pending_segment, occurrence = pending_multiline
+                        out.add((identity, pending_segment))
+                        if identity[1]:
+                            out.add(("yamlseq", identity[0], identity[1], occurrence))
                         pending_multiline = None
                 elif settings_evidence:
-                    pending_multiline = (_scope_identity(state), segment)
+                    identity = _scope_identity(state)
+                    occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
+                    pending_multiline = (identity, segment, occurrence)
                 continue
             if settings_evidence:
-                out.add((_scope_identity(state), segment))
+                identity = _scope_identity(state)
+                out.add((identity, segment))
+                if identity[1] and len(state) > 10:
+                    occurrence = state[10].get(identity, 1)
+                    out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
 
@@ -856,16 +891,22 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         if not line.strip():
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         segment = _config_segment(state, line, kind, in_string)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
             elif minted is not None and kind == "yaml":
                 occurrence = 1
+                path = tuple(p for _indent, p in state[1])
+                occurrences = ()
                 if len(state) > 10:
                     occurrence = state[10].get(_scope_identity(state), 1)
-                minted.append(("par", state[1][-1][1], line, occurrence))
+                    occurrences = tuple(
+                        state[10].get((state[0], path[:index + 1]), 1)
+                        for index in range(len(path))
+                    )
+                minted.append(("par", state[1][-1][1], line, occurrence, path, occurrences))
             continue
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
@@ -883,7 +924,9 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                                 and state[0] != _FENCED_SCOPE)
         value_shape = bool(assignment_shape
                            and not _spaced_equals_event(m, line, in_setting_scope))
-        par = "/".join(p for _i, p in state[1])
+        # Path components can themselves contain `/` (`api/targets:`), so
+        # join them with another impossible-in-source control separator.
+        par = "\x1e".join(p for _i, p in state[1])
         parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
         if len(state) > 10 and state[1]:
             occurrence = state[10].get(_scope_identity(state), 1)
@@ -1329,7 +1372,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         if not s:
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         segment = _config_segment(state, line, kind, in_string)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
@@ -1352,6 +1395,44 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
     return True
 
 
+def _same_named_scope(first: tuple, second: tuple) -> bool:
+    """Same configuration scope identity, ignoring occurrence generation."""
+    if first[0] != second[0]:
+        return False
+    if first[0] == "sec":
+        return first[1] == second[1]
+    if len(first) > 4 and len(second) > 4:
+        if first[4] != second[4]:
+            return False
+        return True
+    return first[1] == second[1]
+
+
+def _yaml_scope_depends(parents: tuple, occurrences: tuple, element: tuple,
+                        state: list | None = None) -> bool:
+    """True when a YAML parent stack is inside ``element``'s exact scope."""
+    if len(element) > 5:
+        target_path = element[4]
+        target_occurrences = element[5]
+        path = tuple(p for _indent, p in parents)
+        if path[:len(target_path)] != target_path:
+            return False
+        if not target_occurrences:
+            return True
+        if state is not None and len(state) > 10:
+            for index, expected in enumerate(target_occurrences):
+                identity = (state[0], target_path[:index + 1])
+                if state[10].get(identity, 1) != expected:
+                    return False
+            return True
+        return (len(occurrences) < len(target_occurrences)
+                or occurrences[:len(target_occurrences)] == target_occurrences)
+    return any(p == element[1]
+               and (len(element) < 4 or len(occurrences) <= index
+                    or occurrences[index] == element[3])
+               for index, (_i, p) in enumerate(parents))
+
+
 def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
                        parser_state: tuple) -> list:
     """Reconstruct the parser state captured at a scored block boundary."""
@@ -1368,7 +1449,31 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     return state
 
 
-def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple) -> bool:
+def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | None,
+                      parser_state: tuple, confirmed_scopes=None) -> tuple:
+    """Scope after the block's first content line, for dependency tests.
+
+    ``enters`` intentionally records the state before the block. At an
+    indentless-sequence boundary that pre-state still contains the mapping
+    key the first dash may either keep (confirmed YAML) or pop (mixed text).
+    """
+    state = _entry_scope_state(entry, segment, in_string, parser_state)
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        _advance(state, line, confirmed_scopes)
+        break
+    names = tuple(p for _indent, p in state[1])
+    occurrences = tuple(
+        state[10].get((state[0], names[:index + 1]), 1)
+        for index in range(len(names))
+    ) if len(state) > 10 else ()
+    return (state[0], tuple(state[1]), occurrences)
+
+
+def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple,
+                       confirmed_scopes=None) -> bool:
     """True when ``opener`` precedes content needing ``element``'s scope."""
     header = opener[2]
     header_code = _code_part(header).rstrip()
@@ -1377,22 +1482,13 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
     def depends_on_element() -> bool:
         if element[0] == "sec":
             return state[0] == element[1]
-        names = tuple(p for _indent, p in state[1])
-        for index, (_indent, parent) in enumerate(state[1]):
-            if parent != element[1]:
-                continue
-            occurrence = 1
-            if len(state) > 10:
-                occurrence = state[10].get((state[0], names[:index + 1]), 1)
-            if len(element) < 4 or occurrence == element[3]:
-                return True
-        return False
+        return _yaml_scope_depends(tuple(state[1]), (), element, state)
 
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         _config_segment(state, line, kind, in_string)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
@@ -1400,15 +1496,28 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
                 or line == header
                 or _code_part(line).rstrip() == header_code
             ):
-                return True
+                if opener[1] == element[1] or not depends_on_element():
+                    return True
+                continue
+            if (kind == "yaml" and element[0] == "par" and len(element) > 5
+                    and len(state[1]) > len(element[4])
+                    and _yaml_scope_depends(tuple(state[1]), (), element, state)):
+                return False
             if (opener[0] == "par" and kind == "yaml"
-                    and (line == header or _code_part(line).rstrip() == header_code)):
-                return True
+                    and (line == header or _code_part(line).rstrip() == header_code)
+                    and (len(opener) < 5
+                         or tuple(p for _indent, p in state[1]) == opener[4])):
+                if _same_named_scope(opener, element) or not depends_on_element():
+                    return True
+                continue
             if (kind == "str" and not in_string
                     and _ASSIGN_RE.match(line) is not None
                     and depends_on_element()):
                 return False
             continue
+        if (element[0] == "par" and re.match(r"\s*-(?:\s|$)", line)
+                and depends_on_element()):
+            return False
         if _ASSIGN_RE.match(line) is not None and depends_on_element():
             return False
     return False
@@ -1574,6 +1683,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                       segment_enters.get(bid), string_enters.get(bid))):
             stale.add(bid)
 
+    dependency_enters = {
+        i: _dependency_entry(enters[i], texts[i], segment_enters[i],
+                             string_enters[i], parser_enters[i], confirmed_scopes)
+        for i in kept_ids
+        if i in texts and i in enters
+    }
+
     # A stale block still drops — but the scope elements it mints must not
     # go with it: '[database]\nctm = 30000' superseded by a later bare
     # 'ctm = 5000' leaves that line identified only by the dropped header.
@@ -1587,14 +1703,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
                       or (element[0] == "par"
-                          and any(p == element[1]
-                                  and (len(element) < 4
-                                       or len(enters[i]) < 3
-                                       or enters[i][2][index] == element[3])
-                                  for index, (_i, p) in enumerate(enters[i][1]))))
-                 and not any(existing[0] == element[0] and existing[1] == element[1]
-                             and _opens_with_header(texts[i], element, _entry_scope_state(enters[i], segment_enters[i], string_enters[i], parser_enters[i]), existing)
-                             for existing in defines.get(i, ()))),
+                          and _yaml_scope_depends(dependency_enters[i][1],
+                                                  dependency_enters[i][2], element)))
+                 and not any(_opens_with_header(
+                     texts[i], element,
+                     _entry_scope_state(enters[i], segment_enters[i], string_enters[i], parser_enters[i]),
+                     existing, confirmed_scopes)
+                     for existing in defines.get(i, ()))),
                 None,
             )
             if first_dependent is None:
@@ -1626,10 +1741,14 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     or element[1].startswith(anc[1] + ".")
                 ):
                     continue
-                if element[0] == "par" and not any(
-                    parent == anc[1] for _indent, parent in enters[first_dependent][1]
-                ):
-                    continue
+                if element[0] == "par":
+                    if len(element) > 4 and len(anc) > 4:
+                        if element[4][:len(anc[4])] != anc[4]:
+                            continue
+                    elif not any(
+                        parent == anc[1] for _indent, parent in enters[first_dependent][1]
+                    ):
+                        continue
                 if any(j in kept_ids and j not in stale and j != bid
                        and j < first_dependent
                        and anc in defines.get(j, ()) for j in kept_ids):
