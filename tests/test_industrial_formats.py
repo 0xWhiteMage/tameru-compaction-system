@@ -1076,6 +1076,15 @@ def test_semicolon_corrupted_numeric_jsonl_declines_unchanged():
     assert result.reason == "malformed JSON record"
 
 
+def test_semicolon_tsv_cells_do_not_become_jsonl_candidates():
+    lines = ["[1; 2]\talpha"] * 10 + ["[]\t"]
+    text = "\n".join(lines)
+    result = adapt_format(text, "alpha")
+    assert result.format == "tsv"
+    assert result.applied
+    assert "[1; 2]\talpha" in result.text
+
+
 def test_nested_report_shaped_object_does_not_count_as_later_report():
     import json as _json
     from tameru.structured_reports import select_report

@@ -532,12 +532,10 @@ def _json_numeric_array_shape(rest: str) -> bool:
     pos = match.end()
     if pos == len(rest) or rest[pos] == ',':
         return True
-    if rest[pos] == ';':
-        return True
     if rest[pos] == ']':
         if re.fullmatch(r'[+-]?\d+', match.group()):
             tail = rest[pos + 1:]
-            if tail.lstrip().startswith(';'):
+            if tail.strip() == ';':
                 return True
             return _json_closing_array_tail_shape(tail)
         return True
