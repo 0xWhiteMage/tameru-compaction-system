@@ -646,6 +646,10 @@ def test_pin_occurrence_count_requires_whole_line_blocks():
     # The first ``a\na`` in ``xa\na`` is a partial mid-line lookalike;
     # skipping past it must not hide the intact pinned block after it.
     assert _count_pin_block_occurrences("xa\na\na", "a\na") == 1
+    # Valid whole-line occurrences may overlap: the first ``a\na`` ends on
+    # the middle line, and the second starts there. Counting must not consume
+    # the first match in a way that hides the second line-aligned start.
+    assert _count_pin_block_occurrences("a\na\na", "a\na") == 2
 
 
 def test_carriage_return_csv_with_pins_still_compresses_single_line_records():

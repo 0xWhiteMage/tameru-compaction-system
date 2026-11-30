@@ -8353,11 +8353,39 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
     """Count occurrences of a whole pinned block at caller-visible line edges."""
     if not part:
         return 0
-    # Regex scanning does not consume partial non-boundary matches, so an
-    # overlapping lookalike cannot hide a valid later start; it also avoids
-    # the quadratic byte-by-byte rescan of repeated pinned blocks.
-    expression = re.compile(r"^(?:" + re.escape(part) + r")(?=\r?\n|$)", re.MULTILINE)
-    return sum(1 for _ in expression.finditer(text))
+    # Count every line-aligned start, including overlapping whole-line
+    # occurrences, without letting a long partial candidate rescan at every
+    # line. KMP keeps the scan linear while the edge check keeps the pinned
+    # block whole.
+    width = len(part)
+    fallback = [0] * width
+    length = 0
+    for index in range(1, width):
+        while length and part[index] != part[length]:
+            length = fallback[length - 1]
+        if part[index] == part[length]:
+            length += 1
+        fallback[index] = length
+    count = 0
+    length = 0
+    end_limit = len(text)
+    for index, char in enumerate(text):
+        while length and char != part[length]:
+            length = fallback[length - 1]
+        if char == part[length]:
+            length += 1
+        if length != width:
+            continue
+        start = index - width + 1
+        end = index + 1
+        if (
+            (start == 0 or text[start - 1] == "\n")
+            and (end == end_limit or text.startswith("\n", end) or text.startswith("\r\n", end))
+        ):
+            count += 1
+        length = fallback[length - 1]
+    return count
+
 
 def _source_pin_texts(
     text: str, patterns: list[str] | None, recent: int, *, match_text: str | None = None
