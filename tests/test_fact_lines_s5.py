@@ -490,6 +490,39 @@ def test_outcome_floor_restores_unreachable_lines_end_to_end():
                              and "The event log service was stopped." in res.compressed_text)
 
 
+def test_restored_plain_table_members_keep_source_order():
+    """A restored member must not jump behind a later query hit: extraction
+    keeps source order inside a surviving plain table."""
+    before = "[tasks]\nalpha = 1\nbeta = 2\ngamma = 3\n[other]\nnoise = 0"
+    after = "[tasks]\ngamma = 3"
+    oi = {ln: i for i, ln in enumerate(before.split("\n"))}
+    lh = {}
+    cc._line_scopes(before, lh)
+
+    out = cc._restored_block(
+        after, ["alpha = 1", "beta = 2"], lh, oi, before.split("\n")
+    )
+
+    assert out.index("alpha = 1") < out.index("beta = 2") < out.index("gamma = 3")
+    assert tomllib.loads(out)["tasks"] == {"alpha": 1, "beta": 2, "gamma": 3}
+
+
+def test_restored_plain_table_members_keep_source_order_end_to_end():
+    lines = ["[tasks]", "alpha = 1", "beta = 2", "gamma = 3"] + [
+        f"noise{i} = {i}" for i in range(50)
+    ]
+
+    res = cc.compress_context("\n".join(lines), "gamma", **OPTS)
+
+    assert not res.fail_open
+    assert res.compressed_text.index("[tasks]") < res.compressed_text.index("alpha = 1")
+    assert (
+        res.compressed_text.index("alpha = 1")
+        < res.compressed_text.index("beta = 2")
+        < res.compressed_text.index("gamma = 3")
+    )
+
+
 def test_restored_multiline_opener_brings_its_body():
     """A ``k = "\\"\\" ..."`` fact line restored alone leaves the string
     unterminated — every emitted line after it is swallowed and the whole

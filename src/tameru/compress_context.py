@@ -3387,6 +3387,19 @@ def _restored_block(
     present = {
         l for i, l in enumerate(after_lines) if not in_string[i]
     }
+    source_counts: dict[str, int] = {}
+    if orig_lines is not None:
+        for source_line in orig_lines:
+            source_counts[source_line] = source_counts.get(source_line, 0) + 1
+
+    def _unique_source_position(output_line: str) -> int | None:
+        if orig_lines is None:
+            return None
+        source_line = _resolve(output_line)
+        if source_counts.get(source_line) != 1:
+            return None
+        return oi.get(source_line)
+
     seen: set[str] = set()
     for ln in lines:
         if ln in seen:
@@ -3855,20 +3868,33 @@ def _restored_block(
                 appended.extend(emit)
             present.update(emit[:1]); present.add(orig)
             continue
-        # A plain table: the surviving section owns the setting — insert at
-        # the section's end, before the next header line.
+        # A plain table: the surviving section owns the setting. Place it
+        # before the first surviving member known to follow it in the source;
+        # otherwise insert at the section's end, before the next header line.
+        # Appending every restored member after a query hit reorders settings
+        # (``alpha``/``beta`` after ``gamma``) even though extraction is
+        # supposed to preserve source order.
         if target is None:
             anchor = cand[-1]
         else:
             prevs = [c for c in cand if oi.get(after_lines[c], -1) <= target]
             anchor = prevs[-1] if prevs else cand[0]
+        insert_at: int | None = None
         j = anchor + 1
         while (
             j < len(after_lines)
             and (after_lines[j] not in header_texts or in_string[j])
         ):
+            if target is not None and not in_string[j]:
+                position = _unique_source_position(after_lines[j])
+                if position is not None and position > target:
+                    insert_at = j
+                    break
             j += 1
-        insert_after.setdefault(j - 1, []).extend(emit)
+        if insert_at is not None:
+            insert_before.setdefault(insert_at, []).extend(emit)
+        else:
+            insert_after.setdefault(j - 1, []).extend(emit)
         present.update(emit[:1])
         present.add(orig)
     drop_after: set[int] = set()
