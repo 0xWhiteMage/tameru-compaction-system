@@ -89,6 +89,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.write and not args.source_revision:
         parser.error("--write requires --source-revision")
+    if args.verify_against and not args.source_revision:
+        parser.error("--verify-against requires --source-revision")
     result = run(args.source_revision)
     if args.write:
         args.write.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
