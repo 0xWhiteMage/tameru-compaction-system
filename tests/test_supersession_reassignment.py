@@ -1938,12 +1938,35 @@ def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
     assert "  node:\n    endpoints:" in result.compressed_text
 
 
-def test_yaml_list_items_restore_dropped_parent_before_sibling():
-    scored = _scored(
-        "alpha:\n  node:\n    timeout_ms: 1000\n    endpoints:",
-        "      - item1\n      - item2\n  another:\n    other: 1",
+def test_yaml_list_items_render_with_dropped_parent_before_sibling():
+    from tameru.compress_context import _render
+
+    lines = [
+        "alpha:",
+        "  node:",
+        "    timeout_ms: 1000",
+        "    endpoints:",
+        "    - item1",
+        "    - item2",
+        "  another:",
+        "    other: 1",
         "alpha timeout_ms is now 2000",
-    )
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 7, "text": "\n".join(lines[4:8]), "tokens": 10, "score": 1},
+        {"id": 2, "start": 8, "end": 8, "text": lines[8], "tokens": 10, "score": 1},
+    ]
     kept = apply_supersession(scored, {0, 1, 2})
     assert kept == {1, 2}
     assert scored[1]["emit_prefix"] == ["alpha:", "  node:", "    endpoints:"]
+    assert _render(lines, scored, kept) == "\n".join((
+        "alpha:",
+        "  node:",
+        "    endpoints:",
+        "    - item1",
+        "    - item2",
+        "  another:",
+        "    other: 1",
+        "alpha timeout_ms is now 2000",
+    ))

@@ -520,7 +520,13 @@ def _advance(state: list, line: str) -> str | None:
                 state[0] = name
         state[1].clear()
         return "ini"
+    # YAML permits an indentless sequence as a mapping value (`key:\n- item`):
+    # the marker at the key's own indentation still belongs to that key.
+    sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
     while state[1] and state[1][-1][0] >= indent:
+        if (sequence_item and state[1][-1][0] == indent
+                and not state[1][-1][1].startswith(("fn ", "cls "))):
+            break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
     # admitted, `class Widget:` is parent-shaped, and reading it as YAML
