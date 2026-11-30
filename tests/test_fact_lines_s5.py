@@ -517,6 +517,13 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     assert not cc._outcome_worthy("x" * 2100 + "password" + " " * 1500 + "=hunter2")
     assert not cc._outcome_worthy("x" * 2100 + "sıgnıng=hunter2")
 
+    accepted = "ordinary diagnostic output without credential material"
+    rejected_short = "https://user:pass@example.com"
+    rejected_long = "x" * 2100 + rejected_short + "y" * 100
+    for text in (accepted, rejected_short, rejected_long):
+        assert cc._outcome_secret_hit(text) is bool(cc._OUTCOME_SECRET_LINE_RE.search(text))
+    assert not cc._outcome_secret_hit("x" * 2100 + accepted)
+
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():
     """E12 end-to-end: the numbered-record evidence a stage folds away still comes back

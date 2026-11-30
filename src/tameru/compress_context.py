@@ -1279,24 +1279,6 @@ def _is_progress_bar(line: str) -> bool:
 _RX_LINE_CAP = 2000
 
 
-def _search_capped_windows(rx: re.Pattern[str], text: str, overlap: int) -> re.Match[str] | None:
-    """Search all of ``text`` while no regex invocation sees more than
-    ``_RX_LINE_CAP`` characters. ``overlap`` must cover the longest prefix a
-    pattern needs for detection so evidence crossing a window edge is visible."""
-    if len(text) <= _RX_LINE_CAP:
-        return rx.search(text)
-    step = _RX_LINE_CAP - overlap
-    start = 0
-    while start < len(text):
-        end = min(len(text), start + _RX_LINE_CAP)
-        hit = rx.search(text, start, end)
-        if hit is not None:
-            return hit
-        if end == len(text):
-            return None
-        start += step
-    return None
-
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
 # must not by itself make a line "critical" (E1) or a "critical line" for the
@@ -5074,6 +5056,20 @@ _OUTCOME_TABLE_HEADS = frozenset(
 )
 
 
+def _outcome_secret_hit(probe: str) -> bool:
+    """Conservative outcome secret screen. Short lines keep the exact regex
+    decision. Long ASCII lines with no necessary secret literal are certainly
+    clean; any remaining long line is treated as unsafe rather than running a
+    backtracking-prone regex or risking a boundary-dependent false negative."""
+    if len(probe) <= _RX_LINE_CAP:
+        return _OUTCOME_SECRET_LINE_RE.search(probe) is not None
+    if probe.isascii() and not any(
+        lit in probe.lower() for lit in _SECRET_LITERALS_CASEFOLDED
+    ):
+        return False
+    return True
+
+
 def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
     """Same worthiness guards as the stream-break floor: substantive, not
     injection-shaped, not sink filler, never credential material. Landmark
@@ -5085,9 +5081,7 @@ def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
     if _is_trust_risk_line(ln) or _is_sink_noise(ln) or _TEST_FILE_NOISE_RE.search(ln):
         return False
     probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
-    folded = probe.lower()
-    secret_hint = not probe.isascii() or any(lit in folded for lit in _SECRET_LITERALS_CASEFOLDED)
-    if secret_hint and _search_capped_windows(_OUTCOME_SECRET_LINE_RE, probe, 512):
+    if _outcome_secret_hit(probe):
         return False
     if _OUTCOME_CRED_RE.search(probe):
         return False
