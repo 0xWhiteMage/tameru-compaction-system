@@ -1993,12 +1993,20 @@ def _output_value_contradictions(text: str) -> int:
         # and commas inside the single token (`https://x/?a=1,b=2`). The
         # scheme anchor is a real scheme — letter-first, scheme charset only —
         # or a multi-field row containing `://` (`id=ORD-1,url=https://x/`)
-        # would pass the test and skip the exemption that row needs. A scalar
-        # value written with a spaced comparison of its own (`filter =
-        # price = 5`) is indistinguishable from a multi-field row at line
-        # level and stays a documented conservative miss — the exclusion
-        # asymmetry favours stream safety.
-        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$", value) and re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value):
+        # would pass the test and skip the exemption that row needs. A
+        # boolean operator before the later comparison marks a scalar filter
+        # expression (`country = US AND stock = 1`) rather than separate
+        # event fields; absent that operator the row stays stream-safe.
+        multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
+        boolean_expression = bool(
+            multi_field
+            and re.search(r"\b(?:and|or)\b|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
+        )
+        if (
+            multi_field
+            and not boolean_expression
+            and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$", value)
+        ):
             continue
         values.setdefault(key, set()).add(value)
     return sum(1 for vals in values.values() if len(vals) > 1)
