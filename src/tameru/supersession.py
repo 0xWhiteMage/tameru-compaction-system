@@ -1916,7 +1916,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
                     i,
                 )
                 prefix_targets.setdefault(target, []).append(
-                    ((element[1], element[4], element[5]), element[2])
+                    ((j, element[1], element[4], element[5]), element[2])
                 )
             for target, prefix in prefix_targets.items():
                 existing_prefix = scored[target].setdefault("sequence_prefix", [])

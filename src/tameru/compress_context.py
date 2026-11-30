@@ -10751,7 +10751,7 @@ def _render(
         if group is not None:
             emitted = emitted_sequence_prefixes.setdefault(group, set())
             for occurrence_key, prefix_line in b.get("sequence_prefix") or ():
-                if occurrence_key in emitted:
+                if occurrence_key[0] in kept or occurrence_key in emitted:
                     continue
                 emitted.add(occurrence_key)
                 if prefix_line not in prefix_lines:

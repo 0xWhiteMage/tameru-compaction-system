@@ -2441,3 +2441,24 @@ def test_recall_expansion_does_not_rescue_dependent_behind_screened_label():
     )
     assert compressed == ""
     assert kept == set()
+
+
+def test_recall_restored_bullet_does_not_duplicate_synthetic_prefix():
+    from tameru.compress_context import _render_and_check_recall
+
+    lines = ["- timeout example", "  timeout_ms = 100"]
+    text = "\n".join(lines)
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 3, "score": 1},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
+    ]
+    apply_supersession(scored, set(), provenance_ids={0, 1})
+    compressed, kept, fail_open, _risk, _recall, _structural = _render_and_check_recall(
+        adapter_info=None, ambiguity_fail_open=False, caller_text=text,
+        citations=False, decision_cache=None, fail_open=False, gap_marker=None,
+        kept=set(), lines=lines, original_text=text, query="timeout",
+        recall_base=text, _reorder=False, risk="low", score_lines=lines,
+        scored=scored,
+    )
+    assert kept == {0, 1}
+    assert compressed == "- timeout example\n  timeout_ms = 100"
