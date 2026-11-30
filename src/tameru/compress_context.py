@@ -13879,7 +13879,7 @@ def _render_and_check_recall(
         # One expansion pass: add any dropped block that still holds a query key.
         keys = _extract_entities(query or "") + _extract_terms(query or "")
         for b in scored:
-            if b["id"] in kept or b.get("trust_risk"):
+            if b["id"] in kept or b.get("trust_risk") or b.get("sequence_unframed"):
                 continue
             if any(_soft_has(b["text"], k) for k in keys):
                 kept.add(b["id"])

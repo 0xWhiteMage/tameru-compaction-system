@@ -1897,6 +1897,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
             if first_sequence not in chain:
                 continue
             if any(scored[j].get("trust_risk") for j, _element in chain.values()):
+                scored[i]["sequence_unframed"] = True
                 unframed.add(i)
                 continue
             root = chain[first_sequence][1]
