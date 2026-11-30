@@ -1849,7 +1849,7 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert "example = \"\"\"" in scored[1]["text"]
 
 
-def test_uppercase_debug_colon_boolean_remains_configuration_setting():
+def test_uppercase_debug_colon_boolean_is_an_ambiguous_log_boundary():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"
     new = "connect_timeout_ms = 5000"
@@ -1862,7 +1862,23 @@ def test_uppercase_debug_colon_boolean_remains_configuration_setting():
         *("ordinary filler row %d" % i for i in range(100)),
     ))
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
-    assert old not in result.compressed_text
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_uppercase_info_colon_boolean_does_not_hide_earlier_readings():
+    from tameru.compress_context import compress_context
+    old = "worker_ready = false"
+    new = "worker_ready = true"
+    doc = "\n".join((
+        "[worker]",
+        "INFO: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+    assert old in result.compressed_text
     assert new in result.compressed_text
 
 

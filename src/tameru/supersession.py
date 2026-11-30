@@ -743,11 +743,9 @@ def _active_log_boundaries(state: list) -> list:
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
-        value = _code_part(m["val"]).strip().casefold()
-        key = m["key"].strip()
-        if (value in {"true", "false"} and key.isupper()
-                and key.casefold() in _SEVERITY_WORDS):
-            return False
+        # Even `DEBUG: false` is ambiguous after a bracketed heading: it can be a real setting, but it
+        # can also be a boolean log message. Treating it as configuration can delete independent readings,
+        # while treating it as a log boundary only preserves more text.
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
         return False
