@@ -2622,3 +2622,27 @@ def test_selected_nested_sequence_sources_repeat_full_hierarchy_after_gap():
         "  - inner\n"
         "    timeout_ms = 100"
     )
+
+
+
+def test_inlined_gap_counts_as_contiguous_sequence_context():
+    from tameru.compress_context import InliningGapMarker, _render
+
+    lines = [
+        "- example",
+        "  omitted note",
+        "  timeout_ms = 100",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": lines[i], "tokens": 3, "score": 1}
+        for i in range(3)
+    ]
+    kept = apply_supersession(scored, {0, 2})
+    assert kept == {0, 2}
+    assert _render(
+        lines,
+        scored,
+        kept,
+        gap_marker=InliningGapMarker(lambda omitted, total: "X" * 90),
+        total_chars=100,
+    ) == "\n".join(lines)

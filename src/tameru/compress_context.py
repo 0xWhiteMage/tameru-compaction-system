@@ -10628,6 +10628,7 @@ def _render(
         if seq is inlined_gap:
             _emit_scope(lo, upto)
             for i in range(lo, hi):
+                rendered_line_positions[i] = 1
                 if i in head_text and i not in orig_in_string:
                     emitted_heads.add(i)
         parts.extend(seq)
