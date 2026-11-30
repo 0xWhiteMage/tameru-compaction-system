@@ -1769,7 +1769,10 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     uncertain_sequence_blocks = {
         i for i in kept_ids
-        if i in enters and re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
+        if i in enters
+        and (re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
+             or any(parent.startswith(_PROSE_SEQUENCE_PARENT)
+                    for _indent, parent in enters[i][1]))
         and _has_uncertain_sequence_assignment(
             texts[i], enters[i], segment_enters[i], string_enters[i],
             parser_enters[i], confirmed_scopes)
@@ -1850,8 +1853,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     provenance_by_key = {}
     for j, elements in defines.items():
         for element in elements:
-            if (element[0] == "par" and len(element) > 5
-                    and element[1].startswith(_PROSE_SEQUENCE_PARENT)):
+            if element[0] == "par" and len(element) > 5:
                 key = (element[1], element[4], element[5])
                 provenance_by_key.setdefault(key, []).append((j, element))
     if provenance_by_key:
@@ -1862,10 +1864,15 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             parents = dependency_enters[i][1]
             occurrences = dependency_enters[i][2]
             path = tuple(parent for _indent, parent in parents)
+            if not any(parent.startswith(_PROSE_SEQUENCE_PARENT) for parent in path):
+                continue
             required = []
-            for index, parent in enumerate(path):
-                if not parent.startswith(_PROSE_SEQUENCE_PARENT):
-                    continue
+            first_sequence = min(
+                index for index, parent in enumerate(path)
+                if parent.startswith(_PROSE_SEQUENCE_PARENT)
+            )
+            for index in range(first_sequence, len(path)):
+                parent = path[index]
                 key = (parent, path[:index + 1], occurrences[:index + 1])
                 candidates = [
                     (j, element) for j, element in provenance_by_key.get(key, ())
@@ -1879,18 +1886,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                    for j, _element in required):
                 unframed.add(i)
                 continue
-            prefix_lines = scored[i].setdefault("emit_prefix", [])
-            missing = []
-            for _j, element in required:
-                opener = element[2]
-                if opener not in missing:
-                    missing.append(opener)
-                if opener not in prefix_lines:
-                    prefix_lines.append(opener)
-            body = scored[i].get("text", "")
-            for opener in reversed(missing):
-                if opener not in body:
-                    body = opener + "\n" + body
-            scored[i]["text"] = body
+            for j, _element in required:
+                kept.add(j)
         kept -= unframed
     return kept

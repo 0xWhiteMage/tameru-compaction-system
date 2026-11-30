@@ -2212,8 +2212,8 @@ def test_repeated_sequence_labels_restore_their_own_occurrence():
         for i, line in enumerate(lines)
     ]
     kept = apply_supersession(scored, {1, 4})
-    assert scored[1]["emit_prefix"] == ["- example"]
-    assert scored[4]["emit_prefix"] == ["-   example"]
+    assert 0 in kept
+    assert 3 in kept
 
 
 def test_markdown_heading_closes_uncertain_sequence_scope():
@@ -2265,6 +2265,58 @@ def test_nested_sequence_restores_full_bullet_hierarchy():
         for i, line in enumerate(lines)
     ]
     kept = apply_supersession(scored, {2, 3})
-    assert scored[2]["emit_prefix"] == ["- outer", "  - inner"]
+    assert 0 in kept
+    assert 1 in kept
     rendered = _render(lines, scored, kept)
     assert "- outer\n  - inner\n    timeout_ms = 100" in rendered
+
+
+def test_uncertain_sequence_restores_nested_mapping_block():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- example",
+        "  config:",
+        "    timeout_ms = 100",
+        "ordinary filler",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": line, "tokens": 3, "score": 1}
+        for i, line in enumerate(lines)
+    ]
+    kept = apply_supersession(scored, {2, 3})
+    assert 0 in kept
+    assert 1 in kept
+    rendered = _render(lines, scored, kept)
+    assert "- example\n  config:\n    timeout_ms = 100" in rendered
+
+
+def test_consecutive_sequence_dependents_share_one_source_bullet():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- example",
+        "  timeout_ms = 100",
+        "  retries = 3",
+        "ordinary filler",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": line, "tokens": 3, "score": 1}
+        for i, line in enumerate(lines)
+    ]
+    kept = apply_supersession(scored, {1, 2, 3})
+    assert 0 in kept
+    rendered = _render(lines, scored, kept)
+    assert rendered.count("- example") == 1
+    assert "- example\n  timeout_ms = 100\n  retries = 3" in rendered
+
+
+def test_blank_split_sequence_assignment_survives_live_update_overlap():
+    scored = [
+        {"id": 0, "start": 0, "end": 1, "text": "- example\n", "tokens": 3, "score": 1},
+        {"id": 1, "start": 2, "end": 2, "text": "  timeout_ms = 100", "tokens": 3, "score": 1},
+        {"id": 2, "start": 3, "end": 3, "text": "timeout_ms = 100 is now timeout_ms = 200", "tokens": 8, "score": 1},
+    ]
+    kept = apply_supersession(scored, {1, 2})
+    assert 1 in kept
+    assert 2 in kept
