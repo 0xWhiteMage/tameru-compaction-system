@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
 import statistics
 import sys
 import time
@@ -30,25 +32,43 @@ def measure(commas: int) -> float:
     return statistics.median(samples)
 
 
-def run() -> dict:
+def measurement_environment() -> dict:
+    return {
+        "cpu_count": os.cpu_count(),
+        "host": platform.node() or "unknown",
+        "machine": platform.machine(),
+        "platform": platform.platform(),
+        "python_implementation": platform.python_implementation(),
+        "python_version": platform.python_version(),
+    }
+
+
+def run(source_revision: str | None = None) -> dict:
     measurements = {str(size): measure(size) for size in SIZES}
     ratio = measurements[str(SIZES[1])] / measurements[str(SIZES[0])]
-    return {
-        "version": 1,
+    result = {
+        "version": 2,
         "sizes": list(SIZES),
         "repetitions": REPS,
         "seconds": measurements,
         "large_to_small_ratio": ratio,
         "ratio_ceiling": RATIO_CEILING,
+        "environment": measurement_environment(),
     }
+    if source_revision is not None:
+        result["source_revision"] = source_revision
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", type=Path)
     parser.add_argument("--verify-against", type=Path)
+    parser.add_argument("--source-revision")
     args = parser.parse_args()
-    result = run()
+    if args.write and not args.source_revision:
+        parser.error("--write requires --source-revision")
+    result = run(args.source_revision)
     if args.write:
         args.write.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, indent=2, sort_keys=True))
@@ -57,7 +77,15 @@ def main() -> int:
         return 1
     if args.verify_against:
         baseline = json.loads(args.verify_against.read_text())
-        if baseline.get("sizes") != list(SIZES) or baseline.get("version") != 1:
+        baseline_environment = baseline.get("environment")
+        environment_keys = {
+            "cpu_count", "host", "machine", "platform",
+            "python_implementation", "python_version",
+        }
+        if (baseline.get("sizes") != list(SIZES) or baseline.get("version") != 2
+                or not baseline.get("source_revision")
+                or not isinstance(baseline_environment, dict)
+                or not environment_keys.issubset(baseline_environment)):
             print("comma scan baseline schema does not match", file=sys.stderr)
             return 1
         baseline_ratio = baseline["large_to_small_ratio"]

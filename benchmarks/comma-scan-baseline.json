@@ -1,14 +1,23 @@
 {
-  "large_to_small_ratio": 10.223057821265517,
+  "environment": {
+    "cpu_count": 8,
+    "host": "devin-box",
+    "machine": "x86_64",
+    "platform": "Linux-6.8.0-1060-aws-x86_64-with-glibc2.35",
+    "python_implementation": "CPython",
+    "python_version": "3.12.16"
+  },
+  "large_to_small_ratio": 10.442360953104034,
   "ratio_ceiling": 30.0,
   "repetitions": 5,
   "seconds": {
-    "100000": 0.007277095981407911,
-    "1000000": 0.074394172988832
+    "100000": 0.007435009989421815,
+    "1000000": 0.07763905799947679
   },
   "sizes": [
     100000,
     1000000
   ],
-  "version": 1
+  "source_revision": "3e4936d2e245e265c97c1c541ad60d19e3834638",
+  "version": 2
 }
