@@ -1445,6 +1445,33 @@ def test_concatenated_integer_arrays_scan_iteratively_and_extra_braces_fail_open
         assert result.compressed_text == text, row
 
 
+def test_comma_separated_braced_log_decorations_resume_at_next_candidate():
+    from tameru.compress_context import compress_context
+    from tameru.structured_reports import _json_structured_suffix
+    row = '[0x%04x] {INFO:worker.alpha}, {WARN:worker.beta} heartbeat'
+    assert not _json_structured_suffix(row % 1)
+    text = ('{"status":"OK"}\n'
+            + "\n".join(row % i for i in range(100))
+            + "\nERROR: task rolled back")
+    result = compress_context(text, "rolled back", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert len(result.compressed_text) < len(text)
+    assert "ERROR: task rolled back" in result.compressed_text
+
+    structured_rows = (
+        '[0x%04x] {INFO:worker.alpha}, [1,2]',
+        '[0x%04x] {INFO:worker.alpha}, {"status":"ok"}',
+    )
+    for structured_row in structured_rows:
+        sample = structured_row % 1
+        assert _json_structured_suffix(sample), sample
+        structured_text = ('{"status":"OK"}\n'
+                           + "\n".join(structured_row % i for i in range(100)))
+        structured_result = compress_context(
+            structured_text, "status", ccr=False, citations=False)
+        assert structured_result.compressed_text == structured_text, sample
+
+
 def test_comma_run_after_scalar_tag_remains_log_shaped():
     from tameru.structured_reports import _json_structured_suffix
     text = '[0x0001] [2024-01-02]' + ',' * 2000 + ' heartbeat'

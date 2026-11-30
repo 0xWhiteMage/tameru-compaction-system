@@ -339,6 +339,13 @@ def _json_tail_shape(tail: str) -> bool | None:
     return False
 
 
+def _json_candidate_tail(tail: str) -> str:
+    pos = 0
+    while pos < len(tail) and (tail[pos] == ',' or tail[pos].isspace()):
+        pos += 1
+    return tail[pos:]
+
+
 def _json_adjacent_array_shape(text: str) -> bool:
     """Bounded lexical shape check for adjacent array/object candidates."""
     current = text
@@ -380,7 +387,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return True
             shape = _json_tail_shape(current[close + 1:])
             if shape is None:
-                current = current[close + 1:].lstrip()
+                current = _json_candidate_tail(current[close + 1:])
                 continue
             return shape
         if rest[0] in '{["\'}]':
@@ -399,7 +406,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if rest[pos] == ']':
                 shape = _json_tail_shape(rest[pos + 1:])
                 if shape is None:
-                    current = rest[pos + 1:].lstrip()
+                    current = _json_candidate_tail(rest[pos + 1:])
                     continue
                 return shape
             if not rest[pos].isspace():
@@ -413,7 +420,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
             if rest[pos] == ']':
                 shape = _json_tail_shape(rest[pos + 1:])
                 if shape is None:
-                    current = rest[pos + 1:].lstrip()
+                    current = _json_candidate_tail(rest[pos + 1:])
                     continue
                 return shape
             return True
@@ -433,7 +440,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     return True
                 shape = _json_tail_shape(rest[pos + 1:])
                 if shape is None:
-                    current = rest[pos + 1:].lstrip()
+                    current = _json_candidate_tail(rest[pos + 1:])
                     continue
                 return shape
             if rest[pos].isspace():
@@ -442,11 +449,7 @@ def _json_adjacent_array_shape(text: str) -> bool:
                 return True
         close = current.find(']')
         if close >= 0:
-            tail = current[close + 1:]
-            pos = 0
-            while pos < len(tail) and (tail[pos] == ',' or tail[pos].isspace()):
-                pos += 1
-            tail = tail[pos:]
+            tail = _json_candidate_tail(current[close + 1:])
             if tail.startswith(('[', '{')):
                 current = tail
                 continue
