@@ -5711,7 +5711,11 @@ def _looks_indented_frame(line: str) -> bool:
     return False
 
 
-def _selector_in_json_value(value: Any, selector: re.Pattern[str]) -> bool | None:
+def _selector_in_json_value(
+    value: Any,
+    selector: re.Pattern[str],
+    include_keys: bool = True,
+) -> bool | None:
     """Whether ``selector`` appears in a JSON value; None when the scan is uncertain."""
     stack = [value]
     budget = 2048
@@ -5726,7 +5730,7 @@ def _selector_in_json_value(value: Any, selector: re.Pattern[str]) -> bool | Non
                 return None
             budget -= len(item)
             for key, child in item.items():
-                if selector.search(str(key)):
+                if include_keys and selector.search(str(key)):
                     return True
                 stack.append(child)
         elif isinstance(item, list):
@@ -5878,7 +5882,7 @@ def _crush_value(
                     continue
                 child_matches = False
                 for selector in query_selectors:
-                    scan = _selector_in_json_value(child, selector)
+                    scan = _selector_in_json_value(child, selector, include_keys=False)
                     if scan is None:
                         uncertain = True
                         break

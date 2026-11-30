@@ -315,6 +315,35 @@ def test_json_catalog_retains_value_only_matched_record_complete():
     assert retained["primary"] == selected
 
 
+def test_json_catalog_shared_attribute_key_does_not_select_every_sibling():
+    selected = {
+        "tls_version": "1.3",
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+    }
+    records = {"db-prod-01": selected}
+    records.update(
+        {
+            f"host-{i}": {"tls_version": "1.2", "port": 1000 + i}
+            for i in range(30)
+        }
+    )
+    text = json.dumps({"services": records}, indent=2)
+
+    result = compress_context(
+        text,
+        "What tls_version does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["db-prod-01"] == selected
+    assert "host-0" not in retained
+
+
 def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
     selected = {
         "port": 5432,
