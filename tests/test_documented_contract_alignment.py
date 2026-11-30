@@ -425,6 +425,33 @@ def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
     assert retained == selected
 
 
+def test_json_catalog_preserves_a_pinned_record_while_compressing():
+    pinned_record = {
+        "port": 1007,
+        "token": "pinned-token",
+        "nullable": None,
+        "empty": [],
+    }
+    services = {"db-prod-01": {"port": 5432}}
+    services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})
+    services["host-7"] = pinned_record
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert "db-prod-01" in retained
+    assert retained["host-7"] == pinned_record
+    assert "host-0" not in retained
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {

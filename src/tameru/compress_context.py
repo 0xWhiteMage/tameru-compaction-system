@@ -1546,6 +1546,10 @@ _PINNED_LINES: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar("tam
 # block-shaped view: individual lines repeat across unrelated tracebacks and
 # log records, so line membership alone cannot identify the pinned block.
 _PINNED_BLOCK_TEXTS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("tameru_pinned_block_texts", default=())
+# Raw caller pin patterns for structure-aware preprocessing. This is part of
+# the preprocess memo key before use, so cached output cannot leak across pins.
+_PIN_PATTERN_TEXTS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("tameru_pin_pattern_texts", default=())
+_PIN_RECENT_COUNT: "contextvars.ContextVar[int]" = contextvars.ContextVar("tameru_pin_recent_count", default=0)
 # 1.10.0 (S5, E4): set to the CALL's fact-density by ``_compress_context_impl`` and restored by
 # ``compress_context``. A fact-dense original keeps the S5 machinery off for the whole call, so
 # no stage may re-enable it on a sparser intermediate text. Read by ``_fact_protected_set`` and
@@ -6206,12 +6210,21 @@ def _crush_json_text(text: str, query: str) -> str:
                 return dumped
         return text
     needles = _json_query_needles(query)
+    pin_texts = _PIN_PATTERN_TEXTS.get()
+    pin_selectors = []
+    if pin_texts:
+        compiled_pins = compile_pin_patterns(list(pin_texts))
+        if compiled_pins is None:
+            return text
+        pin_selectors = list(compiled_pins)
     try:
         parsed = loads_for_rewrite(stripped)
     except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
         return text
     try:
-        crushed = _crush_value(parsed, 0, needles)
+        crushed = _crush_value(
+            parsed, 0, needles, _selector_patterns(needles) + pin_selectors
+        )
     except RecursionError:
         return text
     try:
@@ -7154,7 +7167,8 @@ def preprocess(
         # 1.10.0 (S5, E6): so is the protected error-exemplar set — it changes what the
         # destructive pre-filters keep. (E12): so is the outcome-protected set.
         lines, kind = _preprocess_cached(text, query, content_hint, _FACT_OFF.get(),
-                                         _ERR_PROTECTED.get(), _OUTCOME_PROTECTED.get())
+                                         _ERR_PROTECTED.get(), _OUTCOME_PROTECTED.get(),
+                                         _PIN_PATTERN_TEXTS.get())
         return list(lines), kind
     return _preprocess_scan(text, query, content_hint)
 
@@ -7162,7 +7176,7 @@ def preprocess(
 @functools.lru_cache(maxsize=_MEMO_ENTRIES)
 def _preprocess_cached(
     text: str, query: str, content_hint: str | None, _facts_off: bool = False,
-    _err_prot=frozenset(), _out_prot=frozenset(),
+    _err_prot=frozenset(), _out_prot=frozenset(), _pin_texts=(),
 ) -> tuple[tuple[str, ...], str]:
     lines, kind = _preprocess_scan(text, query, content_hint)
     return tuple(lines), kind
@@ -14060,6 +14074,23 @@ def _apply_cost_gates(
         _count_pin_block_occurrences(compressed, part) < occurrences
         for part, occurrences in pin_occurrences.items()
     )
+    if (
+        source_pin_loss and adapter_info is not None
+        and adapter_info.get("name") == "json" and not _PIN_RECENT_COUNT.get()
+    ):
+        # Structural JSON selection may remove the unrelated lines that happened to
+        # share a generic text block with a pin. That is safe when the exact
+        # caller-pinned matches themselves survive with their complete
+        # structural records; the block-span floor still applies to ordinary
+        # line selection.
+        pin_texts = _PIN_PATTERN_TEXTS.get()
+        compiled_pins = compile_pin_patterns(list(pin_texts)) if pin_texts else ()
+        if compiled_pins:
+            source_pin_loss = any(
+                len(list(expr.finditer(compressed)))
+                < len(list(expr.finditer(caller_text)))
+                for expr in compiled_pins
+            )
     if source_pin_loss:
         if trust_filtered:
             # Pin recovery and trust screening cannot both be satisfied from
@@ -15605,6 +15636,15 @@ def _compress_context_impl(
         for form in (ln, strip_ansi(ln))
     ))
     _PINNED_BLOCK_TEXTS.set(tuple(source_pin_texts))
+    _PIN_PATTERN_TEXTS.set(
+        tuple(pin_patterns)
+        if isinstance(pin_patterns, (list, tuple))
+        and all(type(pattern) is str for pattern in pin_patterns)
+        else ("__tameru_invalid_pin__",)
+        if pin_patterns
+        else ()
+    )
+    _PIN_RECENT_COUNT.set(pin_recent if isinstance(pin_recent, int) else 0)
     industrial_text = industrial.text if industrial.applied else caller_text
     text = _norm_newlines(strip_ansi(industrial_text))
     # v1.4.0 (G9): keep the wrapper's metadata (exit_code, error,
@@ -16718,6 +16758,8 @@ def compress_context(
         )
     _pin_token = _PINNED_LINES.set(frozenset())
     _pin_block_token = _PINNED_BLOCK_TEXTS.set(())
+    _pin_pattern_token = _PIN_PATTERN_TEXTS.set(())
+    _pin_recent_token = _PIN_RECENT_COUNT.set(0)
     _fact_off_token = _FACT_OFF.set(False)
     _err_token = _ERR_PROTECTED.set(())
     _out_token = _OUTCOME_PROTECTED.set(frozenset())
@@ -16743,6 +16785,8 @@ def compress_context(
     finally:
         _PINNED_LINES.reset(_pin_token)
         _PINNED_BLOCK_TEXTS.reset(_pin_block_token)
+        _PIN_PATTERN_TEXTS.reset(_pin_pattern_token)
+        _PIN_RECENT_COUNT.reset(_pin_recent_token)
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
