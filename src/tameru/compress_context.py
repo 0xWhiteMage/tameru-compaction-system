@@ -8349,8 +8349,10 @@ def _pin_pattern_block_match_counts(
     return counts
 
 
-# Fixed ceiling for output scanning, automaton construction, and emitted-match work.
+# Fixed ceilings for output scanning, automaton construction/link traversal,
+# emitted-match work, and matcher state allocation.
 _PIN_VERIFY_MAX_WORK = 2 * _HUGE_MAX_CHARS
+_PIN_VERIFY_MAX_STATES = 65_536
 
 
 def _count_pin_block_occurrences(text: str, part: str) -> int:
@@ -8392,7 +8394,7 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
 
 
 def _count_pin_block_occurrences_many(
-    text: str, parts: tuple[str, ...], max_work: int
+    text: str, parts: tuple[str, ...], max_work: int, max_states: int
 ) -> dict[str, int] | None:
     """Count whole-line occurrences of every pinned block in one scan.
 
@@ -8404,6 +8406,10 @@ def _count_pin_block_occurrences_many(
     """
     if not parts:
         return {}
+    # The upper bound is checked before any per-character matcher state is
+    # allocated; shared prefixes can only lower the actual state count.
+    if sum(map(len, parts)) + 1 > max_states:
+        return None
     work = len(text)
     children: list[dict[str, int]] = [{}]
     failures = [0]
@@ -8417,6 +8423,8 @@ def _count_pin_block_occurrences_many(
                 return None
             following = children[node].get(char)
             if following is None:
+                if len(children) >= max_states:
+                    return None
                 following = len(children)
                 children[node][char] = following
                 children.append({})
@@ -8431,11 +8439,20 @@ def _count_pin_block_occurrences_many(
 
     queue = collections.deque(children[0].values())
     while queue:
+        work += 1
+        if work > max_work:
+            return None
         node = queue.popleft()
         for char, following in children[node].items():
+            work += 1
+            if work > max_work:
+                return None
             queue.append(following)
             failure = failures[node]
             while failure and char not in children[failure]:
+                work += 1
+                if work > max_work:
+                    return None
                 failure = failures[failure]
             failures[following] = children[failure].get(char, 0)
             failure_output = failures[following]
@@ -8448,10 +8465,16 @@ def _count_pin_block_occurrences_many(
     end_limit = len(text)
     for index, char in enumerate(text):
         while node and char not in children[node]:
+            work += 1
+            if work > max_work:
+                return None
             node = failures[node]
         node = children[node].get(char, 0)
         terminal = node
         while terminal:
+            work += 1
+            if work > max_work:
+                return None
             for part_index in outputs[terminal]:
                 work += 1
                 if work > max_work:
@@ -14671,7 +14694,7 @@ def _apply_cost_gates(
     pin_count_inconclusive = False
     if not fail_open and pin_occurrences:
         compressed_pin_counts = _count_pin_block_occurrences_many(
-            compressed, tuple(pin_occurrences), _PIN_VERIFY_MAX_WORK
+            compressed, tuple(pin_occurrences), _PIN_VERIFY_MAX_WORK, _PIN_VERIFY_MAX_STATES
         )
         pin_count_inconclusive = compressed_pin_counts is None
         source_pin_loss = pin_count_inconclusive or any(

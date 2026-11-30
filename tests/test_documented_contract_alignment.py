@@ -7,6 +7,7 @@ from tameru.compress_context import (
     _compact_progress_lines,
     _count_pin_block_occurrences,
     _count_pin_block_occurrences_many,
+    _PIN_VERIFY_MAX_STATES,
     _fold_repeated_sentences,
     _fold_trace_run,
     compress_context,
@@ -654,10 +655,47 @@ def test_pin_occurrence_count_requires_whole_line_blocks():
 
 
 def test_pin_verification_counts_overlaps_within_combined_work_bound():
-    counts = _count_pin_block_occurrences_many("a\na\na", ("a\na",), 1000)
+    counts = _count_pin_block_occurrences_many("a\na\na", ("a\na",), 1000, 100)
 
     assert counts == {"a\na": 2}
-    assert _count_pin_block_occurrences_many("a\na\na", ("a\na",), 3) is None
+    assert _count_pin_block_occurrences_many("a\na\na", ("a\na",), 3, 100) is None
+
+
+def test_pin_verifier_budget_covers_matcher_construction():
+    assert _count_pin_block_occurrences_many("", ("abcdef",), 3, 100) is None
+    assert _count_pin_block_occurrences_many("ab", ("ab",), 100, 3) == {"ab": 1}
+    assert _count_pin_block_occurrences_many("abc", ("abc",), 100, 3) is None
+
+
+def test_pin_verifier_memory_cap_precedes_matcher_allocation():
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = _count_pin_block_occurrences_many("x", ("a" * 4096,), 100000, 4)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result is None
+    assert peak < 100_000
+
+
+def test_pin_verifier_peak_memory_at_state_cap():
+    import tracemalloc
+
+    part = "a" * (_PIN_VERIFY_MAX_STATES - 1)
+    tracemalloc.start()
+    try:
+        result = _count_pin_block_occurrences_many(
+            "", (part,), 10_000_000, _PIN_VERIFY_MAX_STATES
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == {part: 0}
+    assert peak < 32 * 1024 * 1024
 
 
 def test_pin_verification_work_bound_fails_open(monkeypatch):
