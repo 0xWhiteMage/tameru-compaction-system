@@ -375,7 +375,8 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     lstripped = line.lstrip()
     fence = state[3] if len(state) > 3 else None
     if fence is not None:
-        if lstripped.startswith(fence):
+        closer = re.match(r"(`{3,}|~{3,})\s*$", lstripped)
+        if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
             state[3] = None
             if len(state) > 4:
                 state[4] = None

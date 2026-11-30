@@ -298,6 +298,18 @@ def test_fenced_config_example_not_supersession():
     )
 
 
+def test_fence_marker_with_trailing_text_does_not_close_fence():
+    doc = "[server]\n```\n  INFO: false\n``` end\nconnect_timeout_ms=30000"
+    scope_of = supersession._document_scopes(doc)
+    line = "connect_timeout_ms=30000"
+    assert scope_of[line][0] == supersession._FENCED_SCOPE
+    assert supersession._assignments_tracked(line, supersession._scope_state(scope_of[line])) == {}
+
+    closed = "[server]\n```\n  INFO: false\n```\nconnect_timeout_ms=30000"
+    closed_scopes = supersession._document_scopes(closed)
+    assert closed_scopes[line][0] == "server"
+
+
 def test_dropped_header_reemitted_on_surviving_block():
     # The whole '[database]\nctm = 30000' block is stale once 'ctm = 5000'
     # supersedes it — it still drops, but the '[database]' header the kept
