@@ -819,7 +819,7 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ())):
+            if kind != "fence" and m is not None and _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ())):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)

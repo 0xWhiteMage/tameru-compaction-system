@@ -1898,6 +1898,25 @@ def test_indented_uppercase_info_colon_boolean_outside_yaml_does_not_hide_earlie
     assert new in result.compressed_text
 
 
+def test_fenced_boolean_log_example_does_not_hide_later_settings_updates():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "```",
+        "  INFO: false",
+        "```",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_uppercase_debug_colon_message_still_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"
