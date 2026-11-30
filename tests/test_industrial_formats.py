@@ -1085,6 +1085,18 @@ def test_semicolon_tsv_cells_do_not_become_jsonl_candidates():
     assert "[1; 2]\talpha" in result.text
 
 
+
+def test_semicolon_log_rows_with_valid_array_stay_on_log_path():
+    lines = ["[0]"] + [
+        f"[{i}]; INFO worker heartbeat {i};" for i in range(1, 80)
+    ]
+    text = "\n".join(lines)
+    assert detect_format(text) == "code"
+    result = compress_context(text, "heartbeat 79", ccr=False, citations=False)
+    assert result.compressed_text != text
+    assert "[79]; INFO worker heartbeat 79;" in result.compressed_text
+
+
 def test_nested_report_shaped_object_does_not_count_as_later_report():
     import json as _json
     from tameru.structured_reports import select_report
