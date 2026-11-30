@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Controlled scaling benchmark for comma runs after scalar log tags."""
+"""Controlled scaling benchmark for comma runs after scalar log tags.
+
+Write the baseline and verify the candidate on the same runner and Python
+runtime. Verification rejects mismatched runtimes, runner configurations or
+repetition counts unless runner differences are explicitly downgraded with
+``--allow-runner-mismatch``.
+"""
 from __future__ import annotations
 
 import argparse
@@ -19,6 +25,8 @@ from tameru.structured_reports import _json_structured_suffix  # noqa: E402
 SIZES = (100_000, 1_000_000)
 REPS = 5
 RATIO_CEILING = 30.0
+RUNTIME_ENVIRONMENT_KEYS = ("python_implementation", "python_version", "machine")
+RUNNER_ENVIRONMENT_KEYS = ("host", "platform", "cpu_count")
 
 
 def measure(commas: int) -> float:
@@ -30,6 +38,14 @@ def measure(commas: int) -> float:
             raise AssertionError("comma-only scalar tag row must remain log-shaped")
         samples.append(time.perf_counter() - started)
     return statistics.median(samples)
+
+
+def environment_mismatches(baseline: dict, result: dict, keys: tuple[str, ...]) -> list[str]:
+    return [
+        "%s (baseline=%r, candidate=%r)" % (key, baseline.get(key), result.get(key))
+        for key in keys
+        if baseline.get(key) != result.get(key)
+    ]
 
 
 def measurement_environment() -> dict:
@@ -65,6 +81,11 @@ def main() -> int:
     parser.add_argument("--write", type=Path)
     parser.add_argument("--verify-against", type=Path)
     parser.add_argument("--source-revision")
+    parser.add_argument(
+        "--allow-runner-mismatch",
+        action="store_true",
+        help="warn instead of failing when host, platform or CPU count differs",
+    )
     args = parser.parse_args()
     if args.write and not args.source_revision:
         parser.error("--write requires --source-revision")
@@ -88,6 +109,25 @@ def main() -> int:
                 or not environment_keys.issubset(baseline_environment)):
             print("comma scan baseline schema does not match", file=sys.stderr)
             return 1
+        if baseline.get("repetitions") != REPS:
+            print("comma scan baseline repetition count does not match", file=sys.stderr)
+            return 1
+        runtime_mismatches = environment_mismatches(
+            baseline_environment, result["environment"], RUNTIME_ENVIRONMENT_KEYS)
+        if runtime_mismatches:
+            print("comma scan runtime does not match the baseline: "
+                  + "; ".join(runtime_mismatches), file=sys.stderr)
+            return 1
+        runner_mismatches = environment_mismatches(
+            baseline_environment, result["environment"], RUNNER_ENVIRONMENT_KEYS)
+        if runner_mismatches:
+            message = ("comma scan runner configuration does not match the baseline: "
+                       + "; ".join(runner_mismatches))
+            if not args.allow_runner_mismatch:
+                print(message + "; measure the baseline and candidate under matched conditions",
+                      file=sys.stderr)
+                return 1
+            print("warning: " + message, file=sys.stderr)
         baseline_ratio = baseline["large_to_small_ratio"]
         allowed = min(RATIO_CEILING, baseline_ratio * 2.0)
         print("baseline large_to_small_ratio: %.3f" % baseline_ratio)
