@@ -252,6 +252,33 @@ def test_json_catalog_records_stay_complete_when_every_entry_matches():
     assert json.loads(result.compressed_text)["services"] == records
 
 
+def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
+    selected = {
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+        "details": [{"name": "detail"}],
+    }
+    sibling = {
+        f"field-{i}": "ordinary padding words " * 20
+        for i in range(2100)
+    }
+    text = json.dumps(
+        {"services": {"db-prod-01": selected, "sibling": sibling}},
+        indent=2,
+    )
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    retained = json.loads(result.compressed_text)["services"]["db-prod-01"]
+    assert retained == selected
+
+
 def test_json_array_keeps_nested_only_hits_beside_direct_hits():
     items = [
         {"id": "direct", "name": "db-prod-01", "value": 1},

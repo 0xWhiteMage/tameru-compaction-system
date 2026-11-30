@@ -5892,7 +5892,9 @@ def _crush_value(
                         break
                     if child_matches:
                         matching_items.append((key, child))
-                if not uncertain and matching_items:
+                if uncertain:
+                    return val
+                if matching_items:
                     matched_record_keys = {key for key, _child in matching_items}
                     if len(matching_items) < len(items):
                         omitted_items = len(items) - len(matching_items)
