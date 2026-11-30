@@ -5786,6 +5786,57 @@ def _selector_in_own_json_fields(value: Any, selector: re.Pattern[str]) -> bool 
     return None if stack or budget <= 0 else False
 
 
+def _pin_matches_json_key(key: Any, pin_selectors) -> bool:
+    """Whether a caller pin matches a decoded or source-spelled JSON object key."""
+    if not pin_selectors:
+        return False
+    text = str(key)
+    encoded = json.dumps(text, ensure_ascii=False)
+    return any(
+        selector.search(text) or selector.search(encoded)
+        for selector in pin_selectors
+    )
+
+
+def _pin_match_json_value(value: Any, pin_selectors) -> bool | None:
+    """Whether caller pins match a JSON value in decoded or serialized form.
+
+    ``None`` means the bounded scans could not prove either answer; callers
+    must preserve the container rather than guess.
+    """
+    if not pin_selectors:
+        return False
+    uncertain = False
+    for selector in pin_selectors:
+        scan = _selector_in_json_value(value, selector)
+        if scan is None:
+            uncertain = True
+        elif scan:
+            return True
+    # Serialization is a second, costlier scan. Use it only when the
+    # caller's expression can observe JSON spelling or layout rather than
+    # a plain decoded scalar value.
+    serialized_selectors = [
+        selector
+        for selector in pin_selectors
+        if any(ch in selector.pattern for ch in '"{}[],:')
+        or any(ch.isspace() for ch in selector.pattern)
+        or any(
+            marker in selector.pattern
+            for marker in (
+                "\\s", "\\u", "\\n", "\\r", "\\t", "null", "true", "false"
+            )
+        )
+    ]
+    if serialized_selectors:
+        serialized = _compact_json_within(value, 16384)
+        if serialized is None:
+            return None
+        if any(selector.search(serialized) for selector in serialized_selectors):
+            return True
+    return None if uncertain else False
+
+
 # Common object-valued sections of one record. Treating those sections as
 # catalogue entries can cut a record apart merely because its name lives in
 # metadata; when in doubt the reducer keeps the record intact instead.
@@ -5826,6 +5877,7 @@ def _crush_value(
     query_needles: list[str],
     query_selectors: list[re.Pattern[str]] | None = None,
     _preserve_record: bool = False,
+    pin_selectors: tuple[re.Pattern[str], ...] = (),
 ) -> Any:
     if _preserve_record:
         # Selection already chose this record as evidence. Its nested arrays,
@@ -5849,22 +5901,27 @@ def _crush_value(
         matching = []
         uncertain = False
         for item in val:
-            direct_match = False
+            pin_scan = _pin_match_json_value(item, pin_selectors)
+            if pin_scan is None:
+                uncertain = True
+                break
+            direct_match = bool(pin_scan)
             nested_match = False
-            for selector in query_selectors or []:
-                scan = _selector_in_own_json_fields(item, selector)
-                if scan is None:
-                    uncertain = True
-                    break
-                if scan:
-                    direct_match = True
-                    break
-                scan = _selector_in_json_value(item, selector, key_mode="record")
-                if scan is None:
-                    uncertain = True
-                    break
-                if scan:
-                    nested_match = True
+            if not direct_match:
+                for selector in query_selectors or []:
+                    scan = _selector_in_own_json_fields(item, selector)
+                    if scan is None:
+                        uncertain = True
+                        break
+                    if scan:
+                        direct_match = True
+                        break
+                    scan = _selector_in_json_value(item, selector, key_mode="record")
+                    if scan is None:
+                        uncertain = True
+                        break
+                    if scan:
+                        nested_match = True
             if uncertain:
                 break
             if direct_match:
@@ -5872,7 +5929,9 @@ def _crush_value(
                 # nested inside its child array identifies that child record
                 # instead, so structural filtering can continue there.
                 matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors, True)
+                    _crush_value(
+                        item, depth + 1, query_needles, query_selectors, True, pin_selectors
+                    )
                 )
             elif nested_match:
                 # The item is a container for matching evidence, not itself the
@@ -5880,7 +5939,9 @@ def _crush_value(
                 # dropping it merely because a sibling matched directly would
                 # lose the nested evidence.
                 matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors, False)
+                    _crush_value(
+                        item, depth + 1, query_needles, query_selectors, False, pin_selectors
+                    )
                 )
         if uncertain:
             return val
@@ -5892,7 +5953,9 @@ def _crush_value(
                 matching.append(f"... {leftover} more items")
             return matching
         return [
-            _crush_value(x, depth + 1, query_needles, query_selectors, _preserve_record)
+            _crush_value(
+                x, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors
+            )
             for x in val
         ]
     if isinstance(val, dict):
@@ -5905,7 +5968,7 @@ def _crush_value(
         omitted_items = 0
         matched_record_keys: set[Any] = set()
         if (
-            query_selectors
+            (query_selectors or pin_selectors)
             and len(items) > 1
             and not _preserve_record
             and (
@@ -5920,12 +5983,10 @@ def _crush_value(
         ):
             direct_matches = []
             for key, child in items:
-                matched_indexes = {
-                    index
-                    for index, selector in enumerate(query_selectors)
-                    if selector.search(str(key))
-                }
-                if matched_indexes:
+                key_matches = any(
+                    selector.search(str(key)) for selector in query_selectors
+                ) or _pin_matches_json_key(key, pin_selectors)
+                if key_matches:
                     direct_matches.append((key, child))
             # A non-homogeneous object is one record (for example a value
             # plus its unit), not a catalogue, so it is never cut apart
@@ -5937,7 +5998,7 @@ def _crush_value(
             direct_keys = {key for key, _child in direct_matches}
             scan_items = (
                 items
-                if direct_matches or _json_catalog_entries_share_schema(items)
+                if direct_matches or pin_selectors or _json_catalog_entries_share_schema(items)
                 else []
             )
             uncertain = False
@@ -5945,14 +6006,20 @@ def _crush_value(
                 if key in direct_keys:
                     continue
                 child_matches = False
-                for selector in query_selectors:
-                    scan = _selector_in_json_value(child, selector, key_mode="record")
-                    if scan is None:
-                        uncertain = True
-                        break
-                    if scan:
-                        child_matches = True
-                        break
+                pin_scan = _pin_match_json_value(child, pin_selectors)
+                if pin_scan is None:
+                    uncertain = True
+                elif pin_scan:
+                    child_matches = True
+                else:
+                    for selector in query_selectors:
+                        scan = _selector_in_json_value(child, selector, key_mode="record")
+                        if scan is None:
+                            uncertain = True
+                            break
+                        if scan:
+                            child_matches = True
+                            break
                 if uncertain:
                     break
                 if child_matches:
@@ -5970,7 +6037,9 @@ def _crush_value(
                 # The catalog selector chose this record; retain the complete
                 # record instead of treating one matching field as licence to
                 # discard its sibling evidence.
-                out[k] = _crush_value(v, depth + 1, query_needles, query_selectors, True)
+                out[k] = _crush_value(
+                    v, depth + 1, query_needles, query_selectors, True, pin_selectors
+                )
                 continue
             if v is None:
                 continue
@@ -5982,9 +6051,11 @@ def _crush_value(
                 out[k] = v
                 continue
             if isinstance(v, str) and len(v) > 200:
-                if query_selectors and any(
+                if (query_selectors and any(
                     selector.search(v) for selector in query_selectors
-                ):
+                )) or (pin_selectors and any(
+                    selector.search(v) for selector in pin_selectors
+                )):
                     out[k] = v
                     continue
                 # lcc TRIM refusal: if the tail being cut carries a
@@ -5996,7 +6067,9 @@ def _crush_value(
                     continue
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
-            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors, _preserve_record)
+            out[k] = _crush_value(
+                v, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors
+            )
         if omitted_items:
             marker = "..."
             while marker in out:
@@ -6189,6 +6262,13 @@ def preprocess_json(text: str, query: str) -> str:
 
 def _crush_json_text(text: str, query: str) -> str:
     stripped = text.strip()
+    pin_texts = _PIN_PATTERN_TEXTS.get()
+    pin_selectors = []
+    if pin_texts:
+        compiled_pins = compile_pin_patterns(list(pin_texts))
+        if compiled_pins is None:
+            return text
+        pin_selectors = list(compiled_pins)
     if not query_has_distinctive_selectors(query):
         try:
             parsed = loads_for_rewrite(stripped)
@@ -6210,20 +6290,18 @@ def _crush_json_text(text: str, query: str) -> str:
                 return dumped
         return text
     needles = _json_query_needles(query)
-    pin_texts = _PIN_PATTERN_TEXTS.get()
-    pin_selectors = []
-    if pin_texts:
-        compiled_pins = compile_pin_patterns(list(pin_texts))
-        if compiled_pins is None:
-            return text
-        pin_selectors = list(compiled_pins)
     try:
         parsed = loads_for_rewrite(stripped)
     except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
         return text
     try:
         crushed = _crush_value(
-            parsed, 0, needles, _selector_patterns(needles) + pin_selectors
+            parsed,
+            0,
+            needles,
+            _selector_patterns(needles),
+            False,
+            tuple(pin_selectors),
         )
     except RecursionError:
         return text

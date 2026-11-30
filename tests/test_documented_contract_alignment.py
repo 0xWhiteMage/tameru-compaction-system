@@ -452,6 +452,30 @@ def test_json_catalog_preserves_a_pinned_record_while_compressing():
     assert "host-0" not in retained
 
 
+@pytest.mark.parametrize(
+    "pin_pattern", ['"host-7"', '1007,\\s{0,8}"token"', "null", "true"]
+)
+def test_json_catalog_preserves_source_spelling_pins(pin_pattern):
+    pinned_record = {"port": 1007, "token": "pinned-token", "nullable": None, "enabled": True}
+    services = {"db-prod-01": {"port": 5432}}
+    services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})
+    services["host-7"] = pinned_record
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=[pin_pattern],
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["host-7"] == pinned_record
+    assert "host-0" not in retained
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {
