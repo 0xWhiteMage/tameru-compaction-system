@@ -859,6 +859,27 @@ def test_comparison_query_retains_short_uppercase_json_identifier():
     assert retained["db"]["port"] == 6432
 
 
+def test_hyphenated_uppercase_hostname_does_not_select_prefix_record():
+    services = {
+        "wanted": {"name": "DB-PROD.example", "port": 5432},
+        "prefix": {"name": "DB", "port": 6432},
+    }
+    services.update({f"host-{i}": {"name": f"host-{i}", "port": 1000 + i} for i in range(8)})
+    text = json.dumps({"services": services}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does DB-PROD.example use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["wanted"]["port"] == 5432
+    assert "prefix" not in retained
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {

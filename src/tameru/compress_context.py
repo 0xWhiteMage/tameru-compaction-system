@@ -6223,7 +6223,7 @@ def _json_query_needles(query: str) -> list[str]:
     strong.update(
         match.group(1)
         for match in re.finditer(
-            r"(?:^|\b(?:and|or|versus|vs)\s+)([A-Z][A-Z0-9_-]{1,15})(?![\w.])",
+            r"(?:^|\b(?:and|or|versus|vs)\s+)([A-Z][A-Z0-9_-]{1,15})(?![\w.-])",
             query,
         )
     )
