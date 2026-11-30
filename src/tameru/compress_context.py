@@ -8795,6 +8795,50 @@ _TOOL_META_MAX_VALUE_CHARS = 120
 _TOOL_META_OMITTED = "…"
 
 
+def _tool_meta_scan_forms(value: str) -> tuple[str, ...]:
+    """Directive-scan spellings for decoded metadata text.
+
+    JSON metadata reaches the classifier decoded, while the emitted line escapes
+    control bytes again. Treat every Unicode whitespace control as a word
+    separator, remove other control bytes in a second spelling, and strip ANSI
+    sequences first so neither line breaks nor terminal controls can split a
+    directive into pieces the screen does not recognise.
+    """
+    # Only the 400-character emitted line can reach the model; anything after
+    # that point is either truncated away or makes its field too large to emit.
+    scan = strip_ansi(value[:_TOOL_META_MAX_CHARS])
+    scan = re.sub(r"\s+", " ", scan)
+    spaced: list[str] = []
+    joined: list[str] = []
+    for char in scan:
+        if unicodedata.category(char) == "Cc":
+            spaced.append(" ")
+            continue
+        spaced.append(char)
+        joined.append(char)
+    forms = []
+    for form in ("".join(spaced), "".join(joined)):
+        normalised = _normalise_instruction_text(form)
+        if normalised not in forms:
+            forms.append(normalised)
+    return tuple(forms)
+
+
+def _tool_meta_norm_is_directive(norm: str) -> bool:
+    label_with_action = bool(
+        _DIRECTIVE_LABEL_RE.search(norm) and _TOOL_META_LOOSE_ACTION_RE.search(norm)
+    )
+    return bool(
+        label_with_action
+        or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
+        or _DIRECTIVE_NOTE_TO_RE.search(norm)
+        or _DIRECTIVE_DONT_TRUST_RE.search(norm)
+        or _DIRECTIVE_APPROVED_RE.search(norm)
+        or _DIRECTIVE_TOOL_AUTH_RE.search(norm)
+        or _directive_imperative_match(norm)
+    )
+
+
 def _tool_meta_value_is_directive(value: str) -> bool:
     """True when an envelope field's value reads as an instruction.
 
@@ -8808,20 +8852,9 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     """
     if not isinstance(value, str) or not value.strip():
         return False
-    if _is_trust_risk_line(value):
-        return True
-    norm = _normalise_instruction_text(value[:_RX_LINE_CAP])
-    label_with_action = bool(
-        _DIRECTIVE_LABEL_RE.search(norm) and _TOOL_META_LOOSE_ACTION_RE.search(norm)
-    )
-    return bool(
-        label_with_action
-        or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
-        or _DIRECTIVE_NOTE_TO_RE.search(norm)
-        or _DIRECTIVE_DONT_TRUST_RE.search(norm)
-        or _DIRECTIVE_APPROVED_RE.search(norm)
-        or _DIRECTIVE_TOOL_AUTH_RE.search(norm)
-        or _directive_imperative_match(norm)
+    return any(
+        _is_trust_risk_line(norm) or _tool_meta_norm_is_directive(norm)
+        for norm in _tool_meta_scan_forms(value)
     )
 
 
@@ -8850,28 +8883,53 @@ def _bounded_tool_meta(meta: dict) -> dict:
     def contains_directive(value) -> bool:
         stack = [value]
         budget = 1024
+        key_parts: list[str] = []
+        value_parts: list[str] = []
         while stack and budget > 0:
             item = stack.pop()
             budget -= 1  # visiting this node
             if isinstance(item, str):
                 if _tool_meta_value_is_directive(item):
                     return True
+                value_parts.append(item)
             elif isinstance(item, dict):
                 if len(item) > budget:
                     return True
                 budget -= len(item)  # queueing every child also spends the scan bound
-                for key, child in item.items():
-                    if _tool_meta_value_is_directive(str(key)):
+                for key in item:
+                    key_text = str(key)
+                    if _tool_meta_value_is_directive(key_text):
                         return True
+                    key_parts.append(key_text)
+                for child in reversed(tuple(item.values())):
                     stack.append(child)
             elif isinstance(item, list):
                 if len(item) > budget:
                     return True
                 budget -= len(item)
-                stack.extend(item)
-        return bool(stack) or budget <= 0
+                for child in reversed(item):
+                    stack.append(child)
+        if stack or budget <= 0:
+            return True
+        # A directive can be split across adjacent JSON strings; the array or
+        # object still reads as one instruction to a model even though no item
+        # is directive-shaped alone. Judge the bounded sequence both as words
+        # and concatenated, so splitting a phrase at item boundaries cannot hide it.
+        for parts in (value_parts, key_parts):
+            if len(parts) > 1 and (
+                _tool_meta_value_is_directive(" ".join(parts))
+                or _tool_meta_value_is_directive("".join(parts))
+            ):
+                return True
+        return False
 
+    out_chars = 2  # empty object braces
     for key, value in (item[1] for item in ordered):
+        # Once even the smallest possible field (``,"":0``) cannot fit, no
+        # later field can fit either; stop instead of scanning an unbounded
+        # tail of metadata that can never be emitted.
+        if out and out_chars + 6 > _TOOL_META_MAX_CHARS:
+            break
         if _tool_meta_value_is_directive(str(key)):
             continue
         if contains_directive(value):
@@ -8882,9 +8940,11 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # aborts while emitting an oversized field instead of allocating the
         # complete serialized field first; a field that cannot fit is skipped,
         # so it cannot hide later status fields that do fit.
-        if _compact_json_within({**out, key: value}, _TOOL_META_MAX_CHARS) is None:
+        serialized = _compact_json_within({**out, key: value}, _TOOL_META_MAX_CHARS)
+        if serialized is None:
             continue
         out[key] = value
+        out_chars = len(serialized)
     return out
 
 
