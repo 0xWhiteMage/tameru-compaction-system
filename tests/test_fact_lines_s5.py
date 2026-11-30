@@ -542,16 +542,24 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     benign_url = "x" * 2100 + " error see https://example.com/docs " + "y" * 100
     benign_unicode = "æ" * 2100 + " error øhhh " + "ø" * 100
     credential_url = "x" * 2100 + " error see https://user:pass@example.com " + "y" * 100
-    credential_token = "x" * 1399 + " xoxb-" + "a" * 2000
+    control_token = "x" * 1399 + " error " + "a" * 2000
+    credential_token = "x" * 1399 + " error xoxb-" + "a" * 2000
     stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
     for diagnostic in (benign_url, benign_unicode):
         lines = stages + [diagnostic]
         got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
         assert diagnostic in got
         assert stages[-1] in got
+
+    control_got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(stages + [control_token])}
+    assert control_token in control_got
+    assert stages[-1] in control_got
+    assert not cc._outcome_secret_hit(control_token)
+    assert cc._outcome_secret_hit(credential_token)
     for diagnostic in (credential_url, credential_token):
         got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(stages + [diagnostic])}
         assert diagnostic not in got
+        assert stages[-1] in got
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():
