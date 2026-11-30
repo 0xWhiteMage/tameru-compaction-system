@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -29,6 +30,29 @@ RATIO_CEILING = 30.0
 RUNTIME_ENVIRONMENT_KEYS = ("python_implementation", "python_version", "machine")
 RUNNER_ENVIRONMENT_KEYS = ("host", "platform", "cpu_count")
 _SOURCE_REVISION_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def checkout_revision() -> tuple[str | None, bool]:
+    try:
+        revision_run = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=10,
+        )
+        status_run = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None, False
+    return revision_run.stdout.strip(), not status_run.stdout
 
 
 def measure(commas: int) -> float:
@@ -96,6 +120,21 @@ def main() -> int:
         parser.error("--write requires --source-revision")
     if args.verify_against and not args.source_revision:
         parser.error("--verify-against requires --source-revision")
+    if args.source_revision is not None:
+        checkout, clean_checkout = checkout_revision()
+        if checkout is None:
+            print("comma scan requires a git checkout to identify the measured source",
+                  file=sys.stderr)
+            return 1
+        if not clean_checkout:
+            print("comma scan checkout is not clean; commit or remove working-tree changes",
+                  file=sys.stderr)
+            return 1
+        if args.source_revision != checkout:
+            print("supplied source revision does not match the checkout commit: "
+                  "supplied=%s checkout=%s" % (args.source_revision, checkout),
+                  file=sys.stderr)
+            return 1
     result = run(args.source_revision)
     if args.write:
         args.write.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
