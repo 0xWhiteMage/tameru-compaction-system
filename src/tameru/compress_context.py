@@ -5864,39 +5864,38 @@ def _crush_value(
                 }
                 if matched_indexes:
                     direct_matches.append((key, child))
-            if direct_matches:
-                # A non-homogeneous object is one record (for example a value
-                # plus its unit), not a catalogue, so it is never cut apart
-                # here. In a record catalogue, another entry whose value
-                # mentions the same selected name is evidence too; if the scan
-                # cannot prove that either way, keep the object intact rather
-                # than guess.
-                matching_items = list(direct_matches)
-                direct_keys = {key for key, _child in direct_matches}
-                uncertain = False
-                for key, child in items:
-                    if key in direct_keys:
-                        continue
-                    child_matches = False
-                    for selector in query_selectors:
-                        scan = _selector_in_json_value(child, selector)
-                        if scan is None:
-                            uncertain = True
-                            break
-                        if scan:
-                            child_matches = True
-                            break
-                    if uncertain:
+            # A non-homogeneous object is one record (for example a value
+            # plus its unit), not a catalogue, so it is never cut apart
+            # here. In a record catalogue, another entry whose value
+            # mentions the same selected name is evidence too; if the scan
+            # cannot prove that either way, keep the object intact rather
+            # than guess.
+            matching_items = list(direct_matches)
+            direct_keys = {key for key, _child in direct_matches}
+            uncertain = False
+            for key, child in items:
+                if key in direct_keys:
+                    continue
+                child_matches = False
+                for selector in query_selectors:
+                    scan = _selector_in_json_value(child, selector)
+                    if scan is None:
+                        uncertain = True
                         break
-                    if child_matches:
-                        matching_items.append((key, child))
+                    if scan:
+                        child_matches = True
+                        break
                 if uncertain:
-                    return val
-                if matching_items:
-                    matched_record_keys = {key for key, _child in matching_items}
-                    if len(matching_items) < len(items):
-                        omitted_items = len(items) - len(matching_items)
-                        items = matching_items
+                    break
+                if child_matches:
+                    matching_items.append((key, child))
+            if uncertain:
+                return val
+            if matching_items:
+                matched_record_keys = {key for key, _child in matching_items}
+                if len(matching_items) < len(items):
+                    omitted_items = len(items) - len(matching_items)
+                    items = matching_items
         out: dict[str, Any] = {}
         for k, v in items:
             if k in matched_record_keys:

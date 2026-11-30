@@ -283,6 +283,38 @@ def test_json_catalog_checks_value_matches_for_every_requested_selector():
     assert retained["analytics"] == value_record
 
 
+def test_json_catalog_retains_value_only_matched_record_complete():
+    selected = {
+        "service": "db-prod-01",
+        "port": 5432,
+        "nullable": None,
+        "empty": [],
+        "details": [{"name": "detail"}],
+    }
+    records = {"primary": selected}
+    records.update(
+        {
+            f"host-{i}": {
+                "port": 1000 + i,
+                "note": "ordinary padding words " * 20,
+            }
+            for i in range(30)
+        }
+    )
+    text = json.dumps({"services": records}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+    )
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["services"]
+    assert retained["primary"] == selected
+
+
 def test_uncertain_json_catalog_scan_preserves_the_complete_selected_record():
     selected = {
         "port": 5432,
