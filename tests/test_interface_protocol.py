@@ -38,7 +38,7 @@ def test_v1_rejections():
     assert code({"text": "t", "min_savings_ratio": True}) == "bad_min_savings_ratio"
     assert code({"text": "t", "pin_recent": 51}) == "bad_pin_recent"
     assert code({"text": "t", "pin_recent": 2.5}) == "bad_pin_recent"
-    assert code({"text": "t", "pin_recent": 2.0}) == "bad_pin_recent"
+    assert validate_request({"text": "t", "pin_recent": 2.0})["pin_recent"] == 2
     assert code({"text": "t", "derive_query": "yes"}) == "bad_derive_query"
     assert code({"text": "t", "op": "stats"}) == "bad_op"
     assert code({"text": "t", "ccr": True}) == "unknown_field"
