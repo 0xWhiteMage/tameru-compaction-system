@@ -2012,3 +2012,25 @@ def test_markdown_bullet_after_prose_heading_does_not_restore_as_yaml_parent():
         "  detail text",
         "notes alpha omega are now obsolete",
     ))
+
+
+def test_later_same_named_prose_heading_does_not_inherit_yaml_confirmation():
+    from tameru.compress_context import _render
+
+    lines = [
+        "notes:",
+        "  timeout_ms: 100",
+        "notes timeout_ms is now 200",
+        "notes:",
+        "- item1",
+        "  detail text",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 1, "text": "\n".join(lines[:2]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 2, "end": 2, "text": lines[2], "tokens": 10, "score": 1},
+        {"id": 2, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
+        {"id": 3, "start": 4, "end": 5, "text": "\n".join(lines[4:]), "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 3})
+    assert "emit_prefix" not in scored[3]
+    assert "notes:" not in _render(lines, scored, kept)

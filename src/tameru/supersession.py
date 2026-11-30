@@ -359,10 +359,10 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     if key in cache:
         return cache[key]
     result = any(
-        section == state[0] and parents and path[:len(parents)] == parents
-        for scope, _segment in confirmed_scopes
-        for section, parents in (scope,)
-    )
+        ("yamlseq", state[0], path[:depth],
+         state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
+        for depth in range(1, len(path) + 1)
+    ) if len(state) > 10 else False
     cache[key] = result
     return result
 
@@ -872,7 +872,11 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                     pending_multiline = (_scope_identity(state), segment)
                 continue
             if settings_evidence:
-                out.add((_scope_identity(state), segment))
+                identity = _scope_identity(state)
+                out.add((identity, segment))
+                if identity[1] and len(state) > 10:
+                    occurrence = state[10].get(identity, 1)
+                    out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
 
