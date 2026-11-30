@@ -264,6 +264,10 @@ _JSON_LOCALIZED_DATE_RE = re.compile(
 )
 _JSON_LOGCAT_EPOCH_RE = re.compile(r'\d{9,13}(?:\.\d+)?\s+\d+\s+\d+\s+[VDIWEA]\b')
 _JSON_HEX_ARRAY_RE = re.compile(r'[+-]?0x[0-9a-f]+', re.IGNORECASE)
+_JSON_LOG_LEVELS = frozenset({
+    "info", "error", "warn", "warning", "debug", "trace",
+    "fatal", "critical", "panic", "notice",
+})
 _JSON_MONTH_DATE_RE = re.compile(
     r'\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|'
     r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s{1,8}\d{2,4}'
@@ -357,8 +361,14 @@ def _json_adjacent_array_shape(text: str) -> bool:
             return True
         if current[0] == '{':
             key_match = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\s*:", rest)
+            bare_tag = False
+            if key_match is None:
+                bare_match = re.match(r"([A-Za-z]+)\s*}", rest)
+                bare_tag = (bare_match is not None
+                            and bare_match.group(1).isupper()
+                            and bare_match.group(1).casefold() in _JSON_LOG_LEVELS)
             if not (rest[0] in '{["\'}]'
-                    or _JSON_KEY_LINE_RE.match(rest) or key_match):
+                    or _JSON_KEY_LINE_RE.match(rest) or key_match or bare_tag):
                 return False
             bare_value = False
             if key_match is not None:
@@ -374,12 +384,11 @@ def _json_adjacent_array_shape(text: str) -> bool:
                     and re.fullmatch(
                         r"[+-]?(?:0x[0-9a-f]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+)",
                         bare_token, re.IGNORECASE) is None)
-            log_key = (key_match is not None
-                       and bare_value
-                       and key_match.group(1).isupper()
-                       and key_match.group(1).casefold()
-                       in {"info", "error", "warn", "warning", "debug", "trace",
-                           "fatal", "critical", "panic", "notice"})
+            log_key = (bare_tag
+                       or (key_match is not None
+                           and bare_value
+                           and key_match.group(1).isupper()
+                           and key_match.group(1).casefold() in _JSON_LOG_LEVELS))
             close, multi_field = _json_object_scan(current)
             if close is None:
                 return True

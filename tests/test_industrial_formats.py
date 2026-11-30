@@ -1450,6 +1450,8 @@ def test_comma_separated_braced_log_decorations_resume_at_next_candidate():
     from tameru.structured_reports import _json_structured_suffix
     row = '[0x%04x] {INFO:worker.alpha}, {WARN:worker.beta} heartbeat'
     assert not _json_structured_suffix(row % 1)
+    assert not _json_structured_suffix(
+        '[0x0001] {INFO:worker.alpha}, {WARN} heartbeat')
     text = ('{"status":"OK"}\n'
             + "\n".join(row % i for i in range(100))
             + "\nERROR: task rolled back")
@@ -1461,6 +1463,7 @@ def test_comma_separated_braced_log_decorations_resume_at_next_candidate():
     structured_rows = (
         '[0x%04x] {INFO:worker.alpha}, [1,2]',
         '[0x%04x] {INFO:worker.alpha}, {"status":"ok"}',
+        '[0x%04x] {INFO:worker.alpha}, {WARN} [1,2]',
     )
     for structured_row in structured_rows:
         sample = structured_row % 1
