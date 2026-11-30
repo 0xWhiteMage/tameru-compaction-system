@@ -856,6 +856,20 @@ def _comment_only_value(m) -> bool:
 
 def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
+    texts = list(texts)
+    yaml_values: dict[tuple, set[str]] = {}
+    scan_state: list = ["", [], {}]
+    for text in texts:
+        for line in (text or "").split("\n"):
+            if not line.strip():
+                continue
+            kind = _advance(scan_state, line)
+            m = _ASSIGN_RE.match(line)
+            if (kind != "fence" and m and m["op"] == ":"
+                    and scan_state[0] != _FENCED_SCOPE
+                    and _distinctive_key(m["key"], m["op"])):
+                key = (_scope_identity(scan_state), m["key"].casefold())
+                yaml_values.setdefault(key, set()).add(_norm_assign_value(m["val"]))
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
@@ -891,7 +905,8 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 identity = _scope_identity(state)
                 out.add((identity, segment))
                 if identity[1]:
-                    if m["op"] == ":":
+                    if (m["op"] == ":"
+                            and len(yaml_values.get((identity, m["key"].casefold()), ())) <= 1):
                         out.add(("yamlmap", identity, segment))
                     if len(state) > 10:
                         occurrence = state[10].get(identity, 1)

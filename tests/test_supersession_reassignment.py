@@ -2108,18 +2108,19 @@ def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
 
 def test_final_retention_preserves_readings_under_colon_log_heading():
     from tameru.compress_context import compress_context
-    old = "  worker_ready = false"
-    new = "  worker_ready = true"
-    doc = "\n".join((
-        "worker_log:",
-        "  INFO: false",
-        old,
-        new,
-        *("ordinary filler row %d" % i for i in range(100)),
-    ))
-    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
-    assert old in result.compressed_text
-    assert new in result.compressed_text
+    for op in (" = ", ": "):
+        old = f"  worker_ready{op}false"
+        new = f"  worker_ready{op}true"
+        doc = "\n".join((
+            "worker_log:",
+            "  INFO: false",
+            old,
+            new,
+            *("ordinary filler row %d" % i for i in range(100)),
+        ))
+        result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+        assert old in result.compressed_text
+        assert new in result.compressed_text
 
 
 def test_indented_boolean_severity_key_confirms_indentless_sequence_scope():
