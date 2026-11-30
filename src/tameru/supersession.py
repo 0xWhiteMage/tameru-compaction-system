@@ -348,7 +348,7 @@ _PROSE_SEQUENCE_PARENT = "\x1fprose-sequence"
 
 
 def _in_prose_sequence(state: list) -> bool:
-    return any(p == _PROSE_SEQUENCE_PARENT for _indent, p in state[1])
+    return any(p.startswith(_PROSE_SEQUENCE_PARENT) for _indent, p in state[1])
 
 
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
@@ -547,6 +547,9 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     # YAML permits an indentless sequence as a mapping value (`key:\n- item`):
     # the marker at the key's own indentation still belongs to that key.
     sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+    if sequence_item:
+        while state[1] and state[1][-1][0] > indent:
+            state[1].pop()
     sequence_yaml = (sequence_item
                      and _confirmed_yaml_sequence_context(state, confirmed_scopes))
     while state[1] and state[1][-1][0] >= indent:
@@ -556,13 +559,12 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
             break
         state[1].pop()
     if sequence_item and not sequence_yaml:
-        state[1].append((indent, _PROSE_SEQUENCE_PARENT))
+        label = " ".join(line.strip().split())[:80]
+        state[1].append((indent, _PROSE_SEQUENCE_PARENT + " " + label))
     # A class declaration is code, not a YAML mapping: with spaced keys
     # admitted, `class Widget:` is parent-shaped, and reading it as YAML
     # both hides the code scope and scopes the body under a fabricated
     # setting parent. The funcdef check wins over the parent shape.
-    if pm and _in_prose_sequence(state):
-        pm = None
     if pm and _FUNC_DEF_RE.match(line) is None:
         state[0] = ""
         # YAML keys are case-sensitive, so the parent keeps its spelling:
@@ -572,7 +574,7 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     elif pm:
         pm = None
     fm = _FUNC_DEF_RE.match(line)
-    if fm is not None and not _in_prose_sequence(state):
+    if fm is not None:
         # A code scope — a function or class body — bounds a local scope
         # the way a section header does: ``x = 1`` in ``def f`` and
         # ``x = 2`` in ``def g`` are different settings, not a
@@ -926,6 +928,14 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                     )
                 minted.append(("par", state[1][-1][1], line, occurrence, path, occurrences))
             continue
+        if (minted is not None and re.match(r"\s*-(?:\s|$)", line)
+                and state[1] and state[1][-1][1].startswith(_PROSE_SEQUENCE_PARENT)):
+            path = tuple(p for _indent, p in state[1])
+            occurrences = tuple(
+                state[10].get((state[0], path[:index + 1]), 1)
+                for index in range(len(path))
+            ) if len(state) > 10 else ()
+            minted.append(("par", state[1][-1][1], line, 1, path, occurrences))
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
         # two such lines differ only in their comment text and must never
