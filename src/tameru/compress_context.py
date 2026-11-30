@@ -341,7 +341,7 @@ _FRAME_LINE_RE = re.compile(
     r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}"         # PHP numbered frame
     r")"
 )
-_TABLE_ROW_RE = re.compile(r"^[^\s](?=.{0,400}?(?:\t|\||,\s|\s{2,}\S))")
+_TABLE_ROW_RE = re.compile(r"^[^\s](?=.{0,4000}?(?:\t|\||,\s|\s{2,}\S))")
 _JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
@@ -2000,7 +2000,7 @@ def _output_value_contradictions(text: str) -> int:
         multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
         boolean_expression = bool(
             multi_field
-            and re.search(r"(?:^|\s)(?:and|or)(?:\s|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
+            and re.search(r"(?:^|[\s)])(?:and|or)(?:[\s(]|$)|&&|\|\|", value[: multi_field.start()], re.IGNORECASE)
         )
         if (
             multi_field

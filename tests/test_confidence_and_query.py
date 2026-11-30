@@ -234,6 +234,7 @@ def test_value_contradiction_scanner_case_matrix():
         ("filter = price = 5\nfilter = price = 9", True),
         ("filter: country = US AND stock = 1\nfilter: country = US AND stock = 0", True),
         ("query: country = US OR stock = 1\nquery: country = US OR stock = 0", True),
+        ("filter: (country = US)OR stock = 1\nfilter: (country = US)OR stock = 0", True),
         ("download url=https://x/or/1 status=ok\ndownload url=https://x/or/2 status=ok", False),
         ("order id=ORD-1 status=paid\norder id=ORD-2 status=failed", False),
         ("ValueError: bad state 1\nValueError: bad state 2", False),
