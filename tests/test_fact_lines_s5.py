@@ -507,6 +507,29 @@ def test_restored_plain_table_members_keep_source_order():
     assert tomllib.loads(out)["tasks"] == {"alpha": 1, "beta": 2, "gamma": 3}
 
 
+def test_restore_does_not_split_ini_multiline_continuation():
+    """A duplicated opener cannot anchor ordering, so the following
+    continuation must not become the insertion point either: inserting there
+    would split the opener from its multiline value."""
+    before = (
+        "[x]\nalpha = 1\nscript = abc\n  continuation-one\nbeta = 2\n"
+        "[y]\nscript = abc\n  continuation-two"
+    )
+    after = "[x]\nscript = abc\n  continuation-one\nbeta = 2"
+    oi = {ln: i for i, ln in enumerate(before.split("\n"))}
+    lh = {}
+    cc._line_scopes(before, lh)
+
+    out = cc._restored_block(after, ["alpha = 1"], lh, oi, before.split("\n"))
+
+    assert not (
+        out.index("script = abc")
+        < out.index("alpha = 1")
+        < out.index("  continuation-one")
+    )
+    assert out.index("script = abc") < out.index("  continuation-one")
+
+
 def test_restored_plain_table_members_keep_source_order_end_to_end():
     lines = ["[tasks]", "alpha = 1", "beta = 2", "gamma = 3"] + [
         f"noise{i} = {i}" for i in range(50)

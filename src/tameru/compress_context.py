@@ -3398,7 +3398,15 @@ def _restored_block(
         source_line = _resolve(output_line)
         if source_counts.get(source_line) != 1:
             return None
-        return oi.get(source_line)
+        position = oi.get(source_line)
+        if position is None:
+            return None
+        if position in orig_in_string or position in cont_of or output_line[:1].isspace():
+            # Continuation lines are not ordering anchors: inserting before
+            # one splits the value they continue (or a multiline string)
+            # from its opener. The opener itself remains a valid anchor.
+            return None
+        return position
 
     seen: set[str] = set()
     for ln in lines:
@@ -8350,7 +8358,6 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
     # the quadratic byte-by-byte rescan of repeated pinned blocks.
     expression = re.compile(r"^(?:" + re.escape(part) + r")(?=\r?\n|$)", re.MULTILINE)
     return sum(1 for _ in expression.finditer(text))
-
 
 def _source_pin_texts(
     text: str, patterns: list[str] | None, recent: int, *, match_text: str | None = None

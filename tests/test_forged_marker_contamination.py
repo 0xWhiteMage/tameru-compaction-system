@@ -290,7 +290,7 @@ def test_scoped_restore_inserts_into_a_surviving_section():
     before = "[a]\nconfig_key = 7\ny = 2\n[b]\nx = 1"
     after = "[a]\ny = 2\n[b]\nx = 1"
     out = cc._restore_facts([(0, "config_key", "7", "config_key = 7")], after, before)
-    assert out == "[a]\ny = 2\nconfig_key = 7\n[b]\nx = 1"
+    assert out == "[a]\nconfig_key = 7\ny = 2\n[b]\nx = 1"
     # Array-of-tables: the line lands inside the LAST [[a]] entry it followed.
     before = "[[a]]\nk = 1\n[[a]]\nk = 2"
     after = "[[a]]\nk = 2"
