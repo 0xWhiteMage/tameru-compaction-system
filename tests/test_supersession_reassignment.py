@@ -2320,3 +2320,24 @@ def test_blank_split_sequence_assignment_survives_live_update_overlap():
     kept = apply_supersession(scored, {1, 2})
     assert 1 in kept
     assert 2 in kept
+
+
+def test_sequence_provenance_group_survives_reordered_rendering():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- example",
+        "  timeout_ms = 100",
+        "  retries = 3",
+        "ordinary filler",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 3, "score": 1},
+        {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 10},
+        {"id": 2, "start": 2, "end": 2, "text": lines[2], "tokens": 3, "score": 9},
+        {"id": 3, "start": 3, "end": 3, "text": lines[3], "tokens": 3, "score": 1},
+    ]
+    kept = apply_supersession(scored, {1, 2, 3})
+    rendered = _render(lines, scored, kept, reorder_best=True)
+    assert rendered.startswith("- example\n  timeout_ms = 100\n  retries = 3")
+    assert rendered.count("- example") == 1

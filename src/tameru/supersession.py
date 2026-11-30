@@ -1867,6 +1867,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             if not any(parent.startswith(_PROSE_SEQUENCE_PARENT) for parent in path):
                 continue
             required = []
+            chain = {}
             first_sequence = min(
                 index for index, parent in enumerate(path)
                 if parent.startswith(_PROSE_SEQUENCE_PARENT)
@@ -1876,16 +1877,24 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                 key = (parent, path[:index + 1], occurrences[:index + 1])
                 candidates = [
                     (j, element) for j, element in provenance_by_key.get(key, ())
-                    if j < i and j not in stale and j not in kept
+                    if j < i and j not in stale
                 ]
                 if candidates:
-                    required.append(max(candidates, key=lambda item: item[0]))
-            if not required:
+                    chosen = max(candidates, key=lambda item: item[0])
+                    chain[index] = chosen
+                    if chosen[0] not in kept:
+                        required.append(chosen)
+            if first_sequence not in chain:
                 continue
             if any(scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop"
-                   for j, _element in required):
+                   for j, _element in chain.values()):
                 unframed.add(i)
                 continue
+            root = chain[first_sequence][1]
+            group = ("sequence-provenance", root[4], root[5])
+            for j, _element in chain.values():
+                scored[j]["sequence_group"] = group
+            scored[i]["sequence_group"] = group
             for j, _element in required:
                 kept.add(j)
         kept -= unframed
