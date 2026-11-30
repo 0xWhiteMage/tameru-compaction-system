@@ -229,6 +229,56 @@ def test_selected_json_record_is_retained_complete():
     assert retained == record
 
 
+def test_json_array_keeps_nested_only_hits_beside_direct_hits():
+    items = [
+        {"id": "direct", "name": "db-prod-01", "value": 1},
+        {
+            "id": "nested",
+            "children": [{"name": "db-prod-01", "value": 2}],
+        },
+    ]
+    items.extend(
+        {"id": f"other-{i}", "children": [{"name": "x", "value": i}]}
+        for i in range(30)
+    )
+    text = json.dumps({"items": items}, indent=2)
+
+    result = compress_context(text, "db-prod-01", ccr=False, citations=False)
+
+    assert not result.fail_open
+    retained_ids = [
+        item["id"]
+        for item in json.loads(result.compressed_text)["items"]
+        if isinstance(item, dict)
+    ]
+    assert retained_ids == ["direct", "nested"]
+
+
+def test_json_array_filters_containers_when_only_nested_records_match():
+    items = [
+        {
+            "id": "nested-a",
+            "children": [{"name": "db-prod-01", "value": 2}],
+        }
+    ]
+    items.extend(
+        {"id": f"other-{i}", "children": [{"name": "x", "value": i}]}
+        for i in range(30)
+    )
+    text = json.dumps({"items": items}, indent=2)
+
+    result = compress_context(text, "db-prod-01", ccr=False, citations=False)
+
+    assert not result.fail_open
+    retained = json.loads(result.compressed_text)["items"]
+    assert retained[0]["id"] == "nested-a"
+    assert retained[0]["children"] == [{"name": "db-prod-01", "value": 2}]
+    assert all(
+        not isinstance(item, dict) or item["id"] == "nested-a"
+        for item in retained
+    )
+
+
 def test_selected_json_record_keeps_nested_values_without_sibling_fields():
     services = {f"host-{i}": {"port": 1000 + i, "enabled": False} for i in range(30)}
     services["db-prod-01"] = {

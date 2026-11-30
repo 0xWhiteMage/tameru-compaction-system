@@ -5796,23 +5796,39 @@ def _crush_value(
         matching = []
         uncertain = False
         for item in val:
-            item_match = False
+            direct_match = False
+            nested_match = False
             for selector in query_selectors or []:
                 scan = _selector_in_own_json_fields(item, selector)
                 if scan is None:
                     uncertain = True
                     break
                 if scan:
-                    item_match = True
+                    direct_match = True
+                    break
+                scan = _selector_in_json_value(item, selector)
+                if scan is None:
+                    uncertain = True
+                    break
+                if scan:
+                    nested_match = True
                     break
             if uncertain:
                 break
-            if item_match:
+            if direct_match:
                 # A directly matching record is evidence as a whole. A match
                 # nested inside its child array identifies that child record
                 # instead, so structural filtering can continue there.
                 matching.append(
                     _crush_value(item, depth + 1, query_needles, query_selectors, True)
+                )
+            elif nested_match:
+                # The item is a container for matching evidence, not itself the
+                # selected record. Keep it while structural selection descends;
+                # dropping it merely because a sibling matched directly would
+                # lose the nested evidence.
+                matching.append(
+                    _crush_value(item, depth + 1, query_needles, query_selectors, False)
                 )
         if uncertain:
             return val
