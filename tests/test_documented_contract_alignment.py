@@ -6,6 +6,7 @@ import pytest
 from tameru.compress_context import (
     _compact_progress_lines,
     _count_pin_block_occurrences,
+    _count_pin_block_occurrences_many,
     _fold_repeated_sentences,
     _fold_trace_run,
     compress_context,
@@ -650,6 +651,36 @@ def test_pin_occurrence_count_requires_whole_line_blocks():
     # the middle line, and the second starts there. Counting must not consume
     # the first match in a way that hides the second line-aligned start.
     assert _count_pin_block_occurrences("a\na\na", "a\na") == 2
+
+
+def test_pin_verification_counts_overlaps_within_combined_work_bound():
+    counts = _count_pin_block_occurrences_many("a\na\na", ("a\na",), 1000)
+
+    assert counts == {"a\na": 2}
+    assert _count_pin_block_occurrences_many("a\na\na", ("a\na",), 3) is None
+
+
+def test_pin_verification_work_bound_fails_open(monkeypatch):
+    blocks = []
+    for i in range(30):
+        blocks.append(
+            f"BLOCK{i} start\n"
+            + "\n".join(f"BLOCK{i} detail {j} routine output text" for j in range(8))
+        )
+    text = "\n\n".join(blocks)
+    kwargs = {
+        "ccr": False,
+        "citations": False,
+        "pin_patterns": ["BLOCK0 start"],
+    }
+    control = compress_context(text, "What happened in BLOCK7?", **kwargs)
+    assert not control.fail_open
+
+    monkeypatch.setattr("tameru.compress_context._PIN_VERIFY_MAX_WORK", 1)
+    limited = compress_context(text, "What happened in BLOCK7?", **kwargs)
+
+    assert limited.fail_open
+    assert limited.compressed_text == text
 
 
 def test_carriage_return_csv_with_pins_still_compresses_single_line_records():

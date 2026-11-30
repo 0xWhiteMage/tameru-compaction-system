@@ -8349,6 +8349,10 @@ def _pin_pattern_block_match_counts(
     return counts
 
 
+# Fixed ceiling for output scanning, automaton construction, and emitted-match work.
+_PIN_VERIFY_MAX_WORK = 2 * _HUGE_MAX_CHARS
+
+
 def _count_pin_block_occurrences(text: str, part: str) -> int:
     """Count occurrences of a whole pinned block at caller-visible line edges."""
     if not part:
@@ -8385,6 +8389,83 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
             count += 1
         length = fallback[length - 1]
     return count
+
+
+def _count_pin_block_occurrences_many(
+    text: str, parts: tuple[str, ...], max_work: int
+) -> dict[str, int] | None:
+    """Count whole-line occurrences of every pinned block in one scan.
+
+    The automaton keeps verification proportional to the output plus the
+    pinned material instead of scanning the output once per distinct block.
+    Output-list expansion and emitted matches are included in ``max_work``;
+    when the deterministic budget is exhausted the caller treats verification
+    as inconclusive and uses the ordinary pin-loss fail-open path.
+    """
+    if not parts:
+        return {}
+    work = len(text)
+    children: list[dict[str, int]] = [{}]
+    failures = [0]
+    output_links = [0]
+    outputs: list[list[int]] = [[]]
+    for part_index, part in enumerate(parts):
+        node = 0
+        for char in part:
+            work += 1
+            if work > max_work:
+                return None
+            following = children[node].get(char)
+            if following is None:
+                following = len(children)
+                children[node][char] = following
+                children.append({})
+                failures.append(0)
+                output_links.append(0)
+                outputs.append([])
+            node = following
+        outputs[node].append(part_index)
+        work += 1
+        if work > max_work:
+            return None
+
+    queue = collections.deque(children[0].values())
+    while queue:
+        node = queue.popleft()
+        for char, following in children[node].items():
+            queue.append(following)
+            failure = failures[node]
+            while failure and char not in children[failure]:
+                failure = failures[failure]
+            failures[following] = children[failure].get(char, 0)
+            failure_output = failures[following]
+            output_links[following] = (
+                failure_output if outputs[failure_output] else output_links[failure_output]
+            )
+
+    counts = [0] * len(parts)
+    node = 0
+    end_limit = len(text)
+    for index, char in enumerate(text):
+        while node and char not in children[node]:
+            node = failures[node]
+        node = children[node].get(char, 0)
+        terminal = node
+        while terminal:
+            for part_index in outputs[terminal]:
+                work += 1
+                if work > max_work:
+                    return None
+                width = len(parts[part_index])
+                start = index - width + 1
+                end = index + 1
+                if (
+                    (start == 0 or text[start - 1] == "\n")
+                    and (end == end_limit or text.startswith("\n", end) or text.startswith("\r\n", end))
+                ):
+                    counts[part_index] += 1
+            terminal = output_links[terminal]
+    return dict(zip(parts, counts))
 
 
 def _source_pin_texts(
@@ -14586,12 +14667,20 @@ def _apply_cost_gates(
             kept_tokens = estimate_tokens(compressed)
 
     pin_occurrences = collections.Counter(source_pin_texts)
-    source_pin_loss = not fail_open and any(
-        _count_pin_block_occurrences(compressed, part) < occurrences
-        for part, occurrences in pin_occurrences.items()
-    )
+    source_pin_loss = False
+    pin_count_inconclusive = False
+    if not fail_open and pin_occurrences:
+        compressed_pin_counts = _count_pin_block_occurrences_many(
+            compressed, tuple(pin_occurrences), _PIN_VERIFY_MAX_WORK
+        )
+        pin_count_inconclusive = compressed_pin_counts is None
+        source_pin_loss = pin_count_inconclusive or any(
+            compressed_pin_counts[part] < occurrences
+            for part, occurrences in pin_occurrences.items()
+        )
     if (
-        source_pin_loss and adapter_info is not None
+        source_pin_loss and not pin_count_inconclusive
+        and adapter_info is not None
         and adapter_info.get("name") == "json" and not _PIN_RECENT_COUNT.get()
     ):
         # Structural JSON selection may remove the unrelated lines that happened to
