@@ -5868,26 +5868,21 @@ def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
     )
 
 
-def _json_pin_selection_container(value: Any, _depth: int = 0) -> bool:
-    """Whether a composite value should be descended into for pin selection."""
+def _shallow_json_pin_view(value: Any) -> Any:
+    """``value`` without nested composite content, for own-field pin scans."""
+    if isinstance(value, dict):
+        return {
+            key: child
+            for key, child in value.items()
+            if child is None or isinstance(child, (str, int, float, bool))
+        }
     if isinstance(value, list):
-        return True
-    if not isinstance(value, dict) or len(value) <= 1:
-        return False
-    homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
-        isinstance(child, list) for child in value.values()
-    )
-    if homogeneous and not any(
-        str(key) in _JSON_RECORD_SECTION_KEYS for key in value
-    ):
-        return True
-    if _depth >= 6:
-        return False
-    return any(
-        isinstance(child, dict)
-        and _json_pin_selection_container(child, _depth + 1)
-        for child in value.values()
-    )
+        return [
+            child
+            for child in value
+            if child is None or isinstance(child, (str, int, float, bool))
+        ]
+    return value
 
 
 _JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
@@ -6060,12 +6055,15 @@ def _crush_value(
                 )
                 continue
             pin_scan = _pin_match_json_value(v, pin_selectors)
-            if pin_scan is None or (
-                pin_scan and not _json_pin_selection_container(v)
-            ):
-                # A pin inside one non-catalogue value makes that value evidence
-                # as a whole; dropping its null or empty-list siblings would
-                # leave the pinned record incomplete.
+            own_pin_scan = (
+                _pin_match_json_value(_shallow_json_pin_view(v), pin_selectors)
+                if pin_scan
+                else False
+            )
+            if pin_scan is None or own_pin_scan is not False:
+                # Own-field or uncertain pin placement makes this value evidence
+                # as a whole. A match confined to a nested catalogue descends
+                # instead, so unrelated enclosing fields can still compress.
                 out[k] = v
                 continue
             if v is None:
@@ -6277,6 +6275,29 @@ def _summarize_ndjson(stripped: str, query: str) -> str | None:
     return None
 
 
+def _valid_json_document_or_ndjson(text: str) -> bool:
+    """Whether text is one complete JSON document or every line is JSON."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    try:
+        loads_for_rewrite(stripped)
+        return True
+    except (ValueError, RecursionError):
+        pass
+    lines = [line.strip() for line in stripped.split("\n") if line.strip()]
+    if not lines:
+        return False
+    for line in lines:
+        if line[:1] not in "[{":
+            return False
+        try:
+            loads_for_rewrite(line)
+        except (ValueError, RecursionError):
+            return False
+    return True
+
+
 def preprocess_json(text: str, query: str) -> str:
     """Crush whole-document JSON. 1.10.0 (S5): protected fact lines inside the text are restored
     verbatim — the crush may shorten them but may not delete them."""
@@ -6286,7 +6307,7 @@ def preprocess_json(text: str, query: str) -> str:
         raise TypeError(f"query must be str, got {type(query).__name__}")
     crushed = _crush_json_text(text, query)
     restored = _restore_fact_lines(text, crushed)
-    if restored != crushed and not _json_lines_parse(restored.split("\n")):
+    if restored != crushed and not _valid_json_document_or_ndjson(restored):
         return text
     return restored
 
@@ -8052,11 +8073,21 @@ def _pin_line_parts(view_text: str) -> tuple[list[tuple[int, int]], list[str]]:
 def _pin_pattern_block_match_counts(
     text: str, expression: re.Pattern[str]
 ) -> collections.Counter[str]:
-    """Count each exact pin span under block-local regex semantics."""
+    """Count each exact pin span under block-local regex semantics.
+
+    Pins may be authored against the raw payload or its newline-normalized
+    rendering. Count both views without double-counting a span present in
+    each, and compare spans by their LF-normalized text.
+    """
     counts: collections.Counter[str] = collections.Counter()
-    for block in _segment_blocks_memo(text.split("\n")):
-        for match in expression.finditer(block["text"]):
-            counts[match.group(0)] += 1
+    views = {text, _norm_newlines(text)}
+    for view in views:
+        view_counts: collections.Counter[str] = collections.Counter()
+        for block in _segment_blocks_memo(view.split("\n")):
+            for match in expression.finditer(block["text"]):
+                view_counts[_norm_newlines(match.group(0))] += 1
+        for span, count in view_counts.items():
+            counts[span] = max(counts[span], count)
     return counts
 
 

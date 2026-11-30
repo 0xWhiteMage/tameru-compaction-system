@@ -498,7 +498,8 @@ def test_pin_inside_json_record_preserves_the_complete_record():
     record = {
         "name": "db-prod-01",
         "port": 5432,
-        "details": {"token": "pinned-token", "nullable": None, "empty": []},
+        "token": "pinned-token",
+        "details": {"nullable": None, "empty": []},
         "spec": {"replicas": 3, "nullable": None, "empty": []},
     }
     text = json.dumps({"record": record}, indent=2)
@@ -591,6 +592,31 @@ def test_block_local_pin_spans_are_not_interchangeable():
         compressed_counts[span] < count
         for span, count in _pin_pattern_block_match_counts(source, expression).items()
     )
+
+
+def test_block_local_pin_spans_compare_crlf_and_lf_renderings():
+    from tameru.compress_context import _pin_pattern_block_match_counts
+
+    expression = re.compile(r'same\n\s+"host-2"')
+    source = '      "token": "same"\r\n    "host-2": {'
+    compressed = '      "token": "same"\n    "host-2": {'
+
+    assert _pin_pattern_block_match_counts(
+        source, expression
+    ) == _pin_pattern_block_match_counts(compressed, expression)
+
+
+def test_invalid_restored_ndjson_returns_original(monkeypatch):
+    import tameru.compress_context as cc
+
+    source = '{"host":"db-prod-01","port":5432}\n{"host":"cache-01","port":6379}'
+    invalid = '{"host":"db-prod-01","port":5432}\n{"host":"cache-01",'
+    monkeypatch.setattr(
+        cc, "_crush_json_text", lambda _text, _query: invalid.split("\n", 1)[0]
+    )
+    monkeypatch.setattr(cc, "_restore_fact_lines", lambda _before, _after: invalid)
+
+    assert cc.preprocess_json(source, "What port does db-prod-01 use?") == source
 
 
 def test_recompacting_json_extract_preserves_selected_record_fields():
