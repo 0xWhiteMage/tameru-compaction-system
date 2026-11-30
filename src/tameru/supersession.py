@@ -349,11 +349,22 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     if not confirmed_scopes or not state[1]:
         return False
     path = tuple(p for _indent, p in state[1])
-    for scope, _segment in confirmed_scopes:
-        section, parents = scope
-        if section == state[0] and parents and path[:len(parents)] == parents:
-            return True
-    return False
+    while len(state) <= 11:
+        state.append({})
+    cache = state[11]
+    if not isinstance(cache, dict):
+        cache = {}
+        state[11] = cache
+    key = (id(confirmed_scopes), state[0], path)
+    if key in cache:
+        return cache[key]
+    result = any(
+        section == state[0] and parents and path[:len(parents)] == parents
+        for scope, _segment in confirmed_scopes
+        for section, parents in (scope,)
+    )
+    cache[key] = result
+    return result
 
 
 def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
