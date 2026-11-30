@@ -1988,3 +1988,27 @@ def test_yaml_list_items_render_with_dropped_parent_before_sibling():
         "    other: 1",
         "alpha timeout_ms is now 2000",
     ))
+
+
+def test_markdown_bullet_after_prose_heading_does_not_restore_as_yaml_parent():
+    from tameru.compress_context import _render
+
+    lines = [
+        "Notes: # alpha omega",
+        "- item1",
+        "  detail text",
+        "notes alpha omega are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 0, "text": lines[0], "tokens": 10, "score": 1},
+        {"id": 1, "start": 1, "end": 2, "text": "\n".join(lines[1:3]), "tokens": 10, "score": 1},
+        {"id": 2, "start": 3, "end": 3, "text": lines[3], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert "emit_prefix" not in scored[1]
+    assert _render(lines, scored, kept) == "\n".join((
+        "- item1",
+        "  detail text",
+        "notes alpha omega are now obsolete",
+    ))

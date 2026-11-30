@@ -344,7 +344,19 @@ def _norm_assign_value(val: str) -> str:
     return " ".join(v.casefold().split())
 
 
-def _advance(state: list, line: str) -> str | None:
+def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
+    """The current parent chain has positive settings evidence in an ancestor."""
+    if not confirmed_scopes or not state[1]:
+        return False
+    path = tuple(p for _indent, p in state[1])
+    for scope, _segment in confirmed_scopes:
+        section, parents = scope
+        if section == state[0] and parents and path[:len(parents)] == parents:
+            return True
+    return False
+
+
+def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     """Fold one non-blank line into ``state`` = ``[section, parents, arrays, fence]``.
 
     Returns ``"ini"``/``"yaml"``/``"fence"`` when the line was a header or
@@ -525,7 +537,8 @@ def _advance(state: list, line: str) -> str | None:
     sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
     while state[1] and state[1][-1][0] >= indent:
         if (sequence_item and state[1][-1][0] == indent
-                and not state[1][-1][1].startswith(("fn ", "cls "))):
+                and not state[1][-1][1].startswith(("fn ", "cls "))
+                and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
             break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
@@ -869,7 +882,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         if not line.strip():
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         segment = _config_segment(state, line, kind, in_string)
         if kind:
             if minted is not None and kind == "ini":
@@ -1350,7 +1363,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         if not s:
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         segment = _config_segment(state, line, kind, in_string)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
@@ -1427,7 +1440,31 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     return state
 
 
-def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple) -> bool:
+def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | None,
+                      parser_state: tuple, confirmed_scopes=None) -> tuple:
+    """Scope after the block's first content line, for dependency tests.
+
+    ``enters`` intentionally records the state before the block. At an
+    indentless-sequence boundary that pre-state still contains the mapping
+    key the first dash may either keep (confirmed YAML) or pop (mixed text).
+    """
+    state = _entry_scope_state(entry, segment, in_string, parser_state)
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        _advance(state, line, confirmed_scopes)
+        break
+    names = tuple(p for _indent, p in state[1])
+    occurrences = tuple(
+        state[10].get((state[0], names[:index + 1]), 1)
+        for index in range(len(names))
+    ) if len(state) > 10 else ()
+    return (state[0], tuple(state[1]), occurrences)
+
+
+def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple,
+                       confirmed_scopes=None) -> bool:
     """True when ``opener`` precedes content needing ``element``'s scope."""
     header = opener[2]
     header_code = _code_part(header).rstrip()
@@ -1442,7 +1479,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
         if not line.strip():
             continue
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
+        kind = _advance(state, line, confirmed_scopes)
         _config_segment(state, line, kind, in_string)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
@@ -1637,6 +1674,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                                       segment_enters.get(bid), string_enters.get(bid))):
             stale.add(bid)
 
+    dependency_enters = {
+        i: _dependency_entry(enters[i], texts[i], segment_enters[i],
+                             string_enters[i], parser_enters[i], confirmed_scopes)
+        for i in kept_ids
+        if i in texts and i in enters
+    }
+
     # A stale block still drops — but the scope elements it mints must not
     # go with it: '[database]\nctm = 30000' superseded by a later bare
     # 'ctm = 5000' leaves that line identified only by the dropped header.
@@ -1650,13 +1694,12 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                  and i > bid
                  and ((element[0] == "sec" and element[1] == enters[i][0])
                       or (element[0] == "par"
-                          and _yaml_scope_depends(enters[i][1], enters[i][2]
-                                                  if len(enters[i]) > 2 else (),
-                                                  element)))
+                          and _yaml_scope_depends(dependency_enters[i][1],
+                                                  dependency_enters[i][2], element)))
                  and not any(_opens_with_header(
                      texts[i], element,
                      _entry_scope_state(enters[i], segment_enters[i], string_enters[i], parser_enters[i]),
-                     existing)
+                     existing, confirmed_scopes)
                      for existing in defines.get(i, ()))),
                 None,
             )

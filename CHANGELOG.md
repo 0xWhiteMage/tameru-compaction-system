@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Fix: semicolon-corrupted numeric JSONL records now count as bounded NDJSON candidates, so strict validation declines with the original text instead of missing the format and applying destructive text compaction.
-- Fix: retained YAML sequence items, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
+- Fix: retained YAML sequence items in positively confirmed settings scopes, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
 - Fix: YAML scope paths whose mapping keys contain slashes are now joined unambiguously, so indentless list settings under `services`/`api/targets` cannot be mistaken for settings under `services/api`/`targets`.
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
