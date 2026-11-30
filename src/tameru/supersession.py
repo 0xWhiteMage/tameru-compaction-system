@@ -740,16 +740,16 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
-def _severity_log_assignment(m) -> bool:
+def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
-        # Indented scalar keys are nested configuration evidence; a boolean log prefix is ambiguous only
-        # when it appears at the document margin, where it can follow a bracketed log heading.
+        # Indented scalar keys inside a YAML mapping are nested configuration evidence; otherwise a boolean
+        # log prefix remains ambiguous even when log output indents it after a bracketed heading.
         if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
-            return not m["indent"]
-        # Even a margin-level `DEBUG: false` is ambiguous after a bracketed heading: it can be a real
+            return not (m["indent"] and in_yaml_scope)
+        # Even `DEBUG: false` outside YAML is ambiguous after a bracketed heading: it can be a real
         # setting, but it can also be a boolean log message. Treating it as configuration can delete
         # independent readings, while treating it as a log boundary only preserves more text.
         return _severity_prefixed_key(m["key"])
@@ -812,14 +812,14 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m)
+                        and not _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ()))
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m):
+            if m is not None and _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ())):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)

@@ -1882,6 +1882,22 @@ def test_uppercase_info_colon_boolean_does_not_hide_earlier_readings():
     assert new in result.compressed_text
 
 
+def test_indented_uppercase_info_colon_boolean_outside_yaml_does_not_hide_earlier_readings():
+    from tameru.compress_context import compress_context
+    old = "worker_ready = false"
+    new = "worker_ready = true"
+    doc = "\n".join((
+        "[worker]",
+        "  INFO: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_uppercase_debug_colon_message_still_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"
