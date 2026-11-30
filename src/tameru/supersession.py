@@ -1801,7 +1801,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     if stale:
         kept -= stale
 
-    for i in sorted(kept):
+    for i in kept_ids:
         if i not in dependency_enters:
             continue
         for j, elements in defines.items():
