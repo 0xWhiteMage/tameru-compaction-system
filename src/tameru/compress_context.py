@@ -1292,7 +1292,10 @@ def _search_capped_windows(rx: re.Pattern[str], text: str, overlap: int) -> re.M
         # ``endpos`` looks like end-of-string to a trailing ``\b``. Defer a
         # hit touching a non-final window edge; the overlapping next window
         # classifies it with the following real character in scope.
-        if hit is not None and (hit.end() < end or end == len(text)):
+        if hit is not None and (hit.end() < end or end == len(text) or hit.start() < start + step):
+            # A hit starting before the next window's first position cannot be rediscovered
+            # after ``start`` advances. Classify it now: a boundary false positive only
+            # rejects the line, while dropping it could miss credential material.
             return hit
         if end == len(text):
             return None

@@ -525,6 +525,7 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     assert not cc._outcome_secret_hit("x" * 2100 + accepted)
     assert not cc._outcome_secret_hit("x" * 2100 + " see https://example.com/docs " + "y" * 100)
     assert not cc._outcome_secret_hit("æ" * 2100 + " ordinary unicode diagnostic " + "ø" * 100)
+    assert cc._outcome_secret_hit("x" * 1399 + " xoxb-" + "a" * 2000)  # starts before the overlap advance and touches a window edge
 
     benign_url = "x" * 2100 + " error see https://example.com/docs " + "y" * 100
     benign_unicode = "æ" * 2100 + " error øhhh " + "ø" * 100
