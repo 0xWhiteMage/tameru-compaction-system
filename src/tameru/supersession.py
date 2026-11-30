@@ -1906,21 +1906,16 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
                 scored[j]["sequence_group"] = group
             scored[i]["sequence_group"] = group
             ordered_chain = [chain[index] for index in sorted(chain)]
-            prefix_targets = {}
+            chain_targets = [j for j, _element in ordered_chain] + [i]
             for position, (j, element) in enumerate(ordered_chain):
-                if j in kept:
-                    continue
-                target = next(
-                    (later_j for later_j, _element in ordered_chain[position + 1:]
-                     if later_j in kept),
-                    i,
-                )
-                prefix_targets.setdefault(target, []).append(
-                    ((j, element[1], element[4], element[5]), element[2])
-                )
-            for target, prefix in prefix_targets.items():
-                existing_prefix = scored[target].setdefault("sequence_prefix", [])
-                for item in prefix:
+                # A selected source line still supplies occurrence metadata to its
+                # descendants: after omitted text the renderer must be able to repeat
+                # that source even though it was originally kept. Carry the ancestor
+                # chain on every later sequence row and let the renderer suppress it
+                # while the original context is contiguous.
+                for target in chain_targets[position + 1:]:
+                    existing_prefix = scored[target].setdefault("sequence_prefix", [])
+                    item = ((j, element[1], element[4], element[5]), element[2])
                     if item not in existing_prefix:
                         existing_prefix.append(item)
         kept -= unframed

@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: YAML sequence confirmation is tied to the active mapping occurrence, including evidence introduced by multiline settings, so repeated prose headings cannot inherit an earlier mapping’s confirmation.
 - Fix: unconfirmed sequence bullets now form a prose scope instead of exposing nested example assignments as unscoped settings, preventing Markdown examples beside populated mappings from superseding live values while retained examples keep occurrence-bound bullet provenance exactly once.
 - Fix: cached selection replay can no longer resurrect an unframed sequence example during a later render when its only bullet provenance is screened, preserving the conservative sequence provenance decision.
+- Fix: sequence provenance metadata is retained even when the source bullet was already selected, so a dependent separated by omitted text re-renders its full bullet hierarchy instead of continuing unframed.
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
 - Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.

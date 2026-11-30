@@ -2575,3 +2575,50 @@ def test_sequence_prefix_repeats_for_later_dependent_after_real_gap():
         "- example\n"
         "  retries = 3"
     )
+
+
+def test_selected_sequence_source_prefix_repeats_after_real_gap():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- example",
+        "  omitted note",
+        "  timeout_ms = 100",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": lines[i], "tokens": 3, "score": 1}
+        for i in range(3)
+    ]
+    kept = apply_supersession(scored, {0, 2})
+    assert kept == {0, 2}
+    assert _render(lines, scored, kept) == (
+        "- example\n"
+        "[…]\n"
+        "- example\n"
+        "  timeout_ms = 100"
+    )
+
+
+def test_selected_nested_sequence_sources_repeat_full_hierarchy_after_gap():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- outer",
+        "  - inner",
+        "    omitted note",
+        "    timeout_ms = 100",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": lines[i], "tokens": 3, "score": 1}
+        for i in range(4)
+    ]
+    kept = apply_supersession(scored, {0, 1, 3})
+    assert kept == {0, 1, 3}
+    assert _render(lines, scored, kept) == (
+        "- outer\n"
+        "  - inner\n"
+        "[…]\n"
+        "- outer\n"
+        "  - inner\n"
+        "    timeout_ms = 100"
+    )
