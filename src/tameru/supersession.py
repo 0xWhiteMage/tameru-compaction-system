@@ -863,12 +863,19 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
+            scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
             kind = _advance(scan_state, line)
+            _config_segment(scan_state, line, kind, scan_in_string)
             m = _ASSIGN_RE.match(line)
-            if (kind != "fence" and m and m["op"] == ":"
+            if (kind != "fence" and not scan_in_string and m and m["op"] == ":"
                     and scan_state[0] != _FENCED_SCOPE
+                    and not _TQ_DELIM_RE.search(m["val"])
+                    and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and not _spaced_equals_event(m, line, True)
                     and _distinctive_key(m["key"], m["op"])):
-                key = (_scope_identity(scan_state), m["key"].casefold())
+                identity = _scope_identity(scan_state)
+                occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
+                key = (identity, occurrence, m["key"])
                 yaml_values.setdefault(key, set()).add(_norm_assign_value(m["val"]))
     state: list = ["", [], {}]
     out: set[tuple] = set()
@@ -906,7 +913,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 out.add((identity, segment))
                 if identity[1]:
                     if (m["op"] == ":"
-                            and len(yaml_values.get((identity, m["key"].casefold()), ())) <= 1):
+                            and len(yaml_values.get((identity, state[10].get(identity, 1) if len(state) > 10 else 1, m["key"]), ())) <= 1):
                         out.add(("yamlmap", identity, segment))
                     if len(state) > 10:
                         occurrence = state[10].get(identity, 1)
