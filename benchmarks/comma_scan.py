@@ -51,8 +51,16 @@ def checkout_revision(ignored_paths: list[Path] | None = None) -> tuple[str | No
             text=True,
             timeout=10,
         )
-        status_run = subprocess.run(
-            ["git", "status", "--porcelain", "--"] + pathspecs,
+        tracked_run = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=10,
+        )
+        untracked_run = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--"] + pathspecs,
             cwd=ROOT,
             capture_output=True,
             check=True,
@@ -61,7 +69,8 @@ def checkout_revision(ignored_paths: list[Path] | None = None) -> tuple[str | No
         )
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None, False
-    return revision_run.stdout.strip(), not status_run.stdout
+    return (revision_run.stdout.strip(),
+            not tracked_run.stdout and not untracked_run.stdout)
 
 
 def measure(commas: int) -> float:
