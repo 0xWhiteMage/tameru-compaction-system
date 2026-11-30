@@ -1461,6 +1461,9 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
                     and depends_on_element()):
                 return False
             continue
+        if (element[0] == "par" and re.match(r"\s*-(?:\s|$)", line)
+                and depends_on_element()):
+            return False
         if _ASSIGN_RE.match(line) is not None and depends_on_element():
             return False
     return False

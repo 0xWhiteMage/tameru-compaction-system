@@ -1936,3 +1936,14 @@ def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
     ))
     result = compress_context(doc, "alpha endpoints", ccr=False, citations=False)
     assert "  node:\n    endpoints:" in result.compressed_text
+
+
+def test_yaml_list_items_restore_dropped_parent_before_sibling():
+    scored = _scored(
+        "alpha:\n  node:\n    timeout_ms: 1000\n    endpoints:",
+        "      - item1\n      - item2\n  another:\n    other: 1",
+        "alpha timeout_ms is now 2000",
+    )
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["alpha:", "  node:", "    endpoints:"]
