@@ -10508,6 +10508,10 @@ def _render(
     # non-empty in `lines`, and would earn a bogus marker between two
     # adjacent kept blocks.
     probe_lines = content_lines if content_lines is not None else lines
+    rendered_line_positions = bytearray(len(lines))
+    for rendered_block in order:
+        for position in range(rendered_block["start"], rendered_block["end"] + 1):
+            rendered_line_positions[position] = 1
     inline_short = _inlines_short(marker_fn) if marker_fn is not None else False
     wants_kind = marker_fn is not None and gap_accepts_kind(getattr(marker_fn, "fn", marker_fn))
     unemitted_trust_spans = tuple(
@@ -10756,7 +10760,12 @@ def _render(
                 source_is_contiguous = (
                     occurrence_key[0] in kept
                     and (source_end is None
-                         or not any(ln.strip() for ln in probe_lines[source_end + 1:start]))
+                         or not any(
+                             ln.strip() and not rendered_line_positions[position]
+                             for position, ln in enumerate(
+                                 probe_lines[source_end + 1:start], source_end + 1
+                             )
+                         ))
                 )
                 if source_is_contiguous or occurrence_key in emitted:
                     continue
