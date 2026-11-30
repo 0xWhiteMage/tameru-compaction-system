@@ -743,9 +743,15 @@ def _active_log_boundaries(state: list) -> list:
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
-        # Even `DEBUG: false` is ambiguous after a bracketed heading: it can be a real setting, but it
-        # can also be a boolean log message. Treating it as configuration can delete independent readings,
-        # while treating it as a log boundary only preserves more text.
+        value = _code_part(m["val"]).strip().casefold()
+        key = m["key"].strip()
+        # Indented scalar keys are nested configuration evidence; a boolean log prefix is ambiguous only
+        # when it appears at the document margin, where it can follow a bracketed log heading.
+        if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
+            return not m["indent"]
+        # Even a margin-level `DEBUG: false` is ambiguous after a bracketed heading: it can be a real
+        # setting, but it can also be a boolean log message. Treating it as configuration can delete
+        # independent readings, while treating it as a log boundary only preserves more text.
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
         return False

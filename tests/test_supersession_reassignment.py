@@ -2059,6 +2059,29 @@ def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     assert "notes:\n  endpoints:\n  - prose_item" not in rendered
 
 
+def test_indented_boolean_severity_key_confirms_indentless_sequence_scope():
+    text = "notes:\n  DEBUG: false\n  timeout_ms: 100\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  DEBUG: false",
+        "  timeout_ms: 100",
+        "  endpoints:",
+        "  - item",
+        "notes timeout_ms endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
 def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
     text = "notes:\n  description = \"\"\"\n  detail\n  \"\"\"\n  endpoints:\n  - item"
     scopes = supersession._confirmed_settings_scopes([text])
