@@ -131,6 +131,24 @@ def test_fully_superseded_block_still_drops():
     assert kept == {1}
 
 
+
+
+def test_indentless_lists_under_different_slash_key_paths_do_not_collide():
+    older = (
+        "services:\n"
+        "  api/targets:\n"
+        "  - name: alpha\n"
+        "    timeout_ms: 100"
+    )
+    newer = (
+        "services/api:\n"
+        "  targets:\n"
+        "  - name: beta\n"
+        "    timeout_ms: 200"
+    )
+    assert not _supersedes(newer, older)
+
+
 def test_literal_slash_key_no_collision():
     # "a/b = 1" is one setting, not key b under parent a.
     older = "a:\n  b_longkey = 1"

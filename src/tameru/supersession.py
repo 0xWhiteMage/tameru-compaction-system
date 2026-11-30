@@ -902,7 +902,9 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                                 and state[0] != _FENCED_SCOPE)
         value_shape = bool(assignment_shape
                            and not _spaced_equals_event(m, line, in_setting_scope))
-        par = "/".join(p for _i, p in state[1])
+        # Path components can themselves contain `/` (`api/targets:`), so
+        # join them with another impossible-in-source control separator.
+        par = "\x1e".join(p for _i, p in state[1])
         parent = (state[0] + "/" + par) if state[0] and par else (state[0] or par)
         if len(state) > 10 and state[1]:
             occurrence = state[10].get(_scope_identity(state), 1)
