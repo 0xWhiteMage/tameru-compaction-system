@@ -619,6 +619,91 @@ def test_invalid_restored_ndjson_returns_original(monkeypatch):
     assert cc.preprocess_json(source, "What port does db-prod-01 use?") == source
 
 
+def test_root_json_record_with_own_pin_remains_complete():
+    record = {
+        "name": "db-prod-01",
+        "token": "pinned-token",
+        "spec": {"nullable": None, "empty": []},
+    }
+    text = json.dumps(record, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert json.loads(result.compressed_text) == record
+
+
+def test_nested_json_pin_preserves_the_enclosing_record_when_not_in_a_catalogue():
+    record = {
+        "name": "db-prod-01",
+        "port": 5432,
+        "details": {"token": "pinned-token"},
+        "spec": {"replicas": 3, "nullable": None, "empty": []},
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What port does db-prod-01 use?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-token"],
+    )
+
+    assert not result.fail_open
+    assert json.loads(result.compressed_text)["record"] == record
+
+
+def test_pin_in_scalar_json_array_selects_only_matching_items():
+    record = {
+        "name": "db-prod-01",
+        "aliases": ["pinned-alias"] + [f"alias-{i}" for i in range(20)],
+        "spec": {"nullable": None, "empty": []},
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is db-prod-01?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-alias"],
+    )
+
+    assert not result.fail_open
+    compressed_record = json.loads(result.compressed_text)["record"]
+    aliases = compressed_record["aliases"]
+    assert aliases[0] == "pinned-alias"
+    assert "alias-0" not in aliases
+    assert compressed_record["spec"] == {"nullable": None, "empty": []}
+
+
+def test_pin_in_nested_json_array_filters_the_inner_array():
+    record = {
+        "name": "db-prod-01",
+        "groups": [["pinned-alias"] + [f"alias-{i}" for i in range(20)]],
+    }
+    text = json.dumps({"record": record}, indent=2)
+
+    result = compress_context(
+        text,
+        "What is db-prod-01?",
+        ccr=False,
+        citations=False,
+        pin_patterns=["pinned-alias"],
+    )
+
+    assert not result.fail_open
+    aliases = json.loads(result.compressed_text)["record"]["groups"][0]
+    assert aliases[0] == "pinned-alias"
+    assert "alias-0" not in aliases
+
+
 def test_recompacting_json_extract_preserves_selected_record_fields():
     services = {
         "db-prod-01": {

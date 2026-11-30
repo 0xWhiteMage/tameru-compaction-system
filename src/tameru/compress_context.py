@@ -5885,6 +5885,38 @@ def _shallow_json_pin_view(value: Any) -> Any:
     return value
 
 
+def _json_selectable_catalogue(value: Any) -> bool:
+    """Whether value is a homogeneous catalogue or array selection can filter."""
+    if isinstance(value, list):
+        return len(value) > 1
+    if not isinstance(value, dict) or len(value) <= 1:
+        return False
+    homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
+        isinstance(child, list) for child in value.values()
+    )
+    return homogeneous and not any(
+        str(key) in _JSON_RECORD_SECTION_KEYS for key in value
+    )
+
+
+def _json_pin_confined_to_catalogue(
+    value: Any, pin_selectors: tuple[re.Pattern[str], ...], _depth: int = 0
+) -> bool:
+    """Whether pin evidence is inside a nested selectable catalogue."""
+    if _depth > 6 or not isinstance(value, (dict, list)):
+        return False
+    if _json_selectable_catalogue(value) and _pin_match_json_value(
+        value, pin_selectors
+    ) is True:
+        return True
+    children = value.values() if isinstance(value, dict) else value
+    return any(
+        isinstance(child, (dict, list))
+        and _json_pin_confined_to_catalogue(child, pin_selectors, _depth + 1)
+        for child in children
+    )
+
+
 _JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
 
 
@@ -5895,6 +5927,7 @@ def _crush_value(
     query_selectors: list[re.Pattern[str]] | None = None,
     _preserve_record: bool = False,
     pin_selectors: tuple[re.Pattern[str], ...] = (),
+    _preserve_container: bool = False,
 ) -> Any:
     if _preserve_record:
         # Selection already chose this record as evidence. Its nested arrays,
@@ -5922,9 +5955,23 @@ def _crush_value(
             if pin_scan is None:
                 uncertain = True
                 break
-            direct_match = bool(pin_scan)
+            direct_match = False
             nested_match = False
-            if not direct_match:
+            if pin_scan is True:
+                if isinstance(item, list):
+                    nested_match = True
+                else:
+                    own_pin_scan = _pin_match_json_value(
+                        _shallow_json_pin_view(item), pin_selectors
+                    )
+                    confined_to_catalogue = _json_pin_confined_to_catalogue(
+                        item, pin_selectors
+                    )
+                    if own_pin_scan is not False or not confined_to_catalogue:
+                        direct_match = True
+                    else:
+                        nested_match = True
+            if not direct_match and not nested_match:
                 for selector in query_selectors or []:
                     scan = _selector_in_own_json_fields(item, selector)
                     if scan is None:
@@ -5947,7 +5994,7 @@ def _crush_value(
                 # instead, so structural filtering can continue there.
                 matching.append(
                     _crush_value(
-                        item, depth + 1, query_needles, query_selectors, True, pin_selectors
+                        item, depth + 1, query_needles, query_selectors, True, pin_selectors, _preserve_container
                     )
                 )
             elif nested_match:
@@ -5957,7 +6004,7 @@ def _crush_value(
                 # lose the nested evidence.
                 matching.append(
                     _crush_value(
-                        item, depth + 1, query_needles, query_selectors, False, pin_selectors
+                        item, depth + 1, query_needles, query_selectors, False, pin_selectors, _preserve_container
                     )
                 )
         if uncertain:
@@ -5971,7 +6018,7 @@ def _crush_value(
             return matching
         return [
             _crush_value(
-                x, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors
+                x, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors, _preserve_container
             )
             for x in val
         ]
@@ -5981,6 +6028,17 @@ def _crush_value(
             for child in val.values()
         ):
             return val
+        if pin_selectors:
+            if _pin_match_json_value(
+                _shallow_json_pin_view(val), pin_selectors
+            ) is True:
+                # This object is itself the pinned record, so reducing any of
+                # its fields would make the pinned evidence incomplete.
+                return val
+            if not _preserve_container:
+                container_pin_scan = _pin_match_json_value(val, pin_selectors)
+                if container_pin_scan is not False:
+                    _preserve_container = True
         items = list(val.items())
         omitted_items = 0
         matched_record_keys: set[Any] = set()
@@ -6060,22 +6118,32 @@ def _crush_value(
                 if pin_scan
                 else False
             )
-            if pin_scan is None or own_pin_scan is not False:
-                # Own-field or uncertain pin placement makes this value evidence
-                # as a whole. A match confined to a nested catalogue descends
-                # instead, so unrelated enclosing fields can still compress.
+            confined_to_catalogue = (
+                pin_scan is True
+                and own_pin_scan is False
+                and not isinstance(v, list)
+                and _json_pin_confined_to_catalogue(v, pin_selectors)
+            )
+            if pin_scan is None or (
+                pin_scan is True
+                and not isinstance(v, list)
+                and not confined_to_catalogue
+            ):
+                # Own-field, non-catalogue, or uncertain pin placement makes this
+                # value evidence as a whole. Arrays and nested catalogues descend
+                # so their own item/record selection can prune unrelated entries.
                 out[k] = v
                 continue
-            if v is None:
+            if not _preserve_container and v is None:
                 continue
-            if isinstance(v, list) and not v:
+            if not _preserve_container and isinstance(v, list) and not v:
                 continue
             if isinstance(v, str) and not re.search(r"\s", v):
                 # Opaque values are commonly hashes, tokens or identifiers;
                 # shortening or dropping them destroys their exact meaning.
                 out[k] = v
                 continue
-            if isinstance(v, str) and len(v) > 200:
+            if not _preserve_container and isinstance(v, str) and len(v) > 200:
                 if (query_selectors and any(
                     selector.search(v) for selector in query_selectors
                 )) or (pin_selectors and any(
@@ -6093,7 +6161,13 @@ def _crush_value(
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
             out[k] = _crush_value(
-                v, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors
+                v,
+                depth + 1,
+                query_needles,
+                query_selectors,
+                _preserve_record,
+                pin_selectors,
+                _preserve_container or pin_scan is True,
             )
         if omitted_items:
             marker = "..."
@@ -8070,24 +8144,54 @@ def _pin_line_parts(view_text: str) -> tuple[list[tuple[int, int]], list[str]]:
     return line_bounds, logical_lines
 
 
+def _lf_position_mapper(text: str):
+    """Map offsets in ``text`` onto offsets in its LF-normalized rendering."""
+    pair_starts = [match.start() for match in re.finditer("\r\n", text)]
+    pair_ends = [start + 2 for start in pair_starts]
+
+    def convert(pos: int) -> int:
+        collapsed = bisect.bisect_right(pair_ends, pos)
+        pair_index = bisect.bisect_right(pair_starts, pos) - 1
+        inside_pair = (
+            pair_index >= 0
+            and pair_starts[pair_index] < pos < pair_starts[pair_index] + 2
+        )
+        return pos - collapsed - (1 if inside_pair else 0)
+
+    return convert
+
+
 def _pin_pattern_block_match_counts(
     text: str, expression: re.Pattern[str]
 ) -> collections.Counter[str]:
-    """Count each exact pin span under block-local regex semantics.
+    """Count exact pin spans under block-local regex semantics.
 
     Pins may be authored against the raw payload or its newline-normalized
-    rendering. Count both views without double-counting a span present in
-    each, and compare spans by their LF-normalized text.
+    rendering. Matches are deduplicated by their LF-normalized text span, so
+    the same physical occurrence is counted once while distinct occurrences
+    found only in different newline views still count separately.
     """
-    counts: collections.Counter[str] = collections.Counter()
-    views = {text, _norm_newlines(text)}
-    for view in views:
-        view_counts: collections.Counter[str] = collections.Counter()
-        for block in _segment_blocks_memo(view.split("\n")):
+    normalized = _norm_newlines(text)
+    occurrences: dict[tuple[int, str], str] = {}
+    for view, mapper in (
+        (text, _lf_position_mapper(text)),
+        (normalized, lambda pos: pos),
+    ):
+        lines = view.split("\n")
+        line_offsets = []
+        offset = 0
+        for line in lines:
+            line_offsets.append(offset)
+            offset += len(line) + 1
+        for block in _segment_blocks_memo(lines):
+            block_offset = line_offsets[block["start"]]
             for match in expression.finditer(block["text"]):
-                view_counts[_norm_newlines(match.group(0))] += 1
-        for span, count in view_counts.items():
-            counts[span] = max(counts[span], count)
+                span = _norm_newlines(match.group(0))
+                start = mapper(block_offset + match.start())
+                occurrences[(start, span)] = span
+    counts: collections.Counter[str] = collections.Counter()
+    for span in occurrences.values():
+        counts[span] += 1
     return counts
 
 
