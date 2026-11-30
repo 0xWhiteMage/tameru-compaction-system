@@ -1674,7 +1674,8 @@ def _frames_folded_marker(count: int, indent: str) -> str:
 
 
 def _fold_trace_run(
-    run: list[str], src: list[int], idx: list[int], hits: set[int]
+    run: list[str], src: list[int], idx: list[int], hits: set[int],
+    pinned_src: frozenset[int] = frozenset(),
 ) -> tuple[list[str], list[int]]:
     """Fold the frame runs of one stack-trace run. ``hits`` holds the source indices a query selects (kept first)."""
     n = len(run)
@@ -1724,6 +1725,9 @@ def _fold_trace_run(
                 if not _is_framework_frame(run[a]):
                     keep.add(j)  # the first frame outside the framework (the caller's own code)
                     break
+            for j, (a, b) in enumerate(span):
+                if any(src[pos] in pinned_src for pos in range(a, b)):
+                    keep.add(j)
             room = min(_FRAME_FOLD_MIN - 1 - len(keep), _FRAME_HIT_SLOTS)  # query-matching frames kept
             if room > 0:
                 for j, (a, _b) in enumerate(span):
@@ -5442,9 +5446,17 @@ def _outcome_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str,
     return _outcome_lines_scan(lines)
 
 
-def structural_log_pass(lines: list[str]) -> list[str]:
+def structural_log_pass(
+    lines: list[str], pinned_source_indices: frozenset[int] = frozenset()
+) -> list[str]:
     """The always-on STRUCTURAL log pass (1.10.0): progress removal, ``[×N]`` template collapse with the last instance kept, and per-cause stack folding. It is :func:`preprocess_logs` with no query: it never drops a distinct error line, an exception head, a ``Caused by`` / inner-exception message, ``... N more``, or the first frame outside the framework, and it is idempotent."""
-    return preprocess_logs(_fold_build_noise(lines), "", structural=True)
+    # Build-noise folding changes line positions. Until that pass carries a
+    # positional map, pinned input skips only that fold; template and trace
+    # folding below still apply to every unpinned line.
+    base = lines if pinned_source_indices else _fold_build_noise(lines)
+    return preprocess_logs(
+        base, "", structural=True, pinned_source_indices=pinned_source_indices
+    )
 
 
 def preprocess_logs(
@@ -5495,7 +5507,10 @@ def preprocess_logs(
         if not trace:
             return
         # 1.10.0: per-cause chain folding (heads, messages and "... N more" are kept; frame runs fold).
-        folded, folded_src = _fold_trace_run(trace, trace_src, trace_idx, query_match_source_indices)
+        folded, folded_src = _fold_trace_run(
+            trace, trace_src, trace_idx, query_match_source_indices,
+            pinned_src=pinned_source_indices,
+        )
         out.extend(folded)
         out_src.extend(folded_src)
         trace = []
@@ -5506,10 +5521,6 @@ def preprocess_logs(
     # The memoised fingerprint() is shared so each line is still fingerprinted once.
     fact_protected_src = _fact_protected_set(lines, fingerprint)
     pinned_source_indices = frozenset(i for i in pinned_source_indices if 0 <= i < len(lines))
-    pinned_fingerprints = {
-        fingerprint(lines[i]) for i in pinned_source_indices
-    }
-    pinned_fingerprints.discard(None)
     # First pass: drop progress bars but remember whether we saw any. A
     # protected line is exempt — a "%" column in a landmark row (nodetool's
     # Owns%, an mtr hop's loss%) reads as a bar to the shape check but is the
@@ -5590,7 +5601,9 @@ def preprocess_logs(
     protected_inst: dict[str, str] = {}
 
     short_counts: dict[str, int] = {}
-    for line in kept_lines:
+    for index, line in enumerate(kept_lines):
+        if kept_src[index] in pinned_source_indices:
+            continue
         fp = fingerprint(line)
         if fp:
             short_counts[fp] = short_counts.get(fp, 0) + 1
@@ -5623,6 +5636,7 @@ def preprocess_logs(
         if kept_src[i] in pinned_source_indices:
             # Caller-pinned source lines are positional evidence: they stay
             # verbatim even when surrounding unpinned copies may still fold.
+            protected_out_indices.add(len(out))
             out.append(line)
             out_src.append(kept_src[i])
             i += 1
@@ -5640,7 +5654,7 @@ def preprocess_logs(
         # texts are still DISTINCT entries, so collapsing them orphans
         # the member lines of the folded entries.
         is_array_header = line.lstrip().startswith("[[") and line.rstrip().endswith("]]")
-        if fp and fp not in pinned_fingerprints and not is_array_header and short_counts.get(fp, 0) >= collapse_floor and (_template_long_enough(line) or (short_counts.get(fp, 0) >= 5 and sum(ch.isalpha() for ch in line) >= 2 and "=" not in line)):
+        if fp and not is_array_header and short_counts.get(fp, 0) >= collapse_floor and (_template_long_enough(line) or (short_counts.get(fp, 0) >= 5 and sum(ch.isalpha() for ch in line) >= 2 and "=" not in line)):
             if fp in exemplar_idx:
                 seen[fp] += 1
                 last_seen[fp] = line
@@ -7482,10 +7496,15 @@ def _compact_progress_line(line: str) -> str:
     return prefix + f"[progress x{len(run)}: {summary}{tail}]" + (f" {counter}" if counter else "")
 
 
-def _compact_progress_lines(lines: list[str]) -> list[str]:
-    """``_compact_progress_line`` over ``lines`` (the same list object when no line qualifies)."""
+def _compact_progress_lines(
+    lines: list[str], protected_indices: frozenset[int] = frozenset()
+) -> list[str]:
+    """``_compact_progress_line`` over unprotected ``lines`` (the same list object when no line qualifies)."""
     if any(len(ln) >= 40 and _PROGRESS_GLYPH_RE.match(ln) for ln in lines):
-        return [_compact_progress_line(ln) for ln in lines]
+        return [
+            ln if index in protected_indices else _compact_progress_line(ln)
+            for index, ln in enumerate(lines)
+        ]
     return lines
 
 
@@ -7494,7 +7513,9 @@ _REPEAT_UNIT_MIN_CHARS = 20
 _REPEAT_MIN_COUNT = 3
 
 
-def _fold_repeated_sentences(lines: list[str]) -> list[str]:
+def _fold_repeated_sentences(
+    lines: list[str], pinned_source_indices: frozenset[int] = frozenset()
+) -> list[str]:
     """Fold a line made of one unit repeated back to back into "[\u00d7N] unit".
 
     Language-independent: uses the line's own repeated whitespace period, not a
@@ -7504,7 +7525,7 @@ def _fold_repeated_sentences(lines: list[str]) -> list[str]:
     fact_protected = _fact_protected_set(lines)
     for index, line in enumerate(lines):
         t = " ".join(line.split())
-        if index not in fact_protected and len(t) >= _REPEAT_LINE_MIN_CHARS:
+        if index not in fact_protected and index not in pinned_source_indices and len(t) >= _REPEAT_LINE_MIN_CHARS:
             u = t + " "
             p = (u + u).find(u, 1)
             if (
@@ -7555,7 +7576,7 @@ def _pinned_source_line_indices(lines: list[str], pin_blocks: tuple[str, ...]) -
     for index, line in enumerate(lines):
         by_first_line.setdefault(line, []).append(index)
     protected: set[int] = set()
-    for block in pin_blocks:
+    for block in dict.fromkeys(pin_blocks):
         if not block:
             continue
         block_lines = block.split("\n")
@@ -7570,10 +7591,9 @@ def _preprocess_scan(
     text: str, query: str, content_hint: str | None = None, *, pin_blocks: tuple[str, ...] = ()
 ) -> tuple[list[str], str]:
     lines = _norm_newlines(text).split("\n")
-    if not pin_blocks:
-        lines = _compact_progress_lines(lines)
-    kind = _HINT_ROUTES.get(content_hint) or route_content_type(lines)
     pinned_indices = _pinned_source_line_indices(lines, pin_blocks)
+    lines = _compact_progress_lines(lines, pinned_indices)
+    kind = _HINT_ROUTES.get(content_hint) or route_content_type(lines)
     if kind == "log":
         return preprocess_logs(lines, query, pinned_source_indices=pinned_indices), kind
     if kind == "code":
@@ -7591,7 +7611,7 @@ def _preprocess_scan(
         processed = preprocess_flat_records(text, query)
         if processed != text:
             return processed.split("\n"), kind
-        lines = _fold_repeated_sentences(lines)
+        lines = _fold_repeated_sentences(lines, pinned_indices)
         query_text = query or ""
         distinctive_terms = [
             term
@@ -8300,7 +8320,9 @@ def _count_pin_block_occurrences(text: str, part: str) -> int:
         line_end = end == len(text) or text[end] == "\n" or text.startswith("\r\n", end)
         if (pos == 0 or text[pos - 1] == "\n") and line_end:
             count += 1
-        pos += 1
+        # Line-boundary occurrences cannot overlap another valid occurrence;
+        # rescanning from the next byte made repeated pinned blocks quadratic.
+        pos = end
 
 
 def _source_pin_texts(
@@ -14968,14 +14990,15 @@ def _split_into_lines(
         # (Perf, v1.4.0: preprocess() output was computed and then discarded
         # on this path — ~0.4 s of log collapsing per 650 KB — so it is not
         # run at all; the result is identical.)
-        lines = _compact_progress_lines(text.split("\n"))
+        raw_lines = text.split("\n")
+        pinned_indices = _pinned_source_line_indices(raw_lines, _PINNED_BLOCK_TEXTS.get())
+        lines = _compact_progress_lines(raw_lines, pinned_indices)
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
-        if content_type == "log" and not _PINNED_LINES.get():
-            # (pins active: the caller's pinned blocks are located in the ORIGINAL line structure, so nothing is folded)
+        if content_type == "log":
             # 1.10.0: the STRUCTURAL pass (progress removal, [×N] template collapse, per-cause frame folding)
             # runs for every log/trace route whatever the query; only query-driven selection is skipped.
-            folded = structural_log_pass(lines)
+            folded = structural_log_pass(lines, pinned_indices)
             if folded != lines:
                 lines = folded
                 recall_base = "\n".join(lines)
@@ -14990,7 +15013,7 @@ def _split_into_lines(
                     "reason": "complete JSON records selected",
                 }
         elif content_type == "text":
-            lines = _fold_repeated_sentences(lines)
+            lines = _fold_repeated_sentences(lines, pinned_indices)
             # 1.10.0: compile / resolve / download / passing-test noise in text-routed tool output is
             # folded the same way a log route folds it (counts, never the failures).
             folded = _fold_build_noise(lines) if not _PINNED_LINES.get() else lines

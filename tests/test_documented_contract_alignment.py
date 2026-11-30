@@ -3,7 +3,13 @@ import re
 
 import pytest
 
-from tameru.compress_context import compress_context, route_content_type
+from tameru.compress_context import (
+    _compact_progress_lines,
+    _fold_repeated_sentences,
+    compress_context,
+    preprocess_logs,
+    route_content_type,
+)
 from tameru.transcript import apply_extractive_tool_prune
 
 
@@ -553,6 +559,54 @@ def test_csv_pins_survive_structured_row_reduction(pin_kind):
     if pin_kind == "recent":
         assert "0,cust0,0.00,eu" in result.compressed_text
     assert len(result.compressed_text) < len(text)
+
+
+def test_pinned_repeat_copy_is_verbatim_and_not_counted():
+    lines = ["INFO repeated event value"] * 6
+
+    assert preprocess_logs(lines, "", pinned_source_indices=frozenset({2})) == [
+        "[×5] INFO repeated event value",
+        "INFO repeated event value",
+    ]
+
+
+def test_progress_compaction_skips_only_pinned_lines():
+    pinned = "." * 50
+    unpinned = "F" + "." * 49
+
+    got = _compact_progress_lines([pinned, unpinned], frozenset({0}))
+
+    assert got[0] == pinned
+    assert got[1].startswith("[progress x50:")
+
+
+def test_pinned_trace_frame_and_repeated_prose_line_are_not_folded():
+    trace = ["Traceback (most recent call last):"]
+    trace.extend(f'  File "app{i}.py", line {i}, in worker' for i in range(6))
+    trace.append("RuntimeError: boom")
+    got = preprocess_logs(trace, "", pinned_source_indices=frozenset({4}))
+    assert '  File "app3.py", line 3, in worker' in got
+
+    repeated = "alpha beta gamma delta " * 5
+    assert _fold_repeated_sentences([repeated], frozenset({0})) == [repeated]
+
+
+def test_multiline_csv_record_fails_open_with_pins():
+    rows = ["id,note", '1,"start alpha\n\nmiddle beta\nend gamma"']
+    rows.extend(f"{i + 2},routine{i}" for i in range(20))
+    text = "\n".join(rows) + "\n"
+
+    result = compress_context(
+        text,
+        "find beta in note",
+        pin_patterns=["id,note"],
+        ccr=False,
+        citations=False,
+    )
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "pinned multiline delimited records" in result.reasons[0]
 
 
 def test_block_anchored_json_pin_loss_fails_open():

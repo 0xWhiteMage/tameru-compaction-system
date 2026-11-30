@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from .content_cache import _engine_version, content_memo
+import csv
 import hashlib
+import io
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Mapping
 
@@ -192,6 +194,26 @@ def _profile_input(text: str, limits: IndustrialLimits | None = None) -> InputPr
     )
 
 
+def _delimited_has_multiline_records(value: str, format_name: str) -> bool:
+    """Whether CSV/TSV records contain embedded newlines that line selection cannot cut safely."""
+    if format_name not in {"csv", "tsv"}:
+        return False
+    try:
+        rows = csv.reader(
+            io.StringIO(value),
+            delimiter="," if format_name == "csv" else "	",
+        )
+        return any(
+            "\n" in field or "\r" in field
+            for row in rows
+            for field in row
+        )
+    except csv.Error:
+        # A parser/field-size failure is uncertainty about record framing;
+        # pinned input must not fall through to line selection either.
+        return True
+
+
 def industrial_preprocess(
     text: str,
     query: str,
@@ -225,6 +247,8 @@ def industrial_preprocess(
         return fail_open("malformed surrogate code point detected")
     if profile.format == 'yaml' and yaml_requires_original(value):
         return fail_open('YAML anchors and aliases require the original document')
+    if preserve_pins and _delimited_has_multiline_records(value, profile.format):
+        return fail_open("pinned multiline delimited records require the original document")
     if preserve_pins:
         # Caller-pinned blocks are positional source evidence. Row/report
         # adapters select and re-emit records before block pinning runs, so
