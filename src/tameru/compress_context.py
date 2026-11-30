@@ -8930,10 +8930,10 @@ def _bounded_tool_meta(meta: dict) -> dict:
 
     out_chars = 2  # empty object braces
     for key, value in (item[1] for item in ordered):
-        # Once even the smallest possible field (``,"":0``) cannot fit, no
+        # Once even the smallest possible field (``,"":0`` — five chars) cannot fit, no
         # later field can fit either; stop instead of scanning an unbounded
         # tail of metadata that can never be emitted.
-        if out and out_chars + 6 > _TOOL_META_MAX_CHARS:
+        if out and out_chars + 5 > _TOOL_META_MAX_CHARS:
             break
         if _tool_meta_value_is_directive(str(key)):
             continue

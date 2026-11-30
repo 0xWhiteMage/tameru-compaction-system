@@ -350,6 +350,13 @@ def test_oversized_meta_key_is_skipped_before_it_can_consume_the_line_budget():
     assert len(_compact_json(bounded)) <= 400
 
 
+def test_exactly_fitting_meta_field_is_not_dropped():
+    long_key = "K" * 387
+    bounded = _bounded_tool_meta({long_key: "x", "": 0})
+    assert bounded == {long_key: "x", "": 0}
+    assert len(_compact_json(bounded)) == 400
+
+
 def test_fail_open_returns_the_callers_wrapper_untouched():
     raw = _terminal(exit_code=1)
     result = _compress(raw, "continue")
