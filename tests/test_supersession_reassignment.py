@@ -2106,6 +2106,22 @@ def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     assert "notes:\n  endpoints:\n  - prose_item" not in rendered
 
 
+def test_indented_boolean_under_colon_log_heading_remains_a_boundary():
+    from tameru.compress_context import compress_context
+    old = "  state = false"
+    new = "  state = true"
+    doc = "\n".join((
+        "worker_log:",
+        "  INFO: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "state", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_indented_boolean_severity_key_confirms_indentless_sequence_scope():
     text = "notes:\n  DEBUG: false\n  timeout_ms: 100\n  endpoints:\n  - item"
     scopes = supersession._confirmed_settings_scopes([text])

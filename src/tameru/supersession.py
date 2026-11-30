@@ -741,6 +741,22 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
+def _confirmed_yaml_mapping_scope(state: list, confirmed_scopes) -> bool:
+    """Positive evidence that the current parent chain is a YAML mapping.
+
+    The first confirmation scan is optimistic so later independent settings can
+    establish the chain; subsequent passes require that established evidence.
+    """
+    if not state[1]:
+        return False
+    if confirmed_scopes is None:
+        return True
+    section = state[0]
+    path = tuple(p for _indent, p in state[1])
+    segment = state[7] if len(state) > 7 else None
+    return any(("yamlmap", (section, path[:depth]), segment) in confirmed_scopes for depth in range(1, len(path) + 1))
+
+
 def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
@@ -783,7 +799,8 @@ def _config_segment_state(state: list) -> None:
         state[6] = 0
 
 
-def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
+                    confirmed_scopes: set[tuple] | None = None) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -813,14 +830,14 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ()))
+                        and not _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes))
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if kind != "fence" and m is not None and _severity_log_assignment(m, bool(state[1] if len(state) > 1 else ())):
+            if kind != "fence" and m is not None and _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes)):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
@@ -873,9 +890,12 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             if settings_evidence:
                 identity = _scope_identity(state)
                 out.add((identity, segment))
-                if identity[1] and len(state) > 10:
-                    occurrence = state[10].get(identity, 1)
-                    out.add(("yamlseq", identity[0], identity[1], occurrence))
+                if identity[1]:
+                    if m["op"] == ":":
+                        out.add(("yamlmap", identity, segment))
+                    if len(state) > 10:
+                        occurrence = state[10].get(identity, 1)
+                        out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
 
@@ -897,7 +917,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -1378,7 +1398,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1494,7 +1514,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        _config_segment(state, line, kind, in_string)
+        _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
                 state[0] == opener[1]
