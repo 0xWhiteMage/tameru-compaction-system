@@ -5004,11 +5004,8 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
     dashes = 0
     while dashes < len(text) and text[dashes] == "-" and dashes < 3:
         dashes += 1
-    text = text[dashes:].lstrip().lower()
-    for word in ("doc", "docs", "see also", "ref", "reference", "link"):
-        if text.startswith(word) and text[len(word):].lstrip().startswith(":"):
-            return True
-    return False
+    text = text[dashes:].lstrip()
+    return _OUTCOME_DOC_LINK_RE.match(text) is not None
 
 
 def _outcome_is_error_line(ln: str) -> bool:
