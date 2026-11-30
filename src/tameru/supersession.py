@@ -1512,10 +1512,12 @@ def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | 
     state = _entry_scope_state(entry, segment, in_string, parser_state)
     for line in (text or "").split("\n"):
         stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
+        if not stripped:
             continue
         kind = _advance(state, line, confirmed_scopes)
         _config_segment(state, line, kind, in_string)
+        if stripped.startswith(("#", ";")):
+            continue
         break
     names = tuple(p for _indent, p in state[1])
     occurrences = tuple(
@@ -1860,28 +1862,35 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             parents = dependency_enters[i][1]
             occurrences = dependency_enters[i][2]
             path = tuple(parent for _indent, parent in parents)
-            candidates = []
-            for index in range(len(path) - 1, -1, -1):
-                if not path[index].startswith(_PROSE_SEQUENCE_PARENT):
+            required = []
+            for index, parent in enumerate(path):
+                if not parent.startswith(_PROSE_SEQUENCE_PARENT):
                     continue
-                key = (path[index], path[:index + 1], occurrences[:index + 1])
-                candidates.extend(
+                key = (parent, path[:index + 1], occurrences[:index + 1])
+                candidates = [
                     (j, element) for j, element in provenance_by_key.get(key, ())
                     if j < i and j not in stale and j not in kept
-                )
+                ]
                 if candidates:
-                    break
-            if not candidates:
+                    required.append(max(candidates, key=lambda item: item[0]))
+            if not required:
                 continue
-            j, element = max(candidates, key=lambda item: item[0])
-            if scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop":
+            if any(scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop"
+                   for j, _element in required):
                 unframed.add(i)
                 continue
-            opener = element[2]
-            if opener not in scored[i].get("text", ""):
-                scored[i]["text"] = opener + "\n" + scored[i].get("text", "")
             prefix_lines = scored[i].setdefault("emit_prefix", [])
-            if opener not in prefix_lines:
-                prefix_lines.append(opener)
+            missing = []
+            for _j, element in required:
+                opener = element[2]
+                if opener not in missing:
+                    missing.append(opener)
+                if opener not in prefix_lines:
+                    prefix_lines.append(opener)
+            body = scored[i].get("text", "")
+            for opener in reversed(missing):
+                if opener not in body:
+                    body = opener + "\n" + body
+            scored[i]["text"] = body
         kept -= unframed
     return kept

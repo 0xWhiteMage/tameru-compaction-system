@@ -2238,3 +2238,33 @@ def test_dedented_fence_closes_uncertain_sequence_scope():
     kind = supersession._advance(state, "```powershell")
     supersession._config_segment(state, "```powershell", kind)
     assert not supersession._in_prose_sequence(state)
+
+
+def test_dependency_scope_observes_markdown_heading_boundary():
+    entry = ("", ((0, "\x1fprose-sequence - example"),), (1,))
+    segment = (0, 0, False, None)
+    scope = supersession._dependency_entry(
+        entry, "### Next section\n  timeout_ms = 100", segment, None, (None, None)
+    )
+    assert not any(
+        parent.startswith("\x1fprose-sequence") for _indent, parent in scope[1]
+    )
+
+
+def test_nested_sequence_restores_full_bullet_hierarchy():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- outer",
+        "  - inner",
+        "    timeout_ms = 100",
+        "ordinary filler",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": line, "tokens": 3, "score": 1}
+        for i, line in enumerate(lines)
+    ]
+    kept = apply_supersession(scored, {2, 3})
+    assert scored[2]["emit_prefix"] == ["- outer", "  - inner"]
+    rendered = _render(lines, scored, kept)
+    assert "- outer\n  - inner\n    timeout_ms = 100" in rendered
