@@ -2211,9 +2211,12 @@ def test_repeated_sequence_labels_restore_their_own_occurrence():
         {"id": i, "start": i, "end": i, "text": line, "tokens": 3, "score": 1}
         for i, line in enumerate(lines)
     ]
+    from tameru.compress_context import _render
+
     kept = apply_supersession(scored, {1, 4})
-    assert 0 in kept
-    assert 3 in kept
+    rendered = _render(lines, scored, kept)
+    assert "- example\n  timeout_ms = 100" in rendered
+    assert "-   example\n  timeout_ms = 200" in rendered
 
 
 def test_markdown_heading_closes_uncertain_sequence_scope():
@@ -2265,8 +2268,6 @@ def test_nested_sequence_restores_full_bullet_hierarchy():
         for i, line in enumerate(lines)
     ]
     kept = apply_supersession(scored, {2, 3})
-    assert 0 in kept
-    assert 1 in kept
     rendered = _render(lines, scored, kept)
     assert "- outer\n  - inner\n    timeout_ms = 100" in rendered
 
@@ -2285,8 +2286,6 @@ def test_uncertain_sequence_restores_nested_mapping_block():
         for i, line in enumerate(lines)
     ]
     kept = apply_supersession(scored, {2, 3})
-    assert 0 in kept
-    assert 1 in kept
     rendered = _render(lines, scored, kept)
     assert "- example\n  config:\n    timeout_ms = 100" in rendered
 
@@ -2305,7 +2304,6 @@ def test_consecutive_sequence_dependents_share_one_source_bullet():
         for i, line in enumerate(lines)
     ]
     kept = apply_supersession(scored, {1, 2, 3})
-    assert 0 in kept
     rendered = _render(lines, scored, kept)
     assert rendered.count("- example") == 1
     assert "- example\n  timeout_ms = 100\n  retries = 3" in rendered
@@ -2352,5 +2350,23 @@ def test_sole_sequence_dependent_restores_source_bullet():
         {"id": 1, "start": 1, "end": 1, "text": lines[1], "tokens": 3, "score": 1},
     ]
     kept = apply_supersession(scored, {1})
-    assert kept == {0, 1}
+    assert kept == {1}
     assert _render(lines, scored, kept) == "- example\n  timeout_ms = 100"
+
+
+def test_missing_outer_sequence_prefix_precedes_surviving_inner_bullet():
+    from tameru.compress_context import _render
+
+    lines = [
+        "- outer",
+        "  - inner",
+        "    timeout_ms = 100",
+        "ordinary filler",
+    ]
+    scored = [
+        {"id": i, "start": i, "end": i, "text": line, "tokens": 3, "score": 1}
+        for i, line in enumerate(lines)
+    ]
+    kept = apply_supersession(scored, {1, 2, 3})
+    rendered = _render(lines, scored, kept)
+    assert rendered.startswith("- outer\n  - inner\n    timeout_ms = 100")

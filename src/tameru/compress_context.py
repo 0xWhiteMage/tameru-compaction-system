@@ -10583,6 +10583,7 @@ def _render(
     # next kept block must not repeat them — a duplicated `[[array]]`
     # header would mint a second TOML entry.
     inlined_gap: list[str] = []
+    emitted_sequence_prefixes: dict[Any, set] = {}
 
     def _gap(lo: int, hi: int) -> list[str] | None:
         nonlocal inlined_gap
@@ -10741,7 +10742,16 @@ def _render(
         # it, since a mutation of this block's text never reaches output.
         # A short gap already inlined holds the same header line — emit it
         # once: a repeated `[[array]]` header mints a second TOML entry.
-        prefix_lines = b.get("emit_prefix") or ()
+        prefix_lines = list(b.get("emit_prefix") or ())
+        group = b.get("sequence_group")
+        if group is not None:
+            emitted = emitted_sequence_prefixes.setdefault(group, set())
+            for occurrence_key, prefix_line in b.get("sequence_prefix") or ():
+                if occurrence_key in emitted:
+                    continue
+                emitted.add(occurrence_key)
+                if prefix_line not in prefix_lines:
+                    prefix_lines.append(prefix_line)
         if inlined_gap or prefix_lines:
             # The restored prefix (or an inlined gap) supplies the block's
             # scope — but only mark the positions whose header text was

@@ -1866,7 +1866,6 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             path = tuple(parent for _indent, parent in parents)
             if not any(parent.startswith(_PROSE_SEQUENCE_PARENT) for parent in path):
                 continue
-            required = []
             chain = {}
             first_sequence = min(
                 index for index, parent in enumerate(path)
@@ -1880,10 +1879,7 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     if j < i and j not in stale
                 ]
                 if candidates:
-                    chosen = max(candidates, key=lambda item: item[0])
-                    chain[index] = chosen
-                    if chosen[0] not in kept:
-                        required.append(chosen)
+                    chain[index] = max(candidates, key=lambda item: item[0])
             if first_sequence not in chain:
                 continue
             if any(scored[j].get("trust_risk") or scored[j].get("freeze_decision") == "drop"
@@ -1895,7 +1891,20 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
             for j, _element in chain.values():
                 scored[j]["sequence_group"] = group
             scored[i]["sequence_group"] = group
-            for j, _element in required:
-                kept.add(j)
+            ordered_chain = [chain[index] for index in sorted(chain)]
+            prefix_targets = {}
+            for position, (j, element) in enumerate(ordered_chain):
+                if j in kept:
+                    continue
+                target = next(
+                    (later_j for later_j, _element in ordered_chain[position + 1:]
+                     if later_j in kept),
+                    i,
+                )
+                prefix_targets.setdefault(target, []).append(
+                    ((element[1], element[4], element[5]), element[2])
+                )
+            for target, prefix in prefix_targets.items():
+                scored[target].setdefault("sequence_prefix", []).extend(prefix)
         kept -= unframed
     return kept
