@@ -5856,7 +5856,6 @@ def _crush_value(
             )
         ):
             direct_matches = []
-            direct_selector_indexes: set[int] = set()
             for key, child in items:
                 matched_indexes = {
                     index
@@ -5865,7 +5864,6 @@ def _crush_value(
                 }
                 if matched_indexes:
                     direct_matches.append((key, child))
-                    direct_selector_indexes.update(matched_indexes)
             if direct_matches:
                 # A non-homogeneous object is one record (for example a value
                 # plus its unit), not a catalogue, so it is never cut apart
@@ -5880,8 +5878,8 @@ def _crush_value(
                     if key in direct_keys:
                         continue
                     child_matches = False
-                    for index in direct_selector_indexes:
-                        scan = _selector_in_json_value(child, query_selectors[index])
+                    for selector in query_selectors:
+                        scan = _selector_in_json_value(child, selector)
                         if scan is None:
                             uncertain = True
                             break
