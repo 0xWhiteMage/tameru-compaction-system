@@ -36,13 +36,13 @@ def test_checkout_revision_rejects_tracked_changes(tmp_path, monkeypatch):
 
     module = _load_comma_scan()
     monkeypatch.setattr(module, "ROOT", tmp_path)
-    artifact = tmp_path / "benchmarks" / "*.json"
+    artifact = tmp_path / "benchmarks" / "[ab].json"
     artifact.parent.mkdir()
     artifact.write_text("{}\n", encoding="utf-8")
 
     assert module.checkout_revision([artifact])[1]
 
-    unrelated = tmp_path / "benchmarks" / "unrelated.json"
+    unrelated = tmp_path / "benchmarks" / "a.json"
     unrelated.write_text("{}\n", encoding="utf-8")
     assert not module.checkout_revision([artifact])[1]
 
