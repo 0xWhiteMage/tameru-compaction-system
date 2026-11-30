@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import statistics
 import sys
 import time
@@ -27,6 +28,7 @@ REPS = 5
 RATIO_CEILING = 30.0
 RUNTIME_ENVIRONMENT_KEYS = ("python_implementation", "python_version", "machine")
 RUNNER_ENVIRONMENT_KEYS = ("host", "platform", "cpu_count")
+_SOURCE_REVISION_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def measure(commas: int) -> float:
@@ -87,6 +89,9 @@ def main() -> int:
         help="report standalone measurements when host, platform or CPU count differs",
     )
     args = parser.parse_args()
+    if (args.source_revision is not None
+            and _SOURCE_REVISION_RE.fullmatch(args.source_revision) is None):
+        parser.error("--source-revision must be a full commit hash")
     if args.write and not args.source_revision:
         parser.error("--write requires --source-revision")
     if args.verify_against and not args.source_revision:
@@ -106,7 +111,8 @@ def main() -> int:
             "python_implementation", "python_version",
         }
         if (baseline.get("sizes") != list(SIZES) or baseline.get("version") != 2
-                or not baseline.get("source_revision")
+                or not isinstance(baseline.get("source_revision"), str)
+                or _SOURCE_REVISION_RE.fullmatch(baseline["source_revision"]) is None
                 or not isinstance(baseline_environment, dict)
                 or not environment_keys.issubset(baseline_environment)):
             print("comma scan baseline schema does not match", file=sys.stderr)
