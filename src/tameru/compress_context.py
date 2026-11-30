@@ -8936,7 +8936,14 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # tail of metadata that can never be emitted.
         if out and out_chars + 5 > _TOOL_META_MAX_CHARS:
             break
-        if _tool_meta_value_is_directive(str(key)):
+        key_text = str(key)
+        # A field cannot fit when even a one-character scalar value would cross
+        # the line cap. Check that cheap necessary condition before screening or
+        # serializing the value; an empty key remains exactly admissible.
+        min_field_chars = (1 if out else 0) + _json_string_size(key_text) + 2
+        if out_chars + min_field_chars > _TOOL_META_MAX_CHARS:
+            continue
+        if _tool_meta_value_is_directive(key_text):
             continue
         if contains_directive(value):
             value = _TOOL_META_OMITTED
