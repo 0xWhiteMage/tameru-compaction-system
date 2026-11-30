@@ -344,15 +344,22 @@ def _norm_assign_value(val: str) -> str:
     return " ".join(v.casefold().split())
 
 
+_PROSE_SEQUENCE_PARENT = "\x1fprose-sequence"
+
+
+def _in_prose_sequence(state: list) -> bool:
+    return any(p == _PROSE_SEQUENCE_PARENT for _indent, p in state[1])
+
+
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
-    """The current parent chain has positive settings evidence in an ancestor."""
+    """A strict ancestor has positive settings evidence for this occurrence."""
     if not confirmed_scopes or not state[1]:
         return False
     path = tuple(p for _indent, p in state[1])
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
-        for depth in range(1, len(path) + 1)
+        for depth in range(1, len(path))
     ) if len(state) > 10 else False
 
 
@@ -412,6 +419,9 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         return None
     code_part = _code_part(line)
     indent = len(line) - len(line.lstrip())
+    while (state[1] and state[1][-1][1] == _PROSE_SEQUENCE_PARENT
+           and state[1][-1][0] >= indent):
+        state[1].pop()
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
         while state[1] and state[1][-1][0] >= indent:
             state[1].pop()
@@ -439,6 +449,8 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         body = line[pm.end("ini" if pm["ini"] is not None else "yaml"):_MAX_HEADER_LINE]
         if not (tail == "" or tail[0] in "#;" or "#" in body or ";" in body):
             pm = None
+    if pm and pm["ini"] is not None and _in_prose_sequence(state):
+        pm = None
     if pm and pm["ini"] is not None:
         ini = pm["ini"].strip()
         # A quoted TOML name with no dot is the same table as its bare
@@ -535,16 +547,22 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     # YAML permits an indentless sequence as a mapping value (`key:\n- item`):
     # the marker at the key's own indentation still belongs to that key.
     sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+    sequence_yaml = (sequence_item
+                     and _confirmed_yaml_sequence_context(state, confirmed_scopes))
     while state[1] and state[1][-1][0] >= indent:
         if (sequence_item and state[1][-1][0] == indent
                 and not state[1][-1][1].startswith(("fn ", "cls "))
-                and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
+                and sequence_yaml):
             break
         state[1].pop()
+    if sequence_item and not sequence_yaml:
+        state[1].append((indent, _PROSE_SEQUENCE_PARENT))
     # A class declaration is code, not a YAML mapping: with spaced keys
     # admitted, `class Widget:` is parent-shaped, and reading it as YAML
     # both hides the code scope and scopes the body under a fabricated
     # setting parent. The funcdef check wins over the parent shape.
+    if pm and _in_prose_sequence(state):
+        pm = None
     if pm and _FUNC_DEF_RE.match(line) is None:
         state[0] = ""
         # YAML keys are case-sensitive, so the parent keeps its spelling:
@@ -554,7 +572,7 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     elif pm:
         pm = None
     fm = _FUNC_DEF_RE.match(line)
-    if fm is not None:
+    if fm is not None and not _in_prose_sequence(state):
         # A code scope — a function or class body — bounds a local scope
         # the way a section header does: ``x = 1`` in ``def f`` and
         # ``x = 2`` in ``def g`` are different settings, not a
@@ -850,7 +868,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 and not _spaced_equals_event(m, line, True)
                 and _distinctive_key(m["key"], m["op"])
                 and state[0] != _FENCED_SCOPE and segment is not None
-                and (state[0] or state[1])
+                and (state[0] or state[1]) and not _in_prose_sequence(state)
             )
             if kind == "str":
                 if in_string:
@@ -921,7 +939,8 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                             if confirmed_scopes is not None else positive_settings and scoped)
         assignment_shape = bool(m and not comment_val
                                 and _distinctive_key(m["key"], m["op"])
-                                and state[0] != _FENCED_SCOPE)
+                                and state[0] != _FENCED_SCOPE
+                                and not _in_prose_sequence(state))
         value_shape = bool(assignment_shape
                            and not _spaced_equals_event(m, line, in_setting_scope))
         # Path components can themselves contain `/` (`api/targets:`), so
@@ -1386,6 +1405,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
         if len(state) > 8 and state[8]:
+            return False
+        if m and _in_prose_sequence(state):
             return False
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \

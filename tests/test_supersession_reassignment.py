@@ -2014,6 +2014,24 @@ def test_markdown_bullet_after_prose_heading_does_not_restore_as_yaml_parent():
     ))
 
 
+def test_populated_mapping_bullet_does_not_scope_example_setting():
+    from tameru.compress_context import compress_context
+
+    older = "settings:\n  timeout_ms: 100"
+    newer = "- example\n  timeout_ms: 200"
+    confirmed = supersession._confirmed_settings_scopes([older, newer])
+    assert not supersession._reassigns(newer, older, confirmed_scopes=confirmed)
+
+    doc = "\n".join((
+        older,
+        newer,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "timeout_ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
 def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     from tameru.compress_context import _render
 
