@@ -2047,3 +2047,21 @@ def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
     text = "notes:\n  description = \"\"\"\n  detail\n  \"\"\"\n  endpoints:\n  - item"
     scopes = supersession._confirmed_settings_scopes([text])
     assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  description = \"\"\"",
+        "  detail",
+        "  \"\"\"",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 4, "text": "\n".join(lines[:5]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+        {"id": 2, "start": 6, "end": 6, "text": lines[6], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
