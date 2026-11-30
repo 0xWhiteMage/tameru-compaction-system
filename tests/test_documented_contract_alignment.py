@@ -504,6 +504,33 @@ def test_repeated_log_preprocessing_does_not_fold_pinned_blocks(pin_kind):
     assert "BLOCK1 start" not in result.compressed_text
 
 
+@pytest.mark.parametrize("pin_kind", ["pattern", "recent"])
+def test_pinned_log_preprocessing_keeps_unpinned_repeat_counts(pin_kind):
+    parts = []
+    for group in range(8):
+        rows = [
+            f"INFO connection db-1 disconnect event seq={group * 10 + i}"
+            for i in range(10)
+        ]
+        if group == 7:
+            rows.append("INFO connection db-1 recovered after retry")
+        parts.append("\n".join(rows))
+    text = "monitor start\n\n" + "\n\n".join(parts)
+    kwargs = {"pin_patterns": ["monitor start"]} if pin_kind == "pattern" else {"pin_recent": 1}
+
+    result = compress_context(
+        text,
+        "How many disconnect events did db-1 have?",
+        ccr=False,
+        citations=False,
+        **kwargs,
+    )
+
+    assert not result.fail_open
+    assert "[×80] INFO connection db-1 disconnect event" in result.compressed_text
+    assert "recovered after retry" in result.compressed_text
+
+
 def test_block_anchored_json_pin_loss_fails_open():
     services = {"db-prod-01": {"port": 5432}}
     services.update({f"host-{i}": {"port": 1000 + i, "token": "x"} for i in range(30)})

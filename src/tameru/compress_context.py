@@ -5447,7 +5447,13 @@ def structural_log_pass(lines: list[str]) -> list[str]:
     return preprocess_logs(_fold_build_noise(lines), "", structural=True)
 
 
-def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = False) -> list[str]:
+def preprocess_logs(
+    lines: list[str],
+    query: str = "",
+    *,
+    structural: bool = False,
+    pinned_source_indices: frozenset[int] = frozenset(),
+) -> list[str]:
     """v0.9.0 log preprocessing (NTK layer1 filter adoption):
 
     - progress bars / build spam deleted (N4)
@@ -5499,11 +5505,19 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
     # 1.10.0 (S5): indices into `lines` of the protected fact lines — they never fold (below).
     # The memoised fingerprint() is shared so each line is still fingerprinted once.
     fact_protected_src = _fact_protected_set(lines, fingerprint)
+    pinned_source_indices = frozenset(i for i in pinned_source_indices if 0 <= i < len(lines))
+    pinned_fingerprints = {
+        fingerprint(lines[i]) for i in pinned_source_indices
+    }
+    pinned_fingerprints.discard(None)
     # First pass: drop progress bars but remember whether we saw any. A
     # protected line is exempt — a "%" column in a landmark row (nodetool's
     # Owns%, an mtr hop's loss%) reads as a bar to the shape check but is the
     # evidence, not noise.
-    kept_src = [i for i, ln in enumerate(lines) if not _is_progress_bar(ln) or i in fact_protected_src]
+    kept_src = [
+        i for i, ln in enumerate(lines)
+        if not _is_progress_bar(ln) or i in fact_protected_src or i in pinned_source_indices
+    ]
     kept_lines = [lines[i] for i in kept_src]
 
     query_match_source_indices: set[int] = set()
@@ -5606,6 +5620,13 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
             out_src.append(kept_src[i])
             i += 1
             continue
+        if kept_src[i] in pinned_source_indices:
+            # Caller-pinned source lines are positional evidence: they stay
+            # verbatim even when surrounding unpinned copies may still fold.
+            out.append(line)
+            out_src.append(kept_src[i])
+            i += 1
+            continue
         if kept_src[i] in fact_protected_src:
             # 1.10.0 (S5): a protected fact line is never collapsed — it stays verbatim. Only the
             # newest of same-key facts is protected, so a superseded value still folds away.
@@ -5619,7 +5640,7 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
         # texts are still DISTINCT entries, so collapsing them orphans
         # the member lines of the folded entries.
         is_array_header = line.lstrip().startswith("[[") and line.rstrip().endswith("]]")
-        if fp and not is_array_header and short_counts.get(fp, 0) >= collapse_floor and (_template_long_enough(line) or (short_counts.get(fp, 0) >= 5 and sum(ch.isalpha() for ch in line) >= 2 and "=" not in line)):
+        if fp and fp not in pinned_fingerprints and not is_array_header and short_counts.get(fp, 0) >= collapse_floor and (_template_long_enough(line) or (short_counts.get(fp, 0) >= 5 and sum(ch.isalpha() for ch in line) >= 2 and "=" not in line)):
             if fp in exemplar_idx:
                 seen[fp] += 1
                 last_seen[fp] = line
@@ -7418,19 +7439,20 @@ def preprocess(
         # compress_context call must get (and leave) machinery-off output for the same text.
         # 1.10.0 (S5, E6): so is the protected error-exemplar set — it changes what the
         # destructive pre-filters keep. (E12): so is the outcome-protected set.
+        pin_blocks = _PINNED_BLOCK_TEXTS.get()
         lines, kind = _preprocess_cached(text, query, content_hint, _FACT_OFF.get(),
                                          _ERR_PROTECTED.get(), _OUTCOME_PROTECTED.get(),
-                                         _PIN_PATTERN_TEXTS.get())
+                                         _PIN_PATTERN_TEXTS.get(), pin_blocks)
         return list(lines), kind
-    return _preprocess_scan(text, query, content_hint)
+    return _preprocess_scan(text, query, content_hint, pin_blocks=_PINNED_BLOCK_TEXTS.get())
 
 
 @functools.lru_cache(maxsize=_MEMO_ENTRIES)
 def _preprocess_cached(
     text: str, query: str, content_hint: str | None, _facts_off: bool = False,
-    _err_prot=frozenset(), _out_prot=frozenset(), _pin_texts=(),
+    _err_prot=frozenset(), _out_prot=frozenset(), _pin_texts=(), _pin_blocks=(),
 ) -> tuple[tuple[str, ...], str]:
-    lines, kind = _preprocess_scan(text, query, content_hint)
+    lines, kind = _preprocess_scan(text, query, content_hint, pin_blocks=_pin_blocks)
     return tuple(lines), kind
 
 
@@ -7525,14 +7547,35 @@ def _split_prose_sentences(lines: list[str]) -> list[str]:
     return lines if out is None else out
 
 
+def _pinned_source_line_indices(lines: list[str], pin_blocks: tuple[str, ...]) -> frozenset[int]:
+    """Line indices occupied by exact pinned source blocks in ``lines``."""
+    if not pin_blocks:
+        return frozenset()
+    by_first_line: dict[str, list[int]] = {}
+    for index, line in enumerate(lines):
+        by_first_line.setdefault(line, []).append(index)
+    protected: set[int] = set()
+    for block in pin_blocks:
+        if not block:
+            continue
+        block_lines = block.split("\n")
+        width = len(block_lines)
+        for start in by_first_line.get(block_lines[0], ()):
+            if lines[start:start + width] == block_lines:
+                protected.update(range(start, start + width))
+    return frozenset(protected)
+
+
 def _preprocess_scan(
-    text: str, query: str, content_hint: str | None = None
+    text: str, query: str, content_hint: str | None = None, *, pin_blocks: tuple[str, ...] = ()
 ) -> tuple[list[str], str]:
     lines = _norm_newlines(text).split("\n")
-    lines = _compact_progress_lines(lines)
+    if not pin_blocks:
+        lines = _compact_progress_lines(lines)
     kind = _HINT_ROUTES.get(content_hint) or route_content_type(lines)
+    pinned_indices = _pinned_source_line_indices(lines, pin_blocks)
     if kind == "log":
-        return preprocess_logs(lines, query), kind
+        return preprocess_logs(lines, query, pinned_source_indices=pinned_indices), kind
     if kind == "code":
         return _collapse_blanks(lines), kind
     if kind == "json":
@@ -7566,7 +7609,7 @@ def _preprocess_scan(
             )
             and _looks_like_repetitive_tool_output(lines)
         ):
-            return preprocess_logs(lines, query), kind
+            return preprocess_logs(lines, query, pinned_source_indices=pinned_indices), kind
     return _collapse_blanks(lines), kind
 
 
@@ -14903,19 +14946,7 @@ def _split_into_lines(
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
     elif query_has_distinctive_selectors(query or ""):
-        # Pinned source blocks are located and verified in the original line
-        # structure. Log/text preprocessing folds repeated templates before
-        # block selection, which can erase a pinned block even when selection
-        # itself keeps it; leave those routes unfolded and let scoring select
-        # from the caller-visible lines. Whole-document JSON remains the
-        # exception because its structural selector is pin-aware.
-        raw_lines = text.split("\n")
-        raw_content_type = _HINT_ROUTES.get(route_hint) or route_content_type(raw_lines)
-        if _PINNED_LINES.get() and raw_content_type != "json":
-            lines = raw_lines
-            content_type = raw_content_type
-        else:
-            lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        lines, content_type = preprocess(text, query or "", content_hint=route_hint)
         if industrial.applied:
             content_type = industrial.profile.format
         if content_type == "json" and _json_lines_parse(lines):
