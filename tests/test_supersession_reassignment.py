@@ -2026,6 +2026,28 @@ def test_yaml_block_scalar_assignments_are_content_not_settings():
     assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
 
 
+def test_opening_yaml_block_scalar_does_not_break_later_mapping_scope():
+    text = "message: |\n  narrative\nnotes:\n  server_port: 8000"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+
+def test_yaml_scalar_text_keeps_otherwise_superseded_block():
+    scored = [
+        {"id": 0, "text": "server:\n  server_port: 8000"},
+        {"id": 1, "text": "  telemetry_reading=41\n  message: |\n    narrative text"},
+        {"id": 2, "text": "  telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+    control = [
+        {"id": 0, "text": "server:\n  server_port: 8000"},
+        {"id": 1, "text": "  telemetry_reading=41"},
+        {"id": 2, "text": "  telemetry_reading=42"},
+    ]
+    assert apply_supersession(control, {0, 1, 2}) == {0, 2}
+
+
 def test_bracketed_log_block_scalar_does_not_confirm_spaced_readings():
     scored = [
         {"id": 0, "text": "[server]\nmessage: |"},

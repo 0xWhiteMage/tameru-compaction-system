@@ -580,8 +580,7 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     assignment = _ASSIGN_RE.match(line)
     if (assignment and _yaml_block_scalar_header(assignment)
             and (not state[0] or state[1])):
-        while len(state) <= 11:
-            state.append(None)
+        _config_segment_state(state)
         state[11] = indent
     return None
 
@@ -848,6 +847,8 @@ def _config_segment_state(state: list) -> None:
             state.append(None)
     if state[6] is None:
         state[6] = 0
+    if len(state) > 10 and state[10] is None:
+        state[10] = {}
 
 
 def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
@@ -1496,8 +1497,10 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             return False
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
             continue
-        if kind in {"ini", "yaml", "yamlscalar"}:
+        if kind in {"ini", "yaml"}:
             continue
+        if kind == "yamlscalar":
+            return False
         m = _ASSIGN_RE.match(line)
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
