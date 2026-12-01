@@ -947,7 +947,7 @@ def _adapt_yaml(
     1.10.0: the per-match backward scans (list anchor, parent key), the prefix scan of ancestor keys and the
     forward subtree scan were O(lines) per match, so a large text with many matches was quadratic (600K chars:
     over two minutes). The same selection is now computed from monotone stacks and a next-line table, in
-    O(lines + matches log lines); ``tests/test_perf_regressions.py`` pins it against the previous
+    O(lines + matches); ``tests/test_perf_regressions.py`` pins it against the previous
     implementation on randomised documents."""
     if _YAML_BLOCK_SCALAR_RE.search(text):
         return _decline(text, "yaml", "block scalars require whole-document selection")
@@ -990,28 +990,42 @@ def _adapt_yaml(
         next_le[index] = stack[-1] if stack else n
         stack.append(index)
 
+    list_owner = [-1] * n
+    list_root: dict[int, int] = {}
+    active_lists: list[int] = []
+    active_list_indents: list[int] = []
+
+    def pop_active_list() -> None:
+        active_lists.pop()
+        active_list_indents.pop()
+
+    for index in content:
+        depth = indents[index]
+        while active_lists and next_le[active_lists[-1]] <= index:
+            pop_active_list()
+        if is_list[index]:
+            while active_list_indents and active_list_indents[-1] >= depth:
+                pop_active_list()
+            while active_lists and next_le[active_lists[-1]] <= index:
+                pop_active_list()
+            list_root[index] = active_lists[0] if active_lists else index
+            list_owner[index] = index
+            active_lists.append(index)
+            active_list_indents.append(depth)
+        else:
+            owner_pos = bisect.bisect_right(active_list_indents, depth) - 1
+            if owner_pos >= 0:
+                list_owner[index] = active_lists[owner_pos]
+
     selected: set[int] = set()
     same_indent_parents: set[int] = set()
     spans: list[tuple[int, int]] = []
     prefix_anchor: dict[int, int] = {}  # anchor indent -> largest anchor seen (its ancestor keys are a prefix)
-    list_stack: list[int] = []          # content list-item lines, strictly increasing indent bottom -> top
-    list_indents: list[int] = []
     colon_stack: list[int] = []         # content colon lines, strictly increasing indent bottom -> top
     colon_indents: list[int] = []
-    lpos = 0                            # next entry of `content` not yet pushed on the list stack
     cpos = 0                            # next entry of `content` not yet pushed on the colon stack
     for match in matches:
         match_indent = indents[match]
-        while lpos < len(content) and content[lpos] <= match:
-            line_index = content[lpos]
-            lpos += 1
-            if is_list[line_index]:
-                d = indents[line_index]
-                while list_indents and list_indents[-1] >= d:
-                    list_indents.pop()
-                    list_stack.pop()
-                list_stack.append(line_index)
-                list_indents.append(d)
         while cpos < len(content) and content[cpos] < match:
             line_index = content[cpos]
             cpos += 1
@@ -1024,20 +1038,13 @@ def _adapt_yaml(
                 colon_indents.append(d)
         anchor = match
         list_anchor_found = False
-        # nearest list item at or before the match with indent <= match_indent
-        k = bisect.bisect_right(list_indents, match_indent) - 1
-        if k >= 0:
-            anchor = list_stack[k]
-            for ancestor in range(k):
-                candidate = list_stack[ancestor]
-                if match < next_le[candidate]:
-                    # A nested-list hit is evidence inside the enclosing sequence
-                    # record, not a standalone fragment. Keep the outermost item
-                    # whose indentation span actually contains the hit; a dedented
-                    # section boundary can otherwise borrow an unrelated earlier
-                    # list item whose span already ended.
-                    anchor = candidate
-                    break
+        owner = list_owner[match]
+        if owner >= 0:
+            # A nested-list hit is evidence inside the enclosing sequence record,
+            # not a standalone fragment. ``list_root`` is precomputed from the
+            # active indentation spans, keeping the lookup bounded while avoiding
+            # unrelated earlier items whose spans already ended.
+            anchor = list_root.get(owner, owner)
             list_anchor_found = True
         if not list_anchor_found:
             # nearest content colon line before the match with indent < match_indent
