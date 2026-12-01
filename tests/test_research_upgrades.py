@@ -351,6 +351,16 @@ class MultiQueryTests(unittest.TestCase):
         self.assertNotIn("ctx-none-0", accented_result.text)
         self.assertIn("ctx-noise69-0", accented_result.text)
 
+        decomposed_result = adapt_unified_diff(
+            accented_ctx,
+            "E\u0301TIMEOUT noise69",
+            selector_terms=("timeout", "noise69"),
+        )
+
+        self.assertIsNotNone(decomposed_result)
+        self.assertNotIn("ctx-none-0", decomposed_result.text)
+        self.assertIn("ctx-noise69-0", decomposed_result.text)
+
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]
         for i in range(100):
