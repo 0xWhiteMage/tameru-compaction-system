@@ -1795,7 +1795,7 @@ def test_inline_triple_quote_markdown_does_not_expose_fenced_toml_example():
         for i in range(80)
     )
     text = (
-        'Use `"""` for TOML multiline strings, x = y\n\n'
+        'x = 1\nUse `"""` for TOML multiline strings, x = y\n\n'
         "# Deployment notes\n\n"
         "The critical rollback approval is REV-421.\n\n"
         "```toml\n"
