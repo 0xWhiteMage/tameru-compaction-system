@@ -276,8 +276,9 @@ def task_query(
     capped, and ``data:`` URIs and base64-like tokens (runs of >=200 printable
     ASCII characters without whitespace; CJK prose is kept) removed. The list never exceeds ``max_chars`` characters in
     total (counting one ``"\\n"`` between parts); when the budget runs out,
-    lower-priority parts are cut or dropped first. Join with ``"\\n"`` or
-    ``" "`` to get a query string.
+    lower-priority parts are cut or dropped first. Pass the list directly to
+    ``compress_context`` when independent parts should union; join it only when
+    a host explicitly needs one scalar query string.
     """
     if max_chars <= 0 or not messages:
         return []
@@ -384,7 +385,10 @@ def build_query(
     skip_user: Callable[[dict[str, Any]], bool] | None = None,
     is_scaffold: Callable[[dict[str, Any]], bool] | None = None,
 ) -> str:
-    """The one query a host passes to ``compress_context`` for ``messages[idx]`` (1.10.0, deterministic).
+    """Scalar compatibility query for ``compress_context`` (1.10.0, deterministic).
+
+    New integrations that want independent current/planned task parts to union
+    can pass ``task_query``'s list directly instead.
 
     Order: ``focus``, the tool name and its arguments, the assistant turn after the call, the LAST real user message,
     the FIRST real user message. The tool call comes before any user text, so its identifiers survive the
