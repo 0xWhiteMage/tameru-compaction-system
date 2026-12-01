@@ -144,6 +144,21 @@ logging:
         self.assertNotIn("worker-9", result.text)
         self.assertNotIn("logging:", result.text)
 
+    def test_nested_sequence_hit_does_not_borrow_ended_record(self):
+        source = """services:
+  - host: prod-77
+    role: api
+logging:
+  tags:
+    - alpha77
+    - beta
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("    - alpha77", result.text)
+        self.assertIn("logging:", result.text)
+        self.assertNotIn("prod-77", result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77

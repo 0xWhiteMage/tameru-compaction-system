@@ -1049,10 +1049,14 @@ def _adapt_yaml(
             if _yaml_scalar_sequence_item(lines[match]) and indents[anchor] == match_indent:
                 ancestor = bisect.bisect_left(list_indents, match_indent) - 1
                 if ancestor >= 0:
-                    # A scalar nested-list hit is evidence inside the enclosing
-                    # sequence record, not a standalone record. Keep the outer
-                    # item so its identifying fields survive with the hit.
-                    anchor = list_stack[ancestor]
+                    candidate = list_stack[ancestor]
+                    if match < next_le[candidate]:
+                        # A scalar nested-list hit is evidence inside the enclosing
+                        # sequence record, not a standalone record. Keep the outer
+                        # item only when its indentation span actually contains the
+                        # hit; a dedented section boundary can otherwise borrow an
+                        # unrelated earlier list item whose span already ended.
+                        anchor = candidate
             list_anchor_found = True
         if not list_anchor_found:
             # nearest content colon line before the match with indent < match_indent
