@@ -1391,13 +1391,22 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
         i += 1
     return state
 
+_TOML_KEY_PART_RE = r'(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\')'
+_TOML_ASSIGNMENT_START_RE = re.compile(
+    r"^\s*" + _TOML_KEY_PART_RE + r"(?:\s*\.\s*" + _TOML_KEY_PART_RE + r")*\s*="
+)
+
+
 def _line_can_open_toml_multiline(line: str) -> bool:
     """Whether a line can plausibly open a TOML multiline string value."""
     if '\"\"\"' not in line and "'''" not in line:
         return False
-    equals = line.find("=")
     stripped = line.lstrip()
-    return equals >= 0 or stripped.startswith('\"\"\"') or stripped.startswith("'''")
+    return (
+        _TOML_ASSIGNMENT_START_RE.match(line) is not None
+        or stripped.startswith('\"\"\"')
+        or stripped.startswith("'''")
+    )
 
 
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
