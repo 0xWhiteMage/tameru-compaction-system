@@ -59,6 +59,7 @@ from .format_adapters import (
     _has_document_level_toml_array_evidence,
     _repeated_toml_array_entries,
     _split_ascii_lines,
+    _TOML_ASSIGNMENT_START_RE,
 )
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
@@ -1902,6 +1903,38 @@ _CONTRA_LEVEL_KEYS = frozenset({
 })
 
 
+def _closed_toml_assignment_string_lines(lines: list[str]) -> set[int]:
+    """Line indices inside closed TOML multiline assignment values.
+
+    Only a triple quote in value position (``key = \"\"\"`` or the literal
+    form) can start the span. Unclosed spans are not masked: truncated or
+    non-TOML text keeps the conservative contradiction reading.
+    """
+    content: set[int] = set()
+    state: str | None = None
+    pending: list[int] = []
+    for index, line in enumerate(lines):
+        if state is not None:
+            pending.append(index)
+            state = _advance_multiline_state(line, state)
+            if state is None:
+                content.update(pending)
+                pending.clear()
+            continue
+        assignment = _TOML_ASSIGNMENT_START_RE.match(line)
+        if assignment is None:
+            continue
+        value_start = assignment.end()
+        while value_start < len(line) and line[value_start] in " \t":
+            value_start += 1
+        if not line.startswith(('"""', "'''"), value_start):
+            continue
+        state = _advance_multiline_state(line[value_start:], None)
+        if state is not None:
+            pending = []
+    return content
+
+
 def _output_value_contradictions(text: str) -> int:
     """Count output keys that survive with two or more distinct values.
 
@@ -1922,6 +1955,10 @@ def _output_value_contradictions(text: str) -> int:
     """
     values: dict[str, set[str]] = {}
     lines = text.split("\n")
+    # TOML multiline-string contents are data, not assignments. The mask is
+    # keyed by a triple quote in assignment-value position, so a prose mention
+    # of the delimiter does not hide real contradictory assignments.
+    multiline_content = _closed_toml_assignment_string_lines(lines)
     array_scopes: dict[int, tuple[str, int, str]] = {}
     array_entry_counts: dict[str, int] = {}
     for start, end in _repeated_toml_array_entry_spans(lines):
@@ -1937,6 +1974,8 @@ def _output_value_contradictions(text: str) -> int:
                 table_scope = table
             array_scopes[index] = (array_name, entry_number, table_scope)
     for line_index, ln in enumerate(lines):
+        if line_index in multiline_content:
+            continue
         if ln.lstrip().startswith(("[\u00d7", "[last] ", "[first] ")):
             continue
         probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)

@@ -259,6 +259,30 @@ def test_value_contradiction_scanner_case_matrix():
         ("Copy.ContinueOnError: true\nCopy.ContinueOnError: false", False),
         ("Copy.continueOnError: true\nCopy.continueOnError: false", True),
         (
+            '[config]\nmode = "prod"\n\n[notes]\nbody = """\nmode = "dev"\n"""',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\n\n[notes]\nmode = "dev"',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\n\n[notes]\nbody = """quoted text\nmode = "dev"',
+            True,
+        ),
+        (
+            "[config]\nmode = 'prod'\n\n[notes]\nbody = '''\nmode = 'dev'\n'''",
+            False,
+        ),
+        (
+            'mode = "prod"\nbody = """\nmode = "dev"\n"""\nother = 1',
+            False,
+        ),
+        (
+            'Use """ for TOML multiline strings\nmode: old\nmode: new',
+            True,
+        ),
+        (
             '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
             '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"',
             False,
@@ -271,3 +295,19 @@ def test_value_contradiction_scanner_case_matrix():
     ]
     for text, want in cases:
         assert bool(scan(text)) == want, f"scan({text!r}) = {scan(text)}, want {want}"
+
+
+def test_toml_multiline_assignment_content_does_not_cap_confidence_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(120))
+    text = (
+        '[config]\nmode = "prod"\n\n'
+        '[notes]\nbody = """\nmode = "dev"\n"""\n\n'
+        "[noise]\n" + noise + "\n"
+    )
+
+    result = compress_context.compress_context(text, "mode", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert 'mode = "prod"' in result.compressed_text
+    assert 'mode = "dev"' in result.compressed_text
+    assert "value_contradiction" not in result.reasons
