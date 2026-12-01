@@ -53,7 +53,7 @@ from .contract_gates import (
     query_profile,
 )
 from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS
+from .format_adapters import FILLER_WORDS, _repeated_toml_array_entries
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
 from .industrial import (
@@ -16316,7 +16316,10 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    reused_result = _reuse_probe_or_none(
+    repeated_toml_arrays = (
+        _repeated_toml_array_entries(caller_text.splitlines()) if "[[" in caller_text else False
+    )
+    reused_result = None if repeated_toml_arrays else _reuse_probe_or_none(
         anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
         query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
@@ -16697,7 +16700,7 @@ def _compress_context_impl(
         return CompressResult(
             compressed_text="", policy_name="noop", mode=requested_mode
         )
-    ambiguity_fail_open = bool(ambiguity_fail_open)
+    ambiguity_fail_open = bool(ambiguity_fail_open) or repeated_toml_arrays
 
     text, adapter_info = _preprocess_for_selectors(
         adapter_gap=adapter_gap,

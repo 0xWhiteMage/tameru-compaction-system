@@ -1320,6 +1320,19 @@ class _TomlArrayRecords:
     ambiguous_reason: str | None = None
 
 
+def _repeated_toml_array_entries(lines: list[str]) -> bool:
+    """Whether a simple TOML array-of-tables key occurs more than once."""
+    counts: dict[str, int] = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("[["):
+            continue
+        name = _simple_toml_header(stripped, array=True)
+        if name is not None:
+            counts[name] = counts.get(name, 0) + 1
+    return any(count > 1 for count in counts.values())
+
+
 def _toml_array_records(
     text: str, lines: list[str]
 ) -> _TomlArrayRecords | None:
@@ -1363,6 +1376,8 @@ def _toml_array_records(
         array = _simple_toml_header(stripped, array=True)
         if array is not None:
             simple_counts[array] = simple_counts.get(array, 0) + 1
+    if any(count > 1 for count in simple_counts.values()):
+        return ambiguous("repeated TOML array entries require the original document")
     array_owners = set(simple_counts)
     if not array_owners:
         return ambiguous("TOML array keys require the original document")

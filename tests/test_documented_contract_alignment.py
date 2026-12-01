@@ -1469,7 +1469,7 @@ def test_recompacting_table_extract_preserves_omitted_row_count():
     assert "db-prod-01" in second.compressed_text
 
 
-def test_repeated_toml_array_entries_keep_record_identity_end_to_end():
+def test_repeated_toml_array_entries_fail_open_end_to_end():
     noise = "\n".join(f"noise{i} = {i}" for i in range(80))
     text = (
         '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\nextra = "a"\n\n'
@@ -1477,19 +1477,15 @@ def test_repeated_toml_array_entries_keep_record_identity_end_to_end():
         "[noise]\n" + noise
     )
 
-    alpha = compress_context(text, "alpha", ccr=False, citations=False)
-    beta = compress_context(text, "beta", ccr=False, citations=False)
+    for query in ("alpha", "beta"):
+        result = compress_context(text, query, ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+        assert "repeated TOML array entries require the original document" in result.reasons
 
-    assert 'name = "alpha"' in alpha.compressed_text
-    assert 'ver = "1"' in alpha.compressed_text
-    assert 'extra = "a"' in alpha.compressed_text
-    assert 'name = "beta"' not in alpha.compressed_text
-    assert 'name = "beta"' in beta.compressed_text
-    assert 'ver = "2"' in beta.compressed_text
-    assert 'extra = "b"' in beta.compressed_text
-    assert 'name = "alpha"' not in beta.compressed_text
-    assert not alpha.fail_open
-    assert not beta.fail_open
+    hinted = compress_context(text, "alpha", ccr=False, citations=False, content_hint="code")
+    assert hinted.fail_open
+    assert hinted.compressed_text == text
 
 
 def test_repeated_toml_array_entries_segment_as_record_units():
@@ -1519,7 +1515,7 @@ def test_ambiguous_toml_array_ownership_preserves_original_end_to_end():
 
     assert result.compressed_text == text
     assert result.fail_open
-    assert "TOML multiline strings require the original document" in result.reasons
+    assert "repeated TOML array entries require the original document" in result.reasons
 
 
 def test_fenced_toml_example_does_not_hide_later_facts():

@@ -224,7 +224,7 @@ host=archive-9
         self.assertIn("port=5432", result.text)
         self.assertNotIn("[archive]", result.text)
 
-    def test_repeated_toml_array_entry_stays_complete(self):
+    def test_repeated_toml_array_entries_require_original(self):
         source = """[[deps]]
 name = "alpha"
 [deps.sub]
@@ -241,12 +241,11 @@ extra = "b"
 noise0 = 0
 """
         result = adapt_format(source, "beta")
-        self.assertTrue(result.applied)
-        self.assertEqual(result.kept_records, 1)
-        self.assertEqual(
-            result.text,
-            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\nextra = "b"',
-        )
+        self.assertFalse(result.applied)
+        self.assertTrue(result.preserve_original)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "repeated TOML array entries require the original document")
 
     def test_ambiguous_toml_array_ownership_requires_original(self):
         multiline = (
