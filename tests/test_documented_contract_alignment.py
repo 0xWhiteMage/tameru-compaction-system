@@ -1504,3 +1504,31 @@ def test_repeated_toml_array_entries_segment_as_record_units():
 
     assert blocks[0]["text"] == '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"'
     assert blocks[1]["text"] == '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"'
+
+
+def test_fenced_toml_example_does_not_hide_later_facts():
+    from tameru.compress_context import _protected_fact_lines
+
+    lines = (
+        "```toml\n"
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        "```\noutside = 1"
+    ).splitlines()
+
+    assert any(line == "outside = 1" for _, _, _, line in _protected_fact_lines(lines))
+
+
+def test_toml_array_blocks_are_cache_stable_across_blank_lines():
+    from tameru.compress_context import _segment_blocks_memo
+
+    lines = (
+        '[[deps]]\nname = "alpha"\n\n[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n\n[deps.sub]\nver = "2"'
+    ).splitlines()
+
+    first = _segment_blocks_memo(lines)
+    second = _segment_blocks_memo(lines)
+
+    assert [block["text"] for block in first] == [block["text"] for block in second]
+    assert first[0]["text"] == '[[deps]]\nname = "alpha"\n\n[deps.sub]\nver = "1"'

@@ -8105,6 +8105,7 @@ def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     in_string: str | None = None
+    in_fence = False
     has_multiline_quotes = any('"""' in line or "'''" in line for line in lines)
 
     def close_current(before: int) -> None:
@@ -8116,8 +8117,14 @@ def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
 
     for index, line in enumerate(lines):
         array = table = None
+        stripped = line.strip()
+        if in_string is None and re.match(r"^(?:`{3,}|~{3,})", stripped):
+            close_current(index - 1)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         if in_string is None:
-            stripped = line.strip()
             if stripped.startswith("["):
                 array = _simple_toml_header_name(stripped, array=True)
                 table = (
