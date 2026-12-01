@@ -1531,7 +1531,7 @@ def _repeated_toml_array_entries(lines: list[str]) -> bool:
             unclear = True
         else:
             counts[name] = counts.get(name, 0) + 1
-    return any(count > 1 for count in counts.values()) or (unclear and array_headers > 1)
+    return any(count > 1 for count in counts.values()) or unclear
 
 
 def _toml_array_records(
