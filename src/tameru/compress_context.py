@@ -1040,6 +1040,12 @@ def _norm_newlines(text: str) -> str:
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _uses_uniform_crlf(text: str) -> bool:
+    """Whether every line ending in ``text`` is CRLF."""
+    crlf = text.count("\r\n")
+    return crlf > 0 and text.count("\n") == crlf and text.count("\r") == crlf
+
+
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
@@ -16582,6 +16588,13 @@ def _compress_context_impl(
     # marker that the decode later reveals as fenced — and the floors would
     # then restore a fullwidth copy beside the working text's verbatim one.
     pin_payload = unwrap_tool_payload(caller_text)
+    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
+    # lines are caller source text. Re-emit successful extracts with the
+    # caller's uniform newline convention instead of silently transliterating
+    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
+    # escapes can introduce semantic LF characters that were never CRLF line
+    # endings in the serialized caller text.
+    preserve_crlf_output = not pin_payload.wrapped and _uses_uniform_crlf(caller_text)
     # Normalize plain caller text only after control bytes are gone: a CR and
     # LF separated by ANSI are one caller-visible line ending, while early
     # normalization invents a blank row stripping cannot rejoin.
@@ -17028,6 +17041,8 @@ def _compress_context_impl(
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
+    if preserve_crlf_output and not fail_open:
+        result_text = result_text.replace("\n", "\r\n")
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

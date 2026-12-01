@@ -2128,3 +2128,48 @@ def test_bracketed_label_on_toml_multiline_assignment_line_does_not_block_extrac
     assert "[config]" in result.compressed_text
     assert "[other]" not in result.compressed_text
     assert len(result.compressed_text) < len(text)
+
+
+def test_uniform_crlf_extract_preserves_caller_newline_style():
+    text = (
+        "alpha important fact\r\n"
+        + "\r\n".join(f"noise {i}" for i in range(80))
+        + "\r\nomega important fact\r\n"
+    )
+
+    result = compress_context(text, "important", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "\r" in result.compressed_text
+    assert result.compressed_text.count("\r") == result.compressed_text.count("\n")
+    assert "alpha important fact" in result.compressed_text
+    assert "omega important fact" in result.compressed_text
+
+
+def test_uniform_crlf_csv_extract_preserves_record_bytes():
+    text = (
+        'id,name,notes\r\n'
+        '1,alpha,"ordinary, record"\r\n'
+        '77,target,"first line\r\nsecond line device-77"\r\n'
+        '120,other,"device-120"\r\n'
+    )
+
+    result = compress_context(text, "device-77", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert '77,target,"first line\r\nsecond line device-77"' in result.compressed_text
+    assert result.compressed_text.startswith('id,name,notes\r\n')
+    assert "device-120" not in result.compressed_text
+
+
+def test_mixed_newline_input_does_not_claim_uniform_crlf():
+    text = (
+        "alpha important fact\r\n"
+        + "\n".join(f"noise {i}" for i in range(80))
+        + "\nomega important fact\n"
+    )
+
+    result = compress_context(text, "important", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "\r" not in result.compressed_text
