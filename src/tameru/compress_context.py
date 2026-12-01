@@ -8214,9 +8214,8 @@ def _merge_repeated_toml_array_entries(
         block = dict(source)
         group = grouped.get(index)
         if group is not None:
-            parts = [blocks[part]["text"] for part in group]
-            block["text"] = "\n".join(parts)
             block["end"] = blocks[group[-1]]["end"]
+            block["text"] = "\n".join(lines[block["start"] : block["end"] + 1])
             block["tokens"] = max(1, estimate_tokens(block["text"]))
         block["id"] = len(merged)
         merged.append(block)
