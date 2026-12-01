@@ -100,10 +100,11 @@ class _Matcher:
         return any(sel in shadow for sel in self._plain)
 
 
-def _matcher_for(query: str) -> _Matcher:
+def _matcher_for(query: str, selector_terms: tuple[str, ...] | None = None) -> _Matcher:
     from .format_adapters import _query_selectors
 
-    return _Matcher(_query_selectors(query or ""))
+    selectors = _query_selectors(query or "") if selector_terms is None else selector_terms
+    return _Matcher(selectors)
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +646,11 @@ class _StemMatcher:
 
 
 def adapt_unified_diff(
-    text: str, query: str, *, gap_marker: GapMarker | None = None
+    text: str,
+    query: str,
+    *,
+    gap_marker: GapMarker | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> AdapterResult | None:
     """Keep every file header, per-file stats and every hunk header line; keep
     whole hunks (context and -/+ lines together) that mention the query; the
@@ -675,13 +680,14 @@ def adapt_unified_diff(
         return None
     from .format_adapters import _query_selectors
 
-    matcher = _matcher_for(query)
+    matcher = _matcher_for(query, selector_terms)
     # A weak query (plain words: "where was frobnicate changed?") has no
     # identifier to anchor on, so hunks mentioning one of its words (stemmed:
     # changed~change, handling~handle) are kept together with the first and
     # last hunk of every file. A distinctive query keeps just what it names.
     weak = not query_has_distinctive_selectors(query or "")
-    stems = _StemMatcher(_query_selectors(query or "") if weak else ())
+    stem_terms = _query_selectors(query or "") if selector_terms is None else selector_terms
+    stems = _StemMatcher(stem_terms if weak else ())
 
     def mentions(chunk: str) -> bool:
         return matcher.hit(chunk) or stems.hit(chunk)
@@ -843,6 +849,7 @@ def adapt_grep_lines(
     *,
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
@@ -878,7 +885,7 @@ def adapt_grep_lines(
         return None
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
-    matcher = _matcher_for(query)
+    matcher = _matcher_for(query, selector_terms)
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -890,7 +897,9 @@ def adapt_grep_lines(
             saturated = True
             from .format_adapters import _query_selectors
 
-            selectors = tuple(_query_selectors(query or ""))
+            selectors = tuple(
+                _query_selectors(query or "") if selector_terms is None else selector_terms
+            )
             remaining: list[str] = []
             for selector in selectors:
                 selector_matcher = _Matcher((selector,))
@@ -4473,6 +4482,7 @@ def preprocess_test_output(
     gap_marker: GapMarker | None = None,
     force: bool = False,
     total_chars: int | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> str | None:
     """Reduce pytest / jest / go / cargo / gradle / maven / rspec / phpunit / dotnet test output to the failures and summary lines, and `kubectl describe` output to its state, conditions and warning events; passing per-test lines become a count marker.
 
@@ -4507,7 +4517,7 @@ def preprocess_test_output(
                 captured = [c for i, c in enumerate(captured) if i not in drop]
     if runner == "kubectl" and query:
         query = _strip_object_name_terms(query, lines)
-    matcher = _matcher_for(query)
+    matcher = _matcher_for(query, selector_terms)
     requirement_hits = []
     if not matcher.empty:
         dropped = [i for i, ln in enumerate(lines) if not keep[i] and ln.strip()]
@@ -4584,6 +4594,7 @@ def apply_agent_adapters(
     hint: str | None = None,
     gap_marker: GapMarker | None = None,
     weak_query: bool = False,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, object] | None]:
     """Run the diff / grep adapter that ``hint`` names or detection finds.
 
@@ -4606,13 +4617,17 @@ def apply_agent_adapters(
         return text, None
     result: AdapterResult | None = None
     if hint in (None, "diff") and detect_unified_diff(text):
-        result = adapt_unified_diff(text, query, gap_marker=gap_marker)
+        result = adapt_unified_diff(
+            text, query, gap_marker=gap_marker, selector_terms=selector_terms
+        )
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker)
+        result = adapt_grep_lines(
+            text, query, gap_marker=gap_marker, selector_terms=selector_terms
+        )
     if result is None or len(result.text) >= len(text):
         return text, None
     if result.kept_records < result.total_records:
-        contentless = weak_query and _matcher_for(query).empty
+        contentless = weak_query and _matcher_for(query, selector_terms).empty
         # An empty/filler query -- or a distinctive one that selects nothing
         # in this output -- licenses no cut (E6): only a lossless regroup
         # (every match kept) may apply. A weak query made of plain words

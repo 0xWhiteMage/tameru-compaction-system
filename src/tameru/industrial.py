@@ -242,6 +242,10 @@ def industrial_preprocess(
             f"{resolved.max_query_chars}"
         )
         return fail_open(reason)
+    if selector_terms is not None and len(selector_terms) > 128:
+        return fail_open(
+            f"query selector limit exceeded: {len(selector_terms)} > 128"
+        )
     if profile.limit_reason:
         return fail_open(profile.limit_reason)
     if profile.malformed_surrogates:

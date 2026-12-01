@@ -206,6 +206,74 @@ class MultiQueryTests(unittest.TestCase):
             r.compressed_text.index("noise69 = 69"),
         )
 
+    def test_query_list_unions_weak_and_strong_diff_hunks(self):
+        def hunk(header, old, new, fill):
+            return header + "\n" + "\n".join(
+                [f"-{old}", f"+{new}"] + [f" {fill}{i}" for i in range(18)]
+            )
+
+        ctx = (
+            "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n"
+            + hunk("@@ -1,20 +1,20 @@", "alpha", "gamma", "x")
+            + "\n"
+            + hunk("@@ -30,20 +30,20 @@", "a2", "b2", "y")
+            + "\n"
+            + hunk("@@ -50,20 +50,20 @@", "a3", "noise69", "z")
+        )
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn("+gamma", r.compressed_text)
+        self.assertIn("+noise69", r.compressed_text)
+        self.assertNotIn("+b2", r.compressed_text)
+
+    def test_query_list_inferred_terms_reach_format_adapters(self):
+        rows = ["id,name,value"]
+        for i in range(100):
+            name = (
+                "zephyr fluxgate checkpoint"
+                if i in {10, 20, 30, 40, 50}
+                else f"ordinary{i}"
+            )
+            rows.append(f"{i},{name},{i}")
+        ctx = "\n".join(rows)
+
+        scalar = compress_context(
+            ctx, "", ccr=False, citations=False, derive_query=True,
+            min_savings_ratio=0.0,
+        )
+        planned = compress_context(
+            ctx, ["continue", "please"], ccr=False, citations=False,
+            derive_query=True, min_savings_ratio=0.0,
+        )
+
+        self.assertFalse(scalar.fail_open)
+        self.assertFalse(planned.fail_open)
+        self.assertIn("zephyr fluxgate checkpoint", planned.compressed_text)
+        self.assertEqual(
+            scalar.receipt.get("derived_terms"),
+            planned.receipt.get("derived_terms"),
+        )
+
+    def test_query_list_stable_key_preserves_task_boundaries(self):
+        ctx = "alpha beta gamma\n" * 20
+
+        planned = compress_context(ctx, ["alpha beta", "gamma"], ccr=False, citations=False)
+        joined = compress_context(ctx, "alpha beta gamma", ccr=False, citations=False)
+
+        self.assertNotEqual(planned.stable_key, joined.stable_key)
+
+    def test_query_list_selector_overflow_fails_open(self):
+        ctx = "id,name\n" + "\n".join(f"{i},row{i}" for i in range(20))
+        tasks = [f"a{i} b{i}" for i in range(65)]
+
+        r = compress_context(ctx, tasks, ccr=False, citations=False)
+
+        self.assertTrue(r.fail_open)
+        self.assertEqual(r.compressed_text, ctx)
+        self.assertIn("query selector limit exceeded", r.reasons[0])
+
     def test_empty_list_behaves_like_empty_query(self):
         r = compress_context("Some text here.", [], ccr=False)
         self.assertTrue(r.fail_open)

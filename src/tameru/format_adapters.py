@@ -179,7 +179,10 @@ def _query_union_selectors(parts: tuple[str, ...]) -> tuple[str, ...]:
             if value not in seen:
                 seen.add(value)
                 selectors.append(value)
-            if len(selectors) >= 128:
+            if len(selectors) > 128:
+                # One past the cap is enough for the caller to fail open;
+                # continuing would hide later tasks behind a truncated but
+                # apparently successful selection.
                 return tuple(selectors)
     return tuple(selectors)
 

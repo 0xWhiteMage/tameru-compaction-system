@@ -59,6 +59,7 @@ from .format_adapters import (
     _has_document_level_toml_array_evidence,
     _mask_markdown_fenced_lines,
     _mask_yaml_block_scalar_lines,
+    _query_selectors,
     _query_union_selectors,
     _repeated_toml_array_entries,
     _split_ascii_lines,
@@ -6935,6 +6936,7 @@ def preprocess_test_runner(
     query: str,
     content_hint: str | None = None,
     gap_marker: Callable[[int, int], str] | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> str:
     """Keep suite summary; drop per-file ticks and node warnings.
 
@@ -6947,7 +6949,11 @@ def preprocess_test_runner(
     """
     if content_hint in (None, "test"):
         reduced = preprocess_test_output(
-            text, query, gap_marker=gap_marker, force=content_hint == "test"
+            text,
+            query,
+            gap_marker=gap_marker,
+            force=content_hint == "test",
+            selector_terms=selector_terms,
         )
         if reduced is not None:
             return reduced
@@ -15663,11 +15669,13 @@ def _select_format_adapter(
     industrial,
     payload_industrial,
     query,
+    query_parts=None,
     route_hint,
     text,
 ):
     """Let the diff, grep, test-runner, YAML-document and agent adapters claim the text. Returns ``(text, adapter_info)``; ``adapter_info`` is None when none did."""
     adapter_info: dict[str, Any] | None = None
+    selector_terms = _planned_selector_terms(query_parts, query or "")
     report_result = (payload_industrial.format_result if payload_industrial is not None
                      and payload_industrial.format_result is not None else industrial.format_result)
     if report_result is not None and report_result.format in REPORT_FORMATS:
@@ -15679,7 +15687,11 @@ def _select_format_adapter(
     _pre_test_text = text
     if adapter_info is None and not _PINNED_LINES.get():
         text = preprocess_test_runner(
-            text, query or "", content_hint=content_hint, gap_marker=adapter_gap
+            text,
+            query or "",
+            content_hint=content_hint,
+            gap_marker=adapter_gap,
+            selector_terms=selector_terms,
         )
     if adapter_info is None and (
         text is not _pre_test_text
@@ -15725,6 +15737,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
+            selector_terms=selector_terms,
         )
     return text, adapter_info
 
@@ -15990,6 +16003,30 @@ def _preflight_fail_open_result(
     return fail_result
 
 
+def _planned_selector_terms(
+    query_parts: tuple[str, ...] | None,
+    active_query: str,
+) -> tuple[str, ...] | None:
+    """Selectors for independent planned tasks plus any inferred active terms.
+
+    The per-task union preserves weak task terms that a strong selector in a
+    different task would otherwise crowd out. The active query is unioned too
+    because query inference/anchoring can add terms that were not present in
+    the caller's original task strings.
+    """
+    if not query_parts or not active_query:
+        return None
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for value in (*_query_union_selectors(query_parts), *_query_selectors(active_query)):
+        if value not in seen:
+            seen.add(value)
+            selectors.append(value)
+        if len(selectors) > 128:
+            break
+    return tuple(selectors)
+
+
 def _industrial_preflight(
     *,
     adapter_gap,
@@ -16015,11 +16052,7 @@ def _industrial_preflight(
     # final pass — match on the ANSI-stripped copy instead.
     vetted_source = analysis_text if analysis_text is not None else caller_text
     vetted = strip_ansi(vetted_source)
-    selector_terms = (
-        _query_union_selectors(query_parts)
-        if query_parts and industrial_query
-        else None
-    )
+    selector_terms = _planned_selector_terms(query_parts, industrial_query)
     industrial = industrial_preprocess(
         _neutralize_forged_markers(vetted),
         industrial_query, limits, gap_marker=adapter_gap,
@@ -16822,7 +16855,7 @@ def _compress_context_impl(
     text, adapter_info = _select_format_adapter(
         adapter_gap=adapter_gap, caller_text=caller_text, content_hint=content_hint,
         industrial=industrial, payload_industrial=payload_industrial, query=gated_query,
-        route_hint=route_hint, text=text,
+        query_parts=query_parts, route_hint=route_hint, text=text,
     )
     # 1.10.0 (S5, E5): the format-adapter path is also a destructive stage — a protected fact
     # line it cut goes back here too, so it can reach selection and the floor. When a record
@@ -17898,7 +17931,9 @@ def compress_context(
             result = replace(
                 result, compressed_text=redacted, reasons=[*result.reasons, "redacted_secrets"],
             )
-    out = _with_schema_fields(result, context, query, redact_secrets, selector_query)
+    out = _with_schema_fields(
+        result, context, query, redact_secrets, selector_query, query_parts
+    )
     out.query_specific = q_specific
     return out
 
@@ -17922,11 +17957,15 @@ def _with_schema_fields(
     query: Any,
     redact: bool = False,
     selector_query: Any = None,
+    query_parts: tuple[str, ...] | None = None,
 ) -> CompressResult:
     """Result schema 2+: ``stable_key`` and ``dropped`` (and both in the receipt, with ``confidence_basis``)."""
     try:
         text = context if isinstance(context, str) else str(context)
-        q = query if isinstance(query, str) else chr(10).join(str(item) for item in query)
+        if query_parts is not None:
+            q = chr(10).join(query_parts)
+        else:
+            q = query if isinstance(query, str) else chr(10).join(str(item) for item in query)
         # A kept line whose forged marker span was neutralized is still kept —
         # compare against the neutralized original so it is not reported dropped.
         # Normalize first, matching the order original_text is built in: a bare
