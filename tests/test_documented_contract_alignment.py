@@ -1660,3 +1660,68 @@ def test_noncontiguous_repeated_toml_array_entries_preserve_original_end_to_end(
 
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_fenced_repeated_toml_example_does_not_block_markdown_compression():
+    filler = "\n".join(
+        f"ordinary filler sentence {i} about unrelated deployment noise."
+        for i in range(80)
+    )
+    text = (
+        "# Deployment notes\n\n"
+        "The critical rollback approval is REV-421.\n\n"
+        "```toml\n"
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        "```\n\n"
+        + filler
+    )
+
+    result = compress_context(text, "rollback approval", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "REV-421" in result.compressed_text
+    assert len(result.compressed_text) < len(text)
+
+
+def test_nested_toml_array_after_unrelated_table_preserves_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\n\n'
+        "[noise]\nx = 1\n\n"
+        '[[deps.sub]]\nver = "1"\n\n'
+        "[tail]\n" + noise
+    )
+
+    result = compress_context(text, "ver", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "nested TOML arrays require the original document" in result.reasons
+
+
+def test_toml_multiline_array_value_preserves_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\nitems = [\n  [[true]]\n]\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "TOML multiline array values require the original document" in result.reasons
+
+
+def test_nested_json_array_rows_do_not_trigger_toml_array_fallback():
+    lines = ["[[1]]", "[[1]]"]
+    lines += [f'{{"noise":{i}}}' for i in range(80)]
+    lines.append('{"target":"REV-421"}')
+    text = "\n".join(lines)
+
+    result = compress_context(text, "REV-421", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert result.compressed_text == '{"target":"REV-421"}'
+    assert "TOML array" not in " ".join(result.reasons)

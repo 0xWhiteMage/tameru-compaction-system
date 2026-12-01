@@ -418,9 +418,10 @@ def detect_format(text: str) -> str:
     # whitespace only, which finds the same lines.
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
+    unfenced_value = "\n".join(_mask_markdown_fenced_lines(value.splitlines()))
     if (
-        len(re.findall(r"(?m)^[^\S\n]*\[[^\]\n]+\]\s*$", value)) >= 2
-        and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", value)
+        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", unfenced_value)) >= 2
+        and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", unfenced_value)
     ):
         return "ini"
     if _PROM_TYPE_LINE_RE.search(value) and re.search(r"(?m)^# HELP ", value):
@@ -1306,6 +1307,73 @@ _TOML_TABLE_HEAD_RE = re.compile(
 _TOML_SECTIONISH_RE = re.compile(r"^\s*\[+\s*[^\n\]]+")
 
 
+def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
+    """Input lines with Markdown fenced-code contents blanked, preserving indexes."""
+    masked: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in lines:
+        stripped = line.strip()
+        if fence is None:
+            opener = re.match(r"(`{3,}|~{3,})", stripped)
+            if opener is not None:
+                fence = (opener.group(1)[0], len(opener.group(1)))
+                masked.append("")
+                continue
+            masked.append(line)
+            continue
+        closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
+        if (
+            closer is not None
+            and closer.group(1)[0] == fence[0]
+            and len(closer.group(1)) >= fence[1]
+        ):
+            fence = None
+        masked.append("")
+    return masked
+
+
+def _has_multiline_array_value(lines: list[str]) -> bool:
+    """Whether a TOML assignment opens an array literal that continues past its line.
+
+    This lexical scan only needs conservatively correct depth: bracket-shaped
+    string content and comments do not count, while array-of-tables headers are
+    not assignments and never open the tracked value depth.
+    """
+    depth = 0
+    quote: str | None = None
+    for line in lines:
+        escaped = False
+        assignment = False
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quote is not None:
+                if quote == '"' and char == "\\" and not escaped:
+                    escaped = True
+                    index += 1
+                    continue
+                if char == quote and not escaped:
+                    quote = None
+                escaped = False
+                index += 1
+                continue
+            if char in {'"', "'"}:
+                quote = char
+            elif char == "#":
+                break
+            elif char == "=" and depth == 0:
+                assignment = True
+            elif char == "[":
+                if depth > 0 or assignment:
+                    depth += 1
+            elif char == "]" and depth > 0:
+                depth -= 1
+            index += 1
+        if depth > 0:
+            return True
+    return False
+
+
 def _simple_toml_header(line: str, *, array: bool) -> str | None:
     match = (_TOML_ARRAY_HEAD_RE if array else _TOML_TABLE_HEAD_RE).match(line)
     if match is None:
@@ -1321,9 +1389,9 @@ class _TomlArrayRecords:
 
 
 def _repeated_toml_array_entries(lines: list[str]) -> bool:
-    """Whether a simple TOML array-of-tables key occurs more than once."""
+    """Whether a simple TOML array-of-tables key repeats outside Markdown fences."""
     counts: dict[str, int] = {}
-    for line in lines:
+    for line in _mask_markdown_fenced_lines(lines):
         stripped = line.strip()
         if not stripped.startswith("[["):
             continue
@@ -1343,13 +1411,16 @@ def _toml_array_records(
     preamble, while the subtable becomes a sibling record. Group each array
     header with its dotted child tables only when that ownership is contiguous
     and lexically clear. Quoted keys, nested arrays, header-shaped multiline
-    content, non-contiguous subtables and other ambiguous spellings require the
-    original document rather than the unsafe generic INI fallback.
+    content, multiline array values, non-contiguous subtables and other
+    ambiguous spellings require the original document rather than the unsafe
+    generic INI fallback.
     """
+    scan_lines = _mask_markdown_fenced_lines(lines)
+    scan_text = "\n".join(scan_lines)
     array_counts: dict[str, int] = {}
     array_header_count = 0
     has_unclear_array_header = False
-    for line in lines:
+    for line in scan_lines:
         stripped = line.strip()
         if not stripped.startswith("[["):
             continue
@@ -1369,7 +1440,7 @@ def _toml_array_records(
         return ambiguous("quoted TOML array keys require the original document")
 
     simple_counts: dict[str, int] = {}
-    for line in lines:
+    for line in scan_lines:
         stripped = line.strip()
         if not stripped.startswith("["):
             continue
@@ -1381,8 +1452,10 @@ def _toml_array_records(
     array_owners = set(simple_counts)
     if not array_owners:
         return ambiguous("TOML array keys require the original document")
-    if chr(34) * 3 in text or chr(39) * 3 in text:
+    if chr(34) * 3 in scan_text or chr(39) * 3 in scan_text:
         return ambiguous("TOML multiline strings require the original document")
+    if _has_multiline_array_value(scan_lines):
+        return ambiguous("TOML multiline array values require the original document")
 
     spans: list[tuple[int, int]] = []
     current_start: int | None = None
@@ -1397,7 +1470,7 @@ def _toml_array_records(
             current_start = None
             current_array = None
 
-    for index, line in enumerate(lines):
+    for index, line in enumerate(scan_lines):
         stripped = line.strip()
         array = _simple_toml_header(stripped, array=True)
         table = _simple_toml_header(stripped, array=False) if array is None else None
@@ -1408,6 +1481,12 @@ def _toml_array_records(
         if first_header is None:
             first_header = index
         if array is not None:
+            array_parts = array.split(".")
+            if any(
+                ".".join(array_parts[:length]) in array_owners
+                for length in range(1, len(array_parts))
+            ):
+                return ambiguous("nested TOML arrays require the original document")
             if current_array is not None and array.startswith(current_array + "."):
                 return ambiguous("nested TOML arrays require the original document")
             if array in closed_arrays:
