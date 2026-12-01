@@ -690,12 +690,21 @@ def adapt_unified_diff(
     from .format_adapters import _query_selectors
 
     matcher = _matcher_for(query, selector_terms)
+    raw_selectors = _query_selectors(query or "") if selector_terms is None else selector_terms
+
+    def capitalised_in_query(term: str) -> bool:
+        return any(
+            any(char.isupper() for char in match.group(0))
+            for match in re.finditer(re.escape(term), query or "", re.IGNORECASE)
+        )
+
     path_terms = tuple(
         term
-        for term in (_query_selectors(query or "") if selector_terms is None else selector_terms)
+        for term in raw_selectors
         if any(char.isdigit() for char in term)
         or any(separator in term for separator in "._:/-")
         or any(ord(char) > 127 for char in term)
+        or capitalised_in_query(term)
     )
     path_matcher = _Matcher(path_terms)
     # A weak query (plain words: "where was frobnicate changed?") has no

@@ -283,6 +283,42 @@ class MultiQueryTests(unittest.TestCase):
         self.assertEqual(r.compressed_text, ctx)
         self.assertIn("query selector limit exceeded", r.reasons[0])
 
+    def test_shared_json_field_name_does_not_hide_record_identifier(self):
+        items = [
+            {"id": i, "name": f"ordinary{i}", "port": 1000 + i, "value": "x" * 20}
+            for i in range(60)
+        ]
+        items[3]["name"] = "gamma"
+        items[40]["name"] = "noise69"
+        ctx = json.dumps(items, indent=2)
+
+        r = compress_context(
+            ctx, ["what is gamma port", "noise69"], ccr=False, citations=False
+        )
+
+        self.assertFalse(r.fail_open)
+        self.assertIn('"name": "gamma"', r.compressed_text)
+        self.assertIn('"port": 1003', r.compressed_text)
+        self.assertIn('"name": "noise69"', r.compressed_text)
+        self.assertNotIn('"name": "ordinary1"', r.compressed_text)
+
+    def test_capitalised_file_selector_can_select_diff_path(self):
+        def hunk(path, fill, marker):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,20 +1,20 @@\n-old-{fill}\n+new-{fill}\n"
+                + "\n".join(f" ctx-{marker}-{i}" for i in range(18))
+            )
+
+        ctx = hunk("README", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        result = adapt_unified_diff(
+            ctx, "README noise69", selector_terms=("readme", "noise69")
+        )
+
+        self.assertIsNotNone(result)
+        self.assertIn("ctx-none-0", result.text)
+        self.assertIn("ctx-noise69-0", result.text)
+
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]
         for i in range(100):

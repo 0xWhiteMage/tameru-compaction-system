@@ -13064,21 +13064,36 @@ def _crush_json_items(
 
     if not query_has_distinctive_selectors(query):
         return None
-    query_terms = set(_json_query_needles(query) if query_needles is None else query_needles)
+    query_terms = sorted(set(_json_query_needles(query) if query_needles is None else query_needles))
     if not query_terms:
         return None
     query_selectors = _selector_patterns(query_terms)
 
     total_crushed = 0
     for arr in arrays_to_crush:
-        kept_items = []
-        for item in arr:
-            try:
+        masks: list[int] = []
+        hit_counts = [0] * len(query_selectors)
+        try:
+            for item in arr:
                 item_str = json.dumps(item, ensure_ascii=False)
-            except RecursionError:
-                return None
-            if any(selector.search(item_str) for selector in query_selectors):
-                kept_items.append(item)
+                mask = 0
+                for selector_index, selector in enumerate(query_selectors):
+                    if selector.search(item_str):
+                        mask |= 1 << selector_index
+                        hit_counts[selector_index] += 1
+                masks.append(mask)
+        except RecursionError:
+            return None
+        active_mask = 0
+        for selector_index, count in enumerate(hit_counts):
+            # A shared field name can match every record without identifying
+            # the requested one. Ignore that universal noise; a rarer
+            # co-occurring identifier still selects its complete record.
+            if count < len(arr):
+                active_mask |= 1 << selector_index
+        kept_items = [
+            item for item, mask in zip(arr, masks) if mask & active_mask
+        ]
         if not kept_items or len(kept_items) == len(arr):
             continue
 
