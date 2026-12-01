@@ -451,6 +451,43 @@ def test_outcome_scan_failure_context_line():
     assert "1 scenario passed, 1 failed, 2 skipped, 0 undefined" in got
 
 
+def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges():
+    """E14: an enormous decorated non-frame line keeps whole-line error,
+    frame and screening semantics without regex backtracking stalls."""
+    stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
+
+    boundary = "x" * (cc._RX_LINE_CAP - 2) + " error x" + "y" * 100
+    lines = stages + [boundary]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert boundary in got
+    assert stages[-1] in got
+
+    late = "-" * (cc._RX_LINE_CAP + 100) + " error x" + "y" * 100
+    lines = stages + [late]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert late in got
+    assert stages[-1] in got
+
+    frame = "===" + "x" * 1500 + "warning:error" + "y" * 1000 + "==="
+    lines = stages + [frame]
+    got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+    assert frame not in got
+    assert cc._outcome_is_frame_line(frame)
+    assert cc._outcome_is_frame_line("=== warnings summary ===")
+    assert cc._outcome_is_frame_line("  --- warning ---  ")
+    assert not cc._outcome_is_frame_line("--- error x")
+    assert not cc._outcome_is_frame_line("-----")
+
+    boundary_word = "x" * (cc._RX_LINE_CAP - 2) + " bug " + "y" * 100
+    boundary_partial = "x" * (cc._RX_LINE_CAP - 2) + " bugfix " + "y" * 100
+    assert cc._outcome_is_error_line(boundary_word)
+    assert not cc._outcome_is_error_line(boundary_partial)
+    assert cc._outcome_is_doc_link_line(" " * 3000 + "--- Docs: https://example.invalid")
+    assert cc._outcome_is_doc_link_line("LİNK: https://example.invalid")
+    assert not cc._outcome_is_doc_link_line("---- Link: uplink handshake refused")
+    assert not cc._outcome_is_error_line(" " * 3000 + "--- Docs: https://example.invalid error")
+
+
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
     """A singleton assignment is a landmark in a non-assignment stream, invisible in a
     key=value config."""
@@ -475,6 +512,54 @@ def test_outcome_scan_never_protects_secrets_or_injection():
     got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
     assert not any("api_secret" in ln or "ignore all previous" in ln for ln in got)
     assert "Verify return code: 0 (ok)" in got
+    assert not cc._outcome_worthy("x" * 2100 + " password=hunter2 " + "y" * 100)
+    assert not cc._outcome_worthy("x" * 2100 + "https://user:pass@example.com" + "y" * 100)
+    assert not cc._outcome_worthy("x" * 2100 + "password" + " " * 1500 + "=hunter2")
+    assert not cc._outcome_worthy("x" * 2100 + "sıgnıng=hunter2")
+
+    accepted = "ordinary diagnostic output without credential material"
+    rejected_short = "https://user:pass@example.com"
+    rejected_long = "x" * 2100 + rejected_short + "y" * 100
+    for text in (accepted, rejected_short, rejected_long):
+        assert cc._outcome_secret_hit(text) is bool(cc._OUTCOME_SECRET_LINE_RE.search(text))
+    assert not cc._outcome_secret_hit("x" * 2100 + accepted)
+    assert not cc._outcome_secret_hit("x" * 2100 + " see https://example.com/docs " + "y" * 100)
+    assert not cc._outcome_secret_hit("æ" * 2100 + " ordinary unicode diagnostic " + "ø" * 100)
+    assert cc._outcome_secret_hit("x" * 1399 + " xoxb-" + "a" * 2000)  # token crossing the former scan boundary
+
+    uri_cases = (
+        "https://user:pass@example.com",
+        "https://" + "u" * 64 + ":pass@example.com",
+        "https://" + "u" * 65 + ":pass@example.com",
+        "https://user:" + "p" * 256 + "@example.com",
+        "https://user:" + "p" * 257 + "@example.com",
+        "https://example.com/docs",
+    )
+    for uri in uri_cases:
+        text = "x" * 2100 + uri + "y" * 100
+        assert cc._outcome_secret_hit(text) is bool(cc._OUTCOME_SECRET_LINE_RE.search(text))
+
+    benign_url = "x" * 2100 + " error see https://example.com/docs " + "y" * 100
+    benign_unicode = "æ" * 2100 + " error øhhh " + "ø" * 100
+    credential_url = "x" * 2100 + " error see https://user:pass@example.com " + "y" * 100
+    control_token = "x" * 1399 + " error " + "a" * 2000
+    credential_token = "x" * 1399 + " error xoxb-" + "a" * 2000
+    stages = [f"ordinary stage {name} completed" for name in "abcdefghi"]
+    for diagnostic in (benign_url, benign_unicode):
+        lines = stages + [diagnostic]
+        got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(lines)}
+        assert diagnostic in got
+        assert stages[-1] in got
+
+    control_got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(stages + [control_token])}
+    assert control_token in control_got
+    assert stages[-1] in control_got
+    assert not cc._outcome_secret_hit(control_token)
+    assert cc._outcome_secret_hit(credential_token)
+    for diagnostic in (credential_url, credential_token):
+        got = {ln for _i, _k, _v, ln in cc._outcome_lines_scan(stages + [diagnostic])}
+        assert diagnostic not in got
+        assert stages[-1] in got
 
 
 def test_outcome_floor_restores_unreachable_lines_end_to_end():
