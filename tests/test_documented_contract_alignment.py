@@ -1916,3 +1916,11 @@ def test_yaml_block_scalar_indentation_before_chomping_stays_yaml():
             '  [[service]] # second\n  port = 2222\n'
         )
         assert detect_format(text) == "yaml"
+
+
+def test_yaml_sequence_block_scalar_and_indented_markdown_do_not_route_as_ini():
+    from tameru.format_adapters import detect_format
+
+    scalar = '    [[service]] # first\n    port = 1111\n\n    [[service]] # second\n    port = 2222\n'
+    assert detect_format('root:\n  - &example12 |\n' + scalar) != "ini"
+    assert detect_format('# Guide\n\n' + scalar) == "markdown"

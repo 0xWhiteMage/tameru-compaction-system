@@ -371,7 +371,7 @@ _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
 
 
-_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)[^\s:#][^:\n]*:[ \t]*[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
+_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[^\s:#][^:\n]*:[ \t]*|-[ \t]+(?:[&!][^\s#]+[ \t]+)*)[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
 
 
 def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
@@ -445,8 +445,14 @@ def detect_format(text: str) -> str:
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
     unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(value.splitlines())))
+    markdown_heading = re.search(r"(?m)^#{1,6}\s+", unfenced_value) is not None
+    header_pattern = (
+        r"(?im)^(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$"
+        if markdown_heading
+        else r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$"
+    )
     if (
-        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
+        len(re.findall(header_pattern, unfenced_value)) >= 2
         and re.search(
             r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
             unfenced_value,
