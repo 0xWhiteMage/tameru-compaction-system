@@ -374,6 +374,20 @@ _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII
 _YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[^\s:#][^:\n]*:[ \t]*|-[ \t]+(?:[&!][^\s#]+[ \t]+)*)[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text only on LF/CRLF, matching TOML line-break semantics."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    trailing_lf = lines[-1] == ""
+    if trailing_lf:
+        lines.pop()
+    return [
+        line[:-1] if (index < len(lines) - 1 or trailing_lf) and line.endswith("\r") else line
+        for index, line in enumerate(lines)
+    ]
+
+
 def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
     """Input lines with YAML block-scalar contents blanked, preserving indexes."""
     masked: list[str] = []
@@ -457,8 +471,8 @@ def detect_format(text: str) -> str:
     # whitespace only, which finds the same lines.
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
-    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(value.splitlines())))
-    unfenced_lines = unfenced_value.splitlines()
+    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(_split_lf_lines(value))))
+    unfenced_lines = _split_lf_lines(unfenced_value)
     markdown_heading = False
     for index, line in enumerate(unfenced_lines):
         if re.match(r"^#{1,6}\s+", line):
@@ -1843,7 +1857,7 @@ def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
-    lines = text.splitlines()
+    lines = _split_lf_lines(text)
     array_records = _toml_array_records(text, lines)
     if array_records is not None:
         if array_records.ambiguous_reason is not None:

@@ -58,6 +58,7 @@ from .format_adapters import (
     detect_format,
     _has_document_level_toml_array_evidence,
     _repeated_toml_array_entries,
+    _split_lf_lines,
 )
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
@@ -16322,14 +16323,15 @@ def _compress_context_impl(
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
     caller_format = detect_format(caller_text) if "[[" in caller_text else ""
+    toml_scan_lines = _split_lf_lines(caller_text) if "[[" in caller_text else []
     repeated_toml_arrays = bool(
         "[[" in caller_text
-        and _repeated_toml_array_entries(caller_text.splitlines())
+        and _repeated_toml_array_entries(toml_scan_lines)
         and (
             caller_format == "ini"
             or (
                 caller_format == "markdown"
-                and _has_document_level_toml_array_evidence(caller_text.splitlines())
+                and _has_document_level_toml_array_evidence(toml_scan_lines)
             )
         )
     )

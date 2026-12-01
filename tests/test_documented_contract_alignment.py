@@ -2053,3 +2053,20 @@ def test_indented_toml_quoted_array_header_with_brackets_keeps_fallback():
 
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_unicode_separator_inside_toml_text_does_not_bypass_array_fallback():
+    noise = "\n".join(f"  noise{i} = {i}" for i in range(80))
+    for prefix in ('  note = "one\u2028two"', '  # one\u2028two'):
+        text = (
+            '# Dependencies\n\n'
+            + prefix
+            + '\n  [["deps[prod]"]]\n  name = "alpha"\n'
+            + noise
+            + '\n  [["deps[prod]"]]\n  name = "beta"'
+        )
+
+        result = compress_context(text, "alpha", ccr=False, citations=False)
+
+        assert result.fail_open
+        assert result.compressed_text == text
