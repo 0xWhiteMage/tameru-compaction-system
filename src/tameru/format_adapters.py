@@ -374,18 +374,14 @@ _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII
 _YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[^\s:#][^:\n]*:[ \t]*|-[ \t]+(?:[&!][^\s#]+[ \t]+)*)[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
 
 
-def _split_lf_lines(text: str) -> list[str]:
-    """Split text only on LF/CRLF, matching TOML line-break semantics."""
+def _split_ascii_lines(text: str) -> list[str]:
+    """Split on LF, CRLF, or bare CR without treating Unicode separators as breaks."""
     if not text:
         return []
-    lines = text.split("\n")
-    trailing_lf = lines[-1] == ""
-    if trailing_lf:
+    lines = re.split(r"\r\n|\r|\n", text)
+    if lines and lines[-1] == "":
         lines.pop()
-    return [
-        line[:-1] if (index < len(lines) - 1 or trailing_lf) and line.endswith("\r") else line
-        for index, line in enumerate(lines)
-    ]
+    return lines
 
 
 def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
@@ -471,8 +467,8 @@ def detect_format(text: str) -> str:
     # whitespace only, which finds the same lines.
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
-    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(_split_lf_lines(value))))
-    unfenced_lines = _split_lf_lines(unfenced_value)
+    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(_split_ascii_lines(value))))
+    unfenced_lines = _split_ascii_lines(unfenced_value)
     markdown_heading = False
     for index, line in enumerate(unfenced_lines):
         if re.match(r"^#{1,6}\s+", line):
@@ -1454,6 +1450,37 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
         i += 1
     return state
 
+def _first_toml_multiline_opener_index(code: str) -> int | None:
+    """First unescaped TOML multiline-string opener in fresh code, if any."""
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "#;":
+            break
+        if ch == '"' and i + 3 <= n and code.startswith('"""', i):
+            if not _odd_backslashes(code, i):
+                return i
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and code.startswith("'''", i):
+            return i
+        if ch == '"':
+            i += 1
+            while i < n and code[i] != '"':
+                i += 2 if code[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and code[i] != "'":
+                i += 1
+            i += 1
+            continue
+        i += 1
+    return None
+
+
 _TOML_KEY_PART_RE = r'(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\')'
 _TOML_ASSIGNMENT_START_RE = re.compile(
     r"^\s*" + _TOML_KEY_PART_RE + r"(?:\s*\.\s*" + _TOML_KEY_PART_RE + r")*\s*="
@@ -1848,8 +1875,19 @@ def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
     """Whether a line-shaped TOML section header occurs inside a multiline string."""
     state: str | None = None
     for line in _mask_markdown_fenced_lines(lines):
-        if state is not None and re.match(r"^\s*\[[^\]]+\]\s*$", line):
-            return True
+        scan_from = 0 if state is not None else None
+        if scan_from is None:
+            opener = _first_toml_multiline_opener_index(line)
+            if opener is not None:
+                scan_from = opener + 3
+        if scan_from is not None:
+            # U+2028/U+2029 are valid string content rather than TOML line
+            # endings, but downstream line-oriented passes using splitlines()
+            # still see them as boundaries. Treat fragments bounded by them as
+            # line-shaped for the conservative string-content guard.
+            for logical_line in re.split("[\u2028\u2029]", line[scan_from:]):
+                if re.match(r"^\s*\[[^\]]+\]\s*$", logical_line):
+                    return True
         state = _advance_multiline_state(line, state)
     return False
 
@@ -1857,7 +1895,7 @@ def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
-    lines = _split_lf_lines(text)
+    lines = _split_ascii_lines(text)
     array_records = _toml_array_records(text, lines)
     if array_records is not None:
         if array_records.ambiguous_reason is not None:

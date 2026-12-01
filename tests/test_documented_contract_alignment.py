@@ -2070,3 +2070,45 @@ def test_unicode_separator_inside_toml_text_does_not_bypass_array_fallback():
 
         assert result.fail_open
         assert result.compressed_text == text
+
+
+def test_unicode_separated_header_inside_toml_string_preserves_original():
+    noise = "\n".join(f'noise{i} = "unrelated filler value {i}"' for i in range(150))
+    sequence = "\u2028".join("[inside]" for _ in range(6))
+    text = (
+        '[config]\nbody = """\nprefix\u2028'
+        + sequence
+        + '\u2028suffix\n"""\n\n[other]\n'
+        + noise
+        + "\n"
+    )
+
+    result = compress_context(text, "config body", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_bare_carriage_return_ini_sections_still_extract():
+    text = "[one]\rkey = 1\r[two]\rkey = 2\r"
+
+    result = compress_context(text, "one", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "[one]" in result.compressed_text
+    assert "[two]" not in result.compressed_text
+    assert len(result.compressed_text) < len(text)
+
+
+def test_unicode_separator_after_toml_multiline_opener_preserves_original():
+    noise = "\n".join(f'noise{i} = "unrelated filler value {i}"' for i in range(150))
+    text = (
+        '[config]\nbody = """\u2028[inside]\u2028suffix\n"""\n\n[other]\n'
+        + noise
+        + "\n"
+    )
+
+    result = compress_context(text, "config body", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
