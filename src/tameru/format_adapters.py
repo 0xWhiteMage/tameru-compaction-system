@@ -1397,7 +1397,11 @@ def _toml_array_records(
                 continue
             if current_array is not None and re.fullmatch(r"\d+(?:\.\d+)*", table):
                 return ambiguous("array item shaped like a TOML table requires the original document")
-            if any(table.startswith(name + ".") for name in repeated):
+            table_parts = table.split(".")
+            if any(
+                ".".join(table_parts[:length]) in repeated
+                for length in range(1, len(table_parts))
+            ):
                 return ambiguous("non-contiguous TOML array subtable ownership requires the original document")
             close(index - 1)
             current_start = index
