@@ -1954,7 +1954,7 @@ def _output_value_contradictions(text: str) -> int:
     values exist.
     """
     values: dict[str, set[str]] = {}
-    lines = text.split("\n")
+    lines = _split_ascii_lines(text)
     # TOML multiline-string contents are data, not assignments. The mask is
     # keyed by a triple quote in assignment-value position, so a prose mention
     # of the delimiter does not hide real contradictory assignments.
