@@ -209,6 +209,25 @@ logging:
         self.assertIn("  - alpha77", result.text)
         self.assertNotIn("worker-9", result.text)
 
+    def test_nested_mapping_sequence_hit_keeps_container_identity(self):
+        source = """spec:
+  containers:
+  - name: api
+    env:
+    - name: alpha77
+      value: x
+  - name: worker
+    env:
+    - name: gamma
+      value: y
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  containers:", result.text)
+        self.assertIn("  - name: api", result.text)
+        self.assertIn("    - name: alpha77", result.text)
+        self.assertNotIn("worker", result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77
