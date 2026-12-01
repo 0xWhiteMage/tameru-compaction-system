@@ -223,6 +223,7 @@ def industrial_preprocess(
     allow_reports: bool = True,
     reports_only: bool = False,
     preserve_pins: bool = False,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> IndustrialResult:
     value = str(text or "")
     resolved = _coerce_limits(limits) or IndustrialLimits()
@@ -256,8 +257,16 @@ def industrial_preprocess(
         # preserve; leave structured reduction to the pin-aware line path.
         format_result = None
     elif reports_only:
-        format_result = (adapt_report(value, query, resolved.format_limits(), gap_marker=gap_marker)
-                         if allow_reports else None)
+        format_result = (
+            adapt_report(
+                value,
+                query,
+                resolved.format_limits(),
+                gap_marker=gap_marker,
+                selector_terms=selector_terms,
+            )
+            if allow_reports else None
+        )
     else:
         format_result = adapt_format(
             value,
@@ -266,6 +275,7 @@ def industrial_preprocess(
             format_name=profile.format,
             gap_marker=gap_marker,
             allow_reports=allow_reports,
+            selector_terms=selector_terms,
         )
     if format_result is not None and (
         format_result.preserve_original or not format_result.structurally_valid

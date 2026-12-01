@@ -192,6 +192,20 @@ class MultiQueryTests(unittest.TestCase):
         self.assertIn("EP-ALPHA-1", r.compressed_text)
         self.assertIn("CS-BETA-2", r.compressed_text)
 
+    def test_query_list_unions_weak_and_strong_section_selectors(self):
+        noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+        ctx = "[tasks]\nalpha = 1\nbeta = 2\ngamma = 3\n\n[noise]\n" + noise
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn("gamma = 3", r.compressed_text)
+        self.assertIn("noise69 = 69", r.compressed_text)
+        self.assertLess(
+            r.compressed_text.index("gamma = 3"),
+            r.compressed_text.index("noise69 = 69"),
+        )
+
     def test_empty_list_behaves_like_empty_query(self):
         r = compress_context("Some text here.", [], ccr=False)
         self.assertTrue(r.fail_open)

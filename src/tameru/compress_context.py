@@ -59,6 +59,7 @@ from .format_adapters import (
     _has_document_level_toml_array_evidence,
     _mask_markdown_fenced_lines,
     _mask_yaml_block_scalar_lines,
+    _query_union_selectors,
     _repeated_toml_array_entries,
     _split_ascii_lines,
     _TOML_ASSIGNMENT_START_RE,
@@ -15878,6 +15879,7 @@ def _compress_auto_ladder(
     summary_endpoint,
     summary_models,
     summary_timeout,
+    query_parts=None,
 ):
     """The 'auto' strategy: extract first, escalate to the LLM summariser only if extraction failed open."""
     # Progressive ladder (Claude Code tiers / JEV hook fallback):
@@ -15912,7 +15914,10 @@ def _compress_auto_ladder(
         prose_brief=prose_brief,
         inline_short_gaps=inline_short_gaps,
     )
-    base = compress_context(caller_text, query_as_given, strategy="extract", **ladder_kwargs)
+    base = compress_context(
+        caller_text, query_as_given, strategy="extract",
+        _query_parts=query_parts, **ladder_kwargs,
+    )
     if not base.fail_open:
         return base
     return compress_context(
@@ -15923,6 +15928,7 @@ def _compress_auto_ladder(
         summary_models=summary_models,
         summary_timeout=summary_timeout,
         summary_allow_remote=summary_allow_remote,
+        _query_parts=query_parts,
         **ladder_kwargs,
     )
 
@@ -15996,6 +16002,7 @@ def _industrial_preflight(
     no_table,
     preserve_pins=False,
     query,
+    query_parts=None,
 ):
     """Run the industrial preflight (size and safety limits, format adapters), degrading to a bounded scoring view when allowed, and preflight any wrapped tool payload. Returns ``(industrial, degraded, payload_industrial)``. ``analysis_text`` is the noise-free copy used for format detection when sparse artifact markers were stripped; hard limits still judge ``caller_text``."""
     # Neutralize the adapter INPUT, not its output: kept records are caller
@@ -16008,10 +16015,16 @@ def _industrial_preflight(
     # final pass — match on the ANSI-stripped copy instead.
     vetted_source = analysis_text if analysis_text is not None else caller_text
     vetted = strip_ansi(vetted_source)
+    selector_terms = (
+        _query_union_selectors(query_parts)
+        if query_parts and industrial_query
+        else None
+    )
     industrial = industrial_preprocess(
         _neutralize_forged_markers(vetted),
         industrial_query, limits, gap_marker=adapter_gap,
         allow_reports=not no_table, preserve_pins=preserve_pins,
+        selector_terms=selector_terms,
     )
     if (
         (
@@ -16087,7 +16100,7 @@ def _industrial_preflight(
                 _neutralize_forged_markers(candidate_payload.inner),
                 industrial_query, industrial.limits,
                 gap_marker=adapter_gap, allow_reports=not no_table, reports_only=True,
-                preserve_pins=preserve_pins,
+                preserve_pins=preserve_pins, selector_terms=selector_terms,
             )
             if payload_industrial.hard_fail_open:
                 industrial = replace(
@@ -16310,6 +16323,7 @@ def _compress_context_impl(
     content_hint: str | None = None,
     inline_short_gaps: bool = False,
     selector_query: str | None = None,
+    query_parts: tuple[str, ...] | None = None,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
 ) -> CompressResult:
@@ -16675,6 +16689,7 @@ def _compress_context_impl(
         caller_text=caller_text, degraded=degraded,
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
         no_table=no_table, preserve_pins=bool(pin_patterns or pin_recent), query=query,
+        query_parts=query_parts,
     )
     if industrial.hard_fail_open:
         return _preflight_fail_open_result(
@@ -16867,6 +16882,7 @@ def _compress_context_impl(
             reorder_best=reorder_best, requested_mode=requested_mode, semantic_tier=semantic_tier,
             summary_allow_remote=summary_allow_remote, summary_endpoint=summary_endpoint,
             summary_models=summary_models, summary_timeout=summary_timeout,
+            query_parts=query_parts,
         )
 
     if strategy_norm == "clear":
@@ -17663,6 +17679,7 @@ def compress_context(
     selector_query: str | None = None,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
+    _query_parts: tuple[str, ...] | None = None,
 ) -> CompressResult:
     if mode is not None and not isinstance(mode, str):
         raise TypeError(f"mode must be str, got {type(mode).__name__}")
@@ -17676,6 +17693,11 @@ def compress_context(
             f"summary_timeout must be a positive number of seconds, got {summary_timeout!r}"
         )
     full_text = str(context or "")
+    query_parts = (
+        tuple(str(part) for part in _query_parts if part)
+        if _query_parts is not None
+        else None
+    )
     if not isinstance(query, str):
         # A scalar query (a lone int, a datetime, 0/False) is coerced, not
         # iterated — a broken iterator's mid-iteration TypeError propagates
@@ -17695,7 +17717,10 @@ def compress_context(
         except TypeError:
             query = str(query)
         else:
-            query = " ".join(str(part) for part in _q_it if part)
+            parts = tuple(str(part) for part in _q_it if part)
+            query = " ".join(parts)
+            if query_parts is None:
+                query_parts = parts
     if isinstance(limits, dict):
         # A kwargs dict spells the same limits object — the dataclass
         # constructor rejects unknown fields and __post_init__ the values.
@@ -17807,7 +17832,7 @@ def compress_context(
             content_hint=content_hint,
             inline_short_gaps=inline_short_gaps, redact_secrets=redact_secrets,
             selector_query=selector_query, _ccr_defer=_ccr_defer,
-            _internal_sample=True,
+            _internal_sample=True, _query_parts=query_parts,
         )
         if res.fail_open and res.screened:
             return dataclasses.replace(
@@ -17854,7 +17879,7 @@ def compress_context(
         prose_brief=prose_brief, gap_marker=gap_marker, recursion_markers=recursion_markers,
         artifact_markers=artifact_markers,
         content_hint=content_hint, inline_short_gaps=inline_short_gaps,
-        selector_query=selector_query, _ccr_defer=_ccr_defer,
+        selector_query=selector_query, query_parts=query_parts, _ccr_defer=_ccr_defer,
         _internal_sample=_internal_sample,
         )
     except _StructuredAnchorDepthFailure:

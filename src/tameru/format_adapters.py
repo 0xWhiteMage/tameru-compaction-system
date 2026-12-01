@@ -164,6 +164,26 @@ def _query_selectors(query: str) -> tuple[str, ...]:
     return tuple(strong or selectors)
 
 
+def _query_union_selectors(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Union selectors across independent query strings.
+
+    ``_query_selectors`` prefers strong selectors within one task so ordinary
+    nouns do not dilute an exact identifier. Planned tasks are independent
+    objectives, though: a weak term in a task with no stronger selector still
+    counts beside an exact identifier from another task.
+    """
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        for value in _query_selectors(part):
+            if value not in seen:
+                seen.add(value)
+                selectors.append(value)
+            if len(selectors) >= 128:
+                return tuple(selectors)
+    return tuple(selectors)
+
+
 # Prometheus text exposition: '# HELP' / '# TYPE' are metadata, not Markdown headings.
 _PROM_TYPE_LINE_RE = re.compile(r"(?m)^# TYPE [A-Za-z_:][\w:]* (?:counter|gauge|histogram|summary|untyped)\s*$")
 
@@ -2149,13 +2169,13 @@ def _adapt_pipe_table_outliers(text, query, limits, gap_marker):
 
 
 def adapt_report(text: str, query: str, limits: FormatLimits | None = None,
-                 *, gap_marker=None) -> FormatResult | None:
+                 *, gap_marker=None, selector_terms: tuple[str, ...] | None = None) -> FormatResult | None:
     """Run only the recognized report selectors; None when text is not a report."""
     value = str(text or "")
     stripped = value.lstrip()
     if not stripped.startswith(("{", "<", "\ufeff", "TN:", "SF:")):
         return None
-    selectors = _query_selectors(query)
+    selectors = _query_selectors(query) if selector_terms is None else selector_terms
     resolved = _coerce_limits(limits) or FormatLimits()
     if stripped.startswith("{"):
         report = select_report(
@@ -2199,6 +2219,7 @@ def adapt_format(
     format_name: str | None = None,
     gap_marker: _GapMarker = None,
     allow_reports: bool = True,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> FormatResult:
     """Run the requested or detected format adapter.
 
@@ -2224,11 +2245,13 @@ def adapt_format(
     resolved_format = format_name or detect_format(value)
 
     if allow_reports:
-        report = adapt_report(value, query, limits, gap_marker=gap_marker)
+        report = adapt_report(
+            value, query, limits, gap_marker=gap_marker, selector_terms=selector_terms
+        )
         if report is not None:
             return report
 
-    selectors = _query_selectors(query)
+    selectors = _query_selectors(query) if selector_terms is None else selector_terms
     if resolved_format in {"csv", "tsv"}:
         if not selectors:
             return _adapt_delimited_outliers(
