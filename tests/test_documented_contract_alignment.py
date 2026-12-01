@@ -1548,3 +1548,27 @@ def test_toml_array_blocks_are_cache_stable_across_blank_lines():
 
     assert [block["text"] for block in first] == [block["text"] for block in second]
     assert first[0]["text"] == '[[deps]]\nname = "alpha"\n\n[deps.sub]\nver = "1"'
+
+
+def test_mixed_spelling_toml_array_keys_preserve_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(50))
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[["deps"]]\nname = "beta"\n[deps.sub]\nver = "2"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "beta", ccr=False, citations=False)
+
+    assert result.compressed_text == text
+    assert result.fail_open
+    assert "quoted TOML array keys require the original document" in result.reasons
+
+
+def test_format_result_positional_reason_slot_is_compatible():
+    from tameru.format_adapters import FormatResult
+
+    result = FormatResult("ini", False, "original", 3, 1, True, "diagnostic")
+
+    assert result.reason == "diagnostic"
+    assert result.preserve_original is False

@@ -64,8 +64,8 @@ class FormatResult:
     total_records: int = 0
     kept_records: int = 0
     structurally_valid: bool = True
-    preserve_original: bool = False
     reason: str = ""
+    preserve_original: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -1334,19 +1334,27 @@ def _toml_array_records(
     original document rather than the unsafe generic INI fallback.
     """
     array_counts: dict[str, int] = {}
+    array_header_count = 0
+    has_unclear_array_header = False
     for line in lines:
         stripped = line.strip()
         if not stripped.startswith("[["):
             continue
+        array_header_count += 1
+        if _simple_toml_header(stripped, array=True) is None:
+            has_unclear_array_header = True
         match = _TOML_ARRAY_SHAPE_RE.match(stripped)
         if match is not None:
             name = re.sub(r"\s*\.\s*", ".", match.group(1).strip())
             array_counts[name] = array_counts.get(name, 0) + 1
-    if not any(count > 1 for count in array_counts.values()):
-        return None
 
     def ambiguous(reason: str) -> _TomlArrayRecords:
         return _TomlArrayRecords([], -1, reason)
+
+    if array_header_count > 1 and has_unclear_array_header:
+        return ambiguous("quoted TOML array keys require the original document")
+    if not any(count > 1 for count in array_counts.values()):
+        return None
 
     simple_counts: dict[str, int] = {}
     for line in lines:
