@@ -1884,8 +1884,13 @@ def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
             # U+2028/U+2029 are valid string content rather than TOML line
             # endings, but downstream line-oriented passes using splitlines()
             # still see them as boundaries. Treat fragments bounded by them as
-            # line-shaped for the conservative string-content guard.
-            for logical_line in re.split("[\u2028\u2029]", line[scan_from:]):
+            # line-shaped for the conservative string-content guard. On the
+            # opener line the first fragment is preceded by the assignment,
+            # not a line boundary, so only later fragments can be line-shaped.
+            logical_lines = re.split("[\u2028\u2029]", line[scan_from:])
+            if scan_from:
+                logical_lines = logical_lines[1:]
+            for logical_line in logical_lines:
                 if re.match(r"^\s*\[[^\]]+\]\s*$", logical_line):
                     return True
         state = _advance_multiline_state(line, state)

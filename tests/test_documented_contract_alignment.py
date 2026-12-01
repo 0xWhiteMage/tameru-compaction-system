@@ -2112,3 +2112,19 @@ def test_unicode_separator_after_toml_multiline_opener_preserves_original():
 
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_bracketed_label_on_toml_multiline_assignment_line_does_not_block_extraction():
+    noise = "\n".join(f'noise{i} = "unrelated filler value {i}"' for i in range(150))
+    text = (
+        '[config]\nbody = """[inside]\nvalue text\n"""\n\n[other]\n'
+        + noise
+        + "\n"
+    )
+
+    result = compress_context(text, "config body", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "[config]" in result.compressed_text
+    assert "[other]" not in result.compressed_text
+    assert len(result.compressed_text) < len(text)
