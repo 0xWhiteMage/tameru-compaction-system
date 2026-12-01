@@ -159,6 +159,23 @@ logging:
         self.assertIn("logging:", result.text)
         self.assertNotIn("prod-77", result.text)
 
+    def test_record_comment_does_not_end_nested_sequence_identity(self):
+        source = """services:
+  - host: prod-77
+    tags:
+  # operational tags
+      - alpha77
+      - beta
+  - host: worker-9
+    tags:
+      - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("      - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77

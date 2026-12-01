@@ -1003,7 +1003,9 @@ def _adapt_yaml(
     # next nonblank line (strictly after i) whose indent is <= indents[i]; n when none
     next_le = [n] * n
     stack: list[int] = []
-    for index in reversed(nonblank):
+    for index in reversed(content):
+        # YAML comments are annotations, not structure: their indentation does
+        # not end the record around them. Blank lines are already excluded.
         while stack and indents[stack[-1]] > indents[index]:
             stack.pop()
         next_le[index] = stack[-1] if stack else n
