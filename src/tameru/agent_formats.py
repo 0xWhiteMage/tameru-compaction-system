@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import re
 import statistics
+import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Callable, Iterator
 
@@ -692,15 +693,26 @@ def adapt_unified_diff(
     matcher = _matcher_for(query, selector_terms)
     raw_selectors = _query_selectors(query or "") if selector_terms is None else selector_terms
 
+    def latin_identifier_edge(char: str) -> bool:
+        if not char:
+            return False
+        if char == "_" or (char.isascii() and char.isalnum()):
+            return True
+        if unicodedata.category(char) == "Nd":
+            return True
+        return char.isalpha() and "LATIN" in unicodedata.name(char, "")
+
     def capitalised_in_query(term: str) -> bool:
-        return any(
-            any(char.isupper() for char in match.group(0))
-            for match in re.finditer(
-                rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])",
-                query or "",
-                re.IGNORECASE,
-            )
-        )
+        for match in re.finditer(re.escape(term), query or "", re.IGNORECASE):
+            before = query[match.start() - 1] if match.start() else ""
+            after = query[match.end()] if match.end() < len(query) else ""
+            if (
+                not latin_identifier_edge(before)
+                and not latin_identifier_edge(after)
+                and any(char.isupper() for char in match.group(0))
+            ):
+                return True
+        return False
 
     path_terms = tuple(
         term

@@ -340,6 +340,17 @@ class MultiQueryTests(unittest.TestCase):
         self.assertIsNotNone(japanese_result)
         self.assertIn("ctx-none-0", japanese_result.text)
 
+        accented_ctx = hunk("timeout.py", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        accented_result = adapt_unified_diff(
+            accented_ctx,
+            "ÉTIMEOUT noise69",
+            selector_terms=("timeout", "noise69"),
+        )
+
+        self.assertIsNotNone(accented_result)
+        self.assertNotIn("ctx-none-0", accented_result.text)
+        self.assertIn("ctx-noise69-0", accented_result.text)
+
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]
         for i in range(100):
