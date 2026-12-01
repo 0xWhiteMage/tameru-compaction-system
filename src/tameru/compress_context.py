@@ -57,8 +57,11 @@ from .format_adapters import (
     FILLER_WORDS,
     detect_format,
     _has_document_level_toml_array_evidence,
+    _mask_markdown_fenced_lines,
+    _mask_yaml_block_scalar_lines,
     _repeated_toml_array_entries,
     _split_ascii_lines,
+    _TOML_ASSIGNMENT_START_RE,
 )
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
@@ -1905,26 +1908,51 @@ _CONTRA_LEVEL_KEYS = frozenset({
 def _closed_toml_multiline_string_lines(lines: list[str]) -> set[int]:
     """Line indices inside TOML multiline strings that reach a close.
 
-    This follows the same delimiter view as TOML section scanning, including
-    strings inside array values. A trailing unclosed span is not masked:
-    truncated or non-TOML text keeps the conservative contradiction reading.
+    Delimiters are scanned in position order, so quoted text of the other
+    triple kind inside a string cannot reopen the state machine. A trailing
+    unclosed span is not masked: truncated or non-TOML text keeps the
+    conservative contradiction reading.
     """
     content: set[int] = set()
     pending: list[int] = []
-    inside_basic = inside_literal = False
+    state: str | None = None
     for index, line in enumerate(lines):
-        in_string = inside_basic or inside_literal
+        in_string = state is not None
         if in_string:
             pending.append(index)
-        code = _delim_view(line, in_string)
-        if not inside_literal and _unescaped_triple_count(code, '"""') % 2:
-            inside_basic = not inside_basic
-        if not inside_basic and _unescaped_triple_count(code, "'''") % 2:
-            inside_literal = not inside_literal
-        if in_string and not (inside_basic or inside_literal):
+        state = _advance_multiline_state(line, state)
+        if in_string and state is None:
             content.update(pending)
             pending.clear()
     return content
+
+
+_TOML_EVIDENCE_KEY = r'(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\')'
+_TOML_EVIDENCE_HEADER_RE = re.compile(
+    r"^\s*(?:\[\[\s*"
+    + _TOML_EVIDENCE_KEY
+    + r"(?:\s*\.\s*"
+    + _TOML_EVIDENCE_KEY
+    + r")*\s*\]\]|\[\s*"
+    + _TOML_EVIDENCE_KEY
+    + r"(?:\s*\.\s*"
+    + _TOML_EVIDENCE_KEY
+    + r")*\s*\])\s*(?:#.*)?$"
+)
+
+
+def _has_toml_multiline_evidence(lines: list[str]) -> bool:
+    """Whether visible lines establish TOML section and assignment context."""
+    saw_header = saw_assignment = False
+    state: str | None = None
+    for line in lines:
+        if state is None:
+            if _TOML_EVIDENCE_HEADER_RE.match(line):
+                saw_header = True
+            if _TOML_ASSIGNMENT_START_RE.match(line):
+                saw_assignment = True
+        state = _advance_multiline_state(line, state)
+    return saw_header and saw_assignment
 
 
 def _output_value_contradictions(text: str) -> int:
@@ -1952,8 +1980,13 @@ def _output_value_contradictions(text: str) -> int:
     # and bare key/value text are too ambiguous to let quote pairing hide a
     # real contradiction.
     multiline_content: set[int] = set()
-    if detect_format(text) == "ini":
-        multiline_content = _closed_toml_multiline_string_lines(lines)
+    visible_lines = _mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(lines))
+    detected_format = detect_format(text)
+    if detected_format == "ini" or (
+        detected_format not in {"markdown", "markdown_table", "yaml"}
+        and _has_toml_multiline_evidence(visible_lines)
+    ):
+        multiline_content = _closed_toml_multiline_string_lines(visible_lines)
     array_scopes: dict[int, tuple[str, int, str]] = {}
     array_entry_counts: dict[str, int] = {}
     for start, end in _repeated_toml_array_entry_spans(lines):

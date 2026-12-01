@@ -276,6 +276,14 @@ def test_value_contradiction_scanner_case_matrix():
             False,
         ),
         (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n\'\'\' """',
+            False,
+        ),
+        (
             'mode = "prod"\nbody = """\nmode = "dev"\n"""\nother = 1',
             True,
         ),
@@ -285,6 +293,10 @@ def test_value_contradiction_scanner_case_matrix():
         ),
         (
             '```toml\nbody = """\nmode: old\n```\n```toml\nbody = """\nmode: new\n```',
+            True,
+        ),
+        (
+            '## Example one\n\n    [config]\n    body = """\n    mode = "old"\n    """\n\n## Example two\n\n    [config]\n    mode = "new"\n',
             True,
         ),
         (
