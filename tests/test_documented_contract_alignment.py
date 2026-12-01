@@ -1924,3 +1924,15 @@ def test_yaml_sequence_block_scalar_and_indented_markdown_do_not_route_as_ini():
     scalar = '    [[service]] # first\n    port = 1111\n\n    [[service]] # second\n    port = 2222\n'
     assert detect_format('root:\n  - &example12 |\n' + scalar) != "ini"
     assert detect_format('# Guide\n\n' + scalar) == "markdown"
+
+
+def test_heading_shaped_toml_comment_keeps_indented_array_fallback():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '# Dependencies\n  [[deps]] # first\n  name = "alpha"\n\n'
+        + noise
+        + '\n\n\t[[deps]] # second\n\tname = "beta"'
+    )
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text

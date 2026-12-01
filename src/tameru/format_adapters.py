@@ -445,14 +445,18 @@ def detect_format(text: str) -> str:
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
     unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(value.splitlines())))
-    markdown_heading = re.search(r"(?m)^#{1,6}\s+", unfenced_value) is not None
-    header_pattern = (
-        r"(?im)^(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$"
-        if markdown_heading
-        else r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$"
-    )
+    unfenced_lines = unfenced_value.splitlines()
+    markdown_heading = False
+    for index, line in enumerate(unfenced_lines):
+        if re.match(r"^#{1,6}\s+", line):
+            following = unfenced_lines[index + 1] if index + 1 < len(unfenced_lines) else ""
+            if not re.match(r"^\s*\[", following):
+                markdown_heading = True
+                break
+    array_header_count = len(re.findall(r"(?im)^\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$" if markdown_heading else r"(?im)^[^\S\n]*\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$", unfenced_value))
+    table_header_count = len(re.findall(r"(?im)^\[[^\[\]\n]+\]\s*(?:#.*)?$" if markdown_heading else r"(?im)^[^\S\n]*\[[^\[\]\n]+\]\s*(?:#.*)?$", unfenced_value))
     if (
-        len(re.findall(header_pattern, unfenced_value)) >= 2
+        array_header_count + table_header_count >= 2
         and re.search(
             r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
             unfenced_value,
