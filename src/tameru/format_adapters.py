@@ -1429,13 +1429,15 @@ def _mask_markdown_fenced_lines_naive(lines: list[str]) -> list[str]:
 
 def _has_toml_scan_context(lines: list[str]) -> bool:
     """Whether visible unfenced lines already look like TOML/INI assignments or sections."""
-    if any(re.match(r"^#{1,6}\s+", line) for line in lines):
-        return False
-    return any(
-        _TOML_ASSIGNMENT_START_RE.match(line) is not None
-        or re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", line)
+    has_section = any(
+        re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", line)
         for line in lines
     )
+    if has_section:
+        return True
+    if any(re.match(r"^#{1,6}\s+", line) for line in lines):
+        return False
+    return any(_TOML_ASSIGNMENT_START_RE.match(line) is not None for line in lines)
 
 
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
