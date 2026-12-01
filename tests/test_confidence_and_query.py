@@ -300,6 +300,14 @@ def test_value_contradiction_scanner_case_matrix():
             True,
         ),
         (
+            '[config]\nmode = "prod"\nUse """ for multiline strings.\nmode = "dev"\n"""\n',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\n[notes]\nUse """ for multiline strings.\nmode = "dev"\n"""\nother = 1',
+            True,
+        ),
+        (
             "[config]\nmode = 'prod'\n[notes]\nbody = [\n  '''\nx = \"\"\"\nmode = 'dev'\n'''\n]\n",
             False,
         ),

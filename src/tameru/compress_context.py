@@ -1947,16 +1947,41 @@ _TOML_EVIDENCE_HEADER_RE = re.compile(
 )
 
 
+_TOML_EVIDENCE_STRUCTURAL_RE = re.compile(r"^[\s,\[\]\{\}'\"]*$")
+_TOML_EVIDENCE_GAP_RE = re.compile(
+    r"^\s*(?:\[…\]|\[…\s+.*\s+omitted\s+…\])\s*$"
+)
+
+
 def _has_toml_multiline_evidence(lines: list[str]) -> bool:
-    """Whether visible lines establish TOML section and assignment context."""
+    """Whether visible lines form enough TOML structure to trust string masking.
+
+    A bare header plus assignment is not sufficient in mixed prose: an ordinary
+    sentence can mention a triple quote and accidentally open a false string.
+    Require every line outside a multiline string to be blank, a comment, a
+    header, an assignment, array punctuation, or a recognised engine omission
+    line. Unsupported-but-valid TOML value fragments simply decline the mask,
+    which is conservative; prose vetoes it because quote pairing there is not
+    TOML evidence.
+    """
     saw_header = saw_assignment = False
     state: str | None = None
     for line in lines:
         if state is None:
-            if _TOML_EVIDENCE_HEADER_RE.match(line):
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or _TOML_EVIDENCE_STRUCTURAL_RE.match(line)
+                or _TOML_EVIDENCE_GAP_RE.match(line)
+            ):
+                pass
+            elif _TOML_EVIDENCE_HEADER_RE.match(line):
                 saw_header = True
-            if _TOML_ASSIGNMENT_START_RE.match(line):
+            elif _TOML_ASSIGNMENT_START_RE.match(line):
                 saw_assignment = True
+            else:
+                return False
         state = _advance_multiline_state(line, state)
     return saw_header and saw_assignment
 
@@ -1988,7 +2013,7 @@ def _output_value_contradictions(text: str) -> int:
     multiline_content: set[int] = set()
     visible_lines = _mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(lines))
     detected_format = detect_format(text)
-    if detected_format == "ini" or (
+    if (
         detected_format not in {"markdown", "markdown_table", "yaml"}
         and _has_toml_multiline_evidence(visible_lines)
     ):
