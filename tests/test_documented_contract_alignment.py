@@ -2003,3 +2003,53 @@ def test_non_toml_triple_quotes_do_not_disable_yaml_scalar_masking():
     ]
 
     assert _mask_yaml_block_scalar_lines(lines)[2:] == ["", "", "", "", ""]
+
+
+def test_example_first_markdown_prose_after_indented_toml_still_compacts():
+    filler = "\n".join(
+        f"ordinary filler sentence {i} about unrelated deployment noise."
+        for i in range(100)
+    )
+    text = (
+        "# Guide\n\n"
+        '    [[deps]]\n    name = "alpha"\n\n'
+        '    [[deps]]\n    name = "beta"\n\n'
+        "The critical rollback approval is REV-421.\n\n"
+        "## Operations\n\n"
+        + filler
+    )
+
+    result = compress_context(text, "rollback approval", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "REV-421" in result.compressed_text
+    assert len(result.compressed_text) < len(text)
+
+
+def test_indented_toml_multiline_array_preamble_keeps_array_fallback():
+    noise = "\n".join(f"  noise{i} = {i}" for i in range(80))
+    text = (
+        '# Dependencies\nitems = [\n  "alpha",\n]\n\n'
+        '  [[deps]]\n  name = "alpha"\n'
+        + noise
+        + '\n  [[deps]]\n  name = "beta"'
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_indented_toml_quoted_array_header_with_brackets_keeps_fallback():
+    noise = "\n".join(f"  noise{i} = {i}" for i in range(80))
+    text = (
+        '# Dependencies\n\n  [["deps[prod]"]]\n  name = "alpha"\n'
+        + noise
+        + '\n  [["deps[prod]"]]\n  name = "beta"'
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text

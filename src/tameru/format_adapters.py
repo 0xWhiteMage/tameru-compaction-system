@@ -1581,33 +1581,117 @@ class _TomlArrayRecords:
     ambiguous_reason: str | None = None
 
 
+_TOML_DOTTED_KEY_RE = (
+    _TOML_KEY_PART_RE + r"(?:\s*\.\s*" + _TOML_KEY_PART_RE + r")*"
+)
+_TOML_ARRAY_TABLE_HEADER_RE = re.compile(
+    r"^\s*\[\[\s*" + _TOML_DOTTED_KEY_RE + r"\s*\]\]\s*(?:#.*)?$"
+)
+_TOML_TABLE_HEADER_RE = re.compile(
+    r"^\s*\[\s*" + _TOML_DOTTED_KEY_RE + r"\s*\]\s*(?:#.*)?$"
+)
+
+
+def _scan_toml_value_fragment(
+    fragment: str, state: str | None, depth: int
+) -> tuple[str | None, int]:
+    """Advance multiline-string and bracket depth across a TOML value fragment.
+
+    This is a lexical evidence scan, not validation: quoted strings and comments
+    do not affect depth, while bracketed array/inline-table continuations remain
+    part of the value even when their contents are unusual.
+    """
+    i = 0
+    n = len(fragment)
+    while i < n:
+        if state is not None:
+            if (
+                i + 3 <= n
+                and fragment.startswith(state, i)
+                and (state == "'''" or not _odd_backslashes(fragment, i))
+            ):
+                quote = state[0]
+                state = None
+                i += 3
+                extra = 0
+                while extra < 3 and i + extra < n and fragment[i + extra] == quote:
+                    extra += 1
+                if extra <= 2 and (i + extra >= n or fragment[i + extra] in ",]}#; \t"):
+                    i += extra
+                continue
+            i += 1
+            continue
+        ch = fragment[i]
+        if ch == "#":
+            break
+        if ch == '"' and i + 3 <= n and fragment.startswith('"""', i):
+            if not _odd_backslashes(fragment, i):
+                state = '"""'
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and fragment.startswith("'''", i):
+            state = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and fragment[i] != '"':
+                i += 2 if fragment[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and fragment[i] != "'":
+                i += 1
+            i += 1
+            continue
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}" and depth:
+            depth -= 1
+        i += 1
+    return state, depth
+
+
 def _has_document_level_toml_array_evidence(lines: list[str]) -> bool:
-    """Whether leading document structure is TOML-like through the first array header.
+    """Whether visible document structure remains TOML-like through the end.
 
     Indented Markdown examples can contain array-shaped lines, while valid TOML
-    permits indentation. Treat the input as document-level TOML only when the
-    first meaningful non-comment line sequence consists solely of TOML tables,
-    assignments, and array headers; ordinary prose before the first array is
-    evidence against that interpretation.
+    permits indentation. Do not decide at the first array header: prose after
+    the example is document-level evidence that the input is Markdown. TOML
+    comments are indistinguishable from Markdown headings, so the decision is
+    based on whether any meaningful visible line is neither a TOML table,
+    assignment, array header, nor bracketed-value continuation. Multiline-string
+    contents are excluded.
     """
+    saw_array_header = False
     toml_string: str | None = None
+    value_depth = 0
     for line in _mask_markdown_fenced_lines(lines):
         if toml_string is not None:
-            toml_string = _advance_multiline_state(line, toml_string)
+            toml_string, value_depth = _scan_toml_value_fragment(line, toml_string, value_depth)
             continue
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if re.match(r"^\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$", stripped):
-            return True
-        if (
-            re.match(r"^\[[^\[\]\n]+\]\s*(?:#.*)?$", stripped)
-            or _TOML_ASSIGNMENT_START_RE.match(line) is not None
-        ):
-            toml_string = _advance_multiline_state(line, toml_string)
+        if value_depth:
+            toml_string, value_depth = _scan_toml_value_fragment(line, toml_string, value_depth)
+            continue
+        if _TOML_ARRAY_TABLE_HEADER_RE.match(line) is not None:
+            saw_array_header = True
+            continue
+        if _TOML_TABLE_HEADER_RE.match(line) is not None:
+            continue
+        assignment = _TOML_ASSIGNMENT_START_RE.match(line)
+        if assignment is not None:
+            toml_string, value_depth = _scan_toml_value_fragment(
+                line[assignment.end() :], toml_string, value_depth
+            )
             continue
         return False
-    return False
+    return saw_array_header
 
 
 def _repeated_toml_array_entries(lines: list[str]) -> bool:
