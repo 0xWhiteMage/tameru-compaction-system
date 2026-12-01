@@ -361,6 +361,16 @@ class MultiQueryTests(unittest.TestCase):
         self.assertNotIn("ctx-none-0", decomposed_result.text)
         self.assertIn("ctx-noise69-0", decomposed_result.text)
 
+        emoji_ctx = hunk("README", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        emoji_result = adapt_unified_diff(
+            emoji_ctx,
+            "⚠️README noise69",
+            selector_terms=("readme", "noise69"),
+        )
+
+        self.assertIsNotNone(emoji_result)
+        self.assertIn("ctx-none-0", emoji_result.text)
+
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]
         for i in range(100):

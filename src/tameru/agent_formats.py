@@ -699,6 +699,9 @@ def adapt_unified_diff(
         if char == "_" or (char.isascii() and char.isalnum()):
             return True
         category = unicodedata.category(char)
+        codepoint = ord(char)
+        if 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF:
+            return False
         if category == "Nd" or category.startswith("M"):
             return True
         return char.isalpha() and "LATIN" in unicodedata.name(char, "")
