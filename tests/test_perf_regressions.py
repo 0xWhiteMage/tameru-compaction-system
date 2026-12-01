@@ -451,3 +451,17 @@ def test_json_key_probe_scales_linearly_over_escaped_exports():
         lambda: cc._has_json_key(large),
         "JSON key probe over escaped export",
     )
+
+
+@pytest.mark.perf
+def test_markdown_backtick_runs_do_not_make_fence_masking_quadratic():
+    from tameru.format_adapters import _mask_markdown_fenced_lines
+
+    def make_lines(count: int) -> list[str]:
+        return ["`" * (index % 7 + 1) + "inline code text" for index in range(count)]
+
+    assert_scales_linearly(
+        lambda: _mask_markdown_fenced_lines(make_lines(2000)),
+        lambda: _mask_markdown_fenced_lines(make_lines(8000)),
+        "Markdown fence masking over backtick runs",
+    )

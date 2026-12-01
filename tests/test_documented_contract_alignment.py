@@ -1810,3 +1810,23 @@ def test_inline_triple_quote_markdown_does_not_expose_fenced_toml_example():
     assert not result.fail_open
     assert "REV-421" in result.compressed_text
     assert len(result.compressed_text) < len(text)
+
+
+def test_backticks_in_toml_key_and_value_do_not_hide_array_headers():
+    from tameru.format_adapters import _mask_markdown_fenced_lines
+
+    def entry(name: str) -> str:
+        return "\n".join(
+            [
+                '"key`x" = """`abc',
+                "```",
+                '"""',
+                f'name = "{name}"',
+            ]
+        )
+
+    text = "[[deps]]\n" + entry("alpha") + "\n\n[[deps]]\n" + entry("beta")
+
+    visible = _mask_markdown_fenced_lines(text.splitlines())
+
+    assert [line for line in visible if line.startswith("[[")] == ["[[deps]]", "[[deps]]"]

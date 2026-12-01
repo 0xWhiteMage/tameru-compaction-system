@@ -1391,40 +1391,15 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
         i += 1
     return state
 
-def _blank_markdown_inline_code(line: str) -> str:
-    """``line`` with complete Markdown inline-code spans blanked."""
-    chars = list(line)
-    index = 0
-    while index < len(line):
-        if line[index] != "`":
-            index += 1
-            continue
-        end = index
-        while end < len(line) and line[end] == "`":
-            end += 1
-        marker = line[index:end]
-        scan = end
-        close = -1
-        while True:
-            candidate = line.find(marker, scan)
-            if candidate < 0:
-                break
-            candidate_end = candidate + len(marker)
-            if (
-                (candidate == 0 or line[candidate - 1] != "`")
-                and (candidate_end == len(line) or line[candidate_end] != "`")
-            ):
-                close = candidate
-                break
-            scan = candidate + 1
-        if close < 0:
-            index = end
-            continue
-        close_end = close + len(marker)
-        for position in range(index, close_end):
-            chars[position] = " "
-        index = close_end
-    return "".join(chars)
+def _line_can_open_toml_multiline(line: str) -> bool:
+    """Whether a line can plausibly open a TOML multiline string value."""
+    positions = [pos for pos in (line.find('\"\"\"'), line.find("'''")) if pos >= 0]
+    if not positions:
+        return False
+    first = min(positions)
+    equals = line.find("=")
+    stripped = line.lstrip()
+    return (0 <= equals < first) or stripped.startswith('\"\"\"') or stripped.startswith("'''")
 
 
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
@@ -1446,8 +1421,8 @@ def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
                 masked.append("")
                 continue
             masked.append(line)
-            scan_line = line if toml_string is not None else _blank_markdown_inline_code(line)
-            toml_string = _advance_multiline_state(scan_line, toml_string)
+            if toml_string is not None or _line_can_open_toml_multiline(line):
+                toml_string = _advance_multiline_state(line, toml_string)
             continue
         closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
         if (
