@@ -1771,3 +1771,40 @@ def test_fence_shaped_toml_string_content_does_not_hide_repeated_arrays():
     assert result.fail_open
     assert result.compressed_text == text
     assert "repeated TOML array entries require the original document" in result.reasons
+
+
+def test_bracketed_toml_multiline_string_content_preserves_original_end_to_end():
+    noise = "\n".join(f'"noise{i}" = {i}' for i in range(120))
+    text = (
+        '[deps]\n"text" = """\n[inside]\n"""\n"name" = "alpha"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "bracketed TOML multiline string content requires the original document" in result.reasons
+
+
+def test_inline_triple_quote_markdown_does_not_expose_fenced_toml_example():
+    filler = "\n".join(
+        f"ordinary filler sentence {i} about unrelated deployment noise."
+        for i in range(80)
+    )
+    text = (
+        'Use `"""` for TOML multiline strings.\n\n'
+        "# Deployment notes\n\n"
+        "The critical rollback approval is REV-421.\n\n"
+        "```toml\n"
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        "```\n\n"
+        + filler
+    )
+
+    result = compress_context(text, "rollback approval", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "REV-421" in result.compressed_text
+    assert len(result.compressed_text) < len(text)

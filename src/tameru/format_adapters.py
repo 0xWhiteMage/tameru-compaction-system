@@ -1391,6 +1391,42 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
         i += 1
     return state
 
+def _blank_markdown_inline_code(line: str) -> str:
+    """``line`` with complete Markdown inline-code spans blanked."""
+    chars = list(line)
+    index = 0
+    while index < len(line):
+        if line[index] != "`":
+            index += 1
+            continue
+        end = index
+        while end < len(line) and line[end] == "`":
+            end += 1
+        marker = line[index:end]
+        scan = end
+        close = -1
+        while True:
+            candidate = line.find(marker, scan)
+            if candidate < 0:
+                break
+            candidate_end = candidate + len(marker)
+            if (
+                (candidate == 0 or line[candidate - 1] != "`")
+                and (candidate_end == len(line) or line[candidate_end] != "`")
+            ):
+                close = candidate
+                break
+            scan = candidate + 1
+        if close < 0:
+            index = end
+            continue
+        close_end = close + len(marker)
+        for position in range(index, close_end):
+            chars[position] = " "
+        index = close_end
+    return "".join(chars)
+
+
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
     """Input lines with Markdown fenced-code contents blanked, preserving indexes.
 
@@ -1410,7 +1446,8 @@ def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
                 masked.append("")
                 continue
             masked.append(line)
-            toml_string = _advance_multiline_state(line, toml_string)
+            scan_line = line if toml_string is not None else _blank_markdown_inline_code(line)
+            toml_string = _advance_multiline_state(scan_line, toml_string)
             continue
         closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
         if (
@@ -1615,6 +1652,16 @@ def _toml_array_records(
     return _TomlArrayRecords(records, first_header)
 
 
+def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
+    """Whether a line-shaped TOML section header occurs inside a multiline string."""
+    state: str | None = None
+    for line in _mask_markdown_fenced_lines(lines):
+        if state is not None and re.match(r"^\s*\[[^\]]+\]\s*$", line):
+            return True
+        state = _advance_multiline_state(line, state)
+    return False
+
+
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
@@ -1647,6 +1694,13 @@ def _adapt_ini(
             total_records=len(sections),
             kept_records=len(kept),
             reason="exact matching INI/TOML sections",
+        )
+    if _has_bracketed_toml_multiline_content(lines):
+        return _decline(
+            text,
+            "ini",
+            "bracketed TOML multiline string content requires the original document",
+            preserve_original=True,
         )
     starts = [index for index, line in enumerate(lines) if re.match(r"^\s*\[[^\]]+\]\s*$", line)]
     if len(starts) < 2:
