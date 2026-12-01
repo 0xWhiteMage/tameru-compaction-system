@@ -1936,3 +1936,15 @@ def test_heading_shaped_toml_comment_keeps_indented_array_fallback():
     result = compress_context(text, "alpha", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_blank_after_heading_comment_keeps_indented_array_fallback():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '# Dependencies\n\n  [[deps]] # first\n  name = "alpha"\n\n'
+        + noise
+        + '\n\n\t[[deps]] # second\n\tname = "beta"'
+    )
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text

@@ -16317,7 +16317,7 @@ def _compress_context_impl(
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
     repeated_toml_arrays = (
-        detect_format(caller_text) == "ini"
+        detect_format(caller_text) in {"ini", "markdown"}
         and _repeated_toml_array_entries(caller_text.splitlines())
         if "[[" in caller_text
         else False
