@@ -420,7 +420,7 @@ def detect_format(text: str) -> str:
         return "sql"
     unfenced_value = "\n".join(_mask_markdown_fenced_lines(value.splitlines()))
     if (
-        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", unfenced_value)) >= 2
+        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
         and re.search(
             r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
             unfenced_value,
@@ -1302,10 +1302,10 @@ def _adapt_sql(
 
 _TOML_SIMPLE_KEY_PART = r"[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*"
 _TOML_ARRAY_HEAD_RE = re.compile(
-    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\]\s*$"
+    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\]\s*(?:#.*)?$"
 )
 _TOML_TABLE_HEAD_RE = re.compile(
-    rf"^\s*\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\s*$"
+    rf"^\s*\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\s*(?:#.*)?$"
 )
 _TOML_SECTIONISH_RE = re.compile(r"^\s*\[+\s*[^\n\]]+")
 
@@ -1430,7 +1430,7 @@ def _mask_markdown_fenced_lines_naive(lines: list[str]) -> list[str]:
 def _has_toml_scan_context(lines: list[str]) -> bool:
     """Whether visible unfenced lines already look like TOML/INI assignments or sections."""
     has_section = any(
-        re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", line)
+        re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", line)
         for line in lines
     )
     if has_section:

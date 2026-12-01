@@ -1869,3 +1869,15 @@ def test_toml_comment_heading_does_not_disable_multiline_string_scope():
     result = compress_context(text, "alpha", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_repeated_toml_array_headers_with_comments_preserve_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]] # first\nname = "alpha"\n\n'
+        + noise
+        + '\n\n[[deps]] # second\nname = "beta"\n'
+    )
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
