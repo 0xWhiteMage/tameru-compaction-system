@@ -261,6 +261,21 @@ logging:
         self.assertIn("      - alpha77", result.text)
         self.assertNotIn("worker-9", result.text)
 
+    def test_second_sibling_sequence_hit_does_not_revive_first_record(self):
+        source = """services:
+  - host: prod-77
+    tags:
+      - alpha
+  - host: worker-9
+    tags:
+      - gamma77
+"""
+        result = adapt_format(source, "gamma77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: worker-9", result.text)
+        self.assertIn("      - gamma77", result.text)
+        self.assertNotIn("prod-77", result.text)
+
     def test_retains_parent_keys_and_matching_subtree(self):
         source = """services:
   api:
