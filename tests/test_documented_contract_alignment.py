@@ -1725,3 +1725,35 @@ def test_nested_json_array_rows_do_not_trigger_toml_array_fallback():
     assert not result.fail_open
     assert result.compressed_text == '{"target":"REV-421"}'
     assert "TOML array" not in " ".join(result.reasons)
+
+
+def test_repeated_toml_array_with_quoted_keys_preserves_original_end_to_end():
+    noise = "\n".join(f'"noise{i}" = {i}' for i in range(80))
+    text = (
+        '[[deps]]\n"name" = "alpha"\n\n'
+        '[[deps]]\n"name" = "beta"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "repeated TOML array entries require the original document" in result.reasons
+
+
+def test_fence_shaped_toml_string_content_does_not_hide_repeated_arrays():
+    def entry(name: str) -> str:
+        fields = "\n".join(
+            f'field{i} = "filler filler filler filler {name} {i}"'
+            for i in range(80)
+        )
+        return 'text = """\n```\n"""\n' + f'name = "{name}"\n' + fields
+
+    text = "[[deps]]\n" + entry("alpha") + "\n\n[[deps]]\n" + entry("beta")
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "repeated TOML array entries require the original document" in result.reasons

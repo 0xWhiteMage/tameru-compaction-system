@@ -421,7 +421,10 @@ def detect_format(text: str) -> str:
     unfenced_value = "\n".join(_mask_markdown_fenced_lines(value.splitlines()))
     if (
         len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", unfenced_value)) >= 2
-        and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", unfenced_value)
+        and re.search(
+            r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
+            unfenced_value,
+        )
     ):
         return "ini"
     if _PROM_TYPE_LINE_RE.search(value) and re.search(r"(?m)^# HELP ", value):
@@ -1307,19 +1310,107 @@ _TOML_TABLE_HEAD_RE = re.compile(
 _TOML_SECTIONISH_RE = re.compile(r"^\s*\[+\s*[^\n\]]+")
 
 
+def _odd_backslashes(ln: str, pos: int) -> bool:
+    """``True`` when an odd run of ``\\`` precedes ``pos`` — the delimiter
+    at ``pos`` is escaped (a backslash-quoted triple opens nothing)."""
+    i = pos - 1
+    while i >= 0 and ln[i] == "\\":
+        i -= 1
+    return (pos - i) % 2 == 0
+
+
+def _advance_multiline_state(code: str, state: str | None) -> str | None:
+    """Advance TOML multiline-string state across one line, position
+    ordered. The first unescaped triple of either kind opens the string
+    (a same-line triple of the other kind after the opener is literal
+    content, not a competing opener); inside one only its own delimiter
+    closes it; and the remainder after a close is fresh code that may
+    open another string on the same line. In fresh code a ``#``/``;``
+    starts a comment — triples inside it are text, never delimiters —
+    and single-line quoted literals are skipped, so their quotes open
+    nothing."""
+    i = 0
+    n = len(code)
+    while i < n:
+        if state is not None:
+            if (
+                i + 3 <= n
+                and code.startswith(state, i)
+                and (state == "'''" or not _odd_backslashes(code, i))
+            ):
+                quote = state[0]
+                state = None
+                i += 3
+                # TOML lets one or two content quotes sit right against the
+                # closing delimiter (``"""say "hi"""""``); they are string
+                # content, not the start of fresh code. The run tells the two
+                # grammars apart: in TOML a value's close can only be
+                # followed by ``,`` ``]`` ``}`` a comment or the line end, so
+                # trailing quotes are content only when the maximal run is
+                # five or fewer AND such a follower comes next — otherwise
+                # (Python's adjacent-literal concatenation, where the next
+                # quote opens a new string) they are fresh code.
+                # The count caps at three: the decision below only needs
+                # two-or-fewer versus more, and scanning the whole maximal
+                # run at every close re-reads the suffix once per open/close
+                # cycle of a long quote run — quadratic.
+                extra = 0
+                while extra < 3 and i + extra < n and code[i + extra] == quote:
+                    extra += 1
+                if extra <= 2 and (i + extra >= n or code[i + extra] in ",]}#; \t"):
+                    i += extra
+                continue
+            i += 1
+            continue
+        ch = code[i]
+        if ch in "#;":
+            break
+        if ch == '"' and i + 3 <= n and code.startswith('"""', i):
+            if not _odd_backslashes(code, i):
+                state = '"""'
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and code.startswith("'''", i):
+            state = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and code[i] != '"':
+                i += 2 if code[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and code[i] != "'":
+                i += 1
+            i += 1
+            continue
+        i += 1
+    return state
+
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
-    """Input lines with Markdown fenced-code contents blanked, preserving indexes."""
+    """Input lines with Markdown fenced-code contents blanked, preserving indexes.
+
+    Fence-shaped lines inside TOML multiline strings are string content, not
+    Markdown structure. Masked fence contents do not participate in that TOML
+    scan, so examples cannot leave the string state open after the fence ends.
+    """
     masked: list[str] = []
     fence: tuple[str, int] | None = None
+    toml_string: str | None = None
     for line in lines:
         stripped = line.strip()
         if fence is None:
             opener = re.match(r"(`{3,}|~{3,})", stripped)
-            if opener is not None:
+            if toml_string is None and opener is not None:
                 fence = (opener.group(1)[0], len(opener.group(1)))
                 masked.append("")
                 continue
             masked.append(line)
+            toml_string = _advance_multiline_state(line, toml_string)
             continue
         closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
         if (
