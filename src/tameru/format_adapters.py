@@ -966,13 +966,15 @@ def _adapt_yaml(
     is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
     same_indent_parent: dict[int, int] = {}
     active_colons: dict[int, int] = {}
+    active_depths: list[int] = []
     for index in content:
         depth = indents[index]
-        for active_depth in tuple(active_colons):
-            if active_depth > depth:
-                del active_colons[active_depth]
+        while active_depths and active_depths[-1] > depth:
+            del active_colons[active_depths.pop()]
         same_indent_parent[index] = active_colons.get(depth, -1)
         if is_colon[index] and not is_list[index]:
+            if not active_depths or active_depths[-1] != depth:
+                active_depths.append(depth)
             active_colons[depth] = index
     colon_nonblank = [index for index in nonblank
                      if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
