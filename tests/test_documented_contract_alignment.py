@@ -1467,3 +1467,40 @@ def test_recompacting_table_extract_preserves_omitted_row_count():
     assert not second.fail_open
     assert "... 79 of 80 rows omitted" in second.compressed_text
     assert "db-prod-01" in second.compressed_text
+
+
+def test_repeated_toml_array_entries_keep_record_identity_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\nextra = "a"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\nextra = "b"\n\n'
+        "[noise]\n" + noise
+    )
+
+    alpha = compress_context(text, "alpha", ccr=False, citations=False)
+    beta = compress_context(text, "beta", ccr=False, citations=False)
+
+    assert 'name = "alpha"' in alpha.compressed_text
+    assert 'ver = "1"' in alpha.compressed_text
+    assert 'extra = "a"' in alpha.compressed_text
+    assert 'name = "beta"' not in alpha.compressed_text
+    assert 'name = "beta"' in beta.compressed_text
+    assert 'ver = "2"' in beta.compressed_text
+    assert 'extra = "b"' in beta.compressed_text
+    assert 'name = "alpha"' not in beta.compressed_text
+    assert not alpha.fail_open
+    assert not beta.fail_open
+
+
+def test_repeated_toml_array_entries_segment_as_record_units():
+    from tameru.compress_context import segment_blocks
+
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"'
+    )
+
+    blocks = segment_blocks(text.splitlines())
+
+    assert blocks[0]["text"] == '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"'
+    assert blocks[1]["text"] == '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"'

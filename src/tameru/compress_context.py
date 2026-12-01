@@ -1913,7 +1913,22 @@ def _output_value_contradictions(text: str) -> int:
     values exist.
     """
     values: dict[str, set[str]] = {}
-    for ln in text.split("\n"):
+    lines = text.split("\n")
+    array_scopes: dict[int, tuple[str, int, str]] = {}
+    array_entry_counts: dict[str, int] = {}
+    for start, end in _repeated_toml_array_entry_spans(lines):
+        array_name = _simple_toml_header_name(lines[start].strip(), array=True)
+        if array_name is None:
+            continue
+        array_entry_counts[array_name] = array_entry_counts.get(array_name, 0) + 1
+        entry_number = array_entry_counts[array_name]
+        table_scope = ""
+        for index in range(start, end + 1):
+            table = _simple_toml_header_name(lines[index].strip(), array=False)
+            if table is not None and table.startswith(array_name + "."):
+                table_scope = table
+            array_scopes[index] = (array_name, entry_number, table_scope)
+    for line_index, ln in enumerate(lines):
         if ln.lstrip().startswith(("[\u00d7", "[last] ", "[first] ")):
             continue
         probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
@@ -1946,6 +1961,19 @@ def _output_value_contradictions(text: str) -> int:
             parts = (long.group("key"), long.group("value"))
         key = " ".join(parts[0].casefold().split())
         value = " ".join(parts[1].split())
+        array_scope = array_scopes.get(line_index)
+        if array_scope is not None:
+            # Repeated array entries are independent records: ``ver`` in the
+            # first ``[[deps]]`` entry does not contradict ``ver`` in the
+            # second. Include the dotted subtable as well as the entry
+            # occurrence so same-named fields keep their TOML ownership.
+            key = "\x00".join((
+                "toml-array",
+                array_scope[0],
+                str(array_scope[1]),
+                array_scope[2],
+                key,
+            ))
         # Error evidence belongs to the key, never the value. A line whose
         # KEY is error-shaped is an event — each raise of one exception type
         # is a distinct occurrence (`ValueError: bad state 1` beside
@@ -2043,7 +2071,17 @@ def _protected_fact_lines(
     fp_memo: dict[str, object] = {}
     cands: list[tuple[int, str, str, object, str]] = []
     cand_fps: set[object] = set()
+    array_record_lines: set[int] = set()
+    if any(line.lstrip().startswith("[[") for line in lines):
+        # Fields of a repeated array-of-tables entry are record fields, not
+        # independent scalar settings. The record-atomic block selector owns
+        # their retention; protecting each same-named field as a standalone
+        # fact can restore one entry's values into another entry's scope.
+        for start, end in _repeated_toml_array_entry_spans(lines):
+            array_record_lines.update(range(start, end + 1))
     for i, ln in enumerate(lines):
+        if i in array_record_lines:
+            continue
         try:
             parts, is_err = eval_memo[ln]
         except KeyError:
@@ -8032,6 +8070,159 @@ def _split_mixed_trust_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, An
     return out
 
 
+_TOML_SIMPLE_KEY = r"[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*"
+_TOML_ARRAY_HEAD_RE = re.compile(
+    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY})\s*\]\]\s*(?:[#;].*)?$"
+)
+_TOML_TABLE_HEAD_RE = re.compile(
+    rf"^\s*\[\s*({_TOML_SIMPLE_KEY})\s*\]\s*(?:[#;].*)?$"
+)
+
+
+def _simple_toml_header_name(line: str, *, array: bool) -> str | None:
+    """The whitespace-normalized name of a simple bare-key TOML header.
+
+    Quoted keys and other valid-but-ambiguous spellings deliberately do not
+    match: record grouping is only applied where the lexical owner is clear.
+    """
+    match = (_TOML_ARRAY_HEAD_RE if array else _TOML_TABLE_HEAD_RE).match(line)
+    if match is None:
+        return None
+    return re.sub(r"\s*\.\s*", ".", match.group(1))
+
+
+def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """Line spans of repeated simple TOML array-of-tables entries.
+
+    A span covers the ``[[name]]`` header, its direct assignments and dotted
+    ``[name.*]`` subtables up to the first unrelated header. Nested array
+    headers inside an entry make that entry ineligible: array-in-array
+    ownership is ambiguous to this lexical pass. The scan tracks multiline
+    strings so header-shaped string content is not treated as TOML syntax.
+    """
+    if not any(line.lstrip().startswith("[[") for line in lines):
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    in_string: str | None = None
+    has_multiline_quotes = any('"""' in line or "'''" in line for line in lines)
+
+    def close_current(before: int) -> None:
+        nonlocal current
+        if current is not None:
+            current["end"] = max(current["start"], before)
+            entries.append(current)
+            current = None
+
+    for index, line in enumerate(lines):
+        array = table = None
+        if in_string is None:
+            stripped = line.strip()
+            if stripped.startswith("["):
+                array = _simple_toml_header_name(stripped, array=True)
+                table = (
+                    _simple_toml_header_name(stripped, array=False)
+                    if array is None
+                    else None
+                )
+        if array is not None:
+            if current is not None and array.startswith(current["name"] + "."):
+                current["complex"] = True
+                current["end"] = index
+            else:
+                close_current(index - 1)
+                current = {"name": array, "start": index, "end": index, "complex": False}
+        elif table is not None:
+            if current is not None and table.startswith(current["name"] + "."):
+                current["end"] = index
+            else:
+                close_current(index - 1)
+        elif current is not None:
+            current["end"] = index
+        if has_multiline_quotes:
+            in_string = _advance_multiline_state(_quote_aware_code_part(line), in_string)
+    close_current(len(lines) - 1)
+
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry["name"]] = counts.get(entry["name"], 0) + 1
+    return [
+        (entry["start"], entry["end"])
+        for entry in entries
+        if counts[entry["name"]] > 1 and not entry["complex"]
+    ]
+
+
+def _merge_repeated_toml_array_entries(
+    lines: list[str], blocks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge simple repeated TOML array entries into record-atomic blocks.
+
+    Generic segmentation correctly treats TOML headings as boundaries, but
+    array-of-tables entries are one logical record even though their dotted
+    subtables are separate headings. Merging only repeated, lexically simple
+    entries keeps same-named subtable keys attached to the entry that owns
+    them. Mixed trust-risk entries are left split: record grouping must not
+    reassemble the security boundary that mixed-block splitting creates.
+    """
+    spans = _repeated_toml_array_entry_spans(lines)
+    if not spans:
+        return blocks
+    groups: list[list[int]] = []
+    block_starts = [block["start"] for block in blocks]
+    for start, end in spans:
+        members: list[int] = []
+        crossing = False
+        index = max(0, bisect.bisect_right(block_starts, start) - 1)
+        while index < len(blocks) and blocks[index]["start"] <= end:
+            block = blocks[index]
+            overlaps = not (block["end"] < start or block["start"] > end)
+            inside = block["start"] >= start and block["end"] <= end
+            if overlaps and not inside:
+                crossing = True
+                break
+            if inside:
+                members.append(index)
+            index += 1
+        if crossing or len(members) < 2:
+            continue
+        if members != list(range(members[0], members[-1] + 1)):
+            continue
+        flags = [
+            _is_trust_risk_line(line)
+            for line in lines[start : end + 1]
+            if line.strip()
+        ]
+        if any(flags) and not all(flags):
+            continue
+        groups.append(members)
+
+    if not groups:
+        return blocks
+    grouped: dict[int, list[int]] = {
+        group[0]: group for group in groups
+    }
+    skip: set[int] = {
+        index
+        for group in groups
+        for index in group[1:]
+    }
+    merged: list[dict[str, Any]] = []
+    for index, source in enumerate(blocks):
+        if index in skip:
+            continue
+        block = dict(source)
+        group = grouped.get(index)
+        if group is not None:
+            parts = [blocks[part]["text"] for part in group]
+            block["text"] = "\n".join(parts)
+            block["end"] = blocks[group[-1]]["end"]
+            block["tokens"] = max(1, estimate_tokens(block["text"]))
+        block["id"] = len(merged)
+        merged.append(block)
+    return merged
+
+
 def segment_blocks(lines: list[str]) -> list[dict[str, Any]]:
     if _looks_like_line_records(lines):
         blocks: list[dict[str, Any]] = []
@@ -8048,8 +8239,10 @@ def segment_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "tokens": max(1, estimate_tokens(line)),
                 }
             )
-        return blocks
-    return _split_mixed_trust_blocks(_segment_blocks_chunked(lines))
+        return _merge_repeated_toml_array_entries(lines, blocks)
+    return _merge_repeated_toml_array_entries(
+        lines, _split_mixed_trust_blocks(_segment_blocks_chunked(lines))
+    )
 
 
 def _segment_blocks_chunked(lines: list[str]) -> list[dict[str, Any]]:

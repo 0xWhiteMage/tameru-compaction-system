@@ -1288,10 +1288,120 @@ def _adapt_sql(
     )
 
 
+_TOML_SIMPLE_KEY_PART = r"[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*"
+_TOML_ARRAY_HEAD_RE = re.compile(
+    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\]\s*$"
+)
+_TOML_TABLE_HEAD_RE = re.compile(
+    rf"^\s*\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\s*$"
+)
+_TOML_SECTIONISH_RE = re.compile(r"^\s*\[+\s*[^\n\]]+")
+
+
+def _simple_toml_header(line: str, *, array: bool) -> str | None:
+    match = (_TOML_ARRAY_HEAD_RE if array else _TOML_TABLE_HEAD_RE).match(line)
+    if match is None:
+        return None
+    return re.sub(r"\s*\.\s*", ".", match.group(1))
+
+
+def _toml_array_records(
+    text: str, lines: list[str]
+) -> tuple[list[str], int] | None:
+    """Record strings for TOML repeated array-of-tables, plus preamble length.
+
+    The INI section splitter cannot represent ``[[deps]]`` ownership: direct
+    entry fields before the first ``[deps.sub]`` otherwise become unconditional
+    preamble, while the subtable becomes a sibling record. Group each array
+    header with its dotted child tables. Only simple bare-key headers are
+    interpreted; quoted keys, nested arrays, comments on headers and multiline
+    strings decline so the caller keeps the original rather than guessing.
+    """
+    array_counts: dict[str, int] = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("["):
+            continue
+        array = _simple_toml_header(stripped, array=True)
+        if array is not None:
+            array_counts[array] = array_counts.get(array, 0) + 1
+        elif (
+            _simple_toml_header(stripped, array=False) is None
+            and _TOML_SECTIONISH_RE.match(stripped)
+        ):
+            return None
+    repeated = {name for name, count in array_counts.items() if count > 1}
+    if not repeated:
+        return None
+    if '"""' in text or "'''" in text:
+        return None
+
+    spans: list[tuple[int, int]] = []
+    current_start: int | None = None
+    current_array: str | None = None
+    first_header: int | None = None
+
+    def close(before: int) -> None:
+        nonlocal current_start, current_array
+        if current_start is not None:
+            spans.append((current_start, max(current_start, before)))
+            current_start = None
+            current_array = None
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        array = _simple_toml_header(stripped, array=True)
+        table = _simple_toml_header(stripped, array=False) if array is None else None
+        if array is None and table is None:
+            if stripped.startswith("[") and _TOML_SECTIONISH_RE.match(stripped):
+                return None
+            continue
+        if first_header is None:
+            first_header = index
+        if array is not None:
+            if current_array is not None and array.startswith(current_array + "."):
+                return None
+            close(index - 1)
+            current_start = index
+            current_array = array
+        elif table is not None:
+            if current_array is not None and table.startswith(current_array + "."):
+                continue
+            close(index - 1)
+            current_start = index
+            current_array = None
+    close(len(lines) - 1)
+    if first_header is None or not spans:
+        return None
+    records = ["\n".join(lines[start:end + 1]).strip("\n") for start, end in spans]
+    return records, first_header
+
+
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
     lines = text.splitlines()
+    array_records = _toml_array_records(text, lines)
+    if array_records is not None:
+        sections, first_header = array_records
+        limited = _record_limit_result(text, "ini", sections, limits)
+        if limited is not None:
+            return limited
+        flags = [_contains_selector(section, selectors) for section in sections]
+        if not any(flags):
+            return _decline(text, "ini", "no selective section match", total_records=len(sections))
+        kept = [section for section, hit in zip(sections, flags) if hit]
+        if not kept or len(kept) == len(sections):
+            return _decline(text, "ini", "no selective section match", total_records=len(sections))
+        body = kept if gap_marker is None else _with_gaps(sections, flags, "\n\n", gap_marker, len(text))
+        return FormatResult(
+            format="ini",
+            applied=True,
+            text="\n".join([*lines[:first_header], "\n\n".join(body)]),
+            total_records=len(sections),
+            kept_records=len(kept),
+            reason="exact matching INI/TOML sections",
+        )
     starts = [index for index, line in enumerate(lines) if re.match(r"^\s*\[[^\]]+\]\s*$", line)]
     if len(starts) < 2:
         return _decline(text, "ini", "fewer than two complete sections")
