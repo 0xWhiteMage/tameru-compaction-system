@@ -1572,3 +1572,17 @@ def test_format_result_positional_reason_slot_is_compatible():
 
     assert result.reason == "diagnostic"
     assert result.preserve_original is False
+
+
+def test_padded_unclear_toml_array_header_preserves_original_without_stalling():
+    padding = " " * 5000
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        '[["a' + "]" * 200 + 'b"' + padding + ']]\n'
+        'name = "beta"\n[deps.sub]\nver = "2"\n\n[noise]\nx = 1'
+    )
+
+    result = compress_context(text, "beta", ccr=False, citations=False)
+
+    assert result.compressed_text == text
+    assert result.fail_open
