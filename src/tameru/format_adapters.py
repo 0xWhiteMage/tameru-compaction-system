@@ -900,7 +900,9 @@ def _ends_yaml_mapping_key(line: str) -> bool:
 
 def _yaml_scalar_sequence_item(line: str) -> bool:
     stripped = line.lstrip()
-    if not stripped.startswith("- ") and stripped != "-":
+    if not stripped.startswith("-") or (
+        len(stripped) > 1 and not stripped[1].isspace()
+    ):
         return False
     item = stripped[1:].strip()
     if not item or item.startswith(("[", "{")):

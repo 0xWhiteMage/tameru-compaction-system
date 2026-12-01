@@ -176,6 +176,22 @@ logging:
         self.assertIn("      - alpha77", result.text)
         self.assertNotIn("worker-9", result.text)
 
+    def test_tab_after_dash_still_keeps_enclosing_record_identity(self):
+        source = """services:
+  - host: prod-77
+    tags:
+      -\talpha77
+      -\tbeta
+  - host: worker-9
+    tags:
+      -\tgamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("      -\talpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77
