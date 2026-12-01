@@ -8092,7 +8092,7 @@ def _simple_toml_header_name(line: str, *, array: bool) -> str | None:
 
 
 def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
-    """Line spans of repeated simple TOML array-of-tables entries.
+    """Line spans of simple TOML array-of-tables entries.
 
     A span covers the ``[[name]]`` header, its direct assignments and dotted
     ``[name.*]`` subtables up to the first unrelated header. Nested array
@@ -8150,26 +8150,23 @@ def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
             in_string = _advance_multiline_state(_quote_aware_code_part(line), in_string)
     close_current(len(lines) - 1)
 
-    counts: dict[str, int] = {}
-    for entry in entries:
-        counts[entry["name"]] = counts.get(entry["name"], 0) + 1
     return [
         (entry["start"], entry["end"])
         for entry in entries
-        if counts[entry["name"]] > 1 and not entry["complex"]
+        if not entry["complex"]
     ]
 
 
 def _merge_repeated_toml_array_entries(
     lines: list[str], blocks: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Merge simple repeated TOML array entries into record-atomic blocks.
+    """Merge simple TOML array entries into record-atomic blocks.
 
     Generic segmentation correctly treats TOML headings as boundaries, but
     array-of-tables entries are one logical record even though their dotted
-    subtables are separate headings. Merging only repeated, lexically simple
-    entries keeps same-named subtable keys attached to the entry that owns
-    them. Mixed trust-risk entries are left split: record grouping must not
+    subtables are separate headings. Merging lexically simple entries keeps
+    direct assignments and same-named subtable keys attached to the entry
+    that owns them. Mixed trust-risk entries are left split: record grouping must not
     reassemble the security boundary that mixed-block splitting creates.
     """
     spans = _repeated_toml_array_entry_spans(lines)

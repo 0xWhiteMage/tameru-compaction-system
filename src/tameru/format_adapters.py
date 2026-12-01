@@ -1350,10 +1350,10 @@ def _toml_array_records(
     def ambiguous(reason: str) -> _TomlArrayRecords:
         return _TomlArrayRecords([], -1, reason)
 
-    if array_header_count > 1 and has_unclear_array_header:
-        return ambiguous("quoted TOML array keys require the original document")
-    if not any(count > 1 for count in array_counts.values()):
+    if array_header_count == 0:
         return None
+    if has_unclear_array_header:
+        return ambiguous("quoted TOML array keys require the original document")
 
     simple_counts: dict[str, int] = {}
     for line in lines:
@@ -1363,8 +1363,8 @@ def _toml_array_records(
         array = _simple_toml_header(stripped, array=True)
         if array is not None:
             simple_counts[array] = simple_counts.get(array, 0) + 1
-    repeated = {name for name, count in simple_counts.items() if count > 1}
-    if not repeated:
+    array_owners = set(simple_counts)
+    if not array_owners:
         return ambiguous("TOML array keys require the original document")
     if chr(34) * 3 in text or chr(39) * 3 in text:
         return ambiguous("TOML multiline strings require the original document")
@@ -1404,7 +1404,7 @@ def _toml_array_records(
                 return ambiguous("array item shaped like a TOML table requires the original document")
             table_parts = table.split(".")
             if any(
-                ".".join(table_parts[:length]) in repeated
+                ".".join(table_parts[:length]) in array_owners
                 for length in range(1, len(table_parts))
             ):
                 return ambiguous("non-contiguous TOML array subtable ownership requires the original document")

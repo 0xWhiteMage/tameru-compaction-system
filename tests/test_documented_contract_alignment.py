@@ -1608,3 +1608,45 @@ def test_toml_multiline_backslash_before_closer_preserves_parseable_scope(tail):
     )
     tomllib = pytest.importorskip("tomllib")
     assert tomllib.loads(clean)["tasks"]["gamma"] == 3
+
+
+def test_single_toml_array_entry_is_atomic_for_unrelated_queries():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "noise7", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert 'name = "alpha"' not in result.compressed_text
+    assert "[deps.sub]" not in result.compressed_text
+
+
+def test_single_toml_array_match_preserves_the_complete_record():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert 'name = "alpha"' in result.compressed_text
+    assert "[deps.sub]" in result.compressed_text
+    assert 'ver = "1"' in result.compressed_text
+
+
+def test_single_quoted_toml_array_header_preserves_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[["deps"]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "noise7", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
