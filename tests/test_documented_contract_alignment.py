@@ -1590,3 +1590,21 @@ def test_padded_unclear_toml_array_header_preserves_original_without_stalling():
 
     assert result.compressed_text == text
     assert result.fail_open
+
+
+@pytest.mark.parametrize("tail", ['abc\\\\"""', 'abc\\""""'])
+def test_toml_multiline_backslash_before_closer_preserves_parseable_scope(tail):
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[tasks]\nalpha = 1\nnote = """\n' + tail + '\n'
+        'beta = 2\ngamma = 3\n\n[noise]\n' + noise
+    )
+
+    result = compress_context(text, "gamma", ccr=False, citations=False)
+
+    assert not result.fail_open
+    clean = "\n".join(
+        line for line in result.compressed_text.splitlines() if line.strip() != "[…]"
+    )
+    tomllib = pytest.importorskip("tomllib")
+    assert tomllib.loads(clean)["tasks"]["gamma"] == 3
