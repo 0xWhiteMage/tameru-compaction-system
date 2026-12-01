@@ -1958,10 +1958,12 @@ def _has_toml_multiline_evidence(lines: list[str]) -> bool:
 
     A bare header plus assignment is not sufficient in mixed prose: an ordinary
     sentence can mention a triple quote and accidentally open a false string.
-    Require every line outside a multiline string to be blank, a comment, a
-    header, an assignment, array punctuation, or a recognised engine omission
-    line. Unsupported-but-valid TOML value fragments simply decline the mask,
-    which is conservative; prose vetoes it because quote pairing there is not
+    Lines outside a multiline string that are blank, comments, headers,
+    assignments, array punctuation, or recognised engine omission lines are
+    TOML-neutral structure. Other lines do not veto by themselves: engine
+    framing, recovery pointers, caller markers, and ordinary prose cannot
+    confuse the scanner unless they mention a triple quote. A triple quote on
+    an unrecognised line vetoes the mask because quote pairing there is not
     TOML evidence.
     """
     saw_header = saw_assignment = False
@@ -1980,7 +1982,7 @@ def _has_toml_multiline_evidence(lines: list[str]) -> bool:
                 saw_header = True
             elif _TOML_ASSIGNMENT_START_RE.match(line):
                 saw_assignment = True
-            else:
+            elif '"""' in line or "'''" in line:
                 return False
         state = _advance_multiline_state(line, state)
     return saw_header and saw_assignment
@@ -16613,13 +16615,6 @@ def _compress_context_impl(
     # marker that the decode later reveals as fenced — and the floors would
     # then restore a fullwidth copy beside the working text's verbatim one.
     pin_payload = unwrap_tool_payload(caller_text)
-    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
-    # lines are caller source text. Re-emit successful extracts with the
-    # caller's uniform newline convention instead of silently transliterating
-    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
-    # escapes can introduce semantic LF characters that were never CRLF line
-    # endings in the serialized caller text.
-    preserve_crlf_output = not pin_payload.wrapped and _uses_uniform_crlf(caller_text)
     # Normalize plain caller text only after control bytes are gone: a CR and
     # LF separated by ANSI are one caller-visible line ending, while early
     # normalization invents a blank row stripping cannot rejoin.
@@ -16741,6 +16736,18 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
+    # lines are caller source text. Re-emit successful extracts with the
+    # caller's uniform newline convention instead of silently transliterating
+    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
+    # escapes can introduce semantic LF characters that were never CRLF line
+    # endings in the serialized caller text. Decide only after artifact
+    # cleanup has had a chance to recover an envelope hidden behind noise.
+    preserve_crlf_output = (
+        not pin_payload.wrapped
+        and not tool_payload.wrapped
+        and _uses_uniform_crlf(caller_text)
+    )
     # JSON-decoded control bytes are payload text too: the outer strip ran before
     # decoding, when they were still spelled ``\u001b``. Keep the working copy in
     # the same ANSI-free spelling plain tool output already uses.
@@ -17067,7 +17074,9 @@ def _compress_context_impl(
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
     if preserve_crlf_output and not fail_open:
-        result_text = result_text.replace("\n", "\r\n")
+        # Custom markers and cache framing can already carry CRLF. Convert
+        # only bare LF endings; blindly prefixing every LF doubles the CR.
+        result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

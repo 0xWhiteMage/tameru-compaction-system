@@ -308,6 +308,18 @@ def test_value_contradiction_scanner_case_matrix():
             True,
         ),
         (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\n[CC-Retrieve: 0123456789abcdef01234567]',
+            False,
+        ),
+        (
+            '<compressed_context version="1">\nThe following text is extractive context.\n--- context ---\n[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\n--- end context ---\n</compressed_context>\nAnswer the question: mode',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\nCUSTOM GAP MARKER',
+            False,
+        ),
+        (
             "[config]\nmode = 'prod'\n[notes]\nbody = [\n  '''\nx = \"\"\"\nmode = 'dev'\n'''\n]\n",
             False,
         ),

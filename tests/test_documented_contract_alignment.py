@@ -2173,3 +2173,73 @@ def test_mixed_newline_input_does_not_claim_uniform_crlf():
 
     assert not result.fail_open
     assert "\r" not in result.compressed_text
+
+
+def test_uniform_crlf_output_does_not_double_existing_crlf_marker():
+    text = (
+        "alpha important fact\r\n"
+        + "\r\n".join(f"noise {i}" for i in range(80))
+        + "\r\nomega important fact\r\n"
+    )
+
+    result = compress_context(
+        text,
+        "important",
+        ccr=False,
+        citations=False,
+        gap_marker=lambda omitted, total: "MARKER\r\nLINE",
+    )
+
+    assert not result.fail_open
+    assert "MARKER\r\nLINE" in result.compressed_text
+    assert "\r\r\n" not in result.compressed_text
+
+
+def test_uniform_crlf_output_does_not_double_crlf_in_cache_query():
+    text = (
+        "alpha important fact\r\n"
+        + "\r\n".join(f"noise {i}" for i in range(80))
+        + "\r\nomega important fact\r\n"
+    )
+
+    result = compress_context(
+        text,
+        "important\r\nnow",
+        ccr=False,
+        citations=False,
+        cache_prefix=True,
+    )
+
+    assert not result.fail_open
+    assert "Answer the question: important\r\nnow" in result.compressed_text
+    assert "\r\r\n" not in result.compressed_text
+
+
+def test_recovered_crlf_envelope_keeps_decoded_payload_newline_style():
+    import json
+
+    payload = (
+        "".join(
+            f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+            for i in range(120)
+        )
+        + "target fact device-77\n"
+        + "".join(
+            f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+            for i in range(120, 240)
+        )
+    )
+    envelope = json.dumps({"content": payload, "exit_code": 0}, indent=1).replace("\n", "\r\n")
+    text = "HOST-ARTIFACT\r\n" + envelope + "\r\n"
+
+    result = compress_context(
+        text,
+        "device-77",
+        ccr=False,
+        citations=False,
+        artifact_markers=("HOST-ARTIFACT",),
+    )
+
+    assert not result.fail_open
+    assert "target fact device-77" in result.compressed_text
+    assert "\r" not in result.compressed_text
