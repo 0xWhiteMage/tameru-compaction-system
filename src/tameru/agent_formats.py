@@ -81,23 +81,32 @@ class _Matcher:
 
     def __init__(self, selectors: tuple[str, ...]):
         self.empty = not selectors
-        self._rx: list[re.Pattern[str]] = []
-        self._plain: list[str] = []
+        self._selectors = selectors
+        self._rx: list[re.Pattern[str] | None] = []
         for selector in selectors:
             if selector[:1].isascii() and selector[-1:].isascii():
                 self._rx.append(
                     cached_compile(rf"(?<![\w]){re.escape(selector)}(?![\w])", re.IGNORECASE)
                 )
             else:
-                self._plain.append(selector)
+                self._rx.append(None)
+
+    def hit_selector(self, index: int, text: str) -> bool:
+        shadow = text if text.isascii() else matching_shadow(text)
+        rx = self._rx[index]
+        if rx is not None:
+            return rx.search(shadow) is not None
+        return self._selectors[index] in shadow
 
     def hit(self, text: str) -> bool:
         if self.empty:
             return False
-        shadow = text if text.isascii() else matching_shadow(text)
-        if any(rx.search(shadow) for rx in self._rx):
-            return True
-        return any(sel in shadow for sel in self._plain)
+        return any(
+            self.hit_selector(index, text) for index in range(len(self._selectors))
+        )
+
+    def __len__(self) -> int:
+        return len(self._selectors)
 
 
 def _matcher_for(query: str, selector_terms: tuple[str, ...] | None = None) -> _Matcher:
@@ -681,6 +690,14 @@ def adapt_unified_diff(
     from .format_adapters import _query_selectors
 
     matcher = _matcher_for(query, selector_terms)
+    path_terms = tuple(
+        term
+        for term in (_query_selectors(query or "") if selector_terms is None else selector_terms)
+        if any(char.isdigit() for char in term)
+        or any(separator in term for separator in "._:/-")
+        or any(ord(char) > 127 for char in term)
+    )
+    path_matcher = _Matcher(path_terms)
     # A weak query (plain words: "where was frobnicate changed?") has no
     # identifier to anchor on, so hunks mentioning one of its words (stemmed:
     # changed~change, handling~handle) are kept together with the first and
@@ -699,7 +716,7 @@ def adapt_unified_diff(
         flags = [False] * len(f.hunks)
         if not matcher.empty:
             # (a plain word in a path does not select the whole file)
-            if not weak and matcher.hit(_diff_path(f)):
+            if not weak and path_matcher.hit(_diff_path(f)):
                 flags = [True] * len(f.hunks)
             else:
                 for k, hunk in enumerate(f.hunks):
@@ -4516,22 +4533,42 @@ def preprocess_test_output(
             if captured is not None:
                 captured = [c for i, c in enumerate(captured) if i not in drop]
     if runner == "kubectl" and query:
-        query = _strip_object_name_terms(query, lines)
+        stripped_query = _strip_object_name_terms(query, lines)
+        if selector_terms is not None and stripped_query != query:
+            def _word_key(word: str) -> str:
+                return word.strip("?.,:;!\"'()").lower()
+
+            removed = {
+                _word_key(word) for word in query.split()
+            } - {
+                _word_key(word) for word in stripped_query.split()
+            }
+            selector_terms = tuple(
+                term
+                for term in selector_terms
+                if _word_key(term) not in removed
+            )
+        query = stripped_query
     matcher = _matcher_for(query, selector_terms)
     requirement_hits = []
     if not matcher.empty:
         dropped = [i for i, ln in enumerate(lines) if not keep[i] and ln.strip()]
-        hits = [
-            i
-            for i in dropped
-            if matcher.hit(lines[i])
-            and not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
-        ]
-        # A query word that appears on a large share of the dropped lines
-        # ("test" in "test tests::ok_17 ... ok") selects nothing: ignore it.
-        if hits and len(hits) <= 0.2 * len(dropped):
-            requirement_hits = hits
-            for i in hits:
+        hits: list[int] = []
+        for selector_index in range(len(matcher)):
+            selector_hits = [
+                i
+                for i in dropped
+                if matcher.hit_selector(selector_index, lines[i])
+                and not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
+            ]
+            # A query word that appears on a large share of the dropped lines
+            # ("test" in "test tests::ok_17 ... ok") selects nothing: ignore
+            # that word, not unrelated rare selectors from other tasks.
+            if selector_hits and len(selector_hits) <= 0.2 * len(dropped):
+                hits.extend(selector_hits)
+        if hits:
+            requirement_hits = sorted(set(hits))
+            for i in requirement_hits:
                 keep[i] = True
     if runner == 'git_log':
         starts = [i for i, line in enumerate(lines) if re.match(_GIT_COMMIT_RE, line)]

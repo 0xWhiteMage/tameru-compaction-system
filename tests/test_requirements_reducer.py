@@ -26,3 +26,10 @@ def test_preprocess_requirements_without_query():
 
 def test_short_list_not_detected():
     assert detect_test_runner("a==1.0\nb==2.0\n") is None
+
+
+def test_broad_selector_does_not_erase_rare_requirement_match():
+    out = preprocess_test_output(TEXT, "", selector_terms=("pkg", "urllib3"))
+    assert out is not None
+    assert "urllib3==1.26.5" in out
+    assert "pkg7==" not in out

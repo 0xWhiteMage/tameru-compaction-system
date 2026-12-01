@@ -5,13 +5,16 @@ multi-query, and the threshold-sweep tool.
 """
 from __future__ import annotations
 
+import json
 import unittest
 
+from tameru.agent_formats import adapt_unified_diff
 from tameru.compress_context import (
     _crush_value,
     compress_context,
     inspect_compressibility,
 )
+from tameru.industrial import IndustrialLimits
 from tameru.transcript import apply_extractive_tool_prune, trajectory_gate
 
 FILLER = (
@@ -227,6 +230,58 @@ class MultiQueryTests(unittest.TestCase):
         self.assertIn("+gamma", r.compressed_text)
         self.assertIn("+noise69", r.compressed_text)
         self.assertNotIn("+b2", r.compressed_text)
+
+    def test_query_list_unions_weak_and_strong_json_records(self):
+        items = [
+            {"id": i, "name": f"ordinary{i}", "value": "x" * 20}
+            for i in range(60)
+        ]
+        items[3]["name"] = "gamma"
+        items[40]["name"] = "noise69"
+        ctx = json.dumps(items, indent=2)
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn('"name": "gamma"', r.compressed_text)
+        self.assertIn('"name": "noise69"', r.compressed_text)
+        self.assertNotIn('"name": "ordinary1"', r.compressed_text)
+
+    def test_weak_task_term_does_not_select_whole_diff_path(self):
+        def hunk(path, fill, marker):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,20 +1,20 @@\n-old-{fill}\n+new-{fill}\n"
+                + "\n".join(f" ctx-{marker}-{i}" for i in range(18))
+            )
+
+        ctx = hunk("gamma", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+
+        result = adapt_unified_diff(
+            ctx, "gamma noise69", selector_terms=("gamma", "noise69")
+        )
+
+        self.assertIsNotNone(result)
+        self.assertIn("[… 1 hunk omitted …]", result.text)
+        self.assertNotIn("ctx-none-0", result.text)
+        self.assertIn("ctx-noise69-0", result.text)
+
+    def test_selector_overflow_still_fails_open_in_degraded_view(self):
+        ctx = "x" * 2500
+        tasks = [f"a{i} b{i}" for i in range(65)]
+
+        r = compress_context(
+            ctx,
+            tasks,
+            limits=IndustrialLimits(max_input_chars=2000),
+            degraded_view=True,
+            ccr=False,
+            citations=False,
+        )
+
+        self.assertTrue(r.fail_open)
+        self.assertEqual(r.compressed_text, ctx)
+        self.assertIn("query selector limit exceeded", r.reasons[0])
 
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]

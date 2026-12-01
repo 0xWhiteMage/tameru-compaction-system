@@ -6741,21 +6741,33 @@ def _valid_json_document_or_ndjson(text: str) -> bool:
     return True
 
 
-def preprocess_json(text: str, query: str) -> str:
+def preprocess_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Crush whole-document JSON. 1.10.0 (S5): protected fact lines inside the text are restored
     verbatim — the crush may shorten them but may not delete them."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not isinstance(query, str):
         raise TypeError(f"query must be str, got {type(query).__name__}")
-    crushed = _crush_json_text(text, query)
+    crushed = (
+        _crush_json_text(text, query)
+        if query_needles is None
+        else _crush_json_text(text, query, query_needles)
+    )
     restored = _restore_fact_lines(text, crushed)
     if restored != crushed and not _valid_json_document_or_ndjson(restored):
         return text
     return restored
 
 
-def _crush_json_text(text: str, query: str) -> str:
+def _crush_json_text(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     stripped = text.strip()
     pin_texts = _PIN_PATTERN_TEXTS.get()
     pin_selectors = []
@@ -6784,7 +6796,7 @@ def _crush_json_text(text: str, query: str) -> str:
             if len(dumped) < len(stripped) * 0.92:
                 return dumped
         return text
-    needles = _json_query_needles(query)
+    needles = _json_query_needles(query) if query_needles is None else list(query_needles)
     try:
         parsed = loads_for_rewrite(stripped)
     except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
@@ -7732,8 +7744,16 @@ def _marker_in_tool_payload(text: str, markers: tuple[str, ...]) -> bool:
 
 
 def preprocess(
-    text: str, query: str, content_hint: str | None = None
+    text: str,
+    query: str,
+    content_hint: str | None = None,
+    query_needles: list[str] | None = None,
 ) -> tuple[list[str], str]:
+    if query_needles is not None:
+        return _preprocess_scan(
+            text, query, content_hint,
+            pin_blocks=_PINNED_BLOCK_TEXTS.get(), query_needles=query_needles,
+        )
     if (
         type(text) is str
         and type(query) is str
@@ -7885,7 +7905,12 @@ def _pinned_source_line_indices(lines: list[str], pin_blocks: tuple[str, ...]) -
 
 
 def _preprocess_scan(
-    text: str, query: str, content_hint: str | None = None, *, pin_blocks: tuple[str, ...] = ()
+    text: str,
+    query: str,
+    content_hint: str | None = None,
+    *,
+    pin_blocks: tuple[str, ...] = (),
+    query_needles: list[str] | None = None,
 ) -> tuple[list[str], str]:
     lines = _norm_newlines(text).split("\n")
     pinned_indices = _pinned_source_line_indices(lines, pin_blocks)
@@ -7901,8 +7926,8 @@ def _preprocess_scan(
         # backslash-n bytes; a blanket text replacement cannot.
         unwrapped = unwrap_tool_payload(text).inner
         if unwrapped != text:
-            return preprocess(unwrapped, query)
-        processed = preprocess_json(text, query)
+            return preprocess(unwrapped, query, query_needles=query_needles)
+        processed = preprocess_json(text, query, query_needles)
         return processed.split("\n"), kind
     if kind == "text":
         processed = preprocess_flat_records(text, query)
@@ -13005,7 +13030,12 @@ def _detect_json_payloads(text: str) -> list[tuple[int, int, str]]:
     return payloads
 
 
-def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | None:
+def _crush_json_items(
+    payload: str,
+    query: str,
+    max_keep: int = 50,
+    query_needles: list[str] | None = None,
+) -> str | None:
     """Crush redundant array items in a JSON payload.
 
     Only arrays longer than max_keep and consisting entirely of objects
@@ -13034,7 +13064,7 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
 
     if not query_has_distinctive_selectors(query):
         return None
-    query_terms = set(_json_query_needles(query))
+    query_terms = set(_json_query_needles(query) if query_needles is None else query_needles)
     if not query_terms:
         return None
     query_selectors = _selector_patterns(query_terms)
@@ -13069,13 +13099,21 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
     return None
 
 
-def _preprocess_json(text: str, query: str) -> str:
+def _preprocess_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Detect and crush JSON payloads in the text. 1.10.0 (S5): protected fact lines are restored
     verbatim — the crush may shorten them but may not delete them."""
-    return _restore_fact_lines(text, _crush_embedded_json(text, query))
+    return _restore_fact_lines(text, _crush_embedded_json(text, query, query_needles))
 
 
-def _crush_embedded_json(text: str, query: str) -> str:
+def _crush_embedded_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Find JSON spans, crush redundant array items, and splice the crushed versions back into the
     text. Falls back to the original text if no JSON is found or crushing doesn't help."""
     payloads = _detect_json_payloads(text)
@@ -13085,7 +13123,7 @@ def _crush_embedded_json(text: str, query: str) -> str:
     parts: list[str] = []
     cursor = 0
     for start, end, payload in payloads:
-        crushed = _crush_json_items(payload, query)
+        crushed = _crush_json_items(payload, query, query_needles=query_needles)
         if crushed is not None:
             parts.extend((text[cursor:start], crushed))
             cursor = end
@@ -15545,6 +15583,7 @@ def _split_into_lines(
     industrial,
     prose_brief,
     query,
+    query_parts=None,
     route_hint,
     text,
 ):
@@ -15555,7 +15594,13 @@ def _split_into_lines(
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
     elif query_has_distinctive_selectors(query or ""):
-        lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        json_needles = _planned_json_needles(query_parts, query or "")
+        if json_needles is None:
+            lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        else:
+            lines, content_type = preprocess(
+                text, query or "", content_hint=route_hint, query_needles=json_needles
+            )
         if industrial.applied:
             content_type = industrial.profile.format
         if content_type == "json" and _json_lines_parse(lines):
@@ -15589,7 +15634,9 @@ def _split_into_lines(
                 lines = folded
                 recall_base = "\n".join(lines)
         if content_type == "json":
-            summarized = preprocess_json(text, query or "")
+            summarized = preprocess_json(
+                text, query or "", _planned_json_needles(query_parts, query or "")
+            )
             if summarized != text:
                 lines = _compact_progress_lines(summarized.split("\n"))
                 adapter_info = {
@@ -15630,6 +15677,7 @@ def _preprocess_for_selectors(
     code_hint,
     no_table,
     query,
+    query_parts=None,
     text,
 ):
     """Crush embedded JSON, CSV rows and filler comments, but only when the query names something specific. Returns ``(text, adapter_info)``."""
@@ -15646,7 +15694,9 @@ def _preprocess_for_selectors(
         # literals is not a table to crush; function bodies must survive.)
         if route_content_type(_norm_newlines(text).split("\n")) != "json":
             before_json = text
-            text = _preprocess_json(text, query or "")
+            text = _preprocess_json(
+                text, query or "", _planned_json_needles(query_parts, query or "")
+            )
             if text != before_json:
                 adapter_info = {
                     "name": "embedded_json",
@@ -16003,6 +16053,27 @@ def _preflight_fail_open_result(
     return fail_result
 
 
+def _planned_json_needles(
+    query_parts: tuple[str, ...] | None,
+    active_query: str,
+) -> list[str] | None:
+    """JSON evidence needles unioned across independent planned tasks."""
+    if not query_parts or not active_query:
+        return None
+    needles: list[str] = []
+    seen: set[str] = set()
+    parts = (*query_parts, active_query)
+    selector_terms = _planned_selector_terms(query_parts, active_query)
+    values = list(selector_terms or ())
+    for part in parts:
+        values.extend(_json_query_needles(part))
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            needles.append(value)
+    return needles
+
+
 def _planned_selector_terms(
     query_parts: tuple[str, ...] | None,
     active_query: str,
@@ -16094,7 +16165,7 @@ def _industrial_preflight(
     if (
         industrial.hard_fail_open
         and degraded_view
-        and industrial.profile.limit_reason.startswith(
+        and industrial.reason.startswith(
             ("character limit", "line limit")
         )
         and len(caller_text)
@@ -16884,6 +16955,7 @@ def _compress_context_impl(
         code_hint=code_hint,
         no_table=no_table,
         query=gated_query,
+        query_parts=query_parts,
         text=text,
     )
 
@@ -16942,6 +17014,7 @@ def _compress_context_impl(
         industrial=industrial,
         prose_brief=prose_brief,
         query=gated_query,
+        query_parts=query_parts,
         route_hint=route_hint,
         text=text,
     )
