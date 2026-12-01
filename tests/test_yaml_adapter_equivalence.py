@@ -1,121 +1,109 @@
-"""1.10.0: ``_adapt_yaml`` was rewritten from per-match backward scans (quadratic) to monotone stacks. The selection
-must be the one the old scans made; this file keeps a verbatim copy of the previous implementation and compares the
-two on randomised documents (lists, comments, blank lines, ``---`` separators, nested keys)."""
+"""Randomised structural invariants for the bounded YAML adapter.
+
+The 1.10.0 linear rewrite was originally differential-tested against a verbatim
+copy of the older per-match scanning implementation. The adapter has since
+intentionally changed record selection for nested sequences, indentationless
+sequences, comments and record identity, so byte-for-byte equivalence with that
+reference is no longer the contract. This file now fuzzes structurally valid
+YAML-shaped input for the invariants that remain: deterministic source-only
+selection, fail-open exactness, and preservation of direct content matches.
+"""
 from __future__ import annotations
 
 import random
 import re
-from typing import Callable
 
 from tameru import format_adapters as fa
-from tameru.format_adapters import FormatResult, _contains_selector, _decline, _indent, _with_gaps
-
-
-def _adapt_yaml_reference(
-    text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
-) -> FormatResult:
-    del limits
-    lines = text.splitlines()
-    selected: set[int] = set()
-    nonblank = [index for index, line in enumerate(lines) if line.strip()]
-    matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
-    has_document_separator = any(line.rstrip() == "---" for line in lines)
-    for match in matches:
-        match_indent = _indent(lines[match])
-        anchor = match
-        list_anchor_found = False
-        for index in range(match, -1, -1):
-            if not lines[index].strip() or lines[index].lstrip().startswith("#"):
-                continue
-            indent = _indent(lines[index])
-            if indent <= match_indent and re.match(r"^\s*-\s+", lines[index]):
-                anchor = index
-                list_anchor_found = True
-                break
-        for index in range(match - 1, -1, -1):
-            if list_anchor_found:
-                break
-            if not lines[index].strip() or lines[index].lstrip().startswith("#"):
-                continue
-            indent = _indent(lines[index])
-            if indent < match_indent and lines[index].rstrip().endswith(":"):
-                anchor = index
-                break
-        anchor_indent = _indent(lines[anchor])
-        if anchor_indent == 0 and has_document_separator:
-            doc_start = 0
-            for index in range(match - 1, -1, -1):
-                if lines[index].rstrip() == "---":
-                    doc_start = index + 1
-                    break
-            doc_end = len(lines)
-            for index in range(match + 1, len(lines)):
-                if lines[index].rstrip() == "---":
-                    doc_end = index
-                    break
-            if doc_end - doc_start <= 60:
-                selected.update(range(doc_start, doc_end))
-                continue
-        for index in range(anchor):
-            if not lines[index].strip():
-                continue
-            indent = _indent(lines[index])
-            if indent < anchor_indent and lines[index].rstrip().endswith(":"):
-                selected.add(index)
-        selected.add(anchor)
-        for index in range(anchor + 1, len(lines)):
-            if lines[index].strip() and _indent(lines[index]) <= anchor_indent:
-                break
-            selected.add(index)
-    if not selected or len(selected) >= len(lines):
-        return _decline(text, "yaml", "no selective subtree match", total_records=len(nonblank))
-    if gap_marker is None:
-        output = "\n".join(lines[index] for index in sorted(selected)).strip("\n")
-    else:
-        flags = [index in selected for index in range(len(lines))]
-        output = "\n".join(_with_gaps(lines, flags, "\n", gap_marker, len(text))).strip("\n")
-    return FormatResult(
-        format="yaml",
-        applied=True,
-        text=output,
-        total_records=len(nonblank),
-        kept_records=sum(bool(lines[index].strip()) for index in selected),
-        reason="matching subtree with parent keys",
-    )
-
+from tameru.format_adapters import _contains_selector
 
 WORDS = ["alpha", "beta", "gamma", "delta", "name", "port", "host", "limit", "retries", "timeout"]
+_GAP_RE = re.compile(r"\[\d+/\d+\]")
+
+
+def _value(rng: random.Random) -> str:
+    return rng.choice(WORDS) + (str(rng.randrange(4)) if rng.random() < 0.5 else "")
 
 
 def _document(rng: random.Random) -> str:
-    out, ind = [], 0
-    for _ in range(rng.randint(5, 80)):
-        r = rng.random()
-        if r < 0.1:
-            out.append("")
-        elif r < 0.17:
-            out.append(" " * ind + "# " + rng.choice(WORDS) + (":" if rng.random() < 0.3 else ""))
-        elif r < 0.21:
-            out.append("---")
+    """Small structurally valid YAML subset: mappings, sequences, blanks/comments."""
+    lines: list[str] = []
+    for index in range(rng.randint(5, 15)):
+        kind = rng.randrange(4)
+        value = _value(rng)
+        if kind == 0:
+            lines.append(f"k{index}: {value}")
+        elif kind == 1:
+            lines.extend((f"k{index}:", f"  x{index}: {value}", f"  y{index}: {_value(rng)}"))
+        elif kind == 2:
+            lines.extend(
+                (
+                    f"k{index}:",
+                    f"  - x{index}: {value}",
+                    f"    y{index}: {_value(rng)}",
+                    f"  - x{index}b: {_value(rng)}",
+                )
+            )
         else:
-            ind = max(0, min(8, ind + rng.choice([-4, -2, 0, 0, 0, 2, 4])))
-            prefix = "- " if rng.random() < 0.3 else ""
-            word = rng.choice(WORDS)
-            out.append(" " * ind + prefix + word + (":" if rng.random() < 0.4 else ": " + rng.choice(WORDS) + str(rng.randint(0, 3))))
-    return "\n".join(out)
+            lines.extend((f"k{index}:", f"  - {value}", f"  - {_value(rng)}"))
+        if rng.random() < 0.15:
+            lines.append("")
+        if rng.random() < 0.15:
+            lines.append("# " + rng.choice(WORDS))
+    return "\n".join(lines) + "\n"
 
 
-def test_the_linear_adapter_selects_exactly_what_the_scanning_one_did():
-    rng = random.Random(7)
+def _output_source_lines(output: str) -> list[str]:
+    return [line for line in output.splitlines() if not _GAP_RE.fullmatch(line)]
+
+
+def _is_subsequence(lines: list[str], source: list[str]) -> bool:
+    position = 0
+    for line in lines:
+        try:
+            position = source.index(line, position) + 1
+        except ValueError:
+            return False
+    return True
+
+
+def test_the_bounded_adapter_preserves_valid_yaml_match_evidence():
     applied = 0
-    for _ in range(1500):
+    hits = 0
+    for seed in range(1500):
+        rng = random.Random(seed)
         text = _document(rng)
         selectors = tuple(rng.sample(WORDS, rng.randint(1, 2)))
         marker = (lambda omitted, total: f"[{omitted}/{total}]") if rng.random() < 0.3 else None
-        old = _adapt_yaml_reference(text, selectors, None, marker)
-        new = fa._adapt_yaml(text, selectors, None, marker)
-        assert (old.applied, old.text, old.total_records, old.kept_records, old.reason) == (
-            new.applied, new.text, new.total_records, new.kept_records, new.reason
-        ), (text, selectors)
-        applied += old.applied
+        lines = text.splitlines()
+        content_matches = [
+            line
+            for line in lines
+            if line.strip() and not line.lstrip().startswith("#") and _contains_selector(line, selectors)
+        ]
+        if not content_matches:
+            continue
+        hits += 1
+
+        result = fa._adapt_yaml(text, selectors, None, marker)
+        repeated = fa._adapt_yaml(text, selectors, None, marker)
+        assert (result.applied, result.text, result.total_records, result.kept_records, result.reason) == (
+            repeated.applied,
+            repeated.text,
+            repeated.total_records,
+            repeated.kept_records,
+            repeated.reason,
+        ), (seed, text, selectors)
+
+        if not result.applied:
+            assert result.text == text, (seed, text, selectors)
+            continue
+
+        applied += 1
+        source_lines = _output_source_lines(result.text)
+        assert _is_subsequence(source_lines, lines), (seed, text, result.text, selectors)
+        for line in content_matches:
+            assert line in source_lines, (seed, line, text, result.text, selectors)
+        assert 0 < result.kept_records <= result.total_records
+
+    assert hits > 1000
     assert applied > 1000
