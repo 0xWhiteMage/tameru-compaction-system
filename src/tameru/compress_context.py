@@ -745,6 +745,7 @@ _SECRET_FOLDED_LITERALS = (
     "pgpassword", "rediscliauth", "rediscli_auth", "rediscli-auth",
     "redis-cli", "machine ", "login ",
 )
+_SECRET_LITERALS_CASEFOLDED = tuple(lit.lower() for lit in _SECRET_LITERALS)
 
 
 def _secret_scan(text: str) -> bool:
@@ -1276,6 +1277,7 @@ def _is_progress_bar(line: str) -> bool:
 # run (base64 blob, minified bundle) must not make backtracking regexes
 # quadratic. The full line is still kept/emitted by callers.
 _RX_LINE_CAP = 2000
+
 
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
@@ -4947,15 +4949,80 @@ _OUTCOME_SECRET_LINE_RE = re.compile(
     r"|[a-z][a-z0-9+.-]*://[^\s/:]{1,64}:[^\s@]{1,256}@",
     re.IGNORECASE,
 )
+
+# The token alternatives above are linear in practice: every unbounded body is
+# anchored behind a fixed literal, so a long matching run is itself a hit. The
+# connection-string alternative is the exception because a long run of scheme
+# characters can end without ``://``; it is checked by the exact linear parser
+# below instead of by regex search.
+_OUTCOME_SECRET_TOKEN_RE = re.compile(
+    r"-----BEGIN |\bAKIA[0-9A-Z]{8,}|\bgh[pousr]_\w{8,}|github_pat_\w+|\bxox[baprs]?-\w+"
+    r"|\bsk-[\w-]{8,}|\beyJ[\w-]{8,}|\bAIza[\w-]{8,}|\bya29\.\w+|\bhf_[\w-]{8,}"
+    r"|\bnpm_\w{8,}|pypi-AgE|SG\.[\w-]{8,}\.[\w-]{8,}|glpat-\w+|dckr_pat_\w+|xapp-\w+"
+    r"|hooks\.slack\.com|/api/webhooks/|whsec_\w+|dop_v1_\w+|sshpass\b|1//0[\w-]{6,}",
+    re.IGNORECASE,
+)
+_OUTCOME_SCHEME_EXTRA_ALPHA = frozenset("İıſK")
+
+
+def _outcome_scheme_alpha(ch: str) -> bool:
+    return "a" <= ch <= "z" or "A" <= ch <= "Z" or ch in _OUTCOME_SCHEME_EXTRA_ALPHA
+
+
+def _outcome_scheme_char(ch: str) -> bool:
+    return _outcome_scheme_alpha(ch) or "0" <= ch <= "9" or ch in "+.-"
+
+
+def _outcome_uri_credential_hit(text: str) -> bool:
+    """Exact linear scan for ``scheme://user:password@`` as specified by
+    ``_OUTCOME_SECRET_LINE_RE``. ``://`` positions split scheme-character runs,
+    so the backward scans are disjoint and each forward user/password probe is
+    bounded by the pattern's own limits."""
+    pos = text.find("://")
+    while pos != -1:
+        end = pos
+        start = end - 1
+        while start >= 0 and _outcome_scheme_char(text[start]):
+            start -= 1
+        if any(_outcome_scheme_alpha(ch) for ch in text[start + 1:end]):
+            at = pos + 3
+            user_end = at
+            limit = min(len(text), at + 65)
+            while (
+                user_end < limit
+                and text[user_end] != ":"
+                and not text[user_end].isspace()
+                and text[user_end] != "/"
+            ):
+                user_end += 1
+            if user_end < len(text) and text[user_end] == ":" and 1 <= user_end - at <= 64:
+                pw_start = user_end + 1
+                pw_end = pw_start
+                limit = min(len(text), pw_start + 257)
+                while pw_end < limit and text[pw_end] != "@" and not text[pw_end].isspace():
+                    pw_end += 1
+                if (
+                    pw_end < len(text)
+                    and text[pw_end] == "@"
+                    and 1 <= pw_end - pw_start <= 256
+                ):
+                    return True
+        pos = text.find("://", pos + 3)
+    return False
+
+
 # "???" in a result row is an unresolved/failed record (an mtr hop that never
 # answered, a missing field) — failure evidence even without an error word.
 # "!<word>!" is the same unresolved-marker idiom ("!missing!").
 _OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
 # A decorated header ("=== warnings summary ===") or a docs pointer line
 # ("-- Docs: https://...") is furniture even when its text holds a warning
-# word — the failure vocabulary wants events, not framing.
-_OUTCOME_FRAME_RE = re.compile(r"^\s*[-=*_+#~]{3,}.*[-=*_+#~]{3,}\s*$")
+# word — the failure vocabulary wants events, not framing. Frame edges are
+# checked directly because regex edge quantifiers on a raw hostile line are a
+# needless backtracking hazard.
+_OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
+_OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
 # Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
 # pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
 # either case already, so ERR_NEAR's leading `(?i)` changes nothing for it).
@@ -4963,11 +5030,35 @@ _OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:ere
 _OUTCOME_ERR_ANY_RE = re.compile(
     _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
 )
-# FRAME and DOC_LINK both "match" guards on the same lines — one alternation.
-_OUTCOME_NOT_ERR_RE = re.compile(
-    _OUTCOME_FRAME_RE.pattern + "|" + _OUTCOME_DOC_LINK_RE.pattern.replace("(?i)", "", 1),
-    re.IGNORECASE,
-)
+def _outcome_is_frame_line(ln: str) -> bool:
+    """True when the first and last three non-whitespace characters are frame
+    glyphs and the two edges do not overlap — the linear form of the former
+    frame regex, checked against the real ends of the original line."""
+    stripped = ln.strip()
+    return (
+        len(stripped) >= 6
+        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[:3])
+        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[-3:])
+    )
+
+
+def _outcome_is_doc_link_line(ln: str) -> bool:
+    """Direct form of the documentation-link guard; no backtracking whitespace
+    regex is needed for this anchored prefix test."""
+    text = ln.lstrip()
+    dashes = 0
+    while dashes < len(text) and text[dashes] == "-" and dashes < 3:
+        dashes += 1
+    text = text[dashes:].lstrip()
+    return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
+
+
+def _outcome_is_error_line(ln: str) -> bool:
+    if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
+        return False
+    return _OUTCOME_ERR_ANY_RE.search(ln) is not None
+
+
 # A run of 8+ box/block-drawing glyphs at line start is a download/progress
 # bar ("   ━━━━ 119.0/119.0 kB"), never failure context — _is_progress_bar
 # misses shapes that carry no % or /.
@@ -5027,6 +5118,20 @@ _OUTCOME_TABLE_HEADS = frozenset(
 )
 
 
+def _outcome_secret_hit(probe: str) -> bool:
+    """Exact outcome secret screen. The fixed-prefix token regex and the
+    linear connection-string parser together preserve the reference whole-line
+    decision without running the backtracking-prone URI regex."""
+    if probe.isascii() and not any(
+        lit in probe.lower() for lit in _SECRET_LITERALS_CASEFOLDED
+    ):
+        return False
+    return (
+        _OUTCOME_SECRET_TOKEN_RE.search(probe) is not None
+        or _outcome_uri_credential_hit(probe)
+    )
+
+
 def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
     """Same worthiness guards as the stream-break floor: substantive, not
     injection-shaped, not sink filler, never credential material. Landmark
@@ -5038,7 +5143,7 @@ def _outcome_worthy(ln: str, *, allow_short: bool = False) -> bool:
     if _is_trust_risk_line(ln) or _is_sink_noise(ln) or _TEST_FILE_NOISE_RE.search(ln):
         return False
     probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
-    if _OUTCOME_SECRET_LINE_RE.search(probe):
+    if _outcome_secret_hit(probe):
         return False
     if _OUTCOME_CRED_RE.search(probe):
         return False
@@ -5059,9 +5164,7 @@ def _outcome_lines_scan(lines: list[str]) -> tuple[tuple[int, str, str, str], ..
     # re-running the same four patterns on every line.
     is_err = [False] * len(lines)
     for i in nb_i:
-        is_err[i] = bool(
-            _OUTCOME_ERR_ANY_RE.search(lines[i]) and not _OUTCOME_NOT_ERR_RE.match(lines[i])
-        )
+        is_err[i] = _outcome_is_error_line(lines[i])
     err_near = [False] * len(lines)
     for i in nb_i:
         if is_err[i]:
