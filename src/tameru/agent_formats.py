@@ -696,7 +696,9 @@ def adapt_unified_diff(
         return any(
             any(char.isupper() for char in match.group(0))
             for match in re.finditer(
-                rf"(?<![\w]){re.escape(term)}(?![\w])", query or "", re.IGNORECASE
+                rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])",
+                query or "",
+                re.IGNORECASE,
             )
         )
 
