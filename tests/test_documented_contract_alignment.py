@@ -1892,3 +1892,15 @@ def test_yaml_block_scalar_toml_example_does_not_route_as_ini():
         '  [[service]] # second\n  port = 2222\n'
     )
     assert detect_format(text) == "yaml"
+
+
+def test_indented_repeated_toml_array_headers_preserve_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '  [[deps]] # first\n  name = "alpha"\n\n'
+        + noise
+        + '\n\n\t[[deps]] # second\n\tname = "beta"'
+    )
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text

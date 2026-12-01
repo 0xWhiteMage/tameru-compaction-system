@@ -371,6 +371,32 @@ _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
 
 
+_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)[^\s:#][^:\n]*:[ \t]*[|>][+-]?[0-9]?(?:[ \t]*(?:#.*)?)$")
+
+
+def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
+    """Input lines with YAML block-scalar contents blanked, preserving indexes."""
+    masked: list[str] = []
+    scalar_indent: int | None = None
+    for line in lines:
+        if scalar_indent is not None:
+            if line.strip():
+                indent = len(line) - len(line.lstrip(" \t"))
+                if indent <= scalar_indent:
+                    scalar_indent = None
+                else:
+                    masked.append("")
+                    continue
+            else:
+                masked.append("")
+                continue
+        match = _YAML_BLOCK_START_RE.match(line)
+        if match is not None:
+            scalar_indent = len(match.group("indent"))
+        masked.append(line)
+    return masked
+
+
 def detect_format(text: str) -> str:
     value = str(text or "")
     stripped = value.lstrip()
@@ -418,9 +444,9 @@ def detect_format(text: str) -> str:
     # whitespace only, which finds the same lines.
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
-    unfenced_value = "\n".join(_mask_markdown_fenced_lines(value.splitlines()))
+    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(value.splitlines())))
     if (
-        len(re.findall(r"(?im)^(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
+        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
         and re.search(
             r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
             unfenced_value,
