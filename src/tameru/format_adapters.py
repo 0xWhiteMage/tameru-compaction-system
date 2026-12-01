@@ -1315,11 +1315,6 @@ class _TomlArrayRecords:
     ambiguous_reason: str | None = None
 
 
-_TOML_ARRAY_SHAPE_RE = re.compile(
-    r"^\s*\[\[\s*([^\[\]\n]+?)\s*\]\]\s*(?:[#;].*)?$"
-)
-
-
 def _toml_array_records(
     text: str, lines: list[str]
 ) -> _TomlArrayRecords | None:
@@ -1341,12 +1336,11 @@ def _toml_array_records(
         if not stripped.startswith("[["):
             continue
         array_header_count += 1
-        if _simple_toml_header(stripped, array=True) is None:
+        array_name = _simple_toml_header(stripped, array=True)
+        if array_name is None:
             has_unclear_array_header = True
-        match = _TOML_ARRAY_SHAPE_RE.match(stripped)
-        if match is not None:
-            name = re.sub(r"\s*\.\s*", ".", match.group(1).strip())
-            array_counts[name] = array_counts.get(name, 0) + 1
+        else:
+            array_counts[array_name] = array_counts.get(array_name, 0) + 1
 
     def ambiguous(reason: str) -> _TomlArrayRecords:
         return _TomlArrayRecords([], -1, reason)
