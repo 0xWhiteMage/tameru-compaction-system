@@ -1844,3 +1844,17 @@ def test_triple_quotes_inside_literal_toml_key_do_not_hide_multiline_value_scope
     assert result.fail_open
     assert result.compressed_text == text
     assert "bracketed TOML multiline string content requires the original document" in result.reasons
+
+
+def test_triple_quoted_array_item_after_value_preserves_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(120))
+    text = (
+        '[deps]\nitems = [\n  "x", """\n```\n[inside]\n```\n"""\n]\n'
+        'name = "alpha"\n\n[noise]\n' + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "bracketed TOML multiline string content requires the original document" in result.reasons

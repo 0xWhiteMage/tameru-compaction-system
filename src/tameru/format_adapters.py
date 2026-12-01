@@ -1398,24 +1398,54 @@ _TOML_ASSIGNMENT_START_RE = re.compile(
 
 
 def _line_can_open_toml_multiline(line: str) -> bool:
-    """Whether a line can plausibly open a TOML multiline string value."""
-    if '\"\"\"' not in line and "'''" not in line:
-        return False
-    stripped = line.lstrip()
-    return (
+    """Whether a line contains a possible TOML multiline-string delimiter."""
+    return '\"\"\"' in line or "'''" in line
+
+
+def _mask_markdown_fenced_lines_naive(lines: list[str]) -> list[str]:
+    """Input lines with Markdown fenced-code contents blanked, preserving indexes."""
+    masked: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in lines:
+        stripped = line.strip()
+        if fence is None:
+            opener = re.match(r"(`{3,}|~{3,})", stripped)
+            if opener is not None:
+                fence = (opener.group(1)[0], len(opener.group(1)))
+                masked.append("")
+                continue
+            masked.append(line)
+            continue
+        closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
+        if (
+            closer is not None
+            and closer.group(1)[0] == fence[0]
+            and len(closer.group(1)) >= fence[1]
+        ):
+            fence = None
+        masked.append("")
+    return masked
+
+
+def _has_toml_scan_context(lines: list[str]) -> bool:
+    """Whether visible unfenced lines already look like TOML/INI assignments or sections."""
+    return any(
         _TOML_ASSIGNMENT_START_RE.match(line) is not None
-        or stripped.startswith('\"\"\"')
-        or stripped.startswith("'''")
+        or re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*$", line)
+        for line in lines
     )
 
 
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
     """Input lines with Markdown fenced-code contents blanked, preserving indexes.
 
-    Fence-shaped lines inside TOML multiline strings are string content, not
-    Markdown structure. Masked fence contents do not participate in that TOML
-    scan, so examples cannot leave the string state open after the fence ends.
+    Markdown input uses the naive fence mask directly. When unfenced lines already
+    establish TOML/INI context, fence-shaped lines inside multiline strings are
+    string content rather than Markdown structure.
     """
+    naive = _mask_markdown_fenced_lines_naive(lines)
+    if not _has_toml_scan_context(naive):
+        return naive
     masked: list[str] = []
     fence: tuple[str, int] | None = None
     toml_string: str | None = None
