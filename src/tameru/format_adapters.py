@@ -1335,7 +1335,10 @@ def _toml_array_records(
     """
     array_counts: dict[str, int] = {}
     for line in lines:
-        match = _TOML_ARRAY_SHAPE_RE.match(line.strip())
+        stripped = line.strip()
+        if not stripped.startswith("[["):
+            continue
+        match = _TOML_ARRAY_SHAPE_RE.match(stripped)
         if match is not None:
             name = re.sub(r"\s*\.\s*", ".", match.group(1).strip())
             array_counts[name] = array_counts.get(name, 0) + 1
