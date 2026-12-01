@@ -957,11 +957,13 @@ def _adapt_yaml(
     limited = _record_limit_result(text, "yaml", [lines[index] for index in nonblank], limits)
     if limited is not None:
         return limited
-    matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
-    has_document_separator = any(line.rstrip() == "---" for line in lines)
     indents = [_indent(line) for line in lines]
-    # content lines (what the backward scans look at): non-blank and not a comment
+    # content lines (what the scans look at): non-blank and not a comment.
+    # Comments cannot anchor a structural record by themselves; if one is the
+    # only hit, the adapter declines instead of emitting a fragment without it.
     content = [index for index in nonblank if not lines[index].lstrip().startswith("#")]
+    matches = [index for index in content if _contains_selector(lines[index], selectors)]
+    has_document_separator = any(line.rstrip() == "---" for line in lines)
     is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
     is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
     same_indent_parent: dict[int, int] = {}

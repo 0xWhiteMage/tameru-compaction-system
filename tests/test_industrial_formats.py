@@ -228,6 +228,20 @@ logging:
         self.assertIn("    - name: alpha77", result.text)
         self.assertNotIn("worker", result.text)
 
+    def test_comment_only_hit_declines_instead_of_dropping_match(self):
+        source = """services:
+- host: prod-77
+  # alpha77 incidence
+  tags:
+  - beta
+- host: worker-9
+  tags:
+  - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertFalse(result.applied)
+        self.assertEqual(source, result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77
