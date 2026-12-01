@@ -1572,6 +1572,10 @@ def test_format_result_positional_reason_slot_is_compatible():
 
     assert result.reason == "diagnostic"
     assert result.preserve_original is False
+    assert "preserve_original" not in result.to_dict()
+
+    preserved = FormatResult("ini", False, "original", preserve_original=True)
+    assert preserved.to_dict()["preserve_original"] is True
 
 
 def test_padded_unclear_toml_array_header_preserves_original_without_stalling():

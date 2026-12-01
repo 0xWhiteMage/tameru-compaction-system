@@ -68,7 +68,12 @@ class FormatResult:
     preserve_original: bool = False
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.preserve_original:
+            # Keep the established serialized shape byte-compatible; the
+            # explicit marker is additive only when preservation is requested.
+            data.pop("preserve_original")
+        return data
 
 
 def _decline(
