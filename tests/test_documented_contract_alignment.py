@@ -1881,3 +1881,14 @@ def test_repeated_toml_array_headers_with_comments_preserve_original_end_to_end(
     result = compress_context(text, "alpha", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_yaml_block_scalar_toml_example_does_not_route_as_ini():
+    from tameru.format_adapters import detect_format
+
+    text = (
+        'production:\n  database:\n    port: 5432\nsample: |\n'
+        '  [[service]] # first\n  port = 1111\n\n'
+        '  [[service]] # second\n  port = 2222\n'
+    )
+    assert detect_format(text) == "yaml"

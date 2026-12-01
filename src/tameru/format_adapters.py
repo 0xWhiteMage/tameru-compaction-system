@@ -420,7 +420,7 @@ def detect_format(text: str) -> str:
         return "sql"
     unfenced_value = "\n".join(_mask_markdown_fenced_lines(value.splitlines()))
     if (
-        len(re.findall(r"(?im)^[^\S\n]*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
+        len(re.findall(r"(?im)^(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", unfenced_value)) >= 2
         and re.search(
             r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
             unfenced_value,
