@@ -17963,7 +17963,9 @@ def _with_schema_fields(
     try:
         text = context if isinstance(context, str) else str(context)
         if query_parts is not None:
-            q = chr(10).join(query_parts)
+            # Lengths make task boundaries unambiguous even when a task itself
+            # contains newlines or separator punctuation.
+            q = "".join(f"{len(part)}:{part}" for part in query_parts)
         else:
             q = query if isinstance(query, str) else chr(10).join(str(item) for item in query)
         # A kept line whose forged marker span was neutralized is still kept —
