@@ -1480,16 +1480,21 @@ class _TomlArrayRecords:
 
 
 def _repeated_toml_array_entries(lines: list[str]) -> bool:
-    """Whether a simple TOML array-of-tables key repeats outside Markdown fences."""
+    """Whether TOML array-of-tables ownership repeats or cannot be proven outside Markdown fences."""
     counts: dict[str, int] = {}
+    array_headers = 0
+    unclear = False
     for line in _mask_markdown_fenced_lines(lines):
         stripped = line.strip()
         if not stripped.startswith("[["):
             continue
+        array_headers += 1
         name = _simple_toml_header(stripped, array=True)
-        if name is not None:
+        if name is None:
+            unclear = True
+        else:
             counts[name] = counts.get(name, 0) + 1
-    return any(count > 1 for count in counts.values())
+    return any(count > 1 for count in counts.values()) or (unclear and array_headers > 1)
 
 
 def _toml_array_records(

@@ -1488,6 +1488,20 @@ def test_repeated_toml_array_entries_fail_open_end_to_end():
     assert hinted.compressed_text == text
 
 
+def test_repeated_quoted_toml_array_keys_fail_open_with_code_hint():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[["deps"]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        + noise
+        + '\n\n[["deps"]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False, content_hint="code")
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_repeated_toml_array_entries_segment_as_record_units():
     from tameru.compress_context import segment_blocks
 
