@@ -999,6 +999,16 @@ def _adapt_yaml(
     content = [index for index in nonblank if not lines[index].lstrip().startswith("#")]
     is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
     is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
+    same_indent_parent: dict[int, int] = {}
+    active_colons: dict[int, int] = {}
+    for index in content:
+        depth = indents[index]
+        for active_depth in tuple(active_colons):
+            if active_depth > depth:
+                del active_colons[active_depth]
+        same_indent_parent[index] = active_colons.get(depth, -1)
+        if is_colon[index] and not is_list[index]:
+            active_colons[depth] = index
     colon_nonblank = [index for index in nonblank
                      if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
@@ -1014,6 +1024,7 @@ def _adapt_yaml(
         stack.append(index)
 
     selected: set[int] = set()
+    same_indent_parents: set[int] = set()
     spans: list[tuple[int, int]] = []
     prefix_anchor: dict[int, int] = {}  # anchor indent -> largest anchor seen (its ancestor keys are a prefix)
     list_stack: list[int] = []          # content list-item lines, strictly increasing indent bottom -> top
@@ -1076,6 +1087,13 @@ def _adapt_yaml(
             if doc_end - doc_start <= 60:
                 selected.update(range(doc_start, doc_end))
                 continue
+        if is_list.get(anchor):
+            parent = same_indent_parent.get(anchor, -1)
+            if parent >= 0:
+                # YAML permits an indentationless sequence as a mapping value:
+                # the parent key can have the same indent as its ``-`` rows.
+                # Keep that key, or the selected rows read as a root sequence.
+                same_indent_parents.add(parent)
         if prefix_anchor.get(anchor_indent, -1) < anchor:
             prefix_anchor[anchor_indent] = anchor
         spans.append((anchor, max(anchor + 1, next_le[anchor])))
@@ -1090,6 +1108,7 @@ def _adapt_yaml(
             deeper = bisect.bisect_right(anchor_indents, indents[index])
             if deeper < len(latest) and index < latest[deeper]:
                 selected.add(index)
+    selected.update(same_indent_parents)
     spans.sort()
     merged_end = -1
     for start, end in spans:

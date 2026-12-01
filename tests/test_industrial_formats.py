@@ -192,6 +192,23 @@ logging:
         self.assertIn("      -\talpha77", result.text)
         self.assertNotIn("worker-9", result.text)
 
+    def test_indentationless_sequence_keeps_mapping_parent_key(self):
+        source = """services:
+- host: prod-77
+  tags:
+  - alpha77
+  - beta
+- host: worker-9
+  tags:
+  - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("services:", result.text)
+        self.assertIn("- host: prod-77", result.text)
+        self.assertIn("  - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
     def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
         source = """services:
   - host: prod-77
