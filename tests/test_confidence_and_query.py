@@ -277,11 +277,19 @@ def test_value_contradiction_scanner_case_matrix():
         ),
         (
             'mode = "prod"\nbody = """\nmode = "dev"\n"""\nother = 1',
-            False,
+            True,
         ),
         (
             'Use """ for TOML multiline strings\nmode: old\nmode: new',
             True,
+        ),
+        (
+            '```toml\nbody = """\nmode: old\n```\n```toml\nbody = """\nmode: new\n```',
+            True,
+        ),
+        (
+            "[config]\nmode = 'prod'\n[notes]\nbody = [\n  '''\nx = \"\"\"\nmode = 'dev'\n'''\n]\n",
+            False,
         ),
         (
             '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
