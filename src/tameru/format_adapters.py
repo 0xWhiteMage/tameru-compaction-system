@@ -1373,6 +1373,7 @@ def _toml_array_records(
     current_start: int | None = None
     current_array: str | None = None
     first_header: int | None = None
+    closed_arrays: set[str] = set()
 
     def close(before: int) -> None:
         nonlocal current_start, current_array
@@ -1394,6 +1395,10 @@ def _toml_array_records(
         if array is not None:
             if current_array is not None and array.startswith(current_array + "."):
                 return ambiguous("nested TOML arrays require the original document")
+            if array in closed_arrays:
+                return ambiguous("non-contiguous TOML array entries require the original document")
+            if current_array is not None and current_array != array:
+                closed_arrays.add(current_array)
             close(index - 1)
             current_start = index
             current_array = array
@@ -1408,6 +1413,8 @@ def _toml_array_records(
                 for length in range(1, len(table_parts))
             ):
                 return ambiguous("non-contiguous TOML array subtable ownership requires the original document")
+            if current_array is not None:
+                closed_arrays.add(current_array)
             close(index - 1)
             current_start = index
             current_array = None

@@ -1650,3 +1650,17 @@ def test_single_quoted_toml_array_header_preserves_original_end_to_end():
 
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_noncontiguous_repeated_toml_array_entries_preserve_original_end_to_end():
+    noise = "\n\n".join(f"[noise{i}]\nvalue = {i}" for i in range(200))
+    text = (
+        '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+        + noise
+        + '\n\n[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"'
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
