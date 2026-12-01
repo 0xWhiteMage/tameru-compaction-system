@@ -53,7 +53,12 @@ from .contract_gates import (
     query_profile,
 )
 from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS, detect_format, _repeated_toml_array_entries
+from .format_adapters import (
+    FILLER_WORDS,
+    detect_format,
+    _has_document_level_toml_array_evidence,
+    _repeated_toml_array_entries,
+)
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
 from .industrial import (
@@ -16316,11 +16321,17 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    repeated_toml_arrays = (
-        detect_format(caller_text) in {"ini", "markdown"}
+    caller_format = detect_format(caller_text) if "[[" in caller_text else ""
+    repeated_toml_arrays = bool(
+        "[[" in caller_text
         and _repeated_toml_array_entries(caller_text.splitlines())
-        if "[[" in caller_text
-        else False
+        and (
+            caller_format == "ini"
+            or (
+                caller_format == "markdown"
+                and _has_document_level_toml_array_evidence(caller_text.splitlines())
+            )
+        )
     )
     reused_result = None if repeated_toml_arrays else _reuse_probe_or_none(
         anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,

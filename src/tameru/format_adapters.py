@@ -378,22 +378,35 @@ def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
     """Input lines with YAML block-scalar contents blanked, preserving indexes."""
     masked: list[str] = []
     scalar_indent: int | None = None
+    toml_context = False
+    toml_string: str | None = None
     for line in lines:
+        yaml_content = False
         if scalar_indent is not None:
             if line.strip():
                 indent = len(line) - len(line.lstrip(" \t"))
                 if indent <= scalar_indent:
                     scalar_indent = None
                 else:
-                    masked.append("")
-                    continue
+                    yaml_content = True
             else:
-                masked.append("")
-                continue
-        match = _YAML_BLOCK_START_RE.match(line)
-        if match is not None:
-            scalar_indent = len(match.group("indent"))
+                yaml_content = True
+        if yaml_content:
+            masked.append("")
+            continue
+        if toml_string is None:
+            match = _YAML_BLOCK_START_RE.match(line)
+            if match is not None:
+                scalar_indent = len(match.group("indent"))
         masked.append(line)
+        stripped = line.strip()
+        if (
+            _TOML_ASSIGNMENT_START_RE.match(line) is not None
+            or re.match(r"^(?:\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])\s*(?:#.*)?$", stripped)
+        ):
+            toml_context = True
+        if toml_context:
+            toml_string = _advance_multiline_state(line, toml_string)
     return masked
 
 
@@ -1566,6 +1579,35 @@ class _TomlArrayRecords:
     records: list[str]
     first_header: int
     ambiguous_reason: str | None = None
+
+
+def _has_document_level_toml_array_evidence(lines: list[str]) -> bool:
+    """Whether leading document structure is TOML-like through the first array header.
+
+    Indented Markdown examples can contain array-shaped lines, while valid TOML
+    permits indentation. Treat the input as document-level TOML only when the
+    first meaningful non-comment line sequence consists solely of TOML tables,
+    assignments, and array headers; ordinary prose before the first array is
+    evidence against that interpretation.
+    """
+    toml_string: str | None = None
+    for line in _mask_markdown_fenced_lines(lines):
+        if toml_string is not None:
+            toml_string = _advance_multiline_state(line, toml_string)
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.match(r"^\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$", stripped):
+            return True
+        if (
+            re.match(r"^\[[^\[\]\n]+\]\s*(?:#.*)?$", stripped)
+            or _TOML_ASSIGNMENT_START_RE.match(line) is not None
+        ):
+            toml_string = _advance_multiline_state(line, toml_string)
+            continue
+        return False
+    return False
 
 
 def _repeated_toml_array_entries(lines: list[str]) -> bool:

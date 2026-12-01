@@ -1948,3 +1948,58 @@ def test_blank_after_heading_comment_keeps_indented_array_fallback():
     result = compress_context(text, "alpha", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_indented_markdown_toml_example_does_not_block_guide_compression():
+    filler = "\n".join(
+        f"ordinary filler sentence {i} about unrelated deployment noise."
+        for i in range(100)
+    )
+    text = (
+        "# Guide\n\n"
+        "The critical rollback approval is REV-421.\n\n"
+        "## Indented example\n\n"
+        '    [[deps]]\n    name = "alpha"\n\n'
+        '    [[deps]]\n    name = "beta"\n\n'
+        "## Operations\n\n"
+        + filler
+    )
+
+    result = compress_context(text, "rollback approval", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "REV-421" in result.compressed_text
+    assert len(result.compressed_text) < len(text)
+
+
+def test_yaml_scalar_marker_inside_toml_multiline_string_does_not_hide_array_headers():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+    text = (
+        '[[deps]]\nname = "alpha"\nbody = """\n- |\n  literal text\n  """\n'
+        + noise
+        + '\n  [[deps]]\n  name = "beta"\n'
+    )
+
+    from tameru.format_adapters import detect_format
+
+    assert detect_format(text) == "ini"
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_non_toml_triple_quotes_do_not_disable_yaml_scalar_masking():
+    from tameru.format_adapters import _mask_yaml_block_scalar_lines
+
+    lines = [
+        'note: """',
+        'sample: |',
+        '  [[service]]',
+        '  port = 1111',
+        '',
+        '  [[service]]',
+        '  port = 2222',
+    ]
+
+    assert _mask_yaml_block_scalar_lines(lines)[2:] == ["", "", "", "", ""]
