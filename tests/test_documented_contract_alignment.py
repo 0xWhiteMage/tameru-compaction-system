@@ -1904,3 +1904,15 @@ def test_indented_repeated_toml_array_headers_preserve_original_end_to_end():
     result = compress_context(text, "alpha", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_yaml_block_scalar_indentation_before_chomping_stays_yaml():
+    from tameru.format_adapters import detect_format
+
+    for style in ("|2-", ">2+"):
+        text = (
+            f'production:\n  database:\n    port: 5432\nsample: {style}\n'
+            '  [[service]] # first\n  port = 1111\n\n'
+            '  [[service]] # second\n  port = 2222\n'
+        )
+        assert detect_format(text) == "yaml"

@@ -371,7 +371,7 @@ _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
 
 
-_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)[^\s:#][^:\n]*:[ \t]*[|>][+-]?[0-9]?(?:[ \t]*(?:#.*)?)$")
+_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)[^\s:#][^:\n]*:[ \t]*[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
 
 
 def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
