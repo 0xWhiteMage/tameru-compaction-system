@@ -64,6 +64,7 @@ class FormatResult:
     total_records: int = 0
     kept_records: int = 0
     structurally_valid: bool = True
+    preserve_original: bool = False
     reason: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -77,6 +78,7 @@ def _decline(
     *,
     total_records: int = 0,
     structurally_valid: bool = True,
+    preserve_original: bool = False,
 ) -> FormatResult:
     return FormatResult(
         format=format_name,
@@ -84,6 +86,7 @@ def _decline(
         text=text,
         total_records=total_records,
         structurally_valid=structurally_valid,
+        preserve_original=preserve_original,
         reason=reason,
     )
 
@@ -1305,36 +1308,56 @@ def _simple_toml_header(line: str, *, array: bool) -> str | None:
     return re.sub(r"\s*\.\s*", ".", match.group(1))
 
 
+@dataclass(frozen=True)
+class _TomlArrayRecords:
+    records: list[str]
+    first_header: int
+    ambiguous_reason: str | None = None
+
+
+_TOML_ARRAY_SHAPE_RE = re.compile(
+    r"^\s*\[\[\s*([^\[\]\n]+?)\s*\]\]\s*(?:[#;].*)?$"
+)
+
+
 def _toml_array_records(
     text: str, lines: list[str]
-) -> tuple[list[str], int] | None:
+) -> _TomlArrayRecords | None:
     """Record strings for TOML repeated array-of-tables, plus preamble length.
 
     The INI section splitter cannot represent ``[[deps]]`` ownership: direct
     entry fields before the first ``[deps.sub]`` otherwise become unconditional
     preamble, while the subtable becomes a sibling record. Group each array
-    header with its dotted child tables. Only simple bare-key headers are
-    interpreted; quoted keys, nested arrays, comments on headers and multiline
-    strings decline so the caller keeps the original rather than guessing.
+    header with its dotted child tables only when that ownership is contiguous
+    and lexically clear. Quoted keys, nested arrays, header-shaped multiline
+    content, non-contiguous subtables and other ambiguous spellings require the
+    original document rather than the unsafe generic INI fallback.
     """
     array_counts: dict[str, int] = {}
+    for line in lines:
+        match = _TOML_ARRAY_SHAPE_RE.match(line.strip())
+        if match is not None:
+            name = re.sub(r"\s*\.\s*", ".", match.group(1).strip())
+            array_counts[name] = array_counts.get(name, 0) + 1
+    if not any(count > 1 for count in array_counts.values()):
+        return None
+
+    def ambiguous(reason: str) -> _TomlArrayRecords:
+        return _TomlArrayRecords([], -1, reason)
+
+    simple_counts: dict[str, int] = {}
     for line in lines:
         stripped = line.strip()
         if not stripped.startswith("["):
             continue
         array = _simple_toml_header(stripped, array=True)
         if array is not None:
-            array_counts[array] = array_counts.get(array, 0) + 1
-        elif (
-            _simple_toml_header(stripped, array=False) is None
-            and _TOML_SECTIONISH_RE.match(stripped)
-        ):
-            return None
-    repeated = {name for name, count in array_counts.items() if count > 1}
+            simple_counts[array] = simple_counts.get(array, 0) + 1
+    repeated = {name for name, count in simple_counts.items() if count > 1}
     if not repeated:
-        return None
-    if '"""' in text or "'''" in text:
-        return None
+        return ambiguous("TOML array keys require the original document")
+    if chr(34) * 3 in text or chr(39) * 3 in text:
+        return ambiguous("TOML multiline strings require the original document")
 
     spans: list[tuple[int, int]] = []
     current_start: int | None = None
@@ -1354,27 +1377,31 @@ def _toml_array_records(
         table = _simple_toml_header(stripped, array=False) if array is None else None
         if array is None and table is None:
             if stripped.startswith("[") and _TOML_SECTIONISH_RE.match(stripped):
-                return None
+                return ambiguous("unrecognized TOML header spelling requires the original document")
             continue
         if first_header is None:
             first_header = index
         if array is not None:
             if current_array is not None and array.startswith(current_array + "."):
-                return None
+                return ambiguous("nested TOML arrays require the original document")
             close(index - 1)
             current_start = index
             current_array = array
         elif table is not None:
             if current_array is not None and table.startswith(current_array + "."):
                 continue
+            if current_array is not None and re.fullmatch(r"\d+(?:\.\d+)*", table):
+                return ambiguous("array item shaped like a TOML table requires the original document")
+            if any(table.startswith(name + ".") for name in repeated):
+                return ambiguous("non-contiguous TOML array subtable ownership requires the original document")
             close(index - 1)
             current_start = index
             current_array = None
     close(len(lines) - 1)
     if first_header is None or not spans:
-        return None
+        return ambiguous("TOML array ownership requires the original document")
     records = ["\n".join(lines[start:end + 1]).strip("\n") for start, end in spans]
-    return records, first_header
+    return _TomlArrayRecords(records, first_header)
 
 
 def _adapt_ini(
@@ -1383,7 +1410,15 @@ def _adapt_ini(
     lines = text.splitlines()
     array_records = _toml_array_records(text, lines)
     if array_records is not None:
-        sections, first_header = array_records
+        if array_records.ambiguous_reason is not None:
+            return _decline(
+                text,
+                "ini",
+                array_records.ambiguous_reason,
+                preserve_original=True,
+            )
+        sections = array_records.records
+        first_header = array_records.first_header
         limited = _record_limit_result(text, "ini", sections, limits)
         if limited is not None:
             return limited

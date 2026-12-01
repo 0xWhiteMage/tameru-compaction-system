@@ -248,6 +248,30 @@ noise0 = 0
             '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\nextra = "b"',
         )
 
+    def test_ambiguous_toml_array_ownership_requires_original(self):
+        multiline = (
+            '[[deps]]\nname = "alpha"\nnote = ' + chr(34) * 3 + '\n'
+            '[[example-only]]\n' + chr(34) * 3 + '\n'
+            '[deps.sub]\nver = "1"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        )
+        noncontiguous = (
+            '[[deps]]\nname = "alpha"\n[other]\nx = 1\n[deps.sub]\nver = "1"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        )
+        array_item = (
+            '[[deps]]\nname = "alpha"\nitems = [\n  [123]\n]\n\n'
+            '[[deps]]\nname = "beta"\nitems = [\n  [456]\n]\n\n'
+            '[noise]\nx = 1\n'
+        )
+        for source in (multiline, noncontiguous, array_item):
+            with self.subTest(source=source):
+                result = adapt_format(source, "beta")
+                self.assertFalse(result.applied)
+                self.assertTrue(result.preserve_original)
+                self.assertTrue(result.structurally_valid)
+                self.assertEqual(result.text, source)
+
 
 class HtmlAdapterTests(unittest.TestCase):
     def test_line_oriented_html_keeps_wrappers_and_matching_section(self):

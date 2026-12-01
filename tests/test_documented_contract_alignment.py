@@ -1506,6 +1506,22 @@ def test_repeated_toml_array_entries_segment_as_record_units():
     assert blocks[1]["text"] == '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"'
 
 
+def test_ambiguous_toml_array_ownership_preserves_original_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(50))
+    text = (
+        '[[deps]]\nname = "alpha"\nnote = """\n[[example-only]]\n"""\n'
+        '[deps.sub]\nver = "1"\n\n'
+        '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "beta", ccr=False, citations=False)
+
+    assert result.compressed_text == text
+    assert result.fail_open
+    assert "TOML multiline strings require the original document" in result.reasons
+
+
 def test_fenced_toml_example_does_not_hide_later_facts():
     from tameru.compress_context import _protected_fact_lines
 

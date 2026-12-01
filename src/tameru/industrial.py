@@ -267,8 +267,13 @@ def industrial_preprocess(
             gap_marker=gap_marker,
             allow_reports=allow_reports,
         )
-    if format_result is not None and not format_result.structurally_valid:
-        return fail_open(format_result.reason or "malformed structured input", format_result)
+    if format_result is not None and (
+        format_result.preserve_original or not format_result.structurally_valid
+    ):
+        return fail_open(
+            format_result.reason or "structured input requires the original document",
+            format_result,
+        )
     if format_result is not None and format_result.applied and len(format_result.text) < len(value):
         return IndustrialResult(
             text=format_result.text,
