@@ -695,7 +695,9 @@ def adapt_unified_diff(
     def capitalised_in_query(term: str) -> bool:
         return any(
             any(char.isupper() for char in match.group(0))
-            for match in re.finditer(re.escape(term), query or "", re.IGNORECASE)
+            for match in re.finditer(
+                rf"(?<![\w]){re.escape(term)}(?![\w])", query or "", re.IGNORECASE
+            )
         )
 
     path_terms = tuple(
