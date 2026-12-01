@@ -144,6 +144,25 @@ logging:
         self.assertNotIn("worker-9", result.text)
         self.assertNotIn("logging:", result.text)
 
+    def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
+        source = """services:
+  - host: prod-77
+    role: api
+    tags:
+      - alpha77
+      - beta
+  - host: worker-9
+    role: worker
+    tags:
+      - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("    role: api", result.text)
+        self.assertIn("      - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
     def test_retains_parent_keys_and_matching_subtree(self):
         source = """services:
   api:

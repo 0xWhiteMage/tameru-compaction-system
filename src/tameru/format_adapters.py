@@ -898,6 +898,39 @@ def _ends_yaml_mapping_key(line: str) -> bool:
     return line.rstrip().endswith(":") or bool(_YAML_MAPPING_COMMENT_RE.match(line))
 
 
+def _yaml_scalar_sequence_item(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith("- ") and stripped != "-":
+        return False
+    item = stripped[1:].strip()
+    if not item or item.startswith(("[", "{")):
+        return False
+    single = double = False
+    escaped = False
+    content_end = len(item)
+    for index, char in enumerate(item):
+        if escaped:
+            escaped = False
+            continue
+        if double and char == "\\":
+            escaped = True
+            continue
+        if char == "'" and not double:
+            single = not single
+            continue
+        if char == '"' and not single:
+            double = not double
+            continue
+        if single or double:
+            continue
+        if char == "#" and index and item[index - 1] in " \t":
+            content_end = index
+            break
+        if char == ":" and (index + 1 == len(item) or item[index + 1] in " \t"):
+            return False
+    return bool(item[:content_end].strip())
+
+
 def _adapt_yaml_documents(
     text: str, selectors: tuple[str, ...], limits: FormatLimits,
     gap_marker: Callable[[int, int], str] | None = None,
@@ -1013,6 +1046,13 @@ def _adapt_yaml(
         k = bisect.bisect_right(list_indents, match_indent) - 1
         if k >= 0:
             anchor = list_stack[k]
+            if _yaml_scalar_sequence_item(lines[match]) and indents[anchor] == match_indent:
+                ancestor = bisect.bisect_left(list_indents, match_indent) - 1
+                if ancestor >= 0:
+                    # A scalar nested-list hit is evidence inside the enclosing
+                    # sequence record, not a standalone record. Keep the outer
+                    # item so its identifying fields survive with the hit.
+                    anchor = list_stack[ancestor]
             list_anchor_found = True
         if not list_anchor_found:
             # nearest content colon line before the match with indent < match_indent
