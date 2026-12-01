@@ -371,6 +371,26 @@ class MultiQueryTests(unittest.TestCase):
         self.assertIsNotNone(emoji_result)
         self.assertIn("ctx-none-0", emoji_result.text)
 
+        keycap_result = adapt_unified_diff(
+            emoji_ctx,
+            "1️⃣README noise69",
+            selector_terms=("readme", "noise69"),
+        )
+
+        self.assertIsNotNone(keycap_result)
+        self.assertIn("ctx-none-0", keycap_result.text)
+
+        for prefixed_query in ("αTIMEOUT noise69", "ЖTIMEOUT noise69"):
+            greek_cyrillic_result = adapt_unified_diff(
+                accented_ctx,
+                prefixed_query,
+                selector_terms=("timeout", "noise69"),
+            )
+
+            self.assertIsNotNone(greek_cyrillic_result)
+            self.assertNotIn("ctx-none-0", greek_cyrillic_result.text)
+            self.assertIn("ctx-noise69-0", greek_cyrillic_result.text)
+
     def test_query_list_inferred_terms_reach_format_adapters(self):
         rows = ["id,name,value"]
         for i in range(100):

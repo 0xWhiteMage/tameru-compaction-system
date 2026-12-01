@@ -702,9 +702,12 @@ def adapt_unified_diff(
         codepoint = ord(char)
         if 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF:
             return False
-        if category == "Nd" or category.startswith("M"):
+        if category == "Nd" or category == "Mn":
             return True
-        return char.isalpha() and "LATIN" in unicodedata.name(char, "")
+        return char.isalpha() and any(
+            script in unicodedata.name(char, "")
+            for script in ("LATIN", "GREEK", "CYRILLIC")
+        )
 
     def capitalised_in_query(term: str) -> bool:
         for match in re.finditer(re.escape(term), query or "", re.IGNORECASE):
