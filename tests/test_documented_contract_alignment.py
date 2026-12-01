@@ -1830,3 +1830,17 @@ def test_backticks_in_toml_key_and_value_do_not_hide_array_headers():
     visible = _mask_markdown_fenced_lines(text.splitlines())
 
     assert [line for line in visible if line.startswith("[[")] == ["[[deps]]", "[[deps]]"]
+
+
+def test_triple_quotes_inside_literal_toml_key_do_not_hide_multiline_value_scope():
+    noise = "\n".join(f'"noise{i}" = {i}' for i in range(120))
+    text = (
+        '[deps]\n\'a"""b\' = """\n```\n[inside]\n```\n"""\n"name" = "alpha"\n\n'
+        "[noise]\n" + noise
+    )
+
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.compressed_text == text
+    assert "bracketed TOML multiline string content requires the original document" in result.reasons

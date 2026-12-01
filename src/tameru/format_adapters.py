@@ -1393,13 +1393,11 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
 
 def _line_can_open_toml_multiline(line: str) -> bool:
     """Whether a line can plausibly open a TOML multiline string value."""
-    positions = [pos for pos in (line.find('\"\"\"'), line.find("'''")) if pos >= 0]
-    if not positions:
+    if '\"\"\"' not in line and "'''" not in line:
         return False
-    first = min(positions)
     equals = line.find("=")
     stripped = line.lstrip()
-    return (0 <= equals < first) or stripped.startswith('\"\"\"') or stripped.startswith("'''")
+    return equals >= 0 or stripped.startswith('\"\"\"') or stripped.startswith("'''")
 
 
 def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
