@@ -18033,9 +18033,25 @@ def _stable_key(context: str, query: str, selector_query: Any = None) -> str:
     parts = [ENGINE_VERSION, context, query]
     if selector_query is not None:
         parts.append(selector_query)
-    for part in parts:
-        digest.update(str(part).encode("utf-8", errors="surrogatepass"))
+    parts = [str(part) for part in parts]
+    if any("\x00" in part for part in parts):
+        # NUL is valid caller text, so the legacy delimiter cannot represent
+        # field boundaries there. Keep the legacy digest byte-for-byte for the
+        # ordinary no-NUL inputs already covered by caches/golden receipts, and
+        # switch only the ambiguous inputs to an explicitly versioned,
+        # byte-length-prefixed encoding.
+        digest.update(b"tameru-stable-key-v2\x00")
+        digest.update(str(len(parts)).encode("ascii"))
         digest.update(b"\x00")
+        for part in parts:
+            encoded = part.encode("utf-8", errors="surrogatepass")
+            digest.update(str(len(encoded)).encode("ascii"))
+            digest.update(b":")
+            digest.update(encoded)
+    else:
+        for part in parts:
+            digest.update(part.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\x00")
     return digest.hexdigest()[:16]
 
 

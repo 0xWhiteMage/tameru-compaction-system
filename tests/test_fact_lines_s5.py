@@ -241,6 +241,13 @@ def test_buried_fact_in_filler_is_protected():
     assert res.receipt["fact_dense"] is False
 
 
+def test_nul_text_and_query_do_not_collide_in_stable_key():
+    first = cc.compress_context("a\x00b", "c", **OPTS)
+    second = cc.compress_context("a", "b\x00c", **OPTS)
+    assert first.stable_key != second.stable_key
+    assert cc.compress_context("a\x00b", "c", **OPTS).stable_key == first.stable_key
+
+
 def test_selector_query_in_stable_key():
     text = "\n".join([TICK] * 30 + ["cfg_x = 9"])
     plain = cc.compress_context(text, "what happened", **OPTS)
