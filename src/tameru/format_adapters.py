@@ -32,11 +32,7 @@ from .structured_reports import _json_hex_array_shape, _json_literal_array_shape
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
 
 
-def _include_error_context(
-    lines: list[str],
-    selected: list[bool],
-    is_error_line: Callable[[str], bool] = _outcome_is_error_line,
-) -> list[bool]:
+def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:
     """Add the worthy row immediately preceding each selected failure line."""
     # compress_context owns the shared injection/secret/noise screen; the lazy
     # import avoids a module cycle because it already imports these adapters.
@@ -71,7 +67,7 @@ def _include_error_context(
         exact_counts[line] = exact_counts.get(line, 0) + 1
     flags = list(selected)
     for index, (hit, line) in enumerate(zip(selected, lines)):
-        if index and hit and is_error_line(line):
+        if index and hit and _outcome_is_error_line(line):
             previous = lines[index - 1]
             fingerprint = _log_fingerprint(previous) or previous
             # Template frequency is meaningful only on a large enough sample;
@@ -513,16 +509,6 @@ def yaml_requires_original(text: str) -> bool:
     return bool(_YAML_REFERENCE_RE.search(text or ""))
 
 
-_NDJSON_INERT_ERROR_FIELD_RE = re.compile(
-    r'"(?:error|warning|warn|exception|failure)"\s*:\s*(?:null|false)\s*,?',
-    re.IGNORECASE,
-)
-
-
-def _ndjson_error_line(line: str) -> bool:
-    return _outcome_is_error_line(_NDJSON_INERT_ERROR_FIELD_RE.sub("", line))
-
-
 def _adapt_ndjson(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
@@ -552,7 +538,7 @@ def _adapt_ndjson(
                 structurally_valid=False,
             )
         flags.append(_contains_selector(line, selectors))
-    flags = _include_error_context(lines, flags, _ndjson_error_line)
+    flags = _include_error_context(lines, flags)
     kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))

@@ -1684,6 +1684,28 @@ def test_pipe_table_error_context_is_kept_with_matching_failure_row():
     ]
 
 
+def test_xml_zero_error_count_does_not_pull_unrelated_context():
+    rows = ["<events>"]
+    rows.extend(
+        f"<event><id>{index}</id><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append('<event errors="0"><id>target</id><code>XYZZY</code></event>')
+    rows.extend(
+        f"<event><id>tail-{index}</id><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("</events>")
+
+    result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+    assert result.compressed_text == (
+        "<events>\n"
+        '<event errors="0"><id>target</id><code>XYZZY</code></event>\n'
+        "</events>"
+    )
+
+
 def test_xml_error_context_stays_inside_root_when_recompressed():
     rows = ["<events>"]
     rows.extend(

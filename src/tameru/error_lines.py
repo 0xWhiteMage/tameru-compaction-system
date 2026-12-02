@@ -14,6 +14,10 @@ _OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
 _OUTCOME_ERR_ANY_RE = re.compile(
     _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
 )
+_OUTCOME_INERT_ERROR_COUNT_RE = re.compile(
+    r"(?i)[\"']?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
+    r"\s*[:=]\s*[\"']?(?:0|false|null)[\"']?\s*,?"
+)
 _OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
 
@@ -41,4 +45,4 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
 def _outcome_is_error_line(ln: str) -> bool:
     if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
         return False
-    return _OUTCOME_ERR_ANY_RE.search(ln) is not None
+    return _OUTCOME_ERR_ANY_RE.search(_OUTCOME_INERT_ERROR_COUNT_RE.sub("", ln)) is not None
