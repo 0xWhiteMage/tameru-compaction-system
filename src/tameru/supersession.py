@@ -742,6 +742,8 @@ def _active_log_boundaries(state: list) -> list:
 
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
+    if _comment_only_value(m):
+        return False
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
