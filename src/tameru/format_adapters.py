@@ -48,16 +48,24 @@ def _include_error_context(
     )
 
     fingerprint_counts: dict[str, int] = {}
+    exact_counts: dict[str, int] = {}
     for line in lines:
         fingerprint = _log_fingerprint(line) or line
         fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
+        exact_counts[line] = exact_counts.get(line, 0) + 1
     flags = list(selected)
     for index, (hit, line) in enumerate(zip(selected, lines)):
         if index and hit and is_error_line(line):
             previous = lines[index - 1]
             fingerprint = _log_fingerprint(previous) or previous
+            # Template frequency is meaningful only on a large enough sample;
+            # in a small extract two rows that differ only by an identifier
+            # otherwise collapse into a false majority on recompression.
+            frequency_count = (
+                fingerprint_counts[fingerprint] if len(lines) >= 10 else exact_counts[previous]
+            )
             if (
-                fingerprint_counts[fingerprint] * 2 <= len(lines)
+                frequency_count * 2 <= len(lines)
                 and not _is_progress_bar(previous)
                 and not _OUTCOME_BAR_RE.match(previous)
                 and _outcome_worthy(previous, allow_short=True)

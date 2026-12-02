@@ -1549,6 +1549,35 @@ def test_ndjson_null_error_field_does_not_pull_every_predecessor():
     assert "match-XYZ-0" in result.text
 
 
+def test_ndjson_error_context_survives_small_extract_recompression():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"id":"9182","status":"ok"}',
+            '{"id":"9183","status":"ok"}',
+            '{"id":"9184","status":"failed 9182"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+    query = "find 9182"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        '{"id":"9182","status":"ok"}\n'
+        '{"id":"9183","status":"ok"}\n'
+        '{"id":"9184","status":"failed 9182"}'
+    )
+    assert second.compressed_text == first.compressed_text
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))
