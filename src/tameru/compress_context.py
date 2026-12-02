@@ -12861,6 +12861,15 @@ def _ccr_original(data: Any, digest: str) -> str | None:
     return original if actual == digest else None
 
 
+def _ccr_pagination(offset: int, limit: int | None) -> tuple[int, int | None] | None:
+    try:
+        start = max(0, int(offset))
+        end = None if limit is None else max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return start, end
+
+
 def retrieve(
     ccr_hash: str,
     ccr_dir: str | Path = DEFAULT_CCR_DIR,
@@ -12872,7 +12881,13 @@ def retrieve(
     records (pi-lcm lcm_expand-style partial recall)."""
     if not isinstance(ccr_hash, str) or not _CCR_HASH_RE.fullmatch(ccr_hash):
         return None
-    root = Path(ccr_dir)
+    pagination = _ccr_pagination(offset, limit)
+    if pagination is None:
+        return None
+    try:
+        root = Path(ccr_dir)
+    except TypeError:
+        return None
     if root.is_symlink() or not root.is_dir():
         return None
     fp = root / f"{ccr_hash}.json"
@@ -12897,9 +12912,9 @@ def retrieve(
     original = _ccr_original(data, ccr_hash)
     if original is None:
         return None
+    start, end = pagination
     if offset or limit is not None:
-        start = max(0, int(offset))
-        return original[start:] if limit is None else original[start:start + max(0, int(limit))]
+        return original[start:] if end is None else original[start:start + end]
     return original
 
 
@@ -12915,7 +12930,13 @@ def list_ccr(
     preview — so callers can discover records without loading full
     originals. Expired or malformed records are skipped.
     """
-    root = Path(ccr_dir)
+    pagination = _ccr_pagination(offset, limit)
+    if pagination is None:
+        return []
+    try:
+        root = Path(ccr_dir)
+    except TypeError:
+        return []
     if root.is_symlink() or not root.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -12951,10 +12972,10 @@ def list_ccr(
                 "preview": original[:80],
             })
     out.sort(key=lambda r: (-r["stored_at"], r["hash"]))
-    start = max(0, int(offset))
-    if limit is None:
+    start, end = pagination
+    if end is None:
         return out[start:]
-    return out[start:start + max(0, int(limit))]
+    return out[start:start + end]
 
 
 # ---------------------------------------------------------------------------
