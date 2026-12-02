@@ -3046,6 +3046,44 @@ def _advance_replay_state(ln: str, inside_basic: bool, inside_literal: bool):
     return inside_basic, inside_literal
 
 
+def _verbatim_boundaries(lines: list[str]) -> list[bool]:
+    """Whether inserting before ``lines[i]`` lands inside a fence/string.
+
+    The final boundary describes insertion after the last line. The scan is
+    conservative: fences do not nest, fences inside strings are content, and
+    triple quotes inside fences are content.
+    """
+    boundaries: list[bool] = []
+    in_basic = in_literal = False
+    fence_marker: str | None = None
+    for ln in lines:
+        in_string = in_basic or in_literal
+        boundaries.append(in_string or fence_marker is not None)
+        probe = _GUTTER_RE.sub("", ln, count=1).strip()
+        opener = _FENCE_RUN_RE.match(probe)
+        closer = _FENCE_RUN_RE.fullmatch(probe)
+        if fence_marker is not None:
+            if (
+                closer is not None
+                and closer.group(0)[0] == fence_marker[0]
+                and len(closer.group(0)) >= len(fence_marker)
+            ):
+                fence_marker = None
+            continue
+        if not in_string and opener is not None and (
+            opener.group(0)[0] != "`" or "`" not in probe[len(opener.group(0)):]
+        ):
+            fence_marker = opener.group(0)
+            continue
+        code = ln if in_string else _quote_aware_code_part(ln)
+        if not in_literal and _unescaped_triple_count(code, '"""') % 2:
+            in_basic = not in_basic
+        if not in_basic and _unescaped_triple_count(code, "'''") % 2:
+            in_literal = not in_literal
+    boundaries.append(in_basic or in_literal or fence_marker is not None)
+    return boundaries
+
+
 def _restored_block(
     after: str,
     lines: list[str],
@@ -3318,6 +3356,101 @@ def _restored_block(
             if len({header_of.get(h) for h in hits}) > 1:
                 return ln
         return hits[0] if hits else ln
+
+    if not header_texts and orig_lines is not None:
+        # Without sections there is no structural boundary to repair, but
+        # appending every missing line still inverts evidence order: the
+        # step before a failure must stay before that failure when the
+        # failure survived. Use occurrence-consistent source lines as anchors
+        # (a repeated line can anchor only when every occurrence survived) and
+        # decline positional repair when the relevant line is duplicated, no
+        # longer identifiable, part of a multiline value, or the extract was
+        # explicitly reordered; the generic append below is the safer fallback
+        # for those ambiguous cases.
+        occurrences: dict[str, list[int]] = {}
+        for oidx, ol in enumerate(orig_lines):
+            occurrences.setdefault(ol, []).append(oidx)
+        unique_pos = {
+            ol: positions[0]
+            for ol, positions in occurrences.items()
+            if len(positions) == 1
+        }
+        after_counts: dict[str, int] = {}
+        for line in after_lines:
+            after_counts[line] = after_counts.get(line, 0) + 1
+        after_seen: dict[str, int] = {}
+        after_pos: list[int | None] = []
+        for line in after_lines:
+            positions = occurrences.get(line, [])
+            if positions and after_counts[line] == len(positions):
+                seen = after_seen.get(line, 0)
+                after_seen[line] = seen + 1
+                after_pos.append(positions[seen])
+            else:
+                after_pos.append(None)
+        anchored_positions = [pos for pos in after_pos if pos is not None]
+        present_positional = {
+            l for i, l in enumerate(after_lines) if not in_string[i]
+        }
+        positional_entries: list[tuple[int, str]] = []
+        positional_seen: set[str] = set()
+        positional = all(
+            later >= earlier
+            for earlier, later in zip(anchored_positions, anchored_positions[1:])
+        )
+        for ln in lines:
+            if ln in positional_seen or ln in present_positional:
+                continue
+            positional_seen.add(ln)
+            orig = _resolve(ln)
+            if orig in present_positional:
+                continue
+            pos = unique_pos.get(orig)
+            if pos is None or pos in cont_of or pos in body_of:
+                positional = False
+                break
+            positional_entries.append((pos, ln))
+        if positional and positional_entries:
+            positional_entries.sort()
+            anchor_at_pos: dict[int, int] = {}
+            for index, pos in enumerate(after_pos):
+                if pos is not None:
+                    anchor_at_pos[pos] = index
+            ordered_anchor_positions = sorted(anchor_at_pos)
+            insert_before_pos: dict[int, list[str]] = {}
+            insert_after_pos: dict[int, list[str]] = {}
+            unplaced: list[str] = []
+            verbatim_boundary = _verbatim_boundaries(after_lines)
+            for pos, ln in positional_entries:
+                anchor = bisect.bisect_right(ordered_anchor_positions, pos)
+                if anchor < len(ordered_anchor_positions):
+                    successor = anchor_at_pos[ordered_anchor_positions[anchor]]
+                    insertion_index = successor
+                elif anchor:
+                    predecessor = anchor_at_pos[ordered_anchor_positions[anchor - 1]]
+                    insertion_index = predecessor + 1
+                else:
+                    insertion_index = len(after_lines)
+                if verbatim_boundary[insertion_index]:
+                    # Only this line is unsafe to position. Appending every
+                    # line because one target falls inside a verbatim span
+                    # would needlessly displace evidence whose anchor is safe.
+                    unplaced.append(ln)
+                    continue
+                if anchor < len(ordered_anchor_positions):
+                    insert_before_pos.setdefault(insertion_index, []).append(ln)
+                    continue
+                if anchor:
+                    insert_after_pos.setdefault(insertion_index - 1, []).append(ln)
+                else:
+                    unplaced.append(ln)
+            merged_positional: list[str] = []
+            for i, l in enumerate(after_lines):
+                merged_positional.extend(insert_before_pos.get(i, []))
+                merged_positional.append(l)
+                merged_positional.extend(insert_after_pos.get(i, []))
+            merged_positional.extend(unplaced)
+            return "\n".join(merged_positional)
 
     present = {
         l for i, l in enumerate(after_lines) if not in_string[i]

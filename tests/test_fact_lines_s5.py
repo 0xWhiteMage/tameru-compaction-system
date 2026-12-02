@@ -1562,3 +1562,126 @@ def test_restored_opener_joins_its_surviving_array_entry():
     # A dead entry still restores as its own element.
     out2 = cc._restored_block('w = 2', ['v = """'], lh, oi, before.split("\n"))
     assert tomllib.loads(out2) == {"w": 2, "x": [{"v": "body\n"}]}
+
+
+def test_unscoped_failure_context_restores_before_failure_and_stays_stable():
+    rows = [f"- ordinary host-{index}" for index in range(80)]
+    rows.extend(["- ordinary context", "- failed XYZZY-778"])
+    rows.extend(f"- ordinary tail-{index}" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = cc.compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = cc.compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        "- ordinary context\n"
+        "- failed XYZZY-778\n"
+        "- ordinary tail-79"
+    )
+    assert second.compressed_text == first.compressed_text
+
+
+def test_plain_failure_context_restores_before_failure_and_stays_stable():
+    rows = [f"ordinary noise {index}" for index in range(80)]
+    rows.extend(["ordinary context", "failed XYZZY-778"])
+    rows.extend(f"ordinary tail {index}" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = cc.compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = cc.compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        "ordinary context\n"
+        "failed XYZZY-778\n"
+        "ordinary tail 79"
+    )
+    assert second.compressed_text == first.compressed_text
+
+
+def test_unscoped_restore_places_unique_missing_lines_in_source_order():
+    before = "alpha\ncontext one\nfailure hit\ncontext two\nomega"
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["context two", "context one"], {}, index, lines)
+
+    assert out == before
+
+
+def test_unscoped_restore_falls_back_to_append_when_a_line_is_ambiguous():
+    before = "alpha\nrepeat\nfailure hit\nrepeat\nomega"
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["repeat"], {}, index, lines)
+
+    assert out == after + "\nrepeat"
+
+
+def test_unscoped_restore_does_not_reorder_an_explicitly_reordered_extract():
+    before = "alpha\ncontext\nfailure hit\nomega"
+    lines = before.split("\n")
+    after = "omega\nfailure hit\nalpha"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["context"], {}, index, lines)
+
+    assert out == after + "\ncontext"
+
+
+def test_unscoped_restore_keeps_multiline_values_atomic():
+    before = 'alpha\nkey = """\nbody evidence\n"""\nfailure hit\nomega'
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ['key = """'], {}, index, lines)
+
+    assert 'key = """\nbody evidence\n"""' in out
+
+
+def test_unscoped_restore_uses_complete_repeated_lines_as_ordered_anchors():
+    before = "setup complete\nfailed deploy\nfailed deploy\nretry scheduled after failures"
+    lines = before.split("\n")
+    after = "setup complete\nfailed deploy\nfailed deploy"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["retry scheduled after failures"], {}, index, lines)
+
+    assert out == before
+
+
+def test_unscoped_restore_does_not_insert_prose_inside_a_fence():
+    before = (
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["prose aftermath"], {}, index, lines)
+
+    assert out == after + "\nprose aftermath"
+
+
+def test_unscoped_restore_positions_safe_lines_when_another_line_is_unsafe():
+    before = (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "failure hit\n```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(
+        after, ["intro safe context", "prose aftermath"], {}, index, lines
+    )
+
+    assert out == (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\nprose aftermath"
+    )

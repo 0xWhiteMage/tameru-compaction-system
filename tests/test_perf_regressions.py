@@ -434,3 +434,26 @@ def test_yaml_subtree_adapter_scales_linearly():
         lambda: fa._adapt_yaml(large, ("needle",), None),
         "_adapt_yaml",
     )
+
+
+@pytest.mark.perf
+def test_unscoped_positional_restore_scales_linearly():
+    def inputs(n):
+        original = [f"source line {index}" for index in range(n)]
+        after = original[::4]
+        missing = [ln for index, ln in enumerate(original) if index % 4]
+        index = {ln: i for i, ln in enumerate(original)}
+        return original, after, missing, index
+
+    small = inputs(4000)
+    large = inputs(16000)
+
+    def run(parts):
+        original, after, missing, index = parts
+        cc._restored_block("\n".join(after), missing, {}, index, original)
+
+    assert_scales_linearly(
+        lambda: run(small),
+        lambda: run(large),
+        "unscoped positional restore",
+    )
