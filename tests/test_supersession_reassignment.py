@@ -2065,3 +2065,21 @@ def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
     kept = apply_supersession(scored, {0, 1, 2})
     assert kept == {1, 2}
     assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+def test_named_yaml_scope_counts_toward_prose_supersession_overlap():
+    text = "alpha:\n  node:\n    timeout_ms: 1000\nalpha timeout_ms is now 2000"
+    scopes = supersession._line_scopes(text)
+    assert supersession._supersedes(
+        "alpha timeout_ms is now 2000",
+        "    timeout_ms: 1000",
+        newer_is_later=True,
+        newer_scope=scopes["alpha timeout_ms is now 2000"],
+        older_scope=scopes["    timeout_ms: 1000"],
+    )
+    assert not supersession._supersedes(
+        "timeout_ms is now 2000",
+        "    timeout_ms: 1000",
+        newer_is_later=True,
+        newer_scope="",
+        older_scope=scopes["    timeout_ms: 1000"],
+    )
