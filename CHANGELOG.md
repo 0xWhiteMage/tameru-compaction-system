@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: YAML scope paths whose mapping keys contain slashes are now joined unambiguously, so indentless list settings under `services`/`api/targets` cannot be mistaken for settings under `services/api`/`targets`.
 - Fix: YAML sequence confirmation is tied to the active mapping occurrence, including evidence introduced by multiline settings, so repeated prose headings cannot inherit an earlier mapping’s confirmation.
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
+- Fix: the prune planner fits extracts against the actual stock remnant, which cannot be longer than the original item.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
 - Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.
 - Fix: concatenated singleton arrays scan iteratively, and extra closing braces remain malformed structured evidence.

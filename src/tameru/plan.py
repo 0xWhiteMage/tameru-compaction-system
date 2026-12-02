@@ -320,7 +320,7 @@ def _plan_prune(inp: PlanInput) -> Plan:
         if V is not None:
             V_total += V
             L_total += L or 0.0
-        if verdict == "ok" and c.compressed_chars <= item.stock_kept_chars:
+        if verdict == "ok" and c.compressed_chars <= stub_chars:
             chars_after += c.compressed_chars
             actions.append(PlanAction(item.id, inp.event, "extract", "ok", p_hat, V, L, alt))
             continue
