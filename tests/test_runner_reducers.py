@@ -154,6 +154,29 @@ def test_kubectl_events_at_indent_zero_and_name_terms():
         assert gone not in out
 
 
+def test_kubectl_supplied_object_selector_is_stripped():
+    text = ("Name:         checkout-api-7d9f-x2k4q\nNamespace:    shop\nLabels:       app=checkout-api\n"
+            "              pod-template-hash=7d9f\nStatus:       Running\nIPs:\n  IP:  10.42.3.17\nContainers:\n  checkout-api:\n"
+            "    Image:          registry/checkout-api:v1\n    Image ID:       registry/checkout-api@sha256:" + "a" * 64 + "\n"
+            "    State:          Waiting\n      Reason:       CrashLoopBackOff\n    Restart Count:  9\n"
+            "Volumes:\n  kube-api-access:\n    Type:  Projected\nEvents:\n"
+            "Type      Reason      Age                   From      Message\n"
+            "Warning   Unhealthy   4m (x59 over 29m)     kubelet   Liveness probe failed: HTTP probe failed with statuscode: 503\n"
+            "Normal    Pulled      7m (x9 over 31m)      kubelet   Container image \"registry/checkout-api:v1\" already present\n"
+            "Normal    Created     7m (x9 over 31m)      kubelet   Created container checkout-api\n"
+            "Normal    Started     8m (x9 over 31m)      kubelet   Started container checkout-api\n"
+            "Warning   BackOff     1m (x93 over 28m)     kubelet   Back-off restarting failed container checkout-api")
+
+    out = preprocess_test_output(
+        text,
+        "why is checkout-api crashing",
+        selector_terms=("checkout-api", "crashloopbackoff"),
+    )
+
+    assert out
+    assert "CrashLoopBackOff" in out
+    assert "Normal    Pulled" not in out
+
 def test_kubectl_separator_rows_dropped():
     text = ("Name:  n1\n"
             "Labels:  a=1\n" + "".join(f"         l{i}=v{i}\n" for i in range(12)) +

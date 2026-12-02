@@ -30,14 +30,17 @@ def test_v1_request_validates_to_the_1_9_worker_options():
     assert minimal == {"context": "t", "query": "", "strategy": "extract", "citations": False, "mode": "adaptive", "ccr": False}
 
 
-def test_v1_rejections_unchanged():
+def test_v1_rejections():
     assert code({"text": 1}) == "bad_text"
     assert code({"text": "t", "query": 3}) == "bad_query"
     assert code({"text": "t", "mode": "x"}) == "bad_mode"
     assert code({"text": "t", "budget_ratio": 0.0}) == "bad_budget_ratio"
     assert code({"text": "t", "min_savings_ratio": True}) == "bad_min_savings_ratio"
     assert code({"text": "t", "pin_recent": 51}) == "bad_pin_recent"
+    assert validate_request({"text": "t", "pin_recent": 2.5})["pin_recent"] == 2
+    assert validate_request({"text": "t", "pin_recent": 2.0})["pin_recent"] == 2
     assert code({"text": "t", "derive_query": "yes"}) == "bad_derive_query"
+    assert code({"text": "t", "op": "stats"}) == "bad_op"
     assert code({"text": "t", "ccr": True}) == "unknown_field"
     assert code({"text": "t", "log_dir": "/x"}) == "unknown_field"
     assert code([1]) == "bad_request"

@@ -5,13 +5,16 @@ multi-query, and the threshold-sweep tool.
 """
 from __future__ import annotations
 
+import json
 import unittest
 
+from tameru.agent_formats import adapt_unified_diff
 from tameru.compress_context import (
     _crush_value,
     compress_context,
     inspect_compressibility,
 )
+from tameru.industrial import IndustrialLimits
 from tameru.transcript import apply_extractive_tool_prune, trajectory_gate
 
 FILLER = (
@@ -191,6 +194,248 @@ class MultiQueryTests(unittest.TestCase):
         self.assertFalse(r.fail_open)
         self.assertIn("EP-ALPHA-1", r.compressed_text)
         self.assertIn("CS-BETA-2", r.compressed_text)
+
+    def test_query_list_unions_weak_and_strong_section_selectors(self):
+        noise = "\n".join(f"noise{i} = {i}" for i in range(80))
+        ctx = "[tasks]\nalpha = 1\nbeta = 2\ngamma = 3\n\n[noise]\n" + noise
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn("gamma = 3", r.compressed_text)
+        self.assertIn("noise69 = 69", r.compressed_text)
+        self.assertLess(
+            r.compressed_text.index("gamma = 3"),
+            r.compressed_text.index("noise69 = 69"),
+        )
+
+    def test_query_list_unions_weak_and_strong_diff_hunks(self):
+        def hunk(header, old, new, fill):
+            return header + "\n" + "\n".join(
+                [f"-{old}", f"+{new}"] + [f" {fill}{i}" for i in range(18)]
+            )
+
+        ctx = (
+            "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n"
+            + hunk("@@ -1,20 +1,20 @@", "alpha", "gamma", "x")
+            + "\n"
+            + hunk("@@ -30,20 +30,20 @@", "a2", "b2", "y")
+            + "\n"
+            + hunk("@@ -50,20 +50,20 @@", "a3", "noise69", "z")
+        )
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn("+gamma", r.compressed_text)
+        self.assertIn("+noise69", r.compressed_text)
+        self.assertNotIn("+b2", r.compressed_text)
+
+    def test_query_list_unions_weak_and_strong_json_records(self):
+        items = [
+            {"id": i, "name": f"ordinary{i}", "value": "x" * 20}
+            for i in range(60)
+        ]
+        items[3]["name"] = "gamma"
+        items[40]["name"] = "noise69"
+        ctx = json.dumps(items, indent=2)
+
+        r = compress_context(ctx, ["gamma", "noise69"], ccr=False, citations=False)
+
+        self.assertFalse(r.fail_open)
+        self.assertIn('"name": "gamma"', r.compressed_text)
+        self.assertIn('"name": "noise69"', r.compressed_text)
+        self.assertNotIn('"name": "ordinary1"', r.compressed_text)
+
+    def test_weak_task_term_does_not_select_whole_diff_path(self):
+        def hunk(path, fill, marker):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,20 +1,20 @@\n-old-{fill}\n+new-{fill}\n"
+                + "\n".join(f" ctx-{marker}-{i}" for i in range(18))
+            )
+
+        ctx = hunk("gamma", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+
+        result = adapt_unified_diff(
+            ctx, "gamma noise69", selector_terms=("gamma", "noise69")
+        )
+
+        self.assertIsNotNone(result)
+        self.assertIn("[… 1 hunk omitted …]", result.text)
+        self.assertNotIn("ctx-none-0", result.text)
+        self.assertIn("ctx-noise69-0", result.text)
+
+    def test_selector_overflow_still_fails_open_in_degraded_view(self):
+        ctx = "x" * 2500
+        tasks = [f"a{i} b{i}" for i in range(65)]
+
+        r = compress_context(
+            ctx,
+            tasks,
+            limits=IndustrialLimits(max_input_chars=2000),
+            degraded_view=True,
+            ccr=False,
+            citations=False,
+        )
+
+        self.assertTrue(r.fail_open)
+        self.assertEqual(r.compressed_text, ctx)
+        self.assertIn("query selector limit exceeded", r.reasons[0])
+
+    def test_shared_json_field_name_does_not_hide_record_identifier(self):
+        items = [
+            {"id": i, "name": f"ordinary{i}", "port": 1000 + i, "value": "x" * 20}
+            for i in range(60)
+        ]
+        items[3]["name"] = "gamma"
+        items[40]["name"] = "noise69"
+        ctx = json.dumps(items, indent=2)
+
+        r = compress_context(
+            ctx, ["what is gamma port", "noise69"], ccr=False, citations=False
+        )
+
+        self.assertFalse(r.fail_open)
+        self.assertIn('"name": "gamma"', r.compressed_text)
+        self.assertIn('"port": 1003', r.compressed_text)
+        self.assertIn('"name": "noise69"', r.compressed_text)
+        self.assertNotIn('"name": "ordinary1"', r.compressed_text)
+
+    def test_capitalised_file_selector_can_select_diff_path(self):
+        def hunk(path, fill, marker):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,20 +1,20 @@\n-old-{fill}\n+new-{fill}\n"
+                + "\n".join(f" ctx-{marker}-{i}" for i in range(18))
+            )
+
+        ctx = hunk("README", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        result = adapt_unified_diff(
+            ctx, "README noise69", selector_terms=("readme", "noise69")
+        )
+
+        self.assertIsNotNone(result)
+        self.assertIn("ctx-none-0", result.text)
+        self.assertIn("ctx-noise69-0", result.text)
+
+        timeout_ctx = hunk("timeout.py", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        timeout_result = adapt_unified_diff(
+            timeout_ctx,
+            "timeout TimeoutError42",
+            selector_terms=("timeout", "noise69"),
+        )
+
+        self.assertIsNotNone(timeout_result)
+        self.assertNotIn("ctx-none-0", timeout_result.text)
+        self.assertIn("ctx-noise69-0", timeout_result.text)
+
+        japanese_ctx = hunk("README", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        japanese_result = adapt_unified_diff(
+            japanese_ctx,
+            "READMEを確認 noise69",
+            selector_terms=("readme", "noise69"),
+        )
+
+        self.assertIsNotNone(japanese_result)
+        self.assertIn("ctx-none-0", japanese_result.text)
+
+        accented_ctx = hunk("timeout.py", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        accented_result = adapt_unified_diff(
+            accented_ctx,
+            "ÉTIMEOUT noise69",
+            selector_terms=("timeout", "noise69"),
+        )
+
+        self.assertIsNotNone(accented_result)
+        self.assertNotIn("ctx-none-0", accented_result.text)
+        self.assertIn("ctx-noise69-0", accented_result.text)
+
+        decomposed_result = adapt_unified_diff(
+            accented_ctx,
+            "E\u0301TIMEOUT noise69",
+            selector_terms=("timeout", "noise69"),
+        )
+
+        self.assertIsNotNone(decomposed_result)
+        self.assertNotIn("ctx-none-0", decomposed_result.text)
+        self.assertIn("ctx-noise69-0", decomposed_result.text)
+
+        emoji_ctx = hunk("README", "a", "none") + "\n" + hunk("other.py", "b", "noise69")
+        emoji_result = adapt_unified_diff(
+            emoji_ctx,
+            "⚠️README noise69",
+            selector_terms=("readme", "noise69"),
+        )
+
+        self.assertIsNotNone(emoji_result)
+        self.assertIn("ctx-none-0", emoji_result.text)
+
+        keycap_result = adapt_unified_diff(
+            emoji_ctx,
+            "1️⃣README noise69",
+            selector_terms=("readme", "noise69"),
+        )
+
+        self.assertIsNotNone(keycap_result)
+        self.assertIn("ctx-none-0", keycap_result.text)
+
+        for prefixed_query in ("αTIMEOUT noise69", "ЖTIMEOUT noise69"):
+            greek_cyrillic_result = adapt_unified_diff(
+                accented_ctx,
+                prefixed_query,
+                selector_terms=("timeout", "noise69"),
+            )
+
+            self.assertIsNotNone(greek_cyrillic_result)
+            self.assertNotIn("ctx-none-0", greek_cyrillic_result.text)
+            self.assertIn("ctx-noise69-0", greek_cyrillic_result.text)
+
+    def test_query_list_inferred_terms_reach_format_adapters(self):
+        rows = ["id,name,value"]
+        for i in range(100):
+            name = (
+                "zephyr fluxgate checkpoint"
+                if i in {10, 20, 30, 40, 50}
+                else f"ordinary{i}"
+            )
+            rows.append(f"{i},{name},{i}")
+        ctx = "\n".join(rows)
+
+        scalar = compress_context(
+            ctx, "", ccr=False, citations=False, derive_query=True,
+            min_savings_ratio=0.0,
+        )
+        planned = compress_context(
+            ctx, ["continue", "please"], ccr=False, citations=False,
+            derive_query=True, min_savings_ratio=0.0,
+        )
+
+        self.assertFalse(scalar.fail_open)
+        self.assertFalse(planned.fail_open)
+        self.assertIn("zephyr fluxgate checkpoint", planned.compressed_text)
+        self.assertEqual(
+            scalar.receipt.get("derived_terms"),
+            planned.receipt.get("derived_terms"),
+        )
+
+    def test_query_list_stable_key_preserves_task_boundaries(self):
+        ctx = "alpha beta gamma\n" * 20
+
+        planned = compress_context(ctx, ["alpha beta", "gamma"], ccr=False, citations=False)
+        joined = compress_context(ctx, "alpha beta gamma", ccr=False, citations=False)
+
+        self.assertNotEqual(planned.stable_key, joined.stable_key)
+
+    def test_query_list_selector_overflow_fails_open(self):
+        ctx = "id,name\n" + "\n".join(f"{i},row{i}" for i in range(20))
+        tasks = [f"a{i} b{i}" for i in range(65)]
+
+        r = compress_context(ctx, tasks, ccr=False, citations=False)
+
+        self.assertTrue(r.fail_open)
+        self.assertEqual(r.compressed_text, ctx)
+        self.assertIn("query selector limit exceeded", r.reasons[0])
 
     def test_empty_list_behaves_like_empty_query(self):
         r = compress_context("Some text here.", [], ccr=False)

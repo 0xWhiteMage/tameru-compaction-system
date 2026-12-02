@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import re
 import statistics
+import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Callable, Iterator
 
@@ -81,29 +82,39 @@ class _Matcher:
 
     def __init__(self, selectors: tuple[str, ...]):
         self.empty = not selectors
-        self._rx: list[re.Pattern[str]] = []
-        self._plain: list[str] = []
+        self._selectors = selectors
+        self._rx: list[re.Pattern[str] | None] = []
         for selector in selectors:
             if selector[:1].isascii() and selector[-1:].isascii():
                 self._rx.append(
                     cached_compile(rf"(?<![\w]){re.escape(selector)}(?![\w])", re.IGNORECASE)
                 )
             else:
-                self._plain.append(selector)
+                self._rx.append(None)
+
+    def hit_selector(self, index: int, text: str) -> bool:
+        shadow = text if text.isascii() else matching_shadow(text)
+        rx = self._rx[index]
+        if rx is not None:
+            return rx.search(shadow) is not None
+        return self._selectors[index] in shadow
 
     def hit(self, text: str) -> bool:
         if self.empty:
             return False
-        shadow = text if text.isascii() else matching_shadow(text)
-        if any(rx.search(shadow) for rx in self._rx):
-            return True
-        return any(sel in shadow for sel in self._plain)
+        return any(
+            self.hit_selector(index, text) for index in range(len(self._selectors))
+        )
+
+    def __len__(self) -> int:
+        return len(self._selectors)
 
 
-def _matcher_for(query: str) -> _Matcher:
+def _matcher_for(query: str, selector_terms: tuple[str, ...] | None = None) -> _Matcher:
     from .format_adapters import _query_selectors
 
-    return _Matcher(_query_selectors(query or ""))
+    selectors = _query_selectors(query or "") if selector_terms is None else selector_terms
+    return _Matcher(selectors)
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +656,11 @@ class _StemMatcher:
 
 
 def adapt_unified_diff(
-    text: str, query: str, *, gap_marker: GapMarker | None = None
+    text: str,
+    query: str,
+    *,
+    gap_marker: GapMarker | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> AdapterResult | None:
     """Keep every file header, per-file stats and every hunk header line; keep
     whole hunks (context and -/+ lines together) that mention the query; the
@@ -675,13 +690,53 @@ def adapt_unified_diff(
         return None
     from .format_adapters import _query_selectors
 
-    matcher = _matcher_for(query)
+    matcher = _matcher_for(query, selector_terms)
+    raw_selectors = _query_selectors(query or "") if selector_terms is None else selector_terms
+
+    def latin_identifier_edge(char: str) -> bool:
+        if not char:
+            return False
+        if char == "_" or (char.isascii() and char.isalnum()):
+            return True
+        category = unicodedata.category(char)
+        codepoint = ord(char)
+        if 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF:
+            return False
+        if category == "Nd" or category == "Mn":
+            return True
+        return char.isalpha() and any(
+            script in unicodedata.name(char, "")
+            for script in ("LATIN", "GREEK", "CYRILLIC")
+        )
+
+    def capitalised_in_query(term: str) -> bool:
+        for match in re.finditer(re.escape(term), query or "", re.IGNORECASE):
+            before = query[match.start() - 1] if match.start() else ""
+            after = query[match.end()] if match.end() < len(query) else ""
+            if (
+                not latin_identifier_edge(before)
+                and not latin_identifier_edge(after)
+                and any(char.isupper() for char in match.group(0))
+            ):
+                return True
+        return False
+
+    path_terms = tuple(
+        term
+        for term in raw_selectors
+        if any(char.isdigit() for char in term)
+        or any(separator in term for separator in "._:/-")
+        or any(ord(char) > 127 for char in term)
+        or capitalised_in_query(term)
+    )
+    path_matcher = _Matcher(path_terms)
     # A weak query (plain words: "where was frobnicate changed?") has no
     # identifier to anchor on, so hunks mentioning one of its words (stemmed:
     # changed~change, handling~handle) are kept together with the first and
     # last hunk of every file. A distinctive query keeps just what it names.
     weak = not query_has_distinctive_selectors(query or "")
-    stems = _StemMatcher(_query_selectors(query or "") if weak else ())
+    stem_terms = _query_selectors(query or "") if selector_terms is None else selector_terms
+    stems = _StemMatcher(stem_terms if weak else ())
 
     def mentions(chunk: str) -> bool:
         return matcher.hit(chunk) or stems.hit(chunk)
@@ -693,7 +748,7 @@ def adapt_unified_diff(
         flags = [False] * len(f.hunks)
         if not matcher.empty:
             # (a plain word in a path does not select the whole file)
-            if not weak and matcher.hit(_diff_path(f)):
+            if not weak and path_matcher.hit(_diff_path(f)):
                 flags = [True] * len(f.hunks)
             else:
                 for k, hunk in enumerate(f.hunks):
@@ -843,6 +898,7 @@ def adapt_grep_lines(
     *,
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
@@ -878,7 +934,7 @@ def adapt_grep_lines(
         return None
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
-    matcher = _matcher_for(query)
+    matcher = _matcher_for(query, selector_terms)
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -890,7 +946,9 @@ def adapt_grep_lines(
             saturated = True
             from .format_adapters import _query_selectors
 
-            selectors = tuple(_query_selectors(query or ""))
+            selectors = tuple(
+                _query_selectors(query or "") if selector_terms is None else selector_terms
+            )
             remaining: list[str] = []
             for selector in selectors:
                 selector_matcher = _Matcher((selector,))
@@ -4473,6 +4531,7 @@ def preprocess_test_output(
     gap_marker: GapMarker | None = None,
     force: bool = False,
     total_chars: int | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> str | None:
     """Reduce pytest / jest / go / cargo / gradle / maven / rspec / phpunit / dotnet test output to the failures and summary lines, and `kubectl describe` output to its state, conditions and warning events; passing per-test lines become a count marker.
 
@@ -4506,22 +4565,42 @@ def preprocess_test_output(
             if captured is not None:
                 captured = [c for i, c in enumerate(captured) if i not in drop]
     if runner == "kubectl" and query:
-        query = _strip_object_name_terms(query, lines)
-    matcher = _matcher_for(query)
+        stripped_query = _strip_object_name_terms(query, lines)
+        if selector_terms is not None and stripped_query != query:
+            def _word_key(word: str) -> str:
+                return word.strip("?.,:;!\"'()").lower()
+
+            removed = {
+                _word_key(word) for word in query.split()
+            } - {
+                _word_key(word) for word in stripped_query.split()
+            }
+            selector_terms = tuple(
+                term
+                for term in selector_terms
+                if _word_key(term) not in removed
+            )
+        query = stripped_query
+    matcher = _matcher_for(query, selector_terms)
     requirement_hits = []
     if not matcher.empty:
         dropped = [i for i, ln in enumerate(lines) if not keep[i] and ln.strip()]
-        hits = [
-            i
-            for i in dropped
-            if matcher.hit(lines[i])
-            and not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
-        ]
-        # A query word that appears on a large share of the dropped lines
-        # ("test" in "test tests::ok_17 ... ok") selects nothing: ignore it.
-        if hits and len(hits) <= 0.2 * len(dropped):
-            requirement_hits = hits
-            for i in hits:
+        hits: list[int] = []
+        for selector_index in range(len(matcher)):
+            selector_hits = [
+                i
+                for i in dropped
+                if matcher.hit_selector(selector_index, lines[i])
+                and not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
+            ]
+            # A query word that appears on a large share of the dropped lines
+            # ("test" in "test tests::ok_17 ... ok") selects nothing: ignore
+            # that word, not unrelated rare selectors from other tasks.
+            if selector_hits and len(selector_hits) <= 0.2 * len(dropped):
+                hits.extend(selector_hits)
+        if hits:
+            requirement_hits = sorted(set(hits))
+            for i in requirement_hits:
                 keep[i] = True
     if runner == 'git_log':
         starts = [i for i, line in enumerate(lines) if re.match(_GIT_COMMIT_RE, line)]
@@ -4584,6 +4663,7 @@ def apply_agent_adapters(
     hint: str | None = None,
     gap_marker: GapMarker | None = None,
     weak_query: bool = False,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, object] | None]:
     """Run the diff / grep adapter that ``hint`` names or detection finds.
 
@@ -4606,13 +4686,17 @@ def apply_agent_adapters(
         return text, None
     result: AdapterResult | None = None
     if hint in (None, "diff") and detect_unified_diff(text):
-        result = adapt_unified_diff(text, query, gap_marker=gap_marker)
+        result = adapt_unified_diff(
+            text, query, gap_marker=gap_marker, selector_terms=selector_terms
+        )
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker)
+        result = adapt_grep_lines(
+            text, query, gap_marker=gap_marker, selector_terms=selector_terms
+        )
     if result is None or len(result.text) >= len(text):
         return text, None
     if result.kept_records < result.total_records:
-        contentless = weak_query and _matcher_for(query).empty
+        contentless = weak_query and _matcher_for(query, selector_terms).empty
         # An empty/filler query -- or a distinctive one that selects nothing
         # in this output -- licenses no cut (E6): only a lossless regroup
         # (every match kept) may apply. A weak query made of plain words

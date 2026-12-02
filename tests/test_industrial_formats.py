@@ -144,6 +144,138 @@ logging:
         self.assertNotIn("worker-9", result.text)
         self.assertNotIn("logging:", result.text)
 
+    def test_nested_sequence_hit_does_not_borrow_ended_record(self):
+        source = """services:
+  - host: prod-77
+    role: api
+logging:
+  tags:
+    - alpha77
+    - beta
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("    - alpha77", result.text)
+        self.assertIn("logging:", result.text)
+        self.assertNotIn("prod-77", result.text)
+
+    def test_record_comment_does_not_end_nested_sequence_identity(self):
+        source = """services:
+  - host: prod-77
+    tags:
+  # operational tags
+      - alpha77
+      - beta
+  - host: worker-9
+    tags:
+      - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("      - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
+    def test_tab_after_dash_still_keeps_enclosing_record_identity(self):
+        source = """services:
+  - host: prod-77
+    tags:
+      -\talpha77
+      -\tbeta
+  - host: worker-9
+    tags:
+      -\tgamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("      -\talpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
+    def test_indentationless_sequence_keeps_mapping_parent_key(self):
+        source = """services:
+- host: prod-77
+  tags:
+  - alpha77
+  - beta
+- host: worker-9
+  tags:
+  - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("services:", result.text)
+        self.assertIn("- host: prod-77", result.text)
+        self.assertIn("  - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
+    def test_nested_mapping_sequence_hit_keeps_container_identity(self):
+        source = """spec:
+  containers:
+  - name: api
+    env:
+    - name: alpha77
+      value: x
+  - name: worker
+    env:
+    - name: gamma
+      value: y
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  containers:", result.text)
+        self.assertIn("  - name: api", result.text)
+        self.assertIn("    - name: alpha77", result.text)
+        self.assertNotIn("worker", result.text)
+
+    def test_comment_only_hit_declines_instead_of_dropping_match(self):
+        source = """services:
+- host: prod-77
+  # alpha77 incidence
+  tags:
+  - beta
+- host: worker-9
+  tags:
+  - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertFalse(result.applied)
+        self.assertEqual(source, result.text)
+
+    def test_nested_sequence_hit_keeps_enclosing_record_identity(self):
+        source = """services:
+  - host: prod-77
+    role: api
+    tags:
+      - alpha77
+      - beta
+  - host: worker-9
+    role: worker
+    tags:
+      - gamma
+"""
+        result = adapt_format(source, "alpha77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: prod-77", result.text)
+        self.assertIn("    role: api", result.text)
+        self.assertIn("      - alpha77", result.text)
+        self.assertNotIn("worker-9", result.text)
+
+    def test_second_sibling_sequence_hit_does_not_revive_first_record(self):
+        source = """services:
+  - host: prod-77
+    tags:
+      - alpha
+  - host: worker-9
+    tags:
+      - gamma77
+"""
+        result = adapt_format(source, "gamma77")
+        self.assertTrue(result.applied)
+        self.assertIn("  - host: worker-9", result.text)
+        self.assertIn("      - gamma77", result.text)
+        self.assertNotIn("prod-77", result.text)
+
     def test_retains_parent_keys_and_matching_subtree(self):
         source = """services:
   api:
@@ -223,6 +355,53 @@ host=archive-9
         self.assertIn("[production]", result.text)
         self.assertIn("port=5432", result.text)
         self.assertNotIn("[archive]", result.text)
+
+    def test_repeated_toml_array_entries_require_original(self):
+        source = """[[deps]]
+name = "alpha"
+[deps.sub]
+ver = "1"
+extra = "a"
+
+[[deps]]
+name = "beta"
+[deps.sub]
+ver = "2"
+extra = "b"
+
+[noise]
+noise0 = 0
+"""
+        result = adapt_format(source, "beta")
+        self.assertFalse(result.applied)
+        self.assertTrue(result.preserve_original)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "repeated TOML array entries require the original document")
+
+    def test_ambiguous_toml_array_ownership_requires_original(self):
+        multiline = (
+            '[[deps]]\nname = "alpha"\nnote = ' + chr(34) * 3 + '\n'
+            '[[example-only]]\n' + chr(34) * 3 + '\n'
+            '[deps.sub]\nver = "1"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        )
+        noncontiguous = (
+            '[[deps]]\nname = "alpha"\n[other]\nx = 1\n[deps.sub]\nver = "1"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"\n'
+        )
+        array_item = (
+            '[[deps]]\nname = "alpha"\nitems = [\n  [123]\n]\n\n'
+            '[[deps]]\nname = "beta"\nitems = [\n  [456]\n]\n\n'
+            '[noise]\nx = 1\n'
+        )
+        for source in (multiline, noncontiguous, array_item):
+            with self.subTest(source=source):
+                result = adapt_format(source, "beta")
+                self.assertFalse(result.applied)
+                self.assertTrue(result.preserve_original)
+                self.assertTrue(result.structurally_valid)
+                self.assertEqual(result.text, source)
 
 
 class HtmlAdapterTests(unittest.TestCase):

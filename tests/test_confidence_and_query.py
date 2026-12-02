@@ -232,9 +232,18 @@ def test_value_contradiction_scanner_case_matrix():
         ("endpoint = https://x/?a=1,b=2\nendpoint = https://x/?a=1,b=3", True),
         ("order id=ORD-1,url=https://x/?a=1\norder id=ORD-2,url=https://x/?a=2", False),
         ("filter = price = 5\nfilter = price = 9", True),
+        ("filter: country = US AND stock = 1\nfilter: country = US AND stock = 0", True),
+        ("query: country = US OR stock = 1\nquery: country = US OR stock = 0", True),
+        ("filter: (country = US)OR stock = 1\nfilter: (country = US)OR stock = 0", True),
+        ("filter: ( country = US) AND ( stock = 1)\nfilter: ( country = US) AND ( stock = 0)", True),
+        ("filter: ( country = US)AND(stock = 1)\nfilter: ( country = US)AND(stock = 0)", True),
+        ("download url=https://x/or/1 status=ok\ndownload url=https://x/or/2 status=ok", False),
+        ("search query=(alpha)OR(beta) hits=3\nsearch query=(gamma)OR(delta) hits=4", False),
+        ("order id=ORD-1 status=paid\norder id=ORD-2 status=failed", False),
         ("ValueError: bad state 1\nValueError: bad state 2", False),
         ("Traceback (most recent call last):\nValueError: bad state 1\nTypeError: other thing", False),
         ("water_level: 12\nwater_level: 16", True),
+        ("water_level: 12\rwater_level: 16", True),
         ("status: Permission denied\nstatus: Success", True),
         ("WARNING:root: ValueError: bad state 1\nWARNING:root: ValueError: bad state 2", False),
         ("debug: false\ndebug: true", True),
@@ -250,6 +259,96 @@ def test_value_contradiction_scanner_case_matrix():
         ("Exception: True\nException: False", False),
         ("Copy.ContinueOnError: true\nCopy.ContinueOnError: false", False),
         ("Copy.continueOnError: true\nCopy.continueOnError: false", True),
+        (
+            '[config]\nmode = "prod"\n\n[notes]\nbody = """\nmode = "dev"\n"""',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\n\n[notes]\nmode = "dev"',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\n\n[notes]\nbody = """quoted text\nmode = "dev"',
+            True,
+        ),
+        (
+            "[config]\nmode = 'prod'\n\n[notes]\nbody = '''\nmode = 'dev'\n'''",
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n\'\'\' """',
+            False,
+        ),
+        (
+            'mode = "prod"\nbody = """\nmode = "dev"\n"""\nother = 1',
+            True,
+        ),
+        (
+            'Use """ for TOML multiline strings\nmode: old\nmode: new',
+            True,
+        ),
+        (
+            '```toml\nbody = """\nmode: old\n```\n```toml\nbody = """\nmode: new\n```',
+            True,
+        ),
+        (
+            '## Example one\n\n    [config]\n    body = """\n    mode = "old"\n    """\n\n## Example two\n\n    [config]\n    mode = "new"\n',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\nUse """ for multiline strings.\nmode = "dev"\n"""\n',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\n[notes]\nUse """ for multiline strings.\nmode = "dev"\n"""\nother = 1',
+            True,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\n[CC-Retrieve: 0123456789abcdef01234567]',
+            False,
+        ),
+        (
+            '<compressed_context version="1">\nThe following text is extractive context.\n--- context ---\n[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\n--- end context ---\n</compressed_context>\nAnswer the question: mode',
+            False,
+        ),
+        (
+            '[config]\nmode = "prod"\nbody = """\nmode = "dev"\n"""\nCUSTOM GAP MARKER',
+            False,
+        ),
+        (
+            "[config]\nmode = 'prod'\n[notes]\nbody = [\n  '''\nx = \"\"\"\nmode = 'dev'\n'''\n]\n",
+            False,
+        ),
+        (
+            '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "2"',
+            False,
+        ),
+        (
+            '[[deps]]\nname = "alpha"\n[deps.sub]\nver = "1"\nver = "2"\n\n'
+            '[[deps]]\nname = "beta"\n[deps.sub]\nver = "3"',
+            True,
+        ),
     ]
     for text, want in cases:
         assert bool(scan(text)) == want, f"scan({text!r}) = {scan(text)}, want {want}"
+
+
+def test_toml_multiline_assignment_content_does_not_cap_confidence_end_to_end():
+    noise = "\n".join(f"noise{i} = {i}" for i in range(120))
+    text = (
+        '[config]\nmode = "prod"\n\n'
+        '[notes]\nbody = """\nmode = "dev"\n"""\n\n'
+        "[noise]\n" + noise + "\n"
+    )
+
+    result = compress_context.compress_context(text, "mode", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert 'mode = "prod"' in result.compressed_text
+    assert 'mode = "dev"' in result.compressed_text
+    assert "value_contradiction" not in result.reasons

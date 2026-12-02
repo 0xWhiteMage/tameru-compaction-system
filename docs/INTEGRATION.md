@@ -39,7 +39,10 @@ messages, n_changed = apply_extractive_tool_prune(
 
 It calls `compress_context` per tool payload with `ccr=False,
 citations=False` (no disk writes, no markers in the transcript) and skips
-any payload that fails open or doesn't shrink.
+any payload that fails open or doesn't shrink. A tool result is eligible only
+after a later assistant turn has consumed it; trailing single or parallel
+results are left byte-exact even when `protect_last_tool` is smaller than the
+trailing batch.
 
 **Building a query for a tool result.** The last user message is often
 "continue", which says nothing about an old tool payload. If your harness
@@ -55,7 +58,9 @@ parts = task_query(
     max_chars=2000,             # total cap, parts are cut lowest-priority first
     skip_user=is_synthetic,     # optional predicate for injected user turns
 )
-query = "\n".join(parts)
+# Pass the iterable directly: independent parts union instead of competing
+# inside one scalar query. Join them only when a host explicitly needs one string.
+query = parts
 ```
 
 `task_query` returns an ordered, de-duplicated list of parts: the focus, the
@@ -90,7 +95,7 @@ Use the engine-owned presets and decision helper instead of duplicating a host's
 from tameru.compress_context import compress_context
 from tameru.decide import HERMES_POLICY, decide
 from tameru.presets import resolve_preset
-from tameru.transcript import build_query, build_selector_query
+from tameru.transcript import build_selector_query, task_query
 
 messages = [
     {"role": "user", "content": "Why did the deployment fail?"},
@@ -100,7 +105,7 @@ idx = 1
 source = messages[idx]["content"]
 result = compress_context(
     source,
-    build_query(messages, idx),
+    task_query(messages, idx, normalise=True),
     selector_query=build_selector_query(messages, idx),
     **resolve_preset("tool-result@1"),
 )
@@ -108,9 +113,9 @@ decision = decide(result, HERMES_POLICY, original=source)
 replacement = result.compressed_text if decision.accept else source
 ```
 
-`tool-result@1` and `dsh-tool-result@1` resolve to explicit keyword options, not a `preset=` argument to `compress_context`. Both disable CCR. Overrides go in `resolve_preset(name, overrides={...})`. Supply `original` (or precomputed `fingerprints`) to fingerprint-requiring policies; without either they decline. The full query drives scoring and confidence, while `build_selector_query` omits the producing call's name and arguments for destructive pre-filters.
+`tool-result@1` and `dsh-tool-result@1` resolve to explicit keyword options, not a `preset=` argument to `compress_context`. Both disable CCR. Overrides go in `resolve_preset(name, overrides={...})`. Supply `original` (or precomputed `fingerprints`) to fingerprint-requiring policies; without either they decline. The full query parts drive scoring and confidence as a union of independent current/planned tasks, while `build_selector_query` omits the producing call's name and arguments for destructive pre-filters.
 
-`tameru.protocol` is a pure schema library, **not an executable worker**. A host owns process startup, line framing and dispatch. `version_info()` reports protocol **3** and result schema **3**. `validate_request` validates a compress request into `compress_context` keyword arguments, forcing CCR off; `result_to_dict` serialises the result. Unknown fields and unsafe regex pins raise `ProtocolError` with a fixed `code`, never echoed request text. Earlier protocol versions remain supported. A worker must pop and resolve `derive_selector_query` itself before calling the engine; it is not a compression keyword.
+`tameru.protocol` is a pure schema library, **not an executable worker**. A host owns process startup, line framing and dispatch. `version_info()` reports protocol **3** and result schema **5**. `validate_request` validates a compress request into `compress_context` keyword arguments, forcing CCR off; `result_to_dict` serialises the result. Unknown fields and unsafe regex pins raise `ProtocolError` with a fixed `code`, never echoed request text. Earlier protocol versions remain supported. A worker must pop and resolve `derive_selector_query` itself before calling the engine; it is not a compression keyword.
 
 Protocol v3 also defines `stats` and `plan` requests (`validate_stats_request`, `validate_plan_request`, `plan_to_dict`); the host dispatches these separately, not through `validate_request`. Regex pins are capped at 16 patterns of 200 characters and reject unbounded quantifiers and other risky shapes; `{"literal": "..."}` pins avoid regex syntax.
 

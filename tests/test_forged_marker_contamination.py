@@ -290,7 +290,7 @@ def test_scoped_restore_inserts_into_a_surviving_section():
     before = "[a]\nconfig_key = 7\ny = 2\n[b]\nx = 1"
     after = "[a]\ny = 2\n[b]\nx = 1"
     out = cc._restore_facts([(0, "config_key", "7", "config_key = 7")], after, before)
-    assert out == "[a]\ny = 2\nconfig_key = 7\n[b]\nx = 1"
+    assert out == "[a]\nconfig_key = 7\ny = 2\n[b]\nx = 1"
     # Array-of-tables: the line lands inside the LAST [[a]] entry it followed.
     before = "[[a]]\nk = 1\n[[a]]\nk = 2"
     after = "[[a]]\nk = 2"
@@ -1324,8 +1324,8 @@ def test_pin_patterns_match_hyperlink_and_truecolor_visible_spelling():
 
 def test_pin_patterns_match_the_ansi_free_spelling_the_caller_reads():
     """A colour reset inside a visible phrase must not hide it from a pin:
-    when every repeated line is pinned the engine must preserve the original
-    or fail open, never silently fold or thin the pinned stream."""
+    when every repeated line is pinned the engine must preserve every
+    caller-visible line or fail open, never silently fold or thin the stream."""
     import re
     from tameru import compress_context as cc
 
@@ -1337,8 +1337,8 @@ def test_pin_patterns_match_the_ansi_free_spelling_the_caller_reads():
     result = cc.compress_context(
         colored, "unrelated question", pin_patterns=[re.escape(pin)], ccr=False, citations=False,
     )
-    assert result.fail_open
-    assert result.compressed_text == colored
+    assert not result.fail_open
+    assert result.compressed_text == "\n".join([pin] * 160)
 
 
 def test_repeated_pinned_blocks_fail_open_when_selection_cannot_keep_every_occurrence():

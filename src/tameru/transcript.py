@@ -276,8 +276,9 @@ def task_query(
     capped, and ``data:`` URIs and base64-like tokens (runs of >=200 printable
     ASCII characters without whitespace; CJK prose is kept) removed. The list never exceeds ``max_chars`` characters in
     total (counting one ``"\\n"`` between parts); when the budget runs out,
-    lower-priority parts are cut or dropped first. Join with ``"\\n"`` or
-    ``" "`` to get a query string.
+    lower-priority parts are cut or dropped first. Pass the list directly to
+    ``compress_context`` when independent parts should union; join it only when
+    a host explicitly needs one scalar query string.
     """
     if max_chars <= 0 or not messages:
         return []
@@ -384,7 +385,10 @@ def build_query(
     skip_user: Callable[[dict[str, Any]], bool] | None = None,
     is_scaffold: Callable[[dict[str, Any]], bool] | None = None,
 ) -> str:
-    """The one query a host passes to ``compress_context`` for ``messages[idx]`` (1.10.0, deterministic).
+    """Scalar compatibility query for ``compress_context`` (1.10.0, deterministic).
+
+    New integrations that want independent current/planned task parts to union
+    can pass ``task_query``'s list directly instead.
 
     Order: ``focus``, the tool name and its arguments, the assistant turn after the call, the LAST real user message,
     the FIRST real user message. The tool call comes before any user text, so its identifiers survive the
@@ -683,8 +687,9 @@ def apply_extractive_tool_prune(
     protect_last_tool: int = PROTECT_LAST_TOOL,
     timing_gate: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Compress old bulky tool payloads. Returns (messages, n_changed).
+    """Compress consumed old bulky tool payloads. Returns (messages, n_changed).
 
+    A tool result is eligible only after a later assistant turn has consumed it.
     If nothing changes — or ``timing_gate`` suppresses the pass — returns
     the same list object.
     """
@@ -706,6 +711,14 @@ def apply_extractive_tool_prune(
         return messages, 0
     tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     skip = set(tool_idxs[-protect_last_tool:]) if protect_last_tool else set()
+    # A tool result is consumed only when a later assistant turn has seen it.
+    # Parallel results at the end of the transcript are all unconsumed, even
+    # when ``protect_last_tool`` covers only the newest few.
+    last_assistant = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "assistant"),
+        default=-1,
+    )
+    skip.update(i for i in tool_idxs if i > last_assistant)
     out: list[dict[str, Any]] | None = None
     changed = 0
     for i, msg in enumerate(messages):
