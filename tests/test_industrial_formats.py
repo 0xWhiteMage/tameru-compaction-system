@@ -1516,3 +1516,53 @@ def test_comma_run_after_scalar_tag_remains_log_shaped():
     from tameru.structured_reports import _json_structured_suffix
     text = '[0x0001] [2024-01-02]' + ',' * 2000 + ' heartbeat'
     assert not _json_structured_suffix(text)
+
+
+def test_ndjson_error_context_stays_in_source_order_when_recompressed():
+    rows = ['{"event":"noise","id":%d}' % index for index in range(80)]
+    rows.append('{"event":"failure","host":"db-prod-01","code":"XYZZY-778"}')
+    rows.extend('{"event":"tail","id":%d}' % index for index in range(80))
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        '{"event":"noise","id":79}\n'
+        '{"event":"failure","host":"db-prod-01","code":"XYZZY-778"}'
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_csv_error_context_stays_in_source_order_when_recompressed():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(80))
+    rows.append("db-prod-01,failed XYZZY-778")
+    rows.extend(f"tail-{index},ok" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = "host,status\nhost-79,ok\ndb-prod-01,failed XYZZY-778"
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_pipe_table_error_context_is_kept_with_matching_failure_row():
+    rows = ["| host | status |", "|---|---|"]
+    rows.extend(f"| host-{index} | ok |" for index in range(80))
+    rows.append("| db-prod-01 | failed |")
+    rows.extend(f"| tail-{index} | ok |" for index in range(80))
+
+    result = adapt_format("\n".join(rows), "which host failed")
+
+    assert result.applied
+    assert result.kept_records == 2
+    assert result.text.splitlines()[:4] == [
+        "| host | status |",
+        "|---|---|",
+        "| host-79 | ok |",
+        "| db-prod-01 | failed |",
+    ]
