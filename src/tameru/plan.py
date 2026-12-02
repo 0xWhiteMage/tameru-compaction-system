@@ -92,7 +92,7 @@ class CacheState:
 
 @dataclass(frozen=True)
 class PlanInput:
-    """Everything a plan needs; the caller computes trigger formulas, stock actions and candidates."""
+    """The caller supplies trigger formulas, stock actions and candidates with unique item IDs."""
 
     event: str                            # one of EVENTS
     host_mode: str                        # one of HOST_MODES
@@ -119,6 +119,8 @@ class PlanInput:
             value = getattr(self, name)
             if value is not None and not (value >= 0):
                 raise ValueError(f"{name} must be nonnegative or None")
+        if len({item.id for item in self.items}) != len(self.items):
+            raise ValueError("plan item IDs must be unique")
 
 
 @dataclass(frozen=True)

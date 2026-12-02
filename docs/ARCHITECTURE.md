@@ -114,7 +114,8 @@ Additive modules let a host keep its acceptance rule, option set and worker sche
   `recovery_output_tokens`, `lambda_base`, strength multipliers), each figure flagged `unverified` where it is an
   assumption. Plain data read with `pathlib`, same style as `prices.py`.
 - `plan.py`: `plan(PlanInput) -> Plan`, a pure planner (no I/O, no clock, deterministic, O(n log n), no host constants —
-  trigger formulas, stock actions and engine candidates all arrive as inputs). Gating: it acts on the cache-broken events
+  trigger formulas, stock actions and engine candidates all arrive as inputs). Item IDs must be unique within a plan.
+  Gating: it acts on the cache-broken events
   (`trigger`, `cache_cold`, `prefix_rewritten`), on a warm `step` only inside a caller-set forecast horizon, and never inside
   the hysteresis window `K` unless the event is `trigger`. Prune mode covers every stock-cut item — `extract` when the
   candidate passes vetoes and EV and fits the stock cut, `stub` otherwise — and never touches a non-cut item. Compact mode
