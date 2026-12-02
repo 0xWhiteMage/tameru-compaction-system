@@ -750,6 +750,12 @@ def _severity_log_assignment(m) -> bool:
             return False
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
+        key = m["key"].strip()
+        if key.isupper() and key.casefold() in _SEVERITY_WORDS:
+            # A non-boolean uppercase severity assignment is a level plus
+            # message even with ``=``; boolean scalars can still be settings.
+            value = _code_part(m["val"]).strip().casefold()
+            return value not in {"true", "false"}
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True

@@ -1491,6 +1491,24 @@ def test_uppercase_debug_setting_does_not_close_configuration_scope():
     assert new in result.compressed_text
 
 
+def test_uppercase_equals_message_closes_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    for marker in ("ERROR = connection reset", "ERROR=connection reset"):
+        doc = "\n".join((
+            "[server]",
+            "server_port=8000",
+            marker,
+            old,
+            new,
+            *("ordinary filler row %d" % i for i in range(100)),
+        ))
+        result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+        assert old in result.compressed_text
+        assert new in result.compressed_text
+
+
 def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"
