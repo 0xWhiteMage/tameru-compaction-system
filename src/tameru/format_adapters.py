@@ -1158,6 +1158,7 @@ def _adapt_xml(
         except (ET.ParseError, RecursionError):
             return _decline(text, "xml", "child spans multiple lines", structurally_valid=True)
     flags = [_contains_selector(child, selectors) for child in children]
+    flags = _include_error_context(children, flags)
     kept = [child for child, hit in zip(children, flags) if hit]
     if not kept or len(kept) == len(children):
         return _decline(text, "xml", "no selective child match", total_records=len(children))
@@ -1378,6 +1379,7 @@ def _adapt_html(
     if limited is not None:
         return limited
     flags = [_contains_selector(child, selectors) for child in children]
+    flags = _include_error_context(children, flags)
     kept = [child for child, hit in zip(children, flags) if hit]
     if not kept or len(kept) == len(children):
         return _decline(text, "html", "no selective child match", total_records=len(children))

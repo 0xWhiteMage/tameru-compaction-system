@@ -240,7 +240,7 @@ class HtmlAdapterTests(unittest.TestCase):
         self.assertEqual(result.format, "html")
         self.assertIn("<!doctype html>", result.text)
         self.assertIn('<section id="prod-77">critical</section>', result.text)
-        self.assertNotIn("ordinary", result.text)
+        self.assertIn("ordinary", result.text)
         self.assertNotIn("archive", result.text)
 
 
@@ -1566,3 +1566,51 @@ def test_pipe_table_error_context_is_kept_with_matching_failure_row():
         "| host-79 | ok |",
         "| db-prod-01 | failed |",
     ]
+
+
+def test_xml_error_context_stays_inside_root_when_recompressed():
+    rows = ["<events>"]
+    rows.extend(
+        f"<event><host>host-{index}</host><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("<event><host>db-prod-01</host><status>failed XYZZY-778</status></event>")
+    rows.extend(
+        f"<event><host>tail-{index}</host><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("</events>")
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        "<events>\n"
+        "<event><host>host-79</host><status>ok</status></event>\n"
+        "<event><host>db-prod-01</host><status>failed XYZZY-778</status></event>\n"
+        "</events>"
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_html_error_context_stays_inside_wrappers_when_recompressed():
+    rows = ["<html>", "<body>"]
+    rows.extend(f"<p>host-{index} ok</p>" for index in range(80))
+    rows.append("<p>db-prod-01 failed XYZZY-778</p>")
+    rows.extend(f"<p>tail-{index} ok</p>" for index in range(80))
+    rows.extend(["</body>", "</html>"])
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        "<html>\n<body>\n"
+        "<p>host-79 ok</p>\n"
+        "<p>db-prod-01 failed XYZZY-778</p>\n"
+        "</body>\n</html>"
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
