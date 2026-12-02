@@ -361,6 +361,19 @@ def test_grep_context_lines_holding_a_clock_stay_with_their_file():
     assert "disk full on /var/data shard=227" in through.compressed_text
 
 
+def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
+    text = "\n".join([
+        "logs/api.log:10:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "  L5: needle rotation" in res.text
+    assert "L2026-" not in res.text
+
 def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     # `grep -rn -C1 ERROR dated/` where the file name itself holds `-digits-`.
     text = "\n--\n".join(

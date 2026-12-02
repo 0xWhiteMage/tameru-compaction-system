@@ -414,6 +414,7 @@ def detect_unified_diff(text: str) -> bool:
 _GREP_MATCH_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*):(\d+):(.*)$")
 _GREP_CTX_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*?)-(\d+)-(.*)$")
 _GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
+_GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
 _GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
@@ -462,6 +463,7 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     if not lengths:
         return parsed
     longest = max(lengths)
+    rotation_tail = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
@@ -469,7 +471,13 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
             if tried == _GREP_CTX_SPLITS:
                 break
             if m.start() in lengths and line[: m.start()] in known:
-                parsed[index] = ("c", line[: m.start()], int(m.group(1)), line[m.end() + 1 :])
+                tail = line[m.end() + 1 :]
+                # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
+                # of ``path``, not context line YYYY of ``path``. A real ISO
+                # date in context text is followed by whitespace, not ``:N:``.
+                if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
+                    break
+                parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
 
