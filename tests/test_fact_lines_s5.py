@@ -1640,3 +1640,28 @@ def test_unscoped_restore_keeps_multiline_values_atomic():
     out = cc._restored_block(after, ['key = """'], {}, index, lines)
 
     assert 'key = """\nbody evidence\n"""' in out
+
+
+def test_unscoped_restore_uses_complete_repeated_lines_as_ordered_anchors():
+    before = "setup complete\nfailed deploy\nfailed deploy\nretry scheduled after failures"
+    lines = before.split("\n")
+    after = "setup complete\nfailed deploy\nfailed deploy"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["retry scheduled after failures"], {}, index, lines)
+
+    assert out == before
+
+
+def test_unscoped_restore_does_not_insert_prose_inside_a_fence():
+    before = (
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["prose aftermath"], {}, index, lines)
+
+    assert out == after + "\nprose aftermath"
