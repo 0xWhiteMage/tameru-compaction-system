@@ -14329,6 +14329,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
+            protected_lines=tuple(_ERR_PROTECTED.get()),
         )
     return text, adapter_info
 

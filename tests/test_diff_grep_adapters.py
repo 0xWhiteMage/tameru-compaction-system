@@ -252,6 +252,24 @@ class TestGrep:
         assert not detect_grep_lines(huge_count)
         assert not detect_grep_lines(long_space)
 
+    def test_grep_adapter_keeps_a_protected_error_row(self):
+        for grouped in (False, True):
+            rows = []
+            for line_no in range(1, 30):
+                body = (
+                    "needle target" if line_no == 20
+                    else "ERROR database exploded" if line_no == 10
+                    else f"ordinary value {line_no}"
+                )
+                row = f"{body} with enough text to make compression useful"
+                rows.append(f"  {line_no}: {row}" if grouped else f"src/core.py:{line_no}:{row}")
+            if grouped:
+                rows.insert(0, "src/core.py")
+            result = compress_context("\n".join(rows), "needle target", ccr=False, citations=False)
+            assert result.receipt["adapter"]["name"] == "grep"
+            assert "L10: ERROR database exploded" in result.compressed_text
+            assert "L20: needle target" in result.compressed_text
+
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
         for file_no in range(5):

@@ -910,12 +910,27 @@ _GREP_DEFINITION_RE = re.compile(
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 
 
+def _grep_protected_bodies(lines: tuple[str, ...]) -> set[str]:
+    """The match/context bodies carried by protected grep rows, in either raw or grouped form."""
+    out: set[str] = set()
+    for line in lines:
+        row = _GROUPED_GREP_ROW_RE.match(line)
+        if row is not None:
+            out.add(row.group(3))
+            continue
+        parsed = _grep_parse_line(line)
+        if parsed is not None:
+            out.add(parsed[3])
+    return out
+
+
 def adapt_grep_lines(
     text: str,
     query: str,
     *,
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
+    protected_lines: tuple[str, ...] = (),
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
@@ -968,6 +983,7 @@ def adapt_grep_lines(
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
+    protected_bodies = _grep_protected_bodies(protected_lines)
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -1062,6 +1078,9 @@ def adapt_grep_lines(
                     hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     for i in hits or matches[:per_file_cap]:
+                        keep[i] = True
+                for i, r in enumerate(recs):
+                    if r.text in protected_bodies:
                         keep[i] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
@@ -4673,6 +4692,7 @@ def apply_agent_adapters(
     hint: str | None = None,
     gap_marker: GapMarker | None = None,
     weak_query: bool = False,
+    protected_lines: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, object] | None]:
     """Run the diff / grep adapter that ``hint`` names or detection finds.
 
@@ -4697,7 +4717,7 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker)
+        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
     if result is None or len(result.text) >= len(text):
         return text, None
     if result.kept_records < result.total_records:
