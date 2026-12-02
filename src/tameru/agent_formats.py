@@ -476,6 +476,10 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
 
 def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     """The path and declared match count of a grouped-grep heading, when path-shaped."""
+    # Cap before the suffix regex: a long whitespace/count tail is not a path
+    # heading, and must not be scanned repeatedly or converted as a huge int.
+    if len(line) > _GREP_PATH_MAX + 32:
+        return None
     counted = _GROUPED_GREP_COUNT_RE.search(line)
     path = line[: counted.start()] if counted else line
     windows_drive = re.match(r"^[A-Za-z]:[\\/]", path) is not None

@@ -226,6 +226,17 @@ class TestGrep:
         assert not detect_grep_lines(blank)
         assert not detect_grep_lines(empty_group)
 
+    def test_oversized_grouped_heading_is_not_grep(self):
+        count = "9" * 5000
+        huge_count = "src/core.py  (" + count + " matches)\n" + "\n".join(
+            f"  {n}: value" for n in range(1, 6)
+        )
+        long_space = "src/core.py" + " " * 100000 + "(5 matches)\n" + "\n".join(
+            f"  {n}: value" for n in range(1, 6)
+        )
+        assert not detect_grep_lines(huge_count)
+        assert not detect_grep_lines(long_space)
+
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
         for file_no in range(5):
