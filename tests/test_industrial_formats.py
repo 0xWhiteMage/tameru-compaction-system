@@ -1604,6 +1604,30 @@ def test_ndjson_percentage_measurement_is_failure_context_not_progress_noise():
     )
 
 
+def test_ndjson_hex_error_code_keeps_failure_context():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"event":"context","id":"ctx"}',
+            '{"error":"0x80070005","code":"XYZZY"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+
+    result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+    assert result.compressed_text == (
+        '{"event":"context","id":"ctx"}\n'
+        '{"error":"0x80070005","code":"XYZZY"}'
+    )
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))
