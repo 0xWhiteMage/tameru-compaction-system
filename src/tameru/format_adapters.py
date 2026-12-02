@@ -666,35 +666,21 @@ def _adapt_delimited_outliers(
     parsed = [_parse_delimited_record(record, delimiter, limits) for record in records]
     if not parsed or any(row is None for row in parsed):
         return _decline(text, format_name, "invalid delimited record", structurally_valid=False)
-    gap_rows = [bool(ROW_OMISSION_RE.fullmatch(record)) for record in records]
-    width_rows = [row for row, is_gap in zip(parsed, gap_rows) if not is_gap]
-    width = len(width_rows[0] or []) if width_rows else 0
-    if width < 2 or any(len(row or []) != width for row in width_rows[1:]):
+    if any(ROW_OMISSION_RE.fullmatch(record) for record in records):
+        return _decline(text, format_name, "existing row omission provenance")
+
+    width = len(parsed[0] or [])
+    if width < 2 or any(len(row or []) != width for row in parsed[1:]):
         return _decline(text, format_name, "inconsistent field count", structurally_valid=False)
 
-    indexed_data_rows = [
-        (index, row)
-        for index, (row, is_gap) in enumerate(zip(parsed[1:], gap_rows[1:]))
-        if row is not None and not is_gap
-    ]
-    data_rows = [row for _, row in indexed_data_rows]
+    data_rows = [row for row in parsed[1:] if row is not None]
     total = len(data_rows)
     kept_indices, reason = _select_table_outliers(text, query, delimiter, data_rows)
     if not kept_indices:
         return _decline(text, format_name, reason, total_records=total)
 
     if gap_marker is None:
-        kept_data_indices = set(kept_indices)
-        kept_record_positions = {
-            record_index
-            for data_index, (record_index, _) in enumerate(indexed_data_rows)
-            if data_index in kept_data_indices
-        }
-        kept_records = [
-            record
-            for index, (record, is_gap) in enumerate(zip(records[1:], gap_rows[1:]))
-            if is_gap or index in kept_record_positions
-        ]
+        kept_records = [records[1 + index] for index in kept_indices]
         omitted = total - len(kept_indices)
         result_records = [
             records[0],
@@ -702,11 +688,9 @@ def _adapt_delimited_outliers(
             f"... {omitted} of {total} rows omitted",
         ]
     else:
-        keep_flags = [is_gap for is_gap in gap_rows[1:]]
-        kept_data_indices = set(kept_indices)
-        for data_index, (record_index, _) in enumerate(indexed_data_rows):
-            if data_index in kept_data_indices:
-                keep_flags[record_index] = True
+        keep_flags = [False] * total
+        for index in kept_indices:
+            keep_flags[index] = True
         result_records = [
             records[0],
             *_with_gaps(records[1:], keep_flags, "\n", gap_marker, len(text)),
@@ -784,29 +768,38 @@ def _select_table_outliers(
     }
     guard_words: set[str] = set()
     query_words: set[str] = set()
+    selective_query_words: set[str] = set()
+    header_words = set(re.findall(r"[a-z]{3,}", (text.splitlines() or [""])[0].lower()))
     for word in re.findall(r"[a-z]{3,}", (query or "").lower()):
         if word in stop_words or word in filler_words:
             continue
         guard_words.add(word)
-        if word not in generic_words:
-            query_words.add(word)
+        if word not in generic_words and word not in header_words:
+            if len(word) >= 4:
+                query_words.add(word)
+            else:
+                selective_query_words.add(word)
         for suffix in ("ing", "ed", "s"):
             if word.endswith(suffix) and len(word) - len(suffix) >= 3:
                 stem = word[: -len(suffix)]
                 if stem in stop_words or stem in filler_words:
                     continue
                 guard_words.add(stem)
-                if word not in generic_words and stem not in generic_words:
-                    query_words.add(stem)
+                if word not in generic_words and stem not in generic_words and stem not in header_words:
+                    selective_query_words.add(stem)
 
     lower_text = text.lower()
     if guard_words and not any(word in lower_text for word in guard_words):
         return [], "query unrelated to table"
 
     query_flags = [False] * total
-    if query_words:
+    if query_words or selective_query_words:
         lower_rows = [delimiter.join(row or []).lower() for row in data_rows]
         for word in query_words:
+            matches = [index for index, row in enumerate(lower_rows) if word in row]
+            for index in matches:
+                query_flags[index] = True
+        for word in selective_query_words:
             matches = [index for index, row in enumerate(lower_rows) if word in row]
             if len(matches) * 5 <= total:
                 for index in matches:
