@@ -3319,6 +3319,75 @@ def _restored_block(
                 return ln
         return hits[0] if hits else ln
 
+    if not header_texts and orig_lines is not None:
+        # Without sections there is no structural boundary to repair, but
+        # appending every missing line still inverts evidence order: the
+        # step before a failure must stay before that failure when the
+        # failure survived. Use unique source lines as anchors and decline
+        # positional repair when the relevant line is duplicated, no
+        # longer identifiable, part of a multiline value, or the extract
+        # was explicitly reordered; the generic append below is the safer
+        # fallback for those ambiguous cases.
+        occurrences: dict[str, list[int]] = {}
+        for oidx, ol in enumerate(orig_lines):
+            occurrences.setdefault(ol, []).append(oidx)
+        unique_pos = {
+            ol: positions[0]
+            for ol, positions in occurrences.items()
+            if len(positions) == 1
+        }
+        after_pos = [unique_pos.get(l) for l in after_lines]
+        anchored_positions = [pos for pos in after_pos if pos is not None]
+        present_positional = {
+            l for i, l in enumerate(after_lines) if not in_string[i]
+        }
+        positional_entries: list[tuple[int, str]] = []
+        positional_seen: set[str] = set()
+        positional = all(
+            later >= earlier
+            for earlier, later in zip(anchored_positions, anchored_positions[1:])
+        )
+        for ln in lines:
+            if ln in positional_seen or ln in present_positional:
+                continue
+            positional_seen.add(ln)
+            orig = _resolve(ln)
+            if orig in present_positional:
+                continue
+            pos = unique_pos.get(orig)
+            if pos is None or pos in cont_of or pos in body_of:
+                positional = False
+                break
+            positional_entries.append((pos, ln))
+        if positional and positional_entries:
+            positional_entries.sort()
+            anchor_at_pos: dict[int, int] = {}
+            for index, pos in enumerate(after_pos):
+                if pos is not None:
+                    anchor_at_pos[pos] = index
+            ordered_anchor_positions = sorted(anchor_at_pos)
+            insert_before_pos: dict[int, list[str]] = {}
+            insert_after_pos: dict[int, list[str]] = {}
+            trailing: list[str] = []
+            for pos, ln in positional_entries:
+                anchor = bisect.bisect_right(ordered_anchor_positions, pos)
+                if anchor < len(ordered_anchor_positions):
+                    successor = anchor_at_pos[ordered_anchor_positions[anchor]]
+                    insert_before_pos.setdefault(successor, []).append(ln)
+                    continue
+                if anchor:
+                    predecessor = anchor_at_pos[ordered_anchor_positions[anchor - 1]]
+                    insert_after_pos.setdefault(predecessor, []).append(ln)
+                else:
+                    trailing.append(ln)
+            merged_positional: list[str] = []
+            for i, l in enumerate(after_lines):
+                merged_positional.extend(insert_before_pos.get(i, []))
+                merged_positional.append(l)
+                merged_positional.extend(insert_after_pos.get(i, []))
+            merged_positional.extend(trailing)
+            return "\n".join(merged_positional)
+
     present = {
         l for i, l in enumerate(after_lines) if not in_string[i]
     }
