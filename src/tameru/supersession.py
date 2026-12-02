@@ -757,10 +757,19 @@ def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
 
     A block-scalar header is different inside YAML: ``message: |`` is explicit
     YAML structure, not a one-line log field. Under a bracketed INI/log heading
-    it remains ambiguous, so it does not receive that exemption there.
+    it remains ambiguous, so it does not receive that exemption there. Boolean
+    uppercase severity rows have the same precedence: an indented YAML scalar
+    can be configuration, while the same row under a bracketed heading can be
+    a log boundary and must not erase earlier readings.
     """
-    return bool(m and (not _operational_reading_key(m["key"])
-                       or (block_scalar_structure and _yaml_block_scalar_header(m))))
+    if not m:
+        return False
+    value = _code_part(m["val"]).strip().casefold()
+    key = m["key"].strip()
+    if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
+        return bool(m["indent"] and block_scalar_structure)
+    return bool(not _operational_reading_key(m["key"])
+                or (block_scalar_structure and _yaml_block_scalar_header(m)))
 
 
 def _unambiguous_setting_line(m, line: str) -> bool:

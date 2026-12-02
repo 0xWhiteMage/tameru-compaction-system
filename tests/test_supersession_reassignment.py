@@ -1861,6 +1861,13 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert "example = \"\"\"" in scored[1]["text"]
 
 
+def test_boolean_severity_row_is_not_independent_settings_evidence():
+    m = supersession._ASSIGN_RE.match("DEBUG: false")
+    assert not supersession._independent_settings_key(m, False)
+    yaml_row = supersession._ASSIGN_RE.match("  DEBUG: false")
+    assert supersession._independent_settings_key(yaml_row, True)
+
+
 def test_uppercase_debug_colon_boolean_is_an_ambiguous_log_boundary():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"
