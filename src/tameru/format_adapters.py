@@ -49,15 +49,23 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
     def progress_noise(line: str) -> bool:
         if not _is_progress_bar(line):
             return False
-        matches = list(_PROGRESS_BAR_RE.finditer(line))
-        if not matches:
+        if _PROGRESS_WORD_RE.search(line):
             return True
-        for match in matches:
-            if match.group(1) is not None or _PROGRESS_WORD_RE.search(line):
+        letters_outside = False
+        position = 0
+        matched = False
+        for match in _PROGRESS_BAR_RE.finditer(line):
+            matched = True
+            if match.group(1) is not None:
                 return True
-            if not _LETTERS_RE.search(line.replace(match.group(0), "", 1)):
-                return True
-        return False
+            if not letters_outside and _LETTERS_RE.search(line, position, match.start()):
+                letters_outside = True
+            position = match.end()
+        if not matched:
+            return True
+        if not letters_outside:
+            letters_outside = _LETTERS_RE.search(line, position) is not None
+        return not letters_outside
 
     fingerprint_counts: dict[str, int] = {}
     exact_counts: dict[str, int] = {}
