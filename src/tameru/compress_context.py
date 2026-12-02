@@ -15359,7 +15359,7 @@ def _compress_context_impl(
     # not count as code (it made blank source lines non-blank and split
     # function bodies at the cut).
     route_hint = content_hint
-    if route_hint in (None, "code") and is_numbered_code(text):
+    if route_hint in (None, "code") and is_numbered_code(text) and not detect_grep_lines(text):
         route_hint = "numbered_code"
         code_hint = True
         no_table = True

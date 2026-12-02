@@ -416,6 +416,9 @@ _GREP_CTX_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*?)-(\d+)-(.*)$")
 _GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
+_GROUPED_GREP_MIN_ROWS = 5
 
 
 def _pathish(path: str) -> bool:
@@ -471,14 +474,64 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     return parsed
 
 
+def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
+    """The path and declared match count of a grouped-grep heading, when path-shaped."""
+    counted = _GROUPED_GREP_COUNT_RE.search(line)
+    path = line[: counted.start()] if counted else line
+    windows_drive = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if len(path) > _GREP_PATH_MAX or ":" in (path[2:] if windows_drive else path) or not _pathish(path):
+        return None
+    return path, int(counted.group(1)) if counted else None
+
+
+def _grouped_grep_as_lines(text: str) -> list[tuple[str, str]] | None:
+    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+
+    Hosts and marker-free adapter output may group matches as a path heading followed by
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
+    shape: every line is a heading or row, every heading has rows, and there are enough
+    rows that ordinary indented prose is not mistaken for search output.
+    """
+    lines = text.splitlines()
+    if len(lines) < _GROUPED_GREP_MIN_ROWS + 1 or any(not line.strip() for line in lines):
+        return None
+    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    current_rows: list[re.Match[str]] | None = None
+    for line in lines:
+        row = _GROUPED_GREP_ROW_RE.match(line)
+        if row is not None and current_rows is not None:
+            current_rows.append(row)
+            continue
+        if line[:1].isspace() or line.endswith(":"):
+            return None
+        heading = _grouped_grep_heading(line)
+        if heading is None:
+            return None
+        grouped.append((heading[0], heading[1], []))
+        current_rows = grouped[-1][2]
+    total_rows = sum(len(rows) for _, _, rows in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+        return None
+
+    out: list[tuple[str, str]] = []
+    for path, count, rows in grouped:
+        match_rows = sum(1 for row in rows if row.group(2) == ":")
+        if count is not None and count != match_rows:
+            return None
+        for row in rows:
+            sep = ":" if row.group(2) == ":" else "-"
+            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+    return out
+
+
 def detect_grep_lines(text: str) -> bool:
-    """≥70% of the non-blank lines are ``path:N:text`` matches or
-    ``path-N-text`` context lines (``--`` separators are neutral)."""
+    """≥70% of the non-blank lines are grep rows, or the whole text is path-grouped grep output."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not text:
         return False
-    rows = [raw for raw in text.split("\n") if raw.strip()]
+    grouped = _grouped_grep_as_lines(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
     for raw, parsed in zip(rows, _grep_parse_lines(rows)):
@@ -864,8 +917,12 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    rows = [raw for raw in text.split("\n") if raw.strip()]
-    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+    grouped = _grouped_grep_as_lines(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    for index, parsed in enumerate(_grep_parse_lines(rows)):
+        raw = rows[index]
+        original_raw = original_rows[index]
         if raw == "--":
             group += 1
             continue
@@ -873,7 +930,7 @@ def adapt_grep_lines(
             other.append(raw)
             continue
         kind, path, lineno, body = parsed
-        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, raw, group))
+        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, group))
     if not per_file:
         return None
     if other:

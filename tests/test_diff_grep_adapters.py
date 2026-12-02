@@ -181,6 +181,59 @@ class TestGrep:
         ctx = "a/b.py-4-ctx\na/b.py:5:hit\na/b.py-6-ctx\n--\na/c.py:9:hit"
         assert detect_grep_lines(ctx)
 
+    def test_path_grouped_rows_keep_their_source_path(self):
+        text = "\n".join([
+            "src/core.py",
+            "  10: alpha",
+            "  11: needle here",
+            "  12: gamma",
+            "src/util.py",
+            "  20: delta",
+            "  21: epsilon",
+        ])
+        assert detect_grep_lines(text)
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None
+        core = res.text.split("src/util.py")[0]
+        assert core.startswith("src/core.py  (3 matches)")
+        assert "  L11: needle here" in core
+
+    def test_canonical_grouped_rows_are_accepted(self):
+        text = "\n".join([
+            "src/core.py  (3 matches)",
+            "  L10: alpha",
+            "  L11: needle here",
+            "  L12: gamma",
+            "src/util.py  (2 matches)",
+            "  L20: delta",
+            "  L21: epsilon",
+            "src/one.py  (1 match)",
+            "  L30: singular",
+        ])
+        assert detect_grep_lines(text)
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None and "src/core.py  (3 matches)" in res.text
+        assert "  L11: needle here" in res.text
+
+    def test_short_or_non_path_grouped_rows_are_not_grep(self):
+        short = "src/core.py\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta"
+        assert not detect_grep_lines(short)
+        assert not detect_grep_lines("Results\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon")
+
+    def test_path_grouped_rows_through_compress_context_keep_the_path(self):
+        rows = []
+        for file_no in range(5):
+            rows.append(f"src/pkg/mod{file_no}.py")
+            for line_no in range(1, 41):
+                value = "needle_target" if (file_no, line_no) == (2, 20) else f"value_{file_no}_{line_no}"
+                rows.append(f"  {line_no}: result = {value} with surrounding context")
+        result = compress_context("\n".join(rows), "needle_target", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        lines = result.compressed_text.split("\n")
+        hit = next(i for i, line in enumerate(lines) if "needle_target" in line)
+        header = next(lines[i] for i in range(hit - 1, -1, -1) if not lines[i].startswith(" "))
+        assert header.startswith("src/pkg/mod2.py  (")
+
     def test_query_matches_are_kept_grouped_with_counts(self):
         res = adapt_grep_lines(GREP, "where is handler_4 used?", gap_marker=None)
         lines = res.text.split("\n")
