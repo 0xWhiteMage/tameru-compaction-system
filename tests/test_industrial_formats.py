@@ -1592,6 +1592,25 @@ def test_csv_error_context_skips_dominant_stream_template():
     assert result.compressed_text == "host,status\ndb-prod-01,failed XYZZY-778"
 
 
+def test_table_error_context_does_not_count_as_outlier_noise():
+    rows = ["host,latency,status"]
+    for index in range(80):
+        if index % 8 == 7:
+            rows.append(f"db-{index},100,failed")
+        else:
+            rows.append(f"host{'abcdefg'[index % 7]}-{index},10,ok")
+
+    result = adapt_format("\n".join(rows), "status")
+
+    assert result.applied
+    assert result.kept_records == 20
+    assert result.text.splitlines()[1:4] == [
+        "hostg-6,10,ok",
+        "db-7,100,failed",
+        "hosta-14,10,ok",
+    ]
+
+
 def test_pipe_table_error_context_is_kept_with_matching_failure_row():
     rows = ["| host | status |", "|---|---|"]
     rows.extend(f"| host-{index} | ok |" for index in range(80))

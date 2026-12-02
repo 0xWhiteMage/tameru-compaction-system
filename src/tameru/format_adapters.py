@@ -734,14 +734,12 @@ def _select_table_outliers(
                     query_flags[index] = True
 
     row_lines = [delimiter.join(row or []) for row in data_rows]
-    selected_flags = _include_error_context(
-        row_lines,
-        [outlier_flags[index] or query_flags[index] for index in range(total)],
-    )
+    base_flags = [outlier_flags[index] or query_flags[index] for index in range(total)]
+    selected_flags = _include_error_context(row_lines, base_flags)
     kept_indices = [index for index in range(total) if selected_flags[index]]
     if not kept_indices:
         return [], "no outliers"
-    if len(kept_indices) * 5 > total:
+    if sum(base_flags) * 5 > total:
         return [], "too many outliers"
     return kept_indices, ""
 
