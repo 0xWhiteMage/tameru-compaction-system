@@ -127,6 +127,13 @@ def test_input_validation():
         PlanItem(id="x", position=0, tokens=1, chars=1, stock_action="explode")
 
 
+def test_plan_input_rejects_duplicate_item_ids():
+    demote = item(0, stock_action="demote")
+    keep = replace(item(1, stock_action="keep", candidate=None), id=demote.id)
+    with pytest.raises(ValueError, match="plan item IDs must be unique"):
+        inp([demote, keep], host_mode="compact")
+
+
 # --- prune mode -------------------------------------------------------------
 
 def test_prune_covers_every_cut_item():
