@@ -1335,17 +1335,7 @@ def _supersedes(
         return _reassigns(newer, older, scopes=scopes, confirmed_scopes=confirmed_scopes)
 
     # Content overlap: at least two *distinctive* (non-filler) terms shared.
-    # A scoped fact's parents count only when the correction explicitly names
-    # them: ``alpha timeout_ms is now 2000`` can supersede the nested
-    # ``alpha/node`` timeout, while a bare ``timeout_ms is now ...`` cannot
-    # silently cross into that scope.
-    newer_terms = _content_terms(newer)
-    older_terms = _content_terms(older)
-    if older_scope:
-        older_terms = set(older_terms)
-        scope_text = older_scope.replace("/", " ").replace("\x1f", " ")
-        older_terms.update(_content_terms(scope_text) & newer_terms)
-    return _meaningful_overlap(newer_terms, older_terms)
+    return _meaningful_overlap(_content_terms(newer), _content_terms(older))
 
 
 # Supersession targets compact fact lines ("config: X is 30s" vs "X is now
