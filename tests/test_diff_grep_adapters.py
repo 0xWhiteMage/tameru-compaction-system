@@ -270,6 +270,19 @@ class TestGrep:
             assert "L10: ERROR database exploded" in result.compressed_text
             assert "L20: needle target" in result.compressed_text
 
+    def test_grep_adapter_keeps_a_timestamped_protected_context_error(self):
+        rows = [
+            "src/core.py-9-2026-11-22 10:00:00 ERROR database exploded",
+            "src/core.py:10:ordinary omitted setup row",
+            "src/core.py-11-2026-11-22 10:00:01 INFO cleanup row",
+        ]
+        for line_no in range(12, 80):
+            body = "needle target" if line_no == 50 else f"ordinary value {line_no}"
+            rows.append(f"src/core.py:{line_no}:{body} with enough text to make compression useful")
+        result = compress_context("\n".join(rows), "needle target", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "ERROR database exploded" in result.compressed_text
+
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
         for file_no in range(5):

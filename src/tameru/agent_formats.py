@@ -909,20 +909,6 @@ _GREP_DEFINITION_RE = re.compile(
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 
 
-def _grep_protected_bodies(lines: tuple[str, ...]) -> set[str]:
-    """The match/context bodies carried by protected grep rows, in either raw or grouped form."""
-    out: set[str] = set()
-    for line in lines:
-        row = _GROUPED_GREP_ROW_RE.match(line)
-        if row is not None:
-            out.add(row.group(3))
-            continue
-        parsed = _grep_parse_line(line)
-        if parsed is not None:
-            out.add(parsed[3])
-    return out
-
-
 def adapt_grep_lines(
     text: str,
     query: str,
@@ -958,7 +944,13 @@ def adapt_grep_lines(
     original_rows = [raw for _, raw in grouped] if grouped is not None else rows
     grouped_path = None
     grouped_lineno = 0
-    for index, parsed in enumerate(_grep_parse_lines(rows)):
+    parsed_rows = _grep_parse_lines(rows)
+    bodies_by_original = {
+        original_rows[index]: parsed[3]
+        for index, parsed in enumerate(parsed_rows)
+        if parsed is not None
+    }
+    for index, parsed in enumerate(parsed_rows):
         raw = rows[index]
         original_raw = original_rows[index]
         if raw == "--":
@@ -984,7 +976,9 @@ def adapt_grep_lines(
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
-    protected_bodies = _grep_protected_bodies(protected_lines)
+    protected_bodies = {
+        bodies_by_original[line] for line in protected_lines if line in bodies_by_original
+    }
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
