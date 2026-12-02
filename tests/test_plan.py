@@ -142,6 +142,17 @@ def test_prune_covers_every_cut_item():
     assert acts["i3"].action == "stub" and acts["i3"].reason == "longer_than_stock_cut"
 
 
+@pytest.mark.parametrize("compressed_chars, expected", [(50, "stub"), (10, "extract")])
+def test_prune_extract_must_fit_actual_stock_remnant(compressed_chars, expected):
+    row = item(0, chars=10, stock_kept_chars=100,
+               candidate=replace(GOOD, compressed_chars=compressed_chars))
+    planned = plan(inp([row], policy=Policy()))
+    assert planned.actions[0].action == expected
+    if expected == "stub":
+        assert planned.actions[0].reason == "longer_than_stock_cut"
+    assert planned.predicted_chars_after == planned.predicted_chars_stock == 10
+
+
 def test_prune_never_touches_non_cut_items():
     items = [item(0), item(1, stock_action="keep"), item(2, stock_action="demote"),
              item(3, protected=True)]
