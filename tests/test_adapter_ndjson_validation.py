@@ -1,5 +1,8 @@
+import json
+
 import pytest
 
+from tameru.compress_context import compress_context
 from tameru.format_adapters import FormatLimits, adapt_format
 
 
@@ -50,3 +53,33 @@ def test_ndjson_duplicate_keys_preserve_the_original_stream():
         assert not result.applied
         assert not result.structurally_valid
         assert result.text == text
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_ndjson_keeps_unicode_separators_inside_exact_records(separator, newline):
+    rows = [json.dumps({"id": f"ordinary-{i:03}", "status": "steady"}) for i in range(40)]
+    target = json.dumps({"id": "signal-012", "detail": f"before{separator}after"},
+                        ensure_ascii=False)
+    rows[17] = target
+    source = newline.join(rows)
+    result = adapt_format(source, "signal-012", FormatLimits(max_records=len(rows)))
+    assert result.applied and result.structurally_valid and result.format == "ndjson"
+    assert (result.total_records, result.kept_records) == (len(rows), 1)
+    assert result.text == target
+
+
+def test_compression_handles_ndjson_with_embedded_unicode_line_separator():
+    target = '{"id":"signal-012","detail":"before\u2028after"}'
+    rows = [f'{{"id":"ordinary-{i:03}","detail":"routine telemetry"}}' for i in range(40)]
+    rows[17] = target
+    source = "\n".join(rows)
+    result = compress_context(source, "signal-012", ccr=False, citations=False)
+    assert not result.fail_open
+    assert target in result.compressed_text
+    assert "ordinary-018" not in result.compressed_text
+
+def test_ndjson_allows_record_limit_larger_than_platform_index():
+    target = '{"needle": 1}'
+    result = adapt_format('{"quiet": 2}\n' + target, 'needle', FormatLimits(max_records=10**30))
+    assert result.applied and result.text == target

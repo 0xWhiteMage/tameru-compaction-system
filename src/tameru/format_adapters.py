@@ -9,6 +9,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
+from itertools import islice
 from typing import Callable, Mapping
 
 from .agent_formats import (
@@ -27,8 +28,16 @@ from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
-from .structured_reports import _json_hex_array_shape, _json_literal_array_shape, _json_nonfinite_array_shape, _json_numeric_array_shape, _unique_object, select_report
-from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
+from .structured_reports import (
+    _iter_json_records,
+    _json_hex_array_shape,
+    _json_literal_array_shape,
+    _json_nonfinite_array_shape,
+    _json_numeric_array_shape,
+    _unique_object,
+    select_report,
+)
+from .unicode_profile import graphemes, matching_shadow, search_units
 
 
 @dataclass(frozen=True)
@@ -246,14 +255,13 @@ def _jsonl_candidate_line(line: str, parsed: bool) -> bool:
 
 
 def _looks_ndjson(text: str) -> bool:
-    lines = _sample_nonblank_lines(text, 32)
+    lines = list(islice(_iter_json_records(text), 32))
     if len(lines) < 2:
         return False
-    sampled = lines[:32]
-    parsed_flags = [_json_loads(line) is not None for line in sampled]
-    candidates = sum(_jsonl_candidate_line(line, parsed) for line, parsed in zip(sampled, parsed_flags))
+    parsed_flags = [_json_loads(line) is not None for line in lines]
+    candidates = sum(_jsonl_candidate_line(line, parsed) for line, parsed in zip(lines, parsed_flags))
     parsed = sum(parsed_flags)
-    sample = min(len(lines), 32)
+    sample = len(lines)
     return candidates >= max(2, sample // 2) and parsed >= 1
 
 
@@ -457,7 +465,7 @@ def yaml_requires_original(text: str) -> bool:
 def _adapt_ndjson(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
-    lines = [line for line in text.splitlines() if line.strip()]
+    lines = list(_iter_json_records(text))
     if len(lines) > limits.max_records:
         return _decline(text, "ndjson", "record limit exceeded", total_records=len(lines))
     kept: list[str] = []
