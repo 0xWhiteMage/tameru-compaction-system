@@ -774,8 +774,8 @@ def _select_table_outliers(
         if word in stop_words or word in filler_words:
             continue
         guard_words.add(word)
-        if word not in generic_words and word not in header_words:
-            if len(word) >= 4:
+        if word not in generic_words:
+            if len(word) >= 4 and word not in header_words:
                 query_words.add(word)
             else:
                 selective_query_words.add(word)
@@ -785,7 +785,7 @@ def _select_table_outliers(
                 if stem in stop_words or stem in filler_words:
                     continue
                 guard_words.add(stem)
-                if word not in generic_words and stem not in generic_words and stem not in header_words:
+                if word not in generic_words and stem not in generic_words:
                     selective_query_words.add(stem)
 
     lower_text = text.lower()

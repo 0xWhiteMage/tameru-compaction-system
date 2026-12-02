@@ -95,3 +95,14 @@ def test_plain_word_query_matching_every_row_fails_open():
 
     assert not result.applied
     assert result.reason == "too many outliers"
+
+
+def test_header_named_query_term_can_still_match_data_rows():
+    rows = ["job\tqueue\tstatus"]
+    rows.extend(f"job-{i}\tdefault\tdone" for i in range(24))
+    rows.append("job-777\tdefault\tstatus")
+
+    result = adapt_format("\n".join(rows), "status")
+
+    assert result.applied
+    assert "job-777" in result.text
