@@ -1550,6 +1550,21 @@ def test_csv_error_context_stays_in_source_order_when_recompressed():
     assert second.compressed_text == first.compressed_text
 
 
+def test_csv_error_context_screen_drops_credential_shaped_row():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(80))
+    rows[-1] = "host-79,password=supersecretvalue123"
+    rows.append("db-prod-01,failed XYZZY-778")
+    rows.extend(f"tail-{index},ok" for index in range(80))
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False
+    )
+
+    assert result.compressed_text == "host,status\ndb-prod-01,failed XYZZY-778"
+    assert "supersecretvalue123" not in result.compressed_text
+
+
 def test_pipe_table_error_context_is_kept_with_matching_failure_row():
     rows = ["| host | status |", "|---|---|"]
     rows.extend(f"| host-{index} | ok |" for index in range(80))

@@ -33,11 +33,21 @@ from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow,
 
 
 def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:
-    """Add the row immediately preceding each selected failure line."""
+    """Add the worthy row immediately preceding each selected failure line."""
+    # compress_context owns the shared injection/secret/noise screen; the lazy
+    # import avoids a module cycle because it already imports these adapters.
+    from .compress_context import _is_progress_bar, _OUTCOME_BAR_RE, _outcome_worthy
+
     flags = list(selected)
     for index, (hit, line) in enumerate(zip(selected, lines)):
         if index and hit and _outcome_is_error_line(line):
-            flags[index - 1] = True
+            previous = lines[index - 1]
+            if (
+                not _is_progress_bar(previous)
+                and not _OUTCOME_BAR_RE.match(previous)
+                and _outcome_worthy(previous, allow_short=True)
+            ):
+                flags[index - 1] = True
     return flags
 
 
