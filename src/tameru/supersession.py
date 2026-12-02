@@ -389,13 +389,20 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     its own table too.
     Lines inside a ```/~~~ fenced block are documentation, not settings:
     a config example's ``k = v`` never redefines the live ``k = v``."""
+    line_indent = len(line) - len(line.lstrip())
+    scalar_indent = state[11] if len(state) > 11 else None
+    if scalar_indent is not None:
+        if line_indent > scalar_indent:
+            return "yamlscalar"
+        state[11] = None
     lstripped = line.lstrip()
     indent = len(line) - len(line.lstrip())
     if lstripped.startswith(("```", "~~~")):
         _close_ended_prose_sequences(state, indent)
     fence = state[3] if len(state) > 3 else None
     if fence is not None:
-        if lstripped.startswith(fence):
+        closer = re.match(r"(`{3,}|~{3,})\s*$", lstripped)
+        if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
             state[3] = None
             if len(state) > 4:
                 state[4] = None
@@ -604,6 +611,11 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         kind = "cls" if kw == "class" else "fn " + kw
         state[1].append((indent, kind + " " + fm.group("fn")))
         return "func"
+    assignment = _ASSIGN_RE.match(line)
+    if (assignment and _yaml_block_scalar_header(assignment)
+            and (not state[0] or state[1])):
+        _config_segment_state(state)
+        state[11] = indent
     return None
 
 
@@ -712,6 +724,45 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     return _unquoted_field_boundary(value) or not in_setting_scope
 
 
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:\d[+-]?|[+-]\d?)?\s*(?:#.*)?$")
+
+
+def _yaml_block_scalar_header(m) -> bool:
+    """A colon-form YAML block-scalar header (``key: |`` or ``key: >``)."""
+    return bool(m and m["op"] == ":" and _YAML_BLOCK_SCALAR_RE.match(_code_part(m["val"]).strip()))
+
+
+_OPERATIONAL_FIELD_SUFFIXES = frozenset({
+    "id", "uuid", "guid", "trace", "span", "request", "response", "correlation",
+    "transaction", "event", "status", "method", "path", "latency", "duration",
+    "level", "message", "error",
+})
+
+
+def _operational_reading_key(key: str) -> bool:
+    """A key shaped like per-event telemetry rather than a durable setting.
+
+    Such a row can appear in structured logs under a bracketed component heading,
+    so it is not independent proof that the surrounding scope is configuration.
+    A second durable setting can still confirm the scope; refusing telemetry keys
+    only preserves more text when the evidence is ambiguous.
+    """
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    parts = [part for part in re.split(r"[_.\-/ ]+", separated.casefold()) if part]
+    return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
+
+
+def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
+    """Telemetry-shaped scalar keys do not independently prove configuration.
+
+    A block-scalar header is different inside YAML: ``message: |`` is explicit
+    YAML structure, not a one-line log field. Under a bracketed INI/log heading
+    it remains ambiguous, so it does not receive that exemption there.
+    """
+    return bool(m and (not _operational_reading_key(m["key"])
+                       or (block_scalar_structure and _yaml_block_scalar_header(m))))
+
+
 def _unambiguous_setting_line(m, line: str) -> bool:
     """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
     return bool(m and (m["op"] == ":" or " " not in m["key"]
@@ -737,7 +788,7 @@ def _positive_settings_context(text: str) -> bool:
             header = True
             continue
         m = _ASSIGN_RE.match(line)
-        if m and _unambiguous_setting_line(m, line):
+        if m and _unambiguous_setting_line(m, line) and _independent_settings_key(m):
             evidence = True
     return header and evidence
 
@@ -774,14 +825,34 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
-def _severity_log_assignment(m) -> bool:
+def _confirmed_yaml_mapping_scope(state: list, confirmed_scopes) -> bool:
+    """Positive evidence that the current parent chain is a YAML mapping.
+
+    The first confirmation scan is optimistic so later independent settings can
+    establish the chain; subsequent passes require that established evidence.
+    """
+    if not state[1]:
+        return False
+    if confirmed_scopes is None:
+        return True
+    section = state[0]
+    path = tuple(p for _indent, p in state[1])
+    segment = state[7] if len(state) > 7 else None
+    return any(("yamlmap", (section, path[:depth]), segment) in confirmed_scopes for depth in range(1, len(path) + 1))
+
+
+def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
-        if (value in {"true", "false"} and key.isupper()
-                and key.casefold() in _SEVERITY_WORDS):
-            return False
+        # Indented scalar keys inside a YAML mapping are nested configuration evidence; otherwise a boolean
+        # log prefix remains ambiguous even when log output indents it after a bracketed heading.
+        if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
+            return not (m["indent"] and in_yaml_scope)
+        # Even `DEBUG: false` outside YAML is ambiguous after a bracketed heading: it can be a real
+        # setting, but it can also be a boolean log message. Treating it as configuration can delete
+        # independent readings, while treating it as a log boundary only preserves more text.
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
         return False
@@ -799,7 +870,7 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 10:
+    while len(state) <= 11:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
@@ -810,9 +881,12 @@ def _config_segment_state(state: list) -> None:
             state.append(None)
     if state[6] is None:
         state[6] = 0
+    if len(state) > 10 and state[10] is None:
+        state[10] = {}
 
 
-def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
+                    confirmed_scopes: set[tuple] | None = None) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -844,18 +918,20 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             current_identity = _scope_identity(state)
             state[10][current_identity] = state[10].get(current_identity, 0) + 1
         _set_log_boundaries(state, _active_log_boundaries(state))
-        if kind == "str":
+        if kind == "yamlscalar":
+            pass
+        elif kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m)
+                        and not _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes))
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m):
+            if kind != "fence" and m is not None and _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes)):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
@@ -874,6 +950,32 @@ def _comment_only_value(m) -> bool:
 
 def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
+    texts = list(texts)
+    yaml_values: dict[tuple, dict[str, set[str]]] = {}
+    scan_state: list = ["", [], {}]
+    for text in texts:
+        for line in (text or "").split("\n"):
+            if not line.strip():
+                continue
+            scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
+            kind = _advance(scan_state, line)
+            scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
+            m = _ASSIGN_RE.match(line)
+            if (kind not in {"fence", "yamlscalar"} and not scan_in_string and m and m["op"] == ":"
+                    and scan_state[0] != _FENCED_SCOPE
+                    and not _TQ_DELIM_RE.search(m["val"])
+                    and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and not _operational_reading_key(m["key"])
+                    and not _spaced_equals_event(m, line, True)
+                    and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))):
+                identity = _scope_identity(scan_state)
+                occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
+                scope = (identity, scan_segment, occurrence)
+                yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
+    yaml_single_key_counts = {
+        scope: sum(1 for values in by_key.values() if len(values) == 1)
+        for scope, by_key in yaml_values.items()
+    }
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
@@ -887,9 +989,10 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             segment = _config_segment(state, line, kind, in_string)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                and _independent_settings_key(m, not state[0] or bool(state[1]))
                 and not _spaced_equals_event(m, line, True)
-                and _distinctive_key(m["key"], m["op"])
-                and state[0] != _FENCED_SCOPE and segment is not None
+                and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
+                and state[0] != _FENCED_SCOPE and kind != "yamlscalar" and segment is not None
                 and (state[0] or state[1]) and not _in_prose_sequence(state)
             )
             if kind == "str":
@@ -907,9 +1010,22 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 continue
             if settings_evidence:
                 identity = _scope_identity(state)
+                occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
+                if m["op"] == ":":
+                    # One colon-form row is also a common log field shape, and nested
+                    # colon headings can be log structure too. Only distinct scalar keys
+                    # in the same contiguous mapping occurrence — not repeated readings
+                    # of one key — prove the mapping strongly enough to admit the
+                    # boolean-setting exception.
+                    corroborated = yaml_single_key_counts.get((identity, segment, occurrence), 0) >= 2
+                    if corroborated:
+                        out.add(("yamlmap", identity, segment))
+                # Singular unambiguous evidence still confirms the scope for ordinary
+                # settings tracking: INI sections use it for spaced options, and YAML
+                # mappings use it to restore indentless sequence parents. The stricter
+                # corroboration gate above is only for boolean severity rows.
                 out.add((identity, segment))
                 if identity[1] and len(state) > 10:
-                    occurrence = state[10].get(identity, 1)
                     out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
@@ -932,7 +1048,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -1046,12 +1162,14 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str) -> dict[str, tuple]:
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
     but an open pre-boundary assignment occurrence is preferred over a later
     log-closed echo."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
@@ -1060,8 +1178,8 @@ def _document_scopes(text: str) -> dict[str, tuple]:
             continue
         prev_opener = state[4] if len(state) > 4 else None
         in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
-        segment = _config_segment(state, line, kind, in_string)
+        kind = _advance(state, line, confirmed_scopes)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
@@ -1423,7 +1541,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1431,6 +1549,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         if kind in {"ini", "yaml"}:
             continue
+        if kind == "yamlscalar":
+            return False
         m = _ASSIGN_RE.match(line)
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
@@ -1490,6 +1610,8 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     """Reconstruct the parser state captured at a scored block boundary."""
     state = [entry[0], list(entry[1]), {}, parser_state[0], parser_state[1], in_string]
     _config_segment_state(state)
+    if len(parser_state) > 2:
+        state[11] = parser_state[2]
     state[6] = segment[0]
     state[7] = segment[1]
     state[8] = bool(segment[2])
@@ -1566,7 +1688,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        _config_segment(state, line, kind, in_string)
+        _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
                 state[0] == opener[1]
@@ -1727,7 +1849,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
                              scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
         parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
-                            scope_state[4] if len(scope_state) > 4 else None)
+                            scope_state[4] if len(scope_state) > 4 else None,
+                            scope_state[11] if len(scope_state) > 11 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)
         defines[i] = minted

@@ -298,6 +298,18 @@ def test_fenced_config_example_not_supersession():
     )
 
 
+def test_fence_marker_with_trailing_text_does_not_close_fence():
+    doc = "[server]\n```\n  INFO: false\n``` end\nconnect_timeout_ms=30000"
+    scope_of = supersession._document_scopes(doc)
+    line = "connect_timeout_ms=30000"
+    assert scope_of[line][0] == supersession._FENCED_SCOPE
+    assert supersession._assignments_tracked(line, supersession._scope_state(scope_of[line])) == {}
+
+    closed = "[server]\n```\n  INFO: false\n```\nconnect_timeout_ms=30000"
+    closed_scopes = supersession._document_scopes(closed)
+    assert closed_scopes[line][0] == "server"
+
+
 def test_dropped_header_reemitted_on_surviving_block():
     # The whole '[database]\nctm = 30000' block is stale once 'ctm = 5000'
     # supersedes it — it still drops, but the '[database]' header the kept
@@ -1849,7 +1861,7 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert "example = \"\"\"" in scored[1]["text"]
 
 
-def test_uppercase_debug_colon_boolean_remains_configuration_setting():
+def test_uppercase_debug_colon_boolean_is_an_ambiguous_log_boundary():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"
     new = "connect_timeout_ms = 5000"
@@ -1862,8 +1874,271 @@ def test_uppercase_debug_colon_boolean_remains_configuration_setting():
         *("ordinary filler row %d" % i for i in range(100)),
     ))
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_uppercase_info_colon_boolean_does_not_hide_earlier_readings():
+    from tameru.compress_context import compress_context
+    old = "worker_ready = false"
+    new = "worker_ready = true"
+    doc = "\n".join((
+        "[worker]",
+        "INFO: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_indented_uppercase_info_colon_boolean_outside_yaml_does_not_hide_earlier_readings():
+    from tameru.compress_context import compress_context
+    old = "worker_ready = false"
+    new = "worker_ready = true"
+    doc = "\n".join((
+        "[worker]",
+        "  INFO: false",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_fenced_boolean_log_example_does_not_hide_later_settings_updates():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "```",
+        "  INFO: false",
+        "```",
+        old,
+        new,
+        *("ordinary filler row %d" % i for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
     assert old not in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_one_off_colon_field_does_not_confirm_boolean_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("    ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  worker:",
+        "    request_id: abc",
+        "    INFO: false",
+        "    telemetry_reading=41",
+        filler,
+        "    telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server", "worker")), 2) not in supersession._confirmed_settings_scopes([doc])
+
+    positive = "server:\n  worker:\n    connect_timeout_ms: 3000\n    retry_limit: 3"
+    positive_scopes = supersession._confirmed_settings_scopes([positive])
+    assert ("yamlmap", ("", ("server", "worker")), 2) in positive_scopes
+
+
+def test_nested_log_heading_does_not_confirm_boolean_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  request_id: abc",
+        "  INFO: false",
+        "  telemetry_reading=41",
+        "  worker:",
+        "    host: alpha",
+        filler,
+        "  telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server",)), 1) not in supersession._confirmed_settings_scopes([doc])
+
+
+def test_operational_key_does_not_corroborate_boolean_yaml_mapping_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        "  request_id: abc",
+        "  INFO: false",
+        "  telemetry_reading=41",
+        filler,
+        "  telemetry_reading=42",
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert "telemetry_reading=41" in result.compressed_text
+    assert "telemetry_reading=42" in result.compressed_text
+    assert ("yamlmap", ("", ("server",)), 1) not in supersession._confirmed_settings_scopes([doc])
+
+    positive = "server:\n  server_port: 8000\n  retry_limit: 3"
+    assert ("yamlmap", ("", ("server",)), 1) in supersession._confirmed_settings_scopes([positive])
+
+
+def test_yaml_block_scalar_still_confirms_indentless_sequence_scope():
+    text = "notes:\n  description: |\n    detail\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  description: |",
+        "    detail",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
+def test_yaml_block_scalar_assignments_are_content_not_settings():
+    scored = [
+        {"id": 0, "text": "notes:\n  message: |"},
+        {"id": 1, "text": "    telemetry_reading=41"},
+        {"id": 2, "text": "    telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_opening_yaml_block_scalar_does_not_break_later_mapping_scope():
+    text = "message: |\n  narrative\nnotes:\n  server_port: 8000"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+
+def test_yaml_scalar_text_keeps_otherwise_superseded_block():
+    scored = [
+        {"id": 0, "text": "server:\n  server_port: 8000"},
+        {"id": 1, "text": "  telemetry_reading=41\n  message: |\n    narrative text"},
+        {"id": 2, "text": "  telemetry_reading=42"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+    control = [
+        {"id": 0, "text": "server:\n  server_port: 8000"},
+        {"id": 1, "text": "  telemetry_reading=41"},
+        {"id": 2, "text": "  telemetry_reading=42"},
+    ]
+    assert apply_supersession(control, {0, 1, 2}) == {0, 2}
+
+
+def test_valid_yaml_block_scalar_survives_final_compaction():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        "  message: |",
+        "    narrative text",
+        filler,
+    ))
+    result = compress_context(doc, "server_port", ccr=False, citations=False)
+    assert "server_port: 8000" in result.compressed_text
+    assert "message: |" in result.compressed_text
+    assert "narrative text" in result.compressed_text
+
+
+def test_bracketed_log_block_scalar_does_not_confirm_spaced_readings():
+    scored = [
+        {"id": 0, "text": "[server]\nmessage: |"},
+        {"id": 1, "text": "worker_status state=old"},
+        {"id": 2, "text": "worker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1, 2}) == {0, 1, 2}
+
+
+def test_operational_identity_colon_field_does_not_confirm_spaced_readings():
+    from tameru.supersession import apply_supersession
+
+    scored = [
+        {"id": 0, "text": "[server]\nrequest_id: abc\nworker_status state=old"},
+        {"id": 1, "text": "[server]\nrequest_id: def\nworker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_camel_case_operational_identity_field_does_not_confirm_spaced_readings():
+    from tameru.supersession import apply_supersession
+
+    scored = [
+        {"id": 0, "text": "[server]\nrequestId: abc\nworker_status state=old"},
+        {"id": 1, "text": "[server]\nrequestId: def\nworker_status state=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {0, 1}
+
+
+def test_operational_identity_colon_field_preserves_log_readings_end_to_end():
+    from tameru.compress_context import compress_context
+
+    filler = "\n".join("  ordinary filler row %d" % i for i in range(1000))
+    doc = "\n".join((
+        "[server]",
+        "request_id: abc",
+        "worker_status state=old",
+        filler,
+        "worker_status state=new",
+    ))
+    result = compress_context(doc, "worker_status", ccr=False, citations=False)
+    assert "worker_status state=old" in result.compressed_text
+    assert "worker_status state=new" in result.compressed_text
+
+
+def test_telemetry_named_yaml_block_scalar_still_confirms_indentless_sequence_scope():
+    text = "notes:\n  message: |\n    detail\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  message: |",
+        "    detail",
+        "  endpoints:",
+        "  - item",
+        "notes description endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
+def test_one_colon_setting_confirms_spaced_ini_options():
+    scored = [
+        {"id": 0, "text": "[server]\nserver_port: 8000\nredirect_template target=old"},
+        {"id": 1, "text": "[server]\nserver_port: 8001\nredirect_template target=new"},
+    ]
+    assert apply_supersession(scored, {0, 1}) == {1}
 
 
 def test_uppercase_debug_colon_message_still_closes_configuration_scope():
@@ -2118,6 +2393,46 @@ def test_repeated_sequence_scope_cache_preserves_confirmed_list_only():
     rendered = _render(lines, scored, kept)
     assert "notes:\n  endpoints:\n  - alpha_item" in rendered
     assert "notes:\n  endpoints:\n  - prose_item" not in rendered
+
+
+def test_final_retention_preserves_readings_under_colon_log_heading():
+    from tameru.compress_context import compress_context
+    for op in (" = ", ": "):
+        old = f"  worker_ready{op}false"
+        new = f"  worker_ready{op}true"
+        doc = "\n".join((
+            "worker_log:",
+            "  INFO: false",
+            old,
+            new,
+            *("ordinary filler row %d" % i for i in range(100)),
+        ))
+        result = compress_context(doc, "worker_ready", ccr=False, citations=False)
+        assert old in result.compressed_text
+        assert new in result.compressed_text
+
+
+def test_indented_boolean_severity_key_confirms_indentless_sequence_scope():
+    text = "notes:\n  DEBUG: false\n  timeout_ms: 100\n  endpoints:\n  - item"
+    scopes = supersession._confirmed_settings_scopes([text])
+    assert ("yamlseq", "", ("notes",), 1) in scopes
+
+    lines = [
+        "notes:",
+        "  DEBUG: false",
+        "  timeout_ms: 100",
+        "  endpoints:",
+        "  - item",
+        "notes timeout_ms endpoints are now obsolete",
+    ]
+    scored = [
+        {"id": 0, "start": 0, "end": 3, "text": "\n".join(lines[:4]), "tokens": 10, "score": 1},
+        {"id": 1, "start": 4, "end": 4, "text": lines[4], "tokens": 10, "score": 1},
+        {"id": 2, "start": 5, "end": 5, "text": lines[5], "tokens": 10, "score": 1},
+    ]
+    kept = apply_supersession(scored, {0, 1, 2})
+    assert kept == {1, 2}
+    assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
 
 
 def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
