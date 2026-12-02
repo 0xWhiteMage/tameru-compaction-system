@@ -1628,6 +1628,27 @@ def test_ndjson_hex_error_code_keeps_failure_context():
     )
 
 
+def test_ndjson_zero_valued_error_fields_do_not_pull_context():
+    for target in (
+        '{"error":0.0,"code":"XYZZY"}',
+        '{"error":0e0,"code":"XYZZY"}',
+        '{"test_failed":false,"code":"XYZZY"}',
+    ):
+        rows = [
+            '{"kind":"noise%d","value":%d}' % (index % 7, index)
+            for index in range(80)
+        ]
+        rows.extend(['{"event":"context","id":"ctx"}', target])
+        rows.extend(
+            '{"kind":"tail%d","value":%d}' % (index % 7, index)
+            for index in range(80)
+        )
+
+        result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+        assert result.compressed_text == target
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))

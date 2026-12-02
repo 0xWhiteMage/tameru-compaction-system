@@ -15,8 +15,8 @@ _OUTCOME_ERR_ANY_RE = re.compile(
     _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
 )
 _OUTCOME_INERT_ERROR_COUNT_RE = re.compile(
-    r"(?i)(?<![\w])[\"']?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
-    r"\s*[:=]\s*[\"']?(?:0|false|null)(?![\w]|\.\d)[\"']?\s*,?"
+    r"(?i)(?<![\w])[\"']?(?:\w+[_.-])?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
+    r"\s*[:=]\s*[\"']?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?|false|null)(?![\w]|\.\d)[\"']?\s*,?"
 )
 _OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
