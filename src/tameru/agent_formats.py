@@ -932,6 +932,8 @@ def adapt_grep_lines(
     grouped = _grouped_grep_rows(text)
     rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
     original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    grouped_path = None
+    grouped_lineno = 0
     for index, parsed in enumerate(_grep_parse_lines(rows)):
         raw = rows[index]
         original_raw = original_rows[index]
@@ -942,7 +944,17 @@ def adapt_grep_lines(
             other.append(raw)
             continue
         kind, path, lineno, body = parsed
-        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, group))
+        rec_group = group
+        if grouped is not None:
+            # Canonical grouped output has no `--` separators. Adjacent source
+            # lines are the only context-window evidence left; a gap (or a new
+            # heading) starts a new window so context cannot cross it.
+            if path != grouped_path or lineno <= grouped_lineno or lineno > grouped_lineno + 1:
+                group += 1
+            grouped_path = path
+            grouped_lineno = lineno
+            rec_group = group
+        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
     if not per_file:
         return None
     if other:

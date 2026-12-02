@@ -226,6 +226,21 @@ class TestGrep:
         assert not detect_grep_lines(blank)
         assert not detect_grep_lines(empty_group)
 
+    def test_grouped_context_does_not_cross_a_source_line_gap(self):
+        text = "\n".join([
+            "src/core.py  (3 matches)",
+            "  L10: alpha",
+            "  L11- trailing alpha context",
+            "  L20: needle here",
+            "  L30: beta",
+            "  L31- trailing beta context",
+        ])
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None
+        assert "  L20: needle here" in res.text
+        assert "trailing alpha context" not in res.text
+        assert "trailing beta context" not in res.text
+
     def test_oversized_grouped_heading_is_not_grep(self):
         count = "9" * 5000
         huge_count = "src/core.py  (" + count + " matches)\n" + "\n".join(
