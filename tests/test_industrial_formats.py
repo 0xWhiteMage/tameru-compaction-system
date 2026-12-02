@@ -1535,6 +1535,20 @@ def test_ndjson_error_context_stays_in_source_order_when_recompressed():
     assert second.compressed_text == first.compressed_text
 
 
+def test_ndjson_null_error_field_does_not_pull_every_predecessor():
+    rows = []
+    for index in range(20):
+        rows.append('{"id":"noise-%d","error":null}' % index)
+        rows.append('{"id":"match-XYZ-%d","event":"ok","error":null}' % index)
+
+    result = adapt_format("\n".join(rows), "find XYZ")
+
+    assert result.applied
+    assert result.kept_records == 20
+    assert "noise-0" not in result.text
+    assert "match-XYZ-0" in result.text
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))
