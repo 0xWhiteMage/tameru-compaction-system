@@ -1665,3 +1665,23 @@ def test_unscoped_restore_does_not_insert_prose_inside_a_fence():
     out = cc._restored_block(after, ["prose aftermath"], {}, index, lines)
 
     assert out == after + "\nprose aftermath"
+
+
+def test_unscoped_restore_positions_safe_lines_when_another_line_is_unsafe():
+    before = (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "failure hit\n```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(
+        after, ["intro safe context", "prose aftermath"], {}, index, lines
+    )
+
+    assert out == (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\nprose aftermath"
+    )
