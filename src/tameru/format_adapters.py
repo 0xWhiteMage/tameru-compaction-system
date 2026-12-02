@@ -628,7 +628,7 @@ def _adapt_delimited(
     kept = [record for record, hit in zip(records[1:], flags) if hit]
     kept_data = sum(1 for hit, is_data in zip(flags, data_rows) if hit and is_data)
     total = sum(data_rows)
-    if not kept_data or (kept_data == total and not any(gap_rows)):
+    if not kept_data or kept_data == total:
         return _decline(text, format_name, "no selective record match", total_records=total)
     if gap_marker is None:
         result_records = [records[0], *kept]
@@ -666,18 +666,35 @@ def _adapt_delimited_outliers(
     parsed = [_parse_delimited_record(record, delimiter, limits) for record in records]
     if not parsed or any(row is None for row in parsed):
         return _decline(text, format_name, "invalid delimited record", structurally_valid=False)
-    width = len(parsed[0] or [])
-    if width < 2 or any(len(row or []) != width for row in parsed[1:]):
+    gap_rows = [bool(ROW_OMISSION_RE.fullmatch(record)) for record in records]
+    width_rows = [row for row, is_gap in zip(parsed, gap_rows) if not is_gap]
+    width = len(width_rows[0] or []) if width_rows else 0
+    if width < 2 or any(len(row or []) != width for row in width_rows[1:]):
         return _decline(text, format_name, "inconsistent field count", structurally_valid=False)
 
-    data_rows = [row for row in parsed[1:] if row is not None]
+    indexed_data_rows = [
+        (index, row)
+        for index, (row, is_gap) in enumerate(zip(parsed[1:], gap_rows[1:]))
+        if row is not None and not is_gap
+    ]
+    data_rows = [row for _, row in indexed_data_rows]
     total = len(data_rows)
     kept_indices, reason = _select_table_outliers(text, query, delimiter, data_rows)
     if not kept_indices:
         return _decline(text, format_name, reason, total_records=total)
 
     if gap_marker is None:
-        kept_records = [records[1 + index] for index in kept_indices]
+        kept_data_indices = set(kept_indices)
+        kept_record_positions = {
+            record_index
+            for data_index, (record_index, _) in enumerate(indexed_data_rows)
+            if data_index in kept_data_indices
+        }
+        kept_records = [
+            record
+            for index, (record, is_gap) in enumerate(zip(records[1:], gap_rows[1:]))
+            if is_gap or index in kept_record_positions
+        ]
         omitted = total - len(kept_indices)
         result_records = [
             records[0],
@@ -685,9 +702,11 @@ def _adapt_delimited_outliers(
             f"... {omitted} of {total} rows omitted",
         ]
     else:
-        keep_flags = [False] * total
-        for index in kept_indices:
-            keep_flags[index] = True
+        keep_flags = [is_gap for is_gap in gap_rows[1:]]
+        kept_data_indices = set(kept_indices)
+        for data_index, (record_index, _) in enumerate(indexed_data_rows):
+            if data_index in kept_data_indices:
+                keep_flags[record_index] = True
         result_records = [
             records[0],
             *_with_gaps(records[1:], keep_flags, "\n", gap_marker, len(text)),

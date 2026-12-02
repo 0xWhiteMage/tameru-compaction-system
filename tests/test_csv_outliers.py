@@ -73,3 +73,17 @@ def test_distinctive_query_uses_old_path():
     assert result.reason == "header plus exact matching records"
     assert "acct-12," in result.text
     assert "acct-13," not in result.text
+
+
+def test_tsv_outlier_selection_preserves_existing_row_omission_marker():
+    rows = ["job\tqueue\tduration_s\tstatus", "... 10 of 20 rows omitted"]
+    rows.extend(f"job-{i}\tdefault\t{5 + i % 9}\tdone" for i in range(21))
+    rows.append("job-777\tdefault\t3600\ttimeout")
+
+    result = adapt_format("\n".join(rows), "which job timed out")
+
+    assert result.applied
+    assert result.reason == "header plus outlier and matching records"
+    assert "... 10 of 20 rows omitted" in result.text
+    assert "job-777" in result.text
+    assert "job-0\t" not in result.text
