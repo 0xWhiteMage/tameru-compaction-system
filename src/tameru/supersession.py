@@ -752,6 +752,15 @@ def _operational_reading_key(key: str) -> bool:
     return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
 
 
+def _boolean_severity_scalar(m) -> bool:
+    """An uppercase severity key assigning a plain boolean scalar."""
+    if not m:
+        return False
+    value = _code_part(m["val"]).strip().casefold()
+    key = m["key"].strip()
+    return value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS
+
+
 def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
     """Telemetry-shaped scalar keys do not independently prove configuration.
 
@@ -764,9 +773,7 @@ def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
     """
     if not m:
         return False
-    value = _code_part(m["val"]).strip().casefold()
-    key = m["key"].strip()
-    if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
+    if _boolean_severity_scalar(m):
         return bool(m["indent"] and block_scalar_structure)
     return bool(not _operational_reading_key(m["key"])
                 or (block_scalar_structure and _yaml_block_scalar_header(m)))
@@ -797,7 +804,8 @@ def _positive_settings_context(text: str) -> bool:
             header = True
             continue
         m = _ASSIGN_RE.match(line)
-        if m and _unambiguous_setting_line(m, line) and _independent_settings_key(m):
+        if (m and _unambiguous_setting_line(m, line) and not _boolean_severity_scalar(m)
+                and _independent_settings_key(m)):
             evidence = True
     return header and evidence
 

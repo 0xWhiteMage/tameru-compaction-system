@@ -1861,6 +1861,10 @@ def test_multiline_assignment_before_reopened_yaml_heading_keeps_original_scope(
     assert "example = \"\"\"" in scored[1]["text"]
 
 
+def test_indented_boolean_severity_row_is_not_positive_evidence_outside_yaml():
+    assert not supersession._positive_settings_context("[worker]\n  INFO: false")
+
+
 def test_boolean_severity_row_is_not_independent_settings_evidence():
     m = supersession._ASSIGN_RE.match("DEBUG: false")
     assert not supersession._independent_settings_key(m, False)
