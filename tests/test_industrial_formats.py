@@ -1578,6 +1578,32 @@ def test_ndjson_error_context_survives_small_extract_recompression():
     assert second.compressed_text == first.compressed_text
 
 
+def test_ndjson_percentage_measurement_is_failure_context_not_progress_noise():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"disk":"99% capacity"}',
+            '{"event":"failed","code":"XYZZY-778"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False
+    )
+
+    assert result.compressed_text == (
+        '{"disk":"99% capacity"}\n'
+        '{"event":"failed","code":"XYZZY-778"}'
+    )
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))

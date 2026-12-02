@@ -42,10 +42,26 @@ def _include_error_context(
     # import avoids a module cycle because it already imports these adapters.
     from .compress_context import (
         _is_progress_bar,
+        _LETTERS_RE,
         _log_fingerprint,
         _OUTCOME_BAR_RE,
         _outcome_worthy,
+        _PROGRESS_BAR_RE,
+        _PROGRESS_WORD_RE,
     )
+
+    def progress_noise(line: str) -> bool:
+        if not _is_progress_bar(line):
+            return False
+        matches = list(_PROGRESS_BAR_RE.finditer(line))
+        if not matches:
+            return True
+        for match in matches:
+            if match.group(1) is not None or _PROGRESS_WORD_RE.search(line):
+                return True
+            if not _LETTERS_RE.search(line.replace(match.group(0), "", 1)):
+                return True
+        return False
 
     fingerprint_counts: dict[str, int] = {}
     exact_counts: dict[str, int] = {}
@@ -66,7 +82,7 @@ def _include_error_context(
             )
             if (
                 frequency_count * 2 <= len(lines)
-                and not _is_progress_bar(previous)
+                and not progress_noise(previous)
                 and not _OUTCOME_BAR_RE.match(previous)
                 and _outcome_worthy(previous, allow_short=True)
             ):
