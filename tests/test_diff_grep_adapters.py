@@ -219,6 +219,12 @@ class TestGrep:
         short = "src/core.py\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta"
         assert not detect_grep_lines(short)
         assert not detect_grep_lines("Results\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon")
+        mixed = "src/core.py\n  1: alpha\n  L2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        blank = "src/core.py\n  1: alpha\n\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        empty_group = "src/core.py\nsrc/util.py\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        assert not detect_grep_lines(mixed)
+        assert not detect_grep_lines(blank)
+        assert not detect_grep_lines(empty_group)
 
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
