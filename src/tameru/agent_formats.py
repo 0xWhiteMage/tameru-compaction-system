@@ -463,7 +463,6 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     if not lengths:
         return parsed
     longest = max(lengths)
-    rotation_tail = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
