@@ -101,6 +101,18 @@ def test_warm_step_never_acts_without_growth_or_in_prune_mode():
     assert not p.acted and p.gate == "no_runway"
 
 
+@pytest.mark.parametrize("items", [[], [item(0, stock_action="keep")],
+                                    [item(0, stock_action="demote", protected=True)]])
+def test_forecast_without_an_eligible_demotion_stands_down(items):
+    planned = plan(inp(items, event="step", host_mode="compact", warm=True,
+                       H=4, steps_to_trigger=4, growth_tokens_per_step=1000,
+                       prompt_tokens=100_000, trigger_tokens=180_000))
+    assert not planned.acted
+    assert planned.gate == "not_trigger_step"
+    assert len(planned.actions) == len(items)
+    assert all(action.action == "keep" for action in planned.actions)
+
+
 def test_hysteresis_blocks_non_trigger_events():
     items = [item(0)]
     for event in ("cache_cold", "prefix_rewritten"):
