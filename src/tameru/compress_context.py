@@ -66,7 +66,7 @@ from .format_adapters import (
     _TOML_ASSIGNMENT_START_RE,
 )
 from .gap_kind import call_gap_marker, gap_accepts_kind
-from .markers import REDACTED_MARKER, marker_name as _marker_name
+from .markers import REDACTED_MARKER, ROW_OMISSION_RE, marker_name as _marker_name
 from .industrial import (
     IndustrialLimits,
     IndustrialResult,
@@ -317,7 +317,7 @@ _ARTIFACT_NOISE_RES = (
 # wrote. They stay ordinary text, which is what the engine did before 1.10.0.
 _FOLD_LINE_RES = (
     re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted$"),
-    re.compile(r"^[ \t]*\.\.\. \d{1,12} of \d{1,12} rows omitted(?: \([^\r\n)]{0,200}\))?$"),
+    ROW_OMISSION_RE,
     re.compile(r"^[ \t]*\.\.\. \d{1,12} more items$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)$"),
 )

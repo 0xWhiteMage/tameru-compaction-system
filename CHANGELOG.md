@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security: artifact-marker screening stays harness-agnostic — the engine no longer names a host's banner; callers declare their own via the new `artifact_markers` option and get the same sparse-strip, dominant-no-op treatment. ANSI escapes inside a marker can no longer hide it from the scan gate, internal samples screen every marker except the sampler's own elision separators, and a record-boundary fact line is never restored without its record body.
 
 ### Fixed
+- Fix: row-omission provenance lines inside CSV/TSV extracts no longer count as one-field data rows during delimiter detection or width validation, so selective tabular extraction can retain the header, matching row, and omission count instead of falling back to every row.
 - Fix: the recovery API now returns no data instead of raising for non-finite or non-convertible `offset`/`limit` pagination values and non-path `ccr_dir` arguments.
 - Fix: YAML scalar hits inside nested sequences now retain the enclosing sequence record when its indentation span truly contains the hit, without borrowing an unrelated earlier record after a dedented section boundary.
 - Fix: stable keys now preserve input/query field boundaries for caller text containing NUL characters while retaining the existing digest encoding for ordinary no-NUL inputs.

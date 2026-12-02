@@ -1469,6 +1469,27 @@ def test_recompacting_table_extract_preserves_omitted_row_count():
     assert "db-prod-01" in second.compressed_text
 
 
+def test_tsv_row_omission_marker_does_not_force_every_row_retained():
+    rows = ["host\tlatency\tstatus", "... 29 of 30 rows omitted"]
+    rows.extend(f"host-{i}\t10ms\thealthy ordinary state" for i in range(6))
+    rows.append("db-prod-01\t100ms\tXYZZY-778 critical state")
+
+    result = compress_context(
+        "\n".join(rows),
+        "which host has XYZZY-778",
+        ccr=False,
+        citations=False,
+        min_savings_ratio=0,
+    )
+
+    assert not result.fail_open
+    assert result.compressed_text == (
+        "host\tlatency\tstatus\n"
+        "... 29 of 30 rows omitted\n"
+        "db-prod-01\t100ms\tXYZZY-778 critical state"
+    )
+
+
 def test_repeated_toml_array_entries_fail_open_end_to_end():
     noise = "\n".join(f"noise{i} = {i}" for i in range(80))
     text = (

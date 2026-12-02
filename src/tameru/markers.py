@@ -23,6 +23,11 @@ import re
 
 REDACTED_MARKER = "[tameru:redacted]"  # inserted by compress_context(redact_secrets=True)
 
+# Bounded shape of the row-count provenance lines the delimited reducers emit.
+# Width-aware tabular parsers use this to recognise the line as provenance,
+# not as a one-field data row.
+ROW_OMISSION_RE = re.compile(r"^[ \t]*\.\.\. \d{1,12} of \d{1,12} rows omitted(?: \([^\r\n)]{0,200}\))?$")
+
 ENGINE_MARKERS: list[tuple[str, "re.Pattern[str]", str]] = [
     # name, regex, emitting source location
     ("sample_join", re.compile(r"^\[\.\.\.\]$"),

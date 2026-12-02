@@ -24,6 +24,7 @@ from .agent_formats import (
 )
 from .contract_gates import GENERIC_WORDS, distinctive_query_terms
 from .gap_kind import call_gap_marker
+from .markers import ROW_OMISSION_RE
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
@@ -367,7 +368,11 @@ def _detect_delimiter(text: str) -> str | None:
         parsed = [_parse_delimited_record(record, delimiter, FormatLimits()) for record in sample]
         if any(row is None for row in parsed):
             continue
-        widths = [len(row or []) for row in parsed]
+        widths = [
+            len(row or [])
+            for record, row in zip(sample, parsed)
+            if not ROW_OMISSION_RE.fullmatch(record)
+        ]
         if widths and min(widths) >= 2 and len(set(widths)) == 1:
             return delimiter
     return None
@@ -610,15 +615,20 @@ def _adapt_delimited(
     parsed = [_parse_delimited_record(record, delimiter, limits) for record in records]
     if not parsed or any(row is None for row in parsed):
         return _decline(text, format_name, "invalid delimited record", structurally_valid=False)
-    width = len(parsed[0] or [])
-    if width < 2 or any(len(row or []) != width for row in parsed[1:]):
+    gap_rows = [bool(ROW_OMISSION_RE.fullmatch(record)) for record in records]
+    width_rows = [row for row, is_gap in zip(parsed, gap_rows) if not is_gap]
+    width = len(width_rows[0] or []) if width_rows else 0
+    if width < 2 or any(len(row or []) != width for row in width_rows[1:]):
         return _decline(text, format_name, "inconsistent field count", structurally_valid=False)
+    data_rows = [not is_gap for is_gap in gap_rows[1:]]
     flags = [
-        _contains_selector("\t".join(row or []), selectors) for row in parsed[1:]
+        is_gap or _contains_selector("\t".join(row or []), selectors)
+        for row, is_gap in zip(parsed[1:], gap_rows[1:])
     ]
     kept = [record for record, hit in zip(records[1:], flags) if hit]
-    total = max(0, len(records) - 1)
-    if not kept or len(kept) == total:
+    kept_data = sum(1 for hit, is_data in zip(flags, data_rows) if hit and is_data)
+    total = sum(data_rows)
+    if not kept_data or (kept_data == total and not any(gap_rows)):
         return _decline(text, format_name, "no selective record match", total_records=total)
     if gap_marker is None:
         result_records = [records[0], *kept]
@@ -632,7 +642,7 @@ def _adapt_delimited(
         applied=True,
         text=_line_separator(text).join(result_records),
         total_records=total,
-        kept_records=len(kept),
+        kept_records=kept_data,
         reason="header plus exact matching records",
     )
 
