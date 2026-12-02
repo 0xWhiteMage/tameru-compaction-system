@@ -36,14 +36,25 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
     """Add the worthy row immediately preceding each selected failure line."""
     # compress_context owns the shared injection/secret/noise screen; the lazy
     # import avoids a module cycle because it already imports these adapters.
-    from .compress_context import _is_progress_bar, _OUTCOME_BAR_RE, _outcome_worthy
+    from .compress_context import (
+        _is_progress_bar,
+        _log_fingerprint,
+        _OUTCOME_BAR_RE,
+        _outcome_worthy,
+    )
 
+    fingerprint_counts: dict[str, int] = {}
+    for line in lines:
+        fingerprint = _log_fingerprint(line) or line
+        fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
     flags = list(selected)
     for index, (hit, line) in enumerate(zip(selected, lines)):
         if index and hit and _outcome_is_error_line(line):
             previous = lines[index - 1]
+            fingerprint = _log_fingerprint(previous) or previous
             if (
-                not _is_progress_bar(previous)
+                fingerprint_counts[fingerprint] * 2 <= len(lines)
+                and not _is_progress_bar(previous)
                 and not _OUTCOME_BAR_RE.match(previous)
                 and _outcome_worthy(previous, allow_short=True)
             ):

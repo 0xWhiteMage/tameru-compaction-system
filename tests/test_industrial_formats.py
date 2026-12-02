@@ -1565,6 +1565,19 @@ def test_csv_error_context_screen_drops_credential_shaped_row():
     assert "supersecretvalue123" not in result.compressed_text
 
 
+def test_csv_error_context_skips_dominant_stream_template():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(300))
+    rows.append("db-prod-01,failed XYZZY-778")
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False,
+        min_savings_ratio=0,
+    )
+
+    assert result.compressed_text == "host,status\ndb-prod-01,failed XYZZY-778"
+
+
 def test_pipe_table_error_context_is_kept_with_matching_failure_row():
     rows = ["| host | status |", "|---|---|"]
     rows.extend(f"| host-{index} | ok |" for index in range(80))
