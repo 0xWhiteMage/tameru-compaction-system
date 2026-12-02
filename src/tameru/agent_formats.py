@@ -941,6 +941,8 @@ def adapt_grep_lines(
     more than ``2 * per_file_cap`` matches), keep per file definition lines,
     lines hitting the remaining query words, and the first occurrence of each
     distinct match text (capped at ``per_file_cap`` new distinct lines).
+    ``protected_lines`` are caller-supplied rows whose match or context bodies
+    must survive selection (the engine uses them for protected error exemplars).
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
