@@ -262,6 +262,8 @@ def plan(inp: PlanInput) -> Plan:
         # must leave H + margin_steps of runway after committing; prune mode has no warm act.
         if inp.host_mode != "compact" or inp.growth_tokens_per_step <= 0:
             return _stand_down(inp, "no_runway")
+        if not any(item.stock_action == "demote" and not item.protected for item in inp.items):
+            return _stand_down(inp, "not_trigger_step")
         planned = _plan_compact(inp)
         after = _projected_tokens_after(inp, planned)
         runway = (inp.trigger_tokens - after) / inp.growth_tokens_per_step
