@@ -2233,19 +2233,64 @@ def _fact_superseded_in(
         # not merely unknown positions: veto destructive supersession outright.
         return False
 
-    return any(
-        o != line
-        and _supersedes(
+    def _replacement_scope(o: str):
+        """Scope of the surviving replacement line ``o``, occurrence-aware.
+
+        A literal line can appear both inside a YAML example and as a live setting;
+        the collapsed text-keyed classification then hides the live occurrence and the
+        replacement never counts. When the retained output provably includes the live
+        occurrence — more surviving copies than data-classified occurrences exist — use
+        that occurrence's own scope. Anything ambiguous keeps the collapsed fallback: a
+        text-only preference would mislabel the example copy when it alone survives."""
+        if scope_of is None:
+            return None, False
+        entry = scope_of.get(o)
+        if entry is None or len(entry) <= 7:
+            return entry, False
+        occurrences = entry[7]
+        if len(occurrences) <= 1:
+            return entry, False
+        data_count = sum(1 for e in occurrences if len(e) > 6 and e[6])
+        if data_count == 0 or data_count == len(occurrences):
+            return entry, False
+        surviving = sum(1 for m in marked if m == o)
+        if surviving > data_count:
+            for e in occurrences:
+                if not (len(e) > 6 and e[6]):
+                    return e, True
+        return entry, False
+
+    def _occurrence_section(entry) -> str | None:
+        """The occurrence's own config section, mirroring ``_line_scopes``: the INI/TOML
+        section name or the YAML parent path. Pairing the section with the resolved
+        occurrence keeps the section-mismatch gate honest — the text-keyed ``ls`` lookup
+        reads whichever occurrence collapsed last, which can be the example copy."""
+        if entry is None or len(entry) < 2:
+            return None
+        return entry[0] or "/".join(p for _i, p in entry[1])
+
+    def _check(o: str) -> bool:
+        resolved_scope = None
+        newer_section = ls.get(o)
+        if scope_of is not None:
+            resolved_scope, resolved = _replacement_scope(o)
+            if resolved:
+                section = _occurrence_section(resolved_scope)
+                if section is not None:
+                    newer_section = section
+        elif scope_of is None:
+            resolved_scope = None
+        return _supersedes(
             o,
             line,
             newer_is_later=_later(o),
-            newer_scope=ls.get(o),
+            newer_scope=newer_section,
             older_scope=old_scope,
-            scopes=(scope_of.get(o), scope_of.get(line)) if scope_of is not None else None,
+            scopes=(resolved_scope, scope_of.get(line)) if scope_of is not None else None,
             confirmed_scopes=confirmed_scopes,
         )
-        for o in marked
-    )
+
+    return any(o != line and _check(o) for o in marked)
 
 
 def _fact_variant_present(

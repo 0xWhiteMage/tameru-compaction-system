@@ -1203,21 +1203,16 @@ def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> d
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
-    for line in (text or "").split("\n"):
-        if not line.strip():
+    occ_lists: dict[str, list] = {}
+    for line, entry, special in _document_scope_walk(text, confirmed_scopes, state):
+        if special is not None:
+            occ_lists.setdefault(line, []).append(special)
+            out[line] = special
             continue
-        prev_opener = state[4] if len(state) > 4 else None
-        in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
-        if kind == "fence":
-            out[line] = (_FENCED_SCOPE, (prev_opener or line,))
+        if entry is None:
             continue
-        if kind and kind != "yamlscalar":
-            continue
-        non_setting = kind == "yamlscalar" or state[12] is not None
-        log_closed = bool(len(state) > 8 and state[8])
-        log_boundary = state[9] if len(state) > 9 else None
+        occ_lists.setdefault(line, []).append(entry[2])
+        non_setting, log_closed = entry[0], entry[1]
         previous = out.get(line)
         if previous is not None and len(previous) > 3:
             if len(previous) > 6 and previous[6]:
@@ -1229,13 +1224,73 @@ def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> d
             # that proves it.
             if not non_setting and not previous[3] and log_closed:
                 continue
+        out[line] = entry[2]
+    # Index 7 carries every occurrence's own scope tuple in document order. Positional
+    # consumers read indices 0-6 exactly as before; the final filter uses the list to
+    # resolve which occurrence a retained copy is when the literal line repeats.
+    for line, occ_list in occ_lists.items():
+        entry = out.get(line)
+        if entry is None or len(entry) < 6:
+            continue
+        if len(entry) == 6:
+            # pad the absent non-setting flag so the occurrence list always sits at
+            # index 7 and index-6 truthiness keeps its meaning for positional readers
+            entry = entry + (False,)
+        out[line] = entry + (occ_list,)
+    return out
+
+
+def _document_scope_walk(text: str, confirmed_scopes, state: list):
+    """Yield ``(line, entry, fence_scope)`` per significant occurrence in document order.
+
+    ``entry`` is ``(non_setting, log_closed, scope_tuple)`` for ordinary lines, ``None``
+    for lines the classification skips; ``fence_scope`` carries the fence scope tuple for
+    fence lines (with ``entry`` None). Sharing one walk keeps ``_document_scopes`` and
+    ``_document_occurrences`` consistent by construction."""
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        prev_opener = state[4] if len(state) > 4 else None
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line, confirmed_scopes)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
+        if kind == "fence":
+            yield line, None, (_FENCED_SCOPE, (prev_opener or line,))
+            continue
+        if kind and kind != "yamlscalar":
+            continue
+        non_setting = kind == "yamlscalar" or state[12] is not None
+        log_closed = bool(len(state) > 8 and state[8])
+        log_boundary = state[9] if len(state) > 9 else None
         parent_names = tuple(p for _indent, p in state[1])
         occurrences = tuple(
             state[10].get((state[0], parent_names[:index + 1]), 1)
             for index in range(len(parent_names))
         ) if len(state) > 10 else ()
-        out[line] = ((state[0], tuple(state[1]), segment, log_closed, log_boundary,
-                      occurrences) + ((True,) if non_setting else ()))
+        scope_tuple = ((state[0], tuple(state[1]), segment, log_closed, log_boundary,
+                        occurrences) + ((True,) if non_setting else ()))
+        yield line, (non_setting, log_closed, scope_tuple), None
+
+
+def _document_occurrences(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, list]:
+    """``line → [scope tuples]`` for every occurrence of each significant line, in
+    document order. The text-keyed ``_document_scopes`` collapse cannot distinguish a
+    literal line that appears both inside a YAML example and as a live setting; this
+    per-occurrence view lets the final filter use the original occurrence when the
+    retained output identifies it, falling back to the collapsed classification only
+    for ambiguous matches."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
+    state: list = ["", [], {}]
+    _config_segment_state(state)
+    out: dict[str, list] = {}
+    for line, entry, special in _document_scope_walk(text, confirmed_scopes, state):
+        if special is not None:
+            out.setdefault(line, []).append(special)
+            continue
+        if entry is None:
+            continue
+        out.setdefault(line, []).append(entry[2])
     return out
 
 

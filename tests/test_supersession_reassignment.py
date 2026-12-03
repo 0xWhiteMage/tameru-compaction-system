@@ -2988,3 +2988,53 @@ def test_yaml_sequence_and_scalar_values_survive_reassignment_filtering(prefix, 
     assert not result.fail_open
     assert old in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_mixed_yaml_example_and_live_setting_end_to_end():
+    """The maintainer's exact mixed-document repro: a literal line appearing both in a
+    YAML block-scalar example and as a live setting. The example copy survives as data,
+    and the distinct stale live value is removed because the retained output provably
+    includes the live replacement occurrence."""
+    from tameru import compress_context as cc
+    doc = (
+        "server:\n"
+        "  timeout_ms = 3000\n"
+        "  connect_retries = 7\n"
+        "  timeout_ms = 5000\n"
+        "  check_interval_ms = 100\n"
+        "\n"
+        "note_text: |\n"
+        "  timeout_ms = 5000\n"
+        "\n"
+        + "\n".join(f"ordinary filler row {i}" for i in range(100))
+    )
+    result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
+    # the stale live value is removed — the live replacement occurrence is identifiable
+    # because both copies of the repeated line survive (the example survives as data)
+    assert "3000" not in result.compressed_text
+    assert result.compressed_text.count("5000") == 2
+
+
+def test_mixed_example_occurrence_tracking_shape():
+    """The occurrence-level safety contract: the repeated line carries both a live and a
+    data occurrence in document order, so the final filter can use the live one only
+    when the retained output provably includes it — never on a text-only preference."""
+    from tameru import supersession as ss
+    doc = (
+        "server:\n"
+        "  timeout_ms = 3000\n"
+        "  connect_retries = 7\n"
+        "  timeout_ms = 5000\n"
+        "  check_interval_ms = 100\n"
+        "\n"
+        "note_text: |\n"
+        "  timeout_ms = 5000\n"
+    )
+    cs = ss._confirmed_settings_scopes([doc])
+    scope_of = ss._document_scopes(doc, cs)
+    entry = scope_of.get("  timeout_ms = 5000")
+    assert entry is not None and len(entry) > 7
+    occurrences = entry[7]
+    assert len(occurrences) == 2
+    flags = [bool(len(e) > 6 and e[6]) for e in occurrences]
+    assert flags.count(True) == 1 and flags.count(False) == 1
