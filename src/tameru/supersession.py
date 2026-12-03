@@ -299,6 +299,13 @@ _GENERIC_EQ_KEYS = frozenset(
 
 _SEVERITY_WORDS = {"info", "error", "warn", "warning", "debug", "trace",
                    "fatal", "critical", "panic", "notice"}
+_TYPED_EQUALS_VALUE_RE = re.compile(
+    r"(?:[+-]?(?:0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|"
+    r"\d[\d_]*(?:\.\d[\d_]*)?(?:e[+-]?\d[\d_]*)?|inf|nan)|"
+    r"\d{4}-\d{2}-\d{2}(?:[t ][0-2]\d:[0-5]\d:[0-5]\d(?:\.\d+)?"
+    r"(?:z|[+-][0-2]\d:[0-5]\d)?)?)",
+    re.IGNORECASE,
+)
 
 
 def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
@@ -740,6 +747,13 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
+def _typed_equals_value(value: str) -> bool:
+    """A scalar shape TOML-type configuration can express directly."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return True
+    return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
+
+
 def _severity_log_assignment(m) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if _comment_only_value(m):
@@ -754,10 +768,11 @@ def _severity_log_assignment(m) -> bool:
     if " " not in m["key"]:
         key = m["key"].strip()
         if key.isupper() and key.casefold() in _SEVERITY_WORDS:
-            # A non-boolean uppercase severity assignment is a level plus
-            # message even with ``=``; boolean scalars can still be settings.
-            value = _code_part(m["val"]).strip().casefold()
-            return value not in {"true", "false"}
+            # A plain-message uppercase severity assignment is a level plus
+            # message even with ``=``; typed scalars can still be settings.
+            raw_value = _code_part(m["val"]).strip()
+            value = raw_value.casefold()
+            return value not in {"true", "false"} and not _typed_equals_value(raw_value)
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True

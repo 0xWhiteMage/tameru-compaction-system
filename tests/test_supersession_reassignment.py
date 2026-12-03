@@ -1495,7 +1495,7 @@ def test_uppercase_equals_message_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"
     new = "telemetry_reading = 42"
-    for marker in ("ERROR = connection reset", "ERROR=connection reset"):
+    for marker in ("ERROR = connection reset", "ERROR=connection reset", "ERROR = [net] connection reset"):
         doc = "\n".join((
             "[server]",
             "server_port=8000",
@@ -1524,6 +1524,27 @@ def test_uppercase_comment_only_assignment_stays_configuration_scope():
     result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
     assert old not in result.compressed_text
     assert new in result.compressed_text
+
+
+def test_uppercase_typed_equals_settings_stay_configuration_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout_ms = 30000"
+    new = "connect_timeout_ms = 5000"
+    for marker in (
+        'ERROR = "connection reset"',
+        "ERROR = 500",
+    ):
+        doc = "\n".join((
+            "[server]",
+            "server_port=8000",
+            marker,
+            old,
+            new,
+            *("ordinary filler row %d" % i for i in range(100)),
+        ))
+        result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        assert old not in result.compressed_text, marker
+        assert new in result.compressed_text, marker
 
 
 def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
