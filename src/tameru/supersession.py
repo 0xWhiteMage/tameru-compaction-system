@@ -771,6 +771,9 @@ def _valid_basic_escapes(text: str) -> bool:
         end = pos + 2 + digits
         if end > len(text) or any(ch not in _HEX_DIGITS for ch in text[pos + 2:end]):
             return False
+        codepoint = int(text[pos + 2:end], 16)
+        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            return False
         pos = end
     return True
 

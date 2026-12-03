@@ -1507,6 +1507,8 @@ def test_uppercase_equals_message_closes_configuration_scope():
         'ERROR = """api""" failed reading """settings"""',
         "ERROR = [INFO]",
         'ERROR = """C:\\path\\logs"""',
+        r'ERROR = "\uD800"',
+        r'ERROR = "\U00110000"',
     ):
         doc = "\n".join((
             "[server]",
