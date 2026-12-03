@@ -111,3 +111,15 @@ def test_unicode_separated_log_tag_rows_use_csv_adapter():
     assert not compressed.fail_open
     assert target in compressed.compressed_text
     assert "routine telemetry 18" not in compressed.compressed_text
+
+
+def test_malformed_array_after_unicode_separator_preserves_entire_stream():
+    rows = [
+        f'["ordinary-{i:03}", "routine telemetry"]\u2028["retry",]'
+        for i in range(40)
+    ]
+    rows[17] = '["signal-012", "routine telemetry"]\u2028["retry",]'
+    source = "\n".join(rows)
+    result = compress_context(source, "signal-012", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == source

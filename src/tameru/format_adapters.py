@@ -255,6 +255,7 @@ def _jsonl_candidate_line(line: str, parsed: bool) -> bool:
 
 
 _NONPHYSICAL_JSON_SEPARATORS = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_NONPHYSICAL_JSON_SEPARATOR_RE = re.compile(f"[{_NONPHYSICAL_JSON_SEPARATORS}]")
 
 
 def _ndjson_record_evidence(line: str) -> bool:
@@ -271,6 +272,11 @@ def _ndjson_record_evidence(line: str) -> bool:
             return False
         try:
             _, end = json.JSONDecoder().raw_decode(suffix)
+        except json.JSONDecodeError:
+            # A malformed suffix can still look like JSON rather than a tag.
+            return _jsonl_candidate_line(
+                _NONPHYSICAL_JSON_SEPARATOR_RE.split(suffix, maxsplit=1)[0], False
+            )
         except (ValueError, RecursionError):
             return False
         trailing = suffix[end:].lstrip(" \t")
