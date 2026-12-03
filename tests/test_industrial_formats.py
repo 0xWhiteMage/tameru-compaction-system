@@ -203,6 +203,69 @@ CREATE TABLE archive (id int);
         self.assertNotIn("CREATE TABLE users", result.text)
         self.assertNotIn("CREATE TABLE archive", result.text)
 
+    def test_backslash_quote_boundary_declines_because_sql_dialects_disagree(self):
+        source = "select 'abc\\';\n-- don't\nselect ordinary;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+        compressed = compress_context(source, "target", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_even_backslashes_before_quote_keep_statement_boundary(self):
+        source = "select 'abc\\\\';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_backslash_inside_string_does_not_decline_when_not_before_quote(self):
+        source = "select 'C:\\temp\\file';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_hash_boundary_declines_because_comment_and_temp_table_dialects_disagree(self):
+        source = "select 1; # mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_dash_dash_without_space_declines_because_mysql_parses_operators(self):
+        source = "select 1--1;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_dash_dash_comment_with_space_still_splits_statements(self):
+        source = "select 1; -- mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(
+            result.text,
+            "-- mysql comment ; still comment\nselect 'target';",
+        )
+        self.assertNotIn("select tail", result.text)
+
+    def test_dollar_tag_after_identifier_declines_statement_boundary(self):
+        source = "select a$b$ from t;\nselect 'target';\nselect c$b$ from u;\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_whitespace_separated_dollar_quote_still_splits_statements(self):
+        source = "select $b$abc;$b$;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
