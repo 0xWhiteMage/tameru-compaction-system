@@ -748,8 +748,24 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
+def _whole_triple_quoted_scalar(value: str) -> bool:
+    """The value is one complete TOML triple-quoted scalar."""
+    if len(value) < 6 or value[:3] != value[-3:] or value[:3] not in ("'''", '"""'):
+        return False
+    delimiter = value[:3]
+    inner = value[3:-3]
+    pos = inner.find(delimiter)
+    while pos >= 0:
+        if delimiter == "'''" or not _odd_backslashes(inner, pos):
+            return False
+        pos = inner.find(delimiter, pos + 1)
+    return True
+
+
 def _whole_quoted_scalar(value: str) -> bool:
     """The value is one quoted scalar, not several quoted log fragments."""
+    if _whole_triple_quoted_scalar(value):
+        return True
     if len(value) < 2 or value[0] != value[-1] or value[0] not in "'\"":
         return False
     quote = value[0]
