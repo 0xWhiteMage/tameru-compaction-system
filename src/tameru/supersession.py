@@ -345,15 +345,28 @@ def _norm_assign_value(val: str) -> str:
 
 
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
-    """The current parent chain has positive settings evidence in an ancestor."""
+    """The current parent chain has positive settings evidence in an ancestor.
+
+    A YAML key can hold an indentless sequence (`key:\\n- item`) OR a mapping of
+    named fields, but never both: `settings:\\n  timeout_ms: 100` is a mapping,
+    so a later aligned `- example` under it is prose, not a sequence of
+    `settings`. A parent that already carries a direct mapping field therefore
+    cannot be the sequence this dash belongs to — the dash pops it and the
+    example field beneath the bullet becomes its own scope, instead of
+    shadowing the real setting (`state[11]` records those identities).
+    """
     if not confirmed_scopes or not state[1]:
         return False
+    if len(state) <= 10:
+        return False
+    populated = state[11] if len(state) > 11 and state[11] else {}
     path = tuple(p for _indent, p in state[1])
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
+        and not populated.get((state[0], path[:depth]))
         for depth in range(1, len(path) + 1)
-    ) if len(state) > 10 else False
+    )
 
 
 def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
@@ -765,12 +778,13 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 10:
+    while len(state) <= 11:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
-        elif len(state) == 10:
+        elif len(state) in (10, 11):
+            # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field.
             state.append({})
         else:
             state.append(None)
@@ -815,6 +829,16 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             pass
         else:
             m = _ASSIGN_RE.match(line)
+            # A direct mapping field under the current parent chain means that parent holds a MAPPING, so it can never
+            # also hold an indentless sequence: record it so a later aligned dash pops the parent instead of nesting
+            # an example bullet under it (see `_confirmed_yaml_sequence_context`).
+            if m is not None and state[1] and len(state) > 11 and not _severity_log_assignment(m) \
+                    and not _spaced_equals_event(m, line, True):
+                populated = state[11] if state[11] else {}
+                identity = _scope_identity(state)
+                if identity[1]:
+                    populated[(identity[0], identity[1])] = True
+                state[11] = populated
             if m is not None and _severity_log_assignment(m):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
@@ -1134,6 +1158,83 @@ def _same_setting(k1: str, k2: str, scopes: dict[str, set[str]]) -> bool:
     return b1 == _key_parts(k2)[1] and len(scopes.get(b1, ())) <= 1
 
 
+
+def _block_under_prose_bullet(block_id: int, texts: dict, document_text: str) -> bool:
+    """True when this block sits under a PROSE bullet in the document.
+
+    `settings:\\n  timeout_ms: 100` is a mapping, so the aligned `- example`
+    that follows is prose, and the `timeout_ms: 200` under it is an example —
+    not a reassignment of the live `100`. A YAML key holds either a mapping
+    of named fields or an indentless sequence, never both, so a dash aligned
+    with a parent that already carries a field starts prose.
+
+    Blocks are scored separately, so a block holding only `  timeout_ms: 200`
+    cannot see the bullet above it; this walks the document up to the block's
+    first line instead.
+    """
+    if not document_text:
+        return False
+    lines = document_text.split("\n")
+    # Blocks are ordered and non-overlapping, so the block's lines are the first lines of its own text, found in order.
+    own = [line for line in (texts.get(block_id) or "").split("\n") if line.strip()]
+    if not own:
+        return False
+    first = own[0]
+    # Locate the block's first line in the document, preferring the occurrence after the previous blocks' text.
+    at = -1
+    cursor = 0
+    for line in lines:
+        if cursor < len(lines) and line == first:
+            at = cursor
+            break
+        cursor += 1
+    if at < 0:
+        return False
+    prefix = lines[:at]
+    return _prose_bullet_below("\n".join(prefix + [first]))
+
+
+def _prose_bullet_below(text: str) -> bool:
+    """The last assignment in ``text`` sits under a dash whose parent already held a field."""
+    lines = [line for line in (text or "").split("\n") if line.strip()]
+    if not lines:
+        return False
+    section = ""
+    parents: list[tuple[int, str]] = []
+    populated: set[tuple] = set()
+    under_prose = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("#", ";")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+        popped_populated = False
+        while parents and parents[-1][0] >= indent:
+            if sequence_item and parents[-1][0] == indent:
+                # A dash at the parent's own indent: keep the parent only when it is still a sequence, not a mapping.
+                if (section, tuple(p for _i, p in parents)) in populated:
+                    popped_populated = True
+                    parents.pop()
+                    break
+                break
+            parents.pop()
+        pm = _PARENT_RE.match(line[:_MAX_HEADER_LINE])
+        if pm is not None and _FUNC_DEF_RE.match(line) is None:
+            section = ""
+            parents.append((indent, pm.group("yaml")))
+            under_prose = False
+            continue
+        if sequence_item:
+            under_prose = popped_populated or under_prose
+            continue
+        m = _ASSIGN_RE.match(line)
+        if m is not None and parents and not _severity_log_assignment(m) \
+                and not _spaced_equals_event(m, line, True):
+            populated.add((section, tuple(p for _i, p in parents)))
+    return under_prose
+
+
 def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bool:
     """True when both texts assign the same distinctive key and ``newer``
     gives it a different value — a later definition superseding an earlier
@@ -1145,6 +1246,12 @@ def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bo
     n_scope, o_scope = scopes or (None, None)
     new_kv = _assignments_tracked(newer, _scope_state(n_scope), confirmed_scopes=confirmed_scopes)
     if not new_kv:
+        return False
+    # An example value under a PROSE bullet is not a reassignment of a real setting: `settings:\n  timeout_ms: 100` then
+    # an aligned `- example\n  timeout_ms: 200` keeps the 100, because `settings` already holds a mapping field and so cannot
+    # also hold the sequence the dash would belong to. Without this the example row is unscoped, `_scope_sets` sees a single
+    # scoped parent for the name, and the unscoped example is allowed to match and evict the live setting.
+    if _prose_bullet_below(newer):
         return False
     old_kv = _assignments_tracked(older, _scope_state(o_scope), confirmed_scopes=confirmed_scopes)
     scopes = _scope_sets((new_kv, old_kv))
@@ -1561,6 +1668,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     texts = {i: scored[i].get("text", "") for i in analysis_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
+    # The whole document, in block order, so a block can be judged in the context it actually sits in (`start`/`end` are line
+    # indices; blocks are non-overlapping and ordered). `_block_under_prose_bullet` walks it up to the block's first line.
+    document_text = "\n".join(texts[i] for i in sorted(texts))
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
     for i in kept_ids:
@@ -1669,7 +1779,13 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                     if prev_val != v:
                         superseded_keys.setdefault(prev_id, set()).add(prev_key)
                 base = _key_parts(k)[1]
-                if len(scopes.get(base, ())) <= 1:
+                # An example value under a PROSE bullet does not reassign a real setting. `settings:\n  timeout_ms: 100` holds a
+                # mapping field, so an aligned `- example` bullet is prose, and the `timeout_ms: 200` under it is an example — the
+                # live 100 must survive. The example row is unscoped, so the cross-basename match below would otherwise evict it
+                # (`scopes` holds a single parent for the name, which reads as "the header was lost"). A block that sits under such
+                # a bullet in the document is exempt from that match.
+                under_prose = _block_under_prose_bullet(i, texts, document_text)
+                if len(scopes.get(base, ())) <= 1 and not under_prose:
                     for other in basename_index.get(base, ()):
                         if other == k:
                             continue

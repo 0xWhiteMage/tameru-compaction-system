@@ -2065,3 +2065,18 @@ def test_multiline_settings_evidence_confirms_indentless_sequence_scope():
     kept = apply_supersession(scored, {0, 1, 2})
     assert kept == {1, 2}
     assert scored[1]["emit_prefix"] == ["notes:", "  endpoints:"]
+
+
+def test_prose_bullet_after_populated_mapping_keeps_the_real_setting():
+    """A prose bullet aligned with a populated YAML mapping must not steal the mapping's real field.
+
+    `settings:` already holds a real `timeout_ms: 100`. An aligned `- example` bullet follows, with an
+    example `timeout_ms: 200` under it. A YAML key cannot hold both a mapping of named fields and an
+    indentless sequence, so the dash is prose, not a sequence of `settings`. The compacted output must
+    keep the real 100, not the example 200.
+    """
+    from tameru.compress_context import compress_context
+    doc = "settings:\n  timeout_ms: 100\n- example\n  timeout_ms: 200"
+    result = compress_context(doc, "timeout_ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
