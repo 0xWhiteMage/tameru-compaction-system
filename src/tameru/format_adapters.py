@@ -263,9 +263,18 @@ def _ndjson_record_evidence(line: str) -> bool:
     except json.JSONDecodeError as exc:
         # A nonphysical separator between JSON values is malformed framing,
         # not grounds for sending an otherwise recognizable stream to text.
-        return (exc.msg == "Extra data" and line.lstrip(" \t").startswith(("{", "["))
-                and line[exc.pos] in _NONPHYSICAL_JSON_SEPARATORS
-                and line[exc.pos + 1:].lstrip().startswith(("{", "[")))
+        if (exc.msg != "Extra data" or not line.lstrip(" \t").startswith(("{", "["))
+                or line[exc.pos] not in _NONPHYSICAL_JSON_SEPARATORS):
+            return False
+        suffix = line[exc.pos + 1:].lstrip()
+        if not suffix.startswith(("{", "[")):
+            return False
+        try:
+            _, end = json.JSONDecoder().raw_decode(suffix)
+        except (ValueError, RecursionError):
+            return False
+        trailing = suffix[end:].lstrip(" \t")
+        return not trailing or trailing[0] in _NONPHYSICAL_JSON_SEPARATORS
     except (ValueError, RecursionError):
         return False
 

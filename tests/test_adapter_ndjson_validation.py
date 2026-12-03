@@ -94,3 +94,20 @@ def test_compression_preserves_malformed_unicode_delimited_json_records(separato
     result = compress_context(source, 'signal-012', ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == source
+
+
+def test_unicode_separated_log_tag_rows_use_csv_adapter():
+    separator = "\u2028"
+    rows = [f"[42]{separator}[INFO],routine telemetry {i}" for i in range(40)]
+    target = f"[42]{separator}[INFO],signal-012"
+    rows[17] = target
+    source = "\n".join(["row,detail", *rows])
+    result = adapt_format(source, "signal-012", allow_reports=False)
+    assert result.applied and result.structurally_valid
+    assert result.format == "csv"
+    assert result.text == "row,detail\n" + target
+
+    compressed = compress_context(source, "signal-012", ccr=False, citations=False)
+    assert not compressed.fail_open
+    assert target in compressed.compressed_text
+    assert "routine telemetry 18" not in compressed.compressed_text
