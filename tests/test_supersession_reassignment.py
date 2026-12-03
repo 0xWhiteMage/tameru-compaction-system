@@ -1502,6 +1502,8 @@ def test_uppercase_equals_message_closes_configuration_scope():
         'ERROR = "api" failed reading "settings"',
         "ERROR = #42: status=failed",
         "INFO worker_id= ; status=ready",
+        "ERROR = ; status=failed",
+        "ERROR = {status = 503} ; retry=2",
         'ERROR = """api""" failed reading """settings"""',
         "ERROR = [INFO]",
         'ERROR = """C:\\path\\logs"""',
@@ -1550,7 +1552,11 @@ def test_uppercase_typed_equals_settings_stay_configuration_scope():
         "ERROR = [500, 503]",
         'ERROR = {status = 500, state = "ready"}',
         "ERROR = {states = [500, 503], trace = {enabled = true}}",
-        "DEBUG = ; status=ready",
+        "ERROR = [1979-05-27 07:32:00Z, 500]",
+        "ERROR = {at = 1979-05-27 07:32:00Z}",
+        "ERROR = {status = 503} ; note",
+        r'DEBUG = "\e"',
+        r'DEBUG = "\x41"',
     ):
         doc = "\n".join((
             "[server]",
@@ -1582,19 +1588,20 @@ def test_quoted_severity_constant_keeps_function_scope():
     from tameru.compress_context import compress_context
     old = "    connect_timeout_ms = 30000"
     new = "    connect_timeout_ms = 5000"
-    doc = "\n".join((
-        "def configure():",
-        "    server_port = 8000",
-        '    DEBUG = "verbose"',
-        old,
-        new,
-        *(f"    # ordinary filler row {i}" for i in range(100)),
-    ))
-    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
-    assert result.compressed_text != doc
-    assert not result.fail_open
-    assert old not in result.compressed_text
-    assert new in result.compressed_text
+    for constant in ("verbose", r"\N{SNOWMAN}"):
+        doc = "\n".join((
+            "def configure():",
+            "    server_port = 8000",
+            f'    DEBUG = "{constant}"',
+            old,
+            new,
+            *(f"    # ordinary filler row {i}" for i in range(100)),
+        ))
+        result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        assert result.compressed_text != doc, constant
+        assert not result.fail_open, constant
+        assert old not in result.compressed_text, constant
+        assert new in result.compressed_text, constant
 
 
 def test_multiline_severity_setting_keeps_confirmed_scope():
@@ -1620,6 +1627,47 @@ def test_multiline_severity_setting_keeps_confirmed_scope():
         assert not result.fail_open
         assert old not in result.compressed_text
         assert new in result.compressed_text
+
+
+def test_yaml_semicolon_severity_log_preserves_independent_readings():
+    from tameru.compress_context import compress_context
+    old = "  telemetry_reading = 41"
+    new = "  telemetry_reading = 42"
+    for marker in (
+        "  ERROR = ; status=failed",
+        "  ERROR = {status = 503} ; retry=2",
+    ):
+        doc = "\n".join((
+            "server:",
+            "  server_port: 8000",
+            marker,
+            old,
+            new,
+            *(f"  ordinary filler row {i}" for i in range(100)),
+        ))
+        result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+        assert not result.fail_open, marker
+        assert old in result.compressed_text, marker
+        assert new in result.compressed_text, marker
+
+
+def test_malformed_multiline_severity_log_preserves_independent_readings():
+    from tameru.compress_context import compress_context
+    old = "  telemetry_reading = 41"
+    new = "  telemetry_reading = 42"
+    doc = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        '  ERROR = """closed""" trailing """open',
+        '  junk"""',
+        old,
+        new,
+        *(f"  ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old in result.compressed_text
+    assert new in result.compressed_text
 
 
 def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
