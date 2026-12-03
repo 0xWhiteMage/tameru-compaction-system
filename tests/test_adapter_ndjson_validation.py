@@ -83,3 +83,14 @@ def test_ndjson_allows_record_limit_larger_than_platform_index():
     target = '{"needle": 1}'
     result = adapt_format('{"quiet": 2}\n' + target, 'needle', FormatLimits(max_records=10**30))
     assert result.applied and result.text == target
+
+
+@pytest.mark.parametrize('separator', ['\x85', '\u2028', '\u2029'])
+def test_compression_preserves_malformed_unicode_delimited_json_records(separator):
+    rows = [f'{{"id":"ordinary-{i:03}","detail":"routine telemetry"}}' for i in range(40)]
+    rows[16] = '{"id":"signal-012","detail":"routine telemetry"}'
+    rows[35] = '{"id":"reading-035","id":"duplicate-035"}'
+    source = '\n'.join(separator.join(rows[i:i + 2]) for i in range(0, len(rows), 2))
+    result = compress_context(source, 'signal-012', ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == source

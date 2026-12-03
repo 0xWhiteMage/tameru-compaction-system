@@ -254,15 +254,29 @@ def _jsonl_candidate_line(line: str, parsed: bool) -> bool:
     return _json_numeric_array_shape(rest)
 
 
+_NONPHYSICAL_JSON_SEPARATORS = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _ndjson_record_evidence(line: str) -> bool:
+    try:
+        return json.loads(line) is not None
+    except json.JSONDecodeError as exc:
+        # A nonphysical separator between JSON values is malformed framing,
+        # not grounds for sending an otherwise recognizable stream to text.
+        return (exc.msg == "Extra data" and line.lstrip(" \t").startswith(("{", "["))
+                and line[exc.pos] in _NONPHYSICAL_JSON_SEPARATORS
+                and line[exc.pos + 1:].lstrip().startswith(("{", "[")))
+    except (ValueError, RecursionError):
+        return False
+
+
 def _looks_ndjson(text: str) -> bool:
     lines = list(islice(_iter_json_records(text), 32))
     if len(lines) < 2:
         return False
-    parsed_flags = [_json_loads(line) is not None for line in lines]
-    candidates = sum(_jsonl_candidate_line(line, parsed) for line, parsed in zip(lines, parsed_flags))
-    parsed = sum(parsed_flags)
-    sample = len(lines)
-    return candidates >= max(2, sample // 2) and parsed >= 1
+    record_flags = [_ndjson_record_evidence(line) for line in lines]
+    candidates = sum(_jsonl_candidate_line(line, parsed) for line, parsed in zip(lines, record_flags))
+    return candidates >= max(2, len(lines) // 2) and any(record_flags)
 
 
 def _line_separator(text: str) -> str:
