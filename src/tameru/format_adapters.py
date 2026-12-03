@@ -1196,13 +1196,22 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if quote:
             char = text[index]
             if char == quote:
+                if quote not in {"]", "］", "》"}:
+                    backslashes = 0
+                    probe = index - 1
+                    while probe >= 0 and text[probe] == "\\":
+                        backslashes += 1
+                        probe -= 1
+                    if backslashes % 2:
+                        # SQL dialects disagree on backslash escapes. An odd
+                        # run before a quote closes the literal under the
+                        # standard-conforming reading but not under MySQL's
+                        # default reading, so the boundary is unknowable.
+                        return None
                 if index + 1 < len(text) and text[index + 1] == quote:
                     index += 2
                     continue
                 quote = ""
-            elif char == "\\" and quote not in {"]", "］"} and index + 1 < len(text):
-                index += 2
-                continue
             index += 1
             continue
         if text.startswith("--", index):
@@ -1216,6 +1225,11 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 2
             continue
         char = text[index]
+        if char == "#":
+            # ``#`` starts a MySQL comment but also starts SQL Server
+            # temporary-table identifiers. The boundary grammar is therefore
+            # dialect-dependent; retain the original rather than guessing.
+            return None
         if char in "gGdD" and _SQL_CLIENT_LINE_RE.match(text, index):
             before = index
             while before and text[before - 1] in " \t":

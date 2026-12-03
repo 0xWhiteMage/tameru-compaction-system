@@ -203,6 +203,38 @@ CREATE TABLE archive (id int);
         self.assertNotIn("CREATE TABLE users", result.text)
         self.assertNotIn("CREATE TABLE archive", result.text)
 
+    def test_backslash_quote_boundary_declines_because_sql_dialects_disagree(self):
+        source = "select 'abc\\';\n-- don't\nselect ordinary;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+        compressed = compress_context(source, "target", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_even_backslashes_before_quote_keep_statement_boundary(self):
+        source = "select 'abc\\\\';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_backslash_inside_string_does_not_decline_when_not_before_quote(self):
+        source = "select 'C:\\temp\\file';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_hash_boundary_declines_because_comment_and_temp_table_dialects_disagree(self):
+        source = "select 1; # mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
