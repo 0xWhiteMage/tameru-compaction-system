@@ -747,9 +747,30 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
+def _whole_quoted_scalar(value: str) -> bool:
+    """The value is one quoted scalar, not several quoted log fragments."""
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in "'\"":
+        return False
+    quote = value[0]
+    inner = value[1:-1]
+    if quote == "'":
+        return quote not in inner
+    for index, char in enumerate(inner):
+        if char != quote:
+            continue
+        backslashes = 0
+        pos = index - 1
+        while pos >= 0 and inner[pos] == "\\":
+            backslashes += 1
+            pos -= 1
+        if backslashes % 2 == 0:
+            return False
+    return True
+
+
 def _typed_equals_value(value: str) -> bool:
     """A scalar shape TOML-type configuration can express directly."""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+    if _whole_quoted_scalar(value):
         return True
     return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
 

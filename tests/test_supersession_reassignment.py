@@ -1495,7 +1495,12 @@ def test_uppercase_equals_message_closes_configuration_scope():
     from tameru.compress_context import compress_context
     old = "telemetry_reading = 41"
     new = "telemetry_reading = 42"
-    for marker in ("ERROR = connection reset", "ERROR=connection reset", "ERROR = [net] connection reset"):
+    for marker in (
+        "ERROR = connection reset",
+        "ERROR=connection reset",
+        "ERROR = [net] connection reset",
+        'ERROR = "api" failed reading "settings"',
+    ):
         doc = "\n".join((
             "[server]",
             "server_port=8000",
@@ -1533,6 +1538,7 @@ def test_uppercase_typed_equals_settings_stay_configuration_scope():
     for marker in (
         'ERROR = "connection reset"',
         "ERROR = 500",
+        'ERROR = "api \\"settings\\" failed"',
     ):
         doc = "\n".join((
             "[server]",
