@@ -3038,3 +3038,121 @@ def test_mixed_example_occurrence_tracking_shape():
     assert len(occurrences) == 2
     flags = [bool(len(e) > 6 and e[6]) for e in occurrences]
     assert flags.count(True) == 1 and flags.count(False) == 1
+
+
+def _fact_check(before, line, marked_lines):
+    """Direct harness for the final filter's supersession veto with exact scope context."""
+    from tameru import compress_context as cc
+    from tameru import supersession as ss
+    cs = ss._confirmed_settings_scopes([before])
+    scope_of = ss._document_scopes(before, cs)
+    orig_index = {ln: i for i, ln in enumerate(before.split("\n"))}
+    first_index = {}
+    for i, ln in enumerate(before.split("\n")):
+        first_index.setdefault(ln, i)
+    headers = {}
+    ls = cc._line_scopes(before, headers)
+    return cc._fact_superseded_in(line, marked_lines, orig_index, ls, None, scope_of, cs, first_index)
+
+
+def test_fenced_example_copies_never_count_as_live_replacements():
+    """A repeated line surviving only in fence and YAML scalar copies is documentation,
+    not a live replacement: the stale value must not be superseded on their evidence."""
+    before = (
+        "server:\n"
+        "  timeout_ms = 3000\n"
+        "  timeout_ms = 5000\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "```\n"
+        "  timeout_ms = 5000\n"
+        "```\n"
+    )
+    # two copies survive — indistinguishably the scalar and fenced ones; with fenced
+    # copies misclassified as live this would wrongly read as the live replacement
+    assert not _fact_check(before, "  timeout_ms = 3000", ["  timeout_ms = 5000", "  timeout_ms = 5000"])
+    # all three copies surviving DOES identify the live occurrence — control
+    assert _fact_check(before, "  timeout_ms = 3000", ["  timeout_ms = 5000"] * 3)
+
+
+def test_identical_replacements_across_sections_stay_ambiguous():
+    """Identical live assignments in different sections are interchangeable as text:
+    surviving copies cannot prove which section's occurrence they are, so the
+    replacement must not count for either section."""
+    before = (
+        "alpha:\n"
+        "  timeout_ms = 3000\n"
+        "alpha2:\n"
+        "  timeout_ms = 5000\n"
+        "beta:\n"
+        "  timeout_ms = 5000\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+    )
+    # hmm — scope identity here is yaml parents; alpha2/beta copies are interchangeable
+    # two copies survive: one data plus ONE live, but which section's is unknowable
+    assert not _fact_check(before, "  timeout_ms = 3000", ["  timeout_ms = 5000", "  timeout_ms = 5000"])
+
+
+def test_live_replacement_position_pairs_with_the_resolved_occurrence():
+    """An example copy preceding the stale line must not veto a live replacement that
+    genuinely follows it: ordering uses the resolved occurrence's own position."""
+    before = (
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "server:\n"
+        "  timeout_ms = 3000\n"
+        "  timeout_ms = 5000\n"
+    )
+    assert _fact_check(before, "  timeout_ms = 3000", ["  timeout_ms = 5000", "  timeout_ms = 5000"])
+
+
+def test_identical_settings_in_two_live_sections_end_to_end():
+    """End-to-end, as the maintainer specified: identical replacement text in two live
+    sections plus a YAML example. Retaining the update from one section must never
+    remove the other section's value — the surviving copies cannot prove which
+    section's occurrence they are, so both sections keep their earlier values unless
+    the evidence is unambiguous."""
+    from tameru import compress_context as cc
+    doc = (
+        "alpha:\n"
+        "  timeout_ms = 3000\n"
+        "  alpha_retries = 7\n"
+        "beta:\n"
+        "  timeout_ms = 4000\n"
+        "  beta_interval = 9\n"
+        "alpha2:\n"
+        "  timeout_ms = 5000\n"
+        "beta2:\n"
+        "  timeout_ms = 5000\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "\n"
+        + "\n".join(f"ordinary filler row {i}" for i in range(100))
+    )
+    # neither live section here matches the stale values' sections: nothing may be
+    # superseded, since the interchangeable copies prove nothing about either one
+    result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
+    assert "3000" in result.compressed_text
+    assert "4000" in result.compressed_text
+
+
+def test_unambiguous_single_live_section_still_supersedes_end_to_end():
+    """The positive control for the two-section rule: when the live occurrences share
+    one scope identity, the replacement is unambiguous and the stale value drops."""
+    from tameru import compress_context as cc
+    doc = (
+        "server:\n"
+        "  timeout_ms = 3000\n"
+        "  connect_retries = 7\n"
+        "  timeout_ms = 5000\n"
+        "  check_interval_ms = 100\n"
+        "\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "\n"
+        + "\n".join(f"ordinary filler row {i}" for i in range(100))
+    )
+    result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
+    assert "3000" not in result.compressed_text
+    assert result.compressed_text.count("5000") == 2

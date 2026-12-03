@@ -1207,7 +1207,11 @@ def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> d
     for line, entry, special in _document_scope_walk(text, confirmed_scopes, state):
         if special is not None:
             occ_lists.setdefault(line, []).append(special)
-            out[line] = special
+            # A fence occurrence never clobbers a setting classification: the fence
+            # scope exists to re-home fence-only lines, and a line that also appears
+            # as a live assignment keeps the more informative classification.
+            if line not in out:
+                out[line] = special
             continue
         if entry is None:
             continue

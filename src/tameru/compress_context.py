@@ -2243,22 +2243,36 @@ def _fact_superseded_in(
         that occurrence's own scope. Anything ambiguous keeps the collapsed fallback: a
         text-only preference would mislabel the example copy when it alone survives."""
         if scope_of is None:
-            return None, False
+            return None, None
         entry = scope_of.get(o)
         if entry is None or len(entry) <= 7:
-            return entry, False
+            return entry, None
         occurrences = entry[7]
         if len(occurrences) <= 1:
-            return entry, False
-        data_count = sum(1 for e in occurrences if len(e) > 6 and e[6])
+            return entry, None
+
+        def _is_data(e) -> bool:
+            # Fenced and other short scope entries are documentation, not settings:
+            # they carry no non-setting flag, but a fenced copy is as much data as a
+            # YAML scalar body — counting it as live would let pure-example survivors
+            # pass for the replacement.
+            return len(e) < 6 or (len(e) > 6 and e[6])
+
+        data_count = sum(1 for e in occurrences if _is_data(e))
         if data_count == 0 or data_count == len(occurrences):
-            return entry, False
+            return entry, None
         surviving = sum(1 for m in marked if m == o)
-        if surviving > data_count:
-            for e in occurrences:
-                if not (len(e) > 6 and e[6]):
-                    return e, True
-        return entry, False
+        if surviving <= data_count:
+            return entry, None
+        live = [(i, e) for i, e in enumerate(occurrences) if not _is_data(e)]
+        # Surviving copies provably include a live occurrence, but not WHICH one when
+        # several live occurrences differ: identical assignments in different sections
+        # are interchangeable as text, so resolving to an omitted section's scope would
+        # drop that section's stale value on evidence that never reached the output.
+        first = live[0][1]
+        if any((e[0], e[1]) != (first[0], first[1]) for _i, e in live[1:]):
+            return entry, None
+        return live[0][1], live[0][0]
 
     def _occurrence_section(entry) -> str | None:
         """The occurrence's own config section, mirroring ``_line_scopes``: the INI/TOML
@@ -2272,18 +2286,39 @@ def _fact_superseded_in(
     def _check(o: str) -> bool:
         resolved_scope = None
         newer_section = ls.get(o)
+        newer_is_later = _later(o)
         if scope_of is not None:
-            resolved_scope, resolved = _replacement_scope(o)
-            if resolved:
+            resolved_scope, ordinal = _replacement_scope(o)
+            if ordinal is not None:
                 section = _occurrence_section(resolved_scope)
                 if section is not None:
                     newer_section = section
-        elif scope_of is None:
-            resolved_scope = None
+                # Ordering must pair with the same occurrence too: the text-keyed
+                # bounds span every occurrence, so an early example copy can veto a
+                # live replacement that genuinely follows the stale line. Only the
+                # first and last positions of a repeated line are known exactly; a
+                # middle occurrence's order is unknown rather than wrong.
+                entry = scope_of.get(o)
+                occurrences = entry[7] if entry is not None and len(entry) > 7 else ()
+                bounds = _bounds(o)
+                candidate = _bounds(line)
+                if bounds is not None and candidate is not None and len(occurrences) > 1:
+                    o_first, o_last = bounds
+                    if ordinal == 0:
+                        pos = o_first
+                    elif ordinal == len(occurrences) - 1:
+                        pos = o_last
+                    else:
+                        pos = None
+                    if pos is None:
+                        newer_is_later = None
+                    else:
+                        c_first, c_last = candidate
+                        newer_is_later = True if c_last < pos else (False if pos < c_first else False)
         return _supersedes(
             o,
             line,
-            newer_is_later=_later(o),
+            newer_is_later=newer_is_later,
             newer_scope=newer_section,
             older_scope=old_scope,
             scopes=(resolved_scope, scope_of.get(line)) if scope_of is not None else None,
