@@ -1538,6 +1538,7 @@ def test_uppercase_typed_equals_settings_stay_configuration_scope():
     for marker in (
         'ERROR = "connection reset"',
         "ERROR = 500",
+        "ERROR = 12:34:56",
         'ERROR = "api \\"settings\\" failed"',
     ):
         doc = "\n".join((
