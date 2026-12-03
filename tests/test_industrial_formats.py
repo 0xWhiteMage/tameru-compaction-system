@@ -253,6 +253,19 @@ CREATE TABLE archive (id int);
         )
         self.assertNotIn("select tail", result.text)
 
+    def test_dollar_tag_after_identifier_declines_statement_boundary(self):
+        source = "select a$b$ from t;\nselect 'target';\nselect c$b$ from u;\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_whitespace_separated_dollar_quote_still_splits_statements(self):
+        source = "select $b$abc;$b$;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):

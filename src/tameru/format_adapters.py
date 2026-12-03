@@ -1261,6 +1261,10 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if char == "$":
             match = _SQL_DOLLAR_TAG_RE.match(text, index)
             if match:
+                if index and text[index - 1] not in " \t\r\n(,":
+                    # PostgreSQL treats a tag immediately after an identifier
+                    # as identifier text, not as a dollar-quote opener.
+                    return None
                 tag = match.group(0)
                 close = text.find(tag, match.end())
                 if close < 0:
