@@ -795,6 +795,54 @@ def _typed_equals_value(value: str) -> bool:
     return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
 
 
+_TOML_VALUE_TOKEN_RE = re.compile(r'''(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^ \t,\[\]{}="'#]+)''')
+_TOML_INLINE_KEY_PART = r'''(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')'''
+_TOML_INLINE_KEY_RE = re.compile(rf"{_TOML_INLINE_KEY_PART}(?:[ \t]*\.[ \t]*{_TOML_INLINE_KEY_PART})*[ \t]*=")
+
+
+def _typed_equals_collection(value: str) -> bool:
+    """Recognize a bounded, complete TOML array or inline table, not a log tag."""
+    if len(value) > 4096 or not value.startswith(("[", "{")):
+        return False
+    stack = [("]", "array_start") if value[0] == "[" else ("}", "table_start")]
+    pos = 1
+    while stack:
+        while pos < len(value) and value[pos] in " \t":
+            pos += 1
+        if pos == len(value):
+            return False
+        close, phase = stack[-1]
+        char = value[pos]
+        if char == close and phase in {"array_start", "table_start", "after"}:
+            stack.pop()
+            pos += 1
+        elif phase == "after":
+            if char != ",":
+                return False
+            stack[-1] = (close, "array_start" if close == "]" else "key")
+            pos += 1
+        elif phase in {"table_start", "key"}:
+            key = _TOML_INLINE_KEY_RE.match(value, pos)
+            if key is None:
+                return False
+            stack[-1] = (close, "value")
+            pos = key.end()
+        else:
+            stack[-1] = (close, "after")
+            if char in "[{":
+                stack.append(("]", "array_start") if char == "[" else ("}", "table_start"))
+                pos += 1
+            else:
+                token = _TOML_VALUE_TOKEN_RE.match(value, pos)
+                if token is None:
+                    return False
+                item = token.group()
+                if item not in {"true", "false"} and not _typed_equals_value(item):
+                    return False
+                pos = token.end()
+    return pos == len(value)
+
+
 def _severity_comment_is_event(value: str) -> bool:
     if value.startswith(";"):
         return _EVENT_SEMICOLON_FIELD_RE.match(value, 1) is not None
@@ -807,10 +855,16 @@ def _severity_comment_is_event(value: str) -> bool:
     return _FIELD_START_RE.match(tail) is not None
 
 
-def _severity_log_assignment(m, in_setting_scope: bool = False) -> bool:
+def _severity_log_assignment(m, in_setting_scope: bool = False, *, in_code_scope: bool = False,
+                             opens_multiline: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
-    if _comment_only_value(m) and not _severity_comment_is_event(m["val"].lstrip()):
-        return False
+    if _comment_only_value(m):
+        payload = m["val"].lstrip()
+        if (in_setting_scope and m["op"] == "=" and " " not in m["key"]
+                and payload.startswith(";")):
+            return False
+        if not _severity_comment_is_event(payload):
+            return False
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
@@ -822,12 +876,19 @@ def _severity_log_assignment(m, in_setting_scope: bool = False) -> bool:
         key = m["key"].strip()
         if key.isupper() and key.casefold() in _SEVERITY_WORDS:
             # A plain-message uppercase severity assignment is a level plus
-            # message even with ``=``; only confirmed settings scopes can
-            # interpret typed scalars as settings.
+            # message even with ``=``. Complete typed values in a recognized
+            # setting/code scope do not break it; complete collections are
+            # settings only in a confirmed settings scope.
             raw_value = _code_part(m["val"]).strip()
             value = raw_value.casefold()
-            return (value not in {"true", "false"}
-                    and not (in_setting_scope and _typed_equals_value(raw_value)))
+            if value in {"true", "false"}:
+                return False
+            if (in_setting_scope or in_code_scope) and _typed_equals_value(raw_value):
+                return False
+            return not (in_setting_scope and (
+                (opens_multiline and raw_value.startswith(('"""', "'''")))
+                or _typed_equals_collection(raw_value)
+            ))
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True
@@ -885,18 +946,22 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         _set_log_boundaries(state, _active_log_boundaries(state))
         in_setting_scope = (confirmed_scopes is not None and not state[8]
                             and (_scope_identity(state), state[7]) in confirmed_scopes)
+        in_code_scope = any(name.startswith(("fn ", "cls ")) for _indent, name in state[1])
         if kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m, in_setting_scope)
+                        and not _severity_log_assignment(
+                            m, in_setting_scope, in_code_scope=in_code_scope,
+                            opens_multiline=True)
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m, in_setting_scope):
+            if m is not None and _severity_log_assignment(
+                    m, in_setting_scope, in_code_scope=in_code_scope):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
