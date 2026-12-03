@@ -2323,7 +2323,16 @@ def _fact_superseded_in(
                     else:
                         pos = None
                     c_first, c_last = candidate
-                    if pos is None:
+                    if c_first != c_last and not any(
+                        m in o.casefold() for m in _SUPERSESSION_MARKERS
+                    ):
+                        # The repeated-candidate veto stands ahead of any positional
+                        # refinement: proving the update comes later does not prove it
+                        # replaces every identical older line — one may belong to a
+                        # different section still in effect, and line-level deletion
+                        # cannot distinguish them.
+                        pass
+                    elif pos is None:
                         # A middle copy's exact position is unknown, but the outer
                         # bounds still prove the order when the candidate lies
                         # entirely outside them: before every copy means before this

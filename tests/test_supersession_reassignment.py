@@ -3261,3 +3261,27 @@ def test_middle_copy_after_every_copy_never_supersedes():
         "timeout_ms = 3000\n"
     )
     assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
+
+
+def test_repeated_stale_assignment_in_two_sections_never_drops_on_one_update():
+    """The same older assignment in two sections, only one of them updated: proving
+    the update comes later does not prove it replaces every identical older line —
+    the other section's value is still in effect and line-level deletion cannot
+    distinguish the copies. The repeated-candidate veto stands ahead of any
+    positional refinement of the replacement's position."""
+    before = (
+        "[beta]\n"
+        "timeout_ms = 3000\n"
+        "beta_interval = 9\n"
+        "[alpha]\n"
+        "timeout_ms = 3000\n"
+        "connect_retries = 7\n"
+        "```\n"
+        "timeout_ms = 5000\n"
+        "```\n"
+        "[alpha]\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+    )
+    assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
