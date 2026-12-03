@@ -3156,3 +3156,51 @@ def test_unambiguous_single_live_section_still_supersedes_end_to_end():
     result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
     assert "3000" not in result.compressed_text
     assert result.compressed_text.count("5000") == 2
+
+
+def test_fully_retained_update_in_the_candidates_own_section_supersedes():
+    """When every copy of the replacement survives, each live section's update provably
+    reached the output, so interchangeable copies are no longer ambiguous: the occurrence
+    in the candidate's own section is proven evidence. The stale value in that section
+    drops, while a stale value in a section with no surviving replacement is kept."""
+    from tameru import compress_context as cc
+    doc = (
+        "alpha:\n"
+        "  timeout_ms = 3000\n"
+        "  alpha_retries = 7\n"
+        "  timeout_ms = 5000\n"
+        "  alpha_interval = 3\n"
+        "beta:\n"
+        "  timeout_ms = 5000\n"
+        "  beta_interval = 9\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "\n"
+        + "\n".join(f"ordinary filler row {i}" for i in range(100))
+    )
+    result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
+    assert result.compressed_text.count("5000") == 3
+    assert "3000" not in result.compressed_text
+
+
+def test_fully_retained_update_still_protects_sections_without_a_replacement():
+    """The all-copies-survive resolution must not leak across sections: a stale value
+    in a section that has no live replacement occurrence keeps its earlier value."""
+    from tameru import compress_context as cc
+    doc = (
+        "alpha:\n"
+        "  timeout_ms = 3000\n"
+        "  alpha_retries = 7\n"
+        "beta:\n"
+        "  timeout_ms = 5000\n"
+        "  beta_interval = 9\n"
+        "gamma:\n"
+        "  timeout_ms = 5000\n"
+        "  gamma_interval = 4\n"
+        "notes: |\n"
+        "  timeout_ms = 5000\n"
+        "\n"
+        + "\n".join(f"ordinary filler row {i}" for i in range(100))
+    )
+    result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
+    assert "3000" in result.compressed_text

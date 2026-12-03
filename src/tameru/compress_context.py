@@ -2233,7 +2233,16 @@ def _fact_superseded_in(
         # not merely unknown positions: veto destructive supersession outright.
         return False
 
-    def _replacement_scope(o: str):
+    def _occurrence_section(entry) -> str | None:
+        """The occurrence's own config section, mirroring ``_line_scopes``: the INI/TOML
+        section name or the YAML parent path. Pairing the section with the resolved
+        occurrence keeps the section-mismatch gate honest — the text-keyed ``ls`` lookup
+        reads whichever occurrence collapsed last, which can be the example copy."""
+        if entry is None or len(entry) < 2:
+            return None
+        return entry[0] or "/".join(p for _i, p in entry[1])
+
+    def _replacement_scope(o: str, line: str | None = None):
         """Scope of the surviving replacement line ``o``, occurrence-aware.
 
         A literal line can appear both inside a YAML example and as a live setting;
@@ -2271,24 +2280,27 @@ def _fact_superseded_in(
         # drop that section's stale value on evidence that never reached the output.
         first = live[0][1]
         if any((e[0], e[1]) != (first[0], first[1]) for _i, e in live[1:]):
-            return entry, None
+            # Live occurrences span sections. Interchangeable copies cannot prove
+            # which section they came from — unless every copy survived: then each
+            # section's own replacement provably reached the output, so the occurrence
+            # matching the candidate's own section is proven evidence for it.
+            if line is None or surviving < len(occurrences):
+                return entry, None
+            candidate_section = _occurrence_section(scope_of.get(line))
+            matches = [
+                (i, e) for i, e in live if _occurrence_section(e) == candidate_section
+            ]
+            if len(matches) != 1:
+                return entry, None
+            return matches[0][1], matches[0][0]
         return live[0][1], live[0][0]
-
-    def _occurrence_section(entry) -> str | None:
-        """The occurrence's own config section, mirroring ``_line_scopes``: the INI/TOML
-        section name or the YAML parent path. Pairing the section with the resolved
-        occurrence keeps the section-mismatch gate honest — the text-keyed ``ls`` lookup
-        reads whichever occurrence collapsed last, which can be the example copy."""
-        if entry is None or len(entry) < 2:
-            return None
-        return entry[0] or "/".join(p for _i, p in entry[1])
 
     def _check(o: str) -> bool:
         resolved_scope = None
         newer_section = ls.get(o)
         newer_is_later = _later(o)
         if scope_of is not None:
-            resolved_scope, ordinal = _replacement_scope(o)
+            resolved_scope, ordinal = _replacement_scope(o, line)
             if ordinal is not None:
                 section = _occurrence_section(resolved_scope)
                 if section is not None:
