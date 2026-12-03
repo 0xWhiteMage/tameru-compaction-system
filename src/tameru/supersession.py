@@ -576,8 +576,15 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
             # parent holds a mapping (`state[12]`), so `_config_segment` must not record it as a mapping field.
             if len(state) > 12:
                 owners = state[12] if state[12] else {}
-                owners[(state[0], tuple(p for _i, p in state[1]))] = True
+                owner_key = (state[0], tuple(p for _i, p in state[1]))
+                owners[owner_key] = True
                 state[12] = owners
+                # Each accepted dash starts a NEW ITEM of this list (`state[13]`), so two items' fields are different
+                # settings rather than one setting redefined (`_assignments_tracked` appends the item to the scope).
+                if len(state) > 13:
+                    items = state[13] if state[13] else {}
+                    items[owner_key] = items.get(owner_key, 0) + 1
+                    state[13] = items
             break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
@@ -804,14 +811,15 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 12:
+    while len(state) <= 13:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
-        elif len(state) in (10, 11, 12):
+        elif len(state) in (10, 11, 12, 13):
             # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field;
-            # 12: identities that own an indentless sequence (their item fields are not mapping fields).
+            # 12: identities that own an indentless sequence (their item fields are not mapping fields);
+            # 13: the current item index of each such list, so two items are different scopes.
             state.append({})
         else:
             state.append(None)
@@ -989,6 +997,15 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             occurrence = state[10].get(_scope_identity(state), 1)
             if occurrence > 1:
                 parent += "yaml" + str(occurrence)
+        # The active SEQUENCE ITEM is part of the scope: two fields of one indentless list belong to different items, so
+        # `primary:\n- name: alpha\n  timeout_ms: 100\n- name: beta\n  timeout_ms: 200` holds two settings, not one
+        # redefined twice. Without this both fields got the same parent path, so supersession deleted the first when
+        # selection kept the two fields but omitted their dash lines (`state[13]` holds the item index per list owner).
+        if parent and len(state) > 13 and state[13] and state[1]:
+            owner = (state[0], tuple(p for _i, p in state[1]))
+            item = state[13].get(owner, 0)
+            if item:
+                parent += "\x1fitem" + str(item)
         if assignment_shape and parent and presence is not None:
             base = m["key"] + "|" + m["op"] + "|" + m["indent"]
             presence.setdefault(base, set()).add(parent)

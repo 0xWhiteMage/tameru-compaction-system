@@ -2251,3 +2251,39 @@ def test_fence_nested_inside_an_example_bullet_does_not_end_the_example():
     from tameru.compress_context import compress_context
     result = compress_context(doc, "timeout_ms Example build", ccr=False, citations=False)
     assert "timeout_ms: 100" in result.compressed_text
+
+
+def test_two_list_items_keep_their_own_settings_when_the_dashes_are_omitted():
+    """The active sequence ITEM is part of the assignment scope.
+
+    `primary:` owns an indentless list; item alpha has `timeout_ms: 100` and item beta has `timeout_ms: 200`. Both
+    fields share the parent path and mapping occurrence, so without an item index they looked like one setting redefined,
+    and supersession deleted the first when selection kept the two fields but omitted their dash lines.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8",
+        "  primary:", "  - name: alpha", "", "    timeout_ms: 100",
+        "  - name: beta", "", "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout_ms max_workers", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+def test_reopened_mapping_path_does_not_keep_example_prose_context():
+    """Sequence ownership is bound to the heading OCCURRENCE, not just the path.
+
+    A path that first owned a list and later reopens as a mapping must be able to register the new occurrence as
+    populated; otherwise an example bullet under it stays accepted and its value replaces the live setting when
+    selection omits the bullet.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8", "  primary:", "  - name: alpha", "    retries: 3",
+        "", "# Later configuration",
+        "settings:", "  primary:", "  max_workers: 9", "    timeout_ms: 200",
+        "  - Example local", "    timeout_ms: 300",
+    ))
+    result = compress_context(doc, "timeout_ms max_workers", budget_ratio=0.3, ccr=False, citations=False)
+    assert "timeout_ms: 200" in result.compressed_text
