@@ -748,11 +748,40 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_BASIC_ESCAPES = frozenset('btnfr"\\')
+
+
+def _valid_basic_escapes(text: str) -> bool:
+    """Every backslash in a TOML basic string starts a valid escape."""
+    pos = 0
+    while pos < len(text):
+        if text[pos] != "\\":
+            pos += 1
+            continue
+        if pos + 1 >= len(text):
+            return False
+        escape = text[pos + 1]
+        if escape in _BASIC_ESCAPES:
+            pos += 2
+            continue
+        if escape not in {"u", "U"}:
+            return False
+        digits = 4 if escape == "u" else 8
+        end = pos + 2 + digits
+        if end > len(text) or any(ch not in _HEX_DIGITS for ch in text[pos + 2:end]):
+            return False
+        pos = end
+    return True
+
+
 def _whole_triple_quoted_scalar(value: str) -> bool:
     """The value is one complete TOML triple-quoted scalar."""
     if len(value) < 6 or value[:3] != value[-3:] or value[:3] not in ("'''", '"""'):
         return False
     quote = value[0]
+    if quote == '"' and not _valid_basic_escapes(value[3:-3]):
+        return False
     pos = 3
     while (start := value.find(quote, pos)) != -1:
         pos = start + 1
@@ -775,6 +804,8 @@ def _whole_quoted_scalar(value: str) -> bool:
     inner = value[1:-1]
     if quote == "'":
         return quote not in inner
+    if not _valid_basic_escapes(inner):
+        return False
     for index, char in enumerate(inner):
         if char != quote:
             continue

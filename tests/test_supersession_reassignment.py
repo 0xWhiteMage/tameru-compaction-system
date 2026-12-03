@@ -1504,6 +1504,7 @@ def test_uppercase_equals_message_closes_configuration_scope():
         "INFO worker_id= ; status=ready",
         'ERROR = """api""" failed reading """settings"""',
         "ERROR = [INFO]",
+        'ERROR = """C:\\path\\logs"""',
     ):
         doc = "\n".join((
             "[server]",
