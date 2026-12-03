@@ -1606,6 +1606,65 @@ def test_quoted_severity_constant_keeps_function_scope():
         assert new in result.compressed_text, constant
 
 
+def test_python_semicolon_severity_constant_keeps_function_scope():
+    from tameru.compress_context import compress_context
+    old = "    connect_timeout_ms = 30000"
+    new = "    connect_timeout_ms = 5000"
+    for marker in (
+        '    DEBUG = "verbose" ; print_status()',
+        '    DEBUG = "verbose"; print_status()',
+    ):
+        doc = "\n".join((
+            "def configure():",
+            "    server_port = 8000",
+            marker,
+            old,
+            new,
+            *(f"    # ordinary filler row {i}" for i in range(100)),
+        ))
+        result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        assert not result.fail_open, marker
+        assert old not in result.compressed_text, marker
+        assert new in result.compressed_text, marker
+
+
+def test_python_multiline_severity_constant_keeps_function_scope():
+    from tameru.compress_context import compress_context
+    old = "    connect_timeout_ms = 30000"
+    new = "    connect_timeout_ms = 5000"
+    doc = "\n".join((
+        "def configure():",
+        "    server_port = 8000",
+        '    ERROR = """temporary',
+        '    failure text"""',
+        old,
+        new,
+        *(f"    # ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
+def test_escaped_closing_quote_severity_message_preserves_function_readings():
+    from tameru.compress_context import compress_context
+    old = "    telemetry_reading = 41"
+    new = "    telemetry_reading = 42"
+    doc = "\n".join((
+        "def configure():",
+        "    server_port = 8000",
+        '    DEBUG = "verbose\\"',
+        old,
+        new,
+        *(f"    # ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_multiline_severity_setting_keeps_confirmed_scope():
     from tameru.compress_context import compress_context
     old = "connect_timeout value=30000"

@@ -141,11 +141,13 @@ def _single_quote_closes(line: str, i: int, bracket: str | None) -> bool:
     )
 
 
-def _code_comment_pos(line: str, pos: int = 0, semicolon: bool = True) -> int | None:
+def _code_comment_pos(line: str, pos: int = 0, semicolon: bool = True,
+                      semicolon_separator: bool = False) -> int | None:
     """Offset of the ``#``/``;`` that starts a comment — at column 0 or
     right after whitespace — or ``None``. Single- and double-quoted
     literals are skipped, so a ``#`` inside ``\"a # b\"`` is not one."""
-    if pos == 0 and "#" not in line and (not semicolon or ";" not in line):
+    if (pos == 0 and "#" not in line
+            and (not (semicolon or semicolon_separator) or ";" not in line)):
         return None
     dq = sq = False
     prefixed_at: int | None = None
@@ -207,8 +209,11 @@ def _code_comment_pos(line: str, pos: int = 0, semicolon: bool = True) -> int | 
             brackets.append(c)
         elif c in "]})" and brackets and _BRACKET_PAIRS[brackets[-1]] == c:
             brackets.pop()
-        elif c in "#;" and (c == "#" or semicolon) and (i == 0 or line[i - 1] in " \t"):
-            return i
+        elif c in "#;":
+            if c == ";" and semicolon_separator and not brackets:
+                return i
+            if (c == "#" or semicolon) and (i == 0 or line[i - 1] in " \t"):
+                return i
         i += 1
     if prefixed_at is not None and (dq or sq):
         # An unterminated ``r"…"``/``b'…'`` is invalid Python — in a YAML
@@ -220,9 +225,10 @@ def _code_comment_pos(line: str, pos: int = 0, semicolon: bool = True) -> int | 
     return None
 
 
-def _code_part(line: str, semicolon: bool = True) -> str:
-    """The line before its ``#``/``;`` comment, if one starts there."""
-    cm = _code_comment_pos(line, semicolon=semicolon)
+def _code_part(line: str, semicolon: bool = True, semicolon_separator: bool = False) -> str:
+    """The line before its comment or enabled Python statement separator."""
+    cm = _code_comment_pos(line, semicolon=semicolon,
+                           semicolon_separator=semicolon_separator)
     return line[:cm] if cm is not None else line
 
 
@@ -822,6 +828,46 @@ def _whole_quoted_scalar(value: str, validate_escapes: bool = True) -> bool:
     return True
 
 
+def _whole_python_quoted_scalar(value: str) -> bool:
+    """The value is one complete Python quoted scalar."""
+    if len(value) >= 6 and value[:3] == value[-3:] and value[:3] in ("'''", '\"\"\"'):
+        delimiter = value[:3]
+        if _odd_backslashes(value, len(value) - 3):
+            return False
+        inner = value[3:-3]
+        pos = 0
+        while (start := inner.find(delimiter, pos)) != -1:
+            if not _odd_backslashes(inner, start):
+                return False
+            pos = start + 1
+        return True
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in "'\"":
+        return False
+    if _odd_backslashes(value, len(value) - 1):
+        return False
+    quote = value[0]
+    inner = value[1:-1]
+    for index, char in enumerate(inner):
+        if char == quote and not _odd_backslashes(inner, index):
+            return False
+    return True
+
+
+def _unclosed_python_multiline_string_start(value: str) -> bool:
+    """The value is one still-open Python triple-quoted string."""
+    for delimiter in ("'''", '\"\"\"'):
+        if not value.startswith(delimiter):
+            continue
+        inner = value[3:]
+        pos = 0
+        while (start := inner.find(delimiter, pos)) != -1:
+            if not _odd_backslashes(inner, start):
+                return False
+            pos = start + 1
+        return True
+    return False
+
+
 def _valid_open_basic_escapes(text: str) -> bool:
     """TOML escapes so far in a multiline basic string's first line."""
     if _valid_basic_escapes(text):
@@ -853,8 +899,12 @@ def _unclosed_multiline_string_start(value: str) -> bool:
     return False
 
 
-def _typed_equals_value(value: str, validate_escapes: bool = True) -> bool:
-    """A scalar shape TOML-type configuration can express directly."""
+def _typed_equals_value(value: str, validate_escapes: bool = True,
+                        python_strings: bool = False) -> bool:
+    """A scalar shape configuration or Python code can express directly."""
+    if python_strings:
+        return (_whole_python_quoted_scalar(value)
+                or _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None)
     if _whole_quoted_scalar(value, validate_escapes):
         return True
     return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
@@ -962,17 +1012,21 @@ def _severity_log_assignment(m, in_setting_scope: bool = False, *, in_code_scope
             if (ini_semicolon and comment_at is not None
                     and _severity_comment_is_event(m["val"][comment_at:].lstrip())):
                 return True
-            raw_value = _code_part(m["val"], semicolon=ini_semicolon).strip()
+            raw_value = _code_part(m["val"], semicolon=ini_semicolon,
+                                   semicolon_separator=in_code_scope).strip()
             value = raw_value.casefold()
             if value in {"true", "false"}:
                 return False
             if (in_setting_scope or in_code_scope) and _typed_equals_value(
-                    raw_value, validate_escapes=not in_code_scope):
+                    raw_value, validate_escapes=not in_code_scope,
+                    python_strings=in_code_scope):
                 return False
-            return not (in_setting_scope and (
-                (opens_multiline and _unclosed_multiline_string_start(raw_value))
-                or _typed_equals_collection(raw_value)
-            ))
+            python_multiline = (in_code_scope and opens_multiline
+                                and _unclosed_python_multiline_string_start(raw_value))
+            toml_multiline = (in_setting_scope and opens_multiline
+                              and _unclosed_multiline_string_start(raw_value))
+            return not ((in_setting_scope and (toml_multiline or _typed_equals_collection(raw_value)))
+                        or python_multiline)
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True
