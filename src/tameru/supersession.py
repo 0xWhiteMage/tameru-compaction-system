@@ -396,7 +396,11 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
             return "yamlscalar"
         state[11] = None
     lstripped = line.lstrip()
-    indent = len(line) - len(line.lstrip())
+    indent = line_indent
+    if (len(state) > 12 and state[12] is not None and indent <= state[12]
+            and state[3] is None and state[5] is None
+            and not lstripped.startswith(("#", ";"))):
+        state[12] = None
     if lstripped.startswith(("```", "~~~")):
         _close_ended_prose_sequences(state, indent)
     fence = state[3] if len(state) > 3 else None
@@ -573,6 +577,12 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
             state[1].pop()
     sequence_yaml = (sequence_item
                      and _confirmed_yaml_sequence_context(state, confirmed_scopes))
+    if sequence_yaml:
+        _config_segment_state(state)
+    if sequence_yaml and state[12] is None:
+        # A confirmed mapping identifies the list, not a reassignment
+        # history shared by its independent elements.
+        state[12] = indent
     while state[1] and state[1][-1][0] >= indent:
         if (sequence_item and state[1][-1][0] == indent
                 and not state[1][-1][1].startswith(("fn ", "cls "))
@@ -887,7 +897,7 @@ def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 11:
+    while len(state) <= 12:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
@@ -984,7 +994,8 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                     and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                     and not _operational_reading_key(m["key"])
                     and not _spaced_equals_event(m, line, True)
-                    and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))):
+                    and (_distinctive_key(m["key"], m["op"])
+                         or ((not scan_state[0] or scan_state[1]) and _yaml_block_scalar_header(m)))):
                 identity = _scope_identity(scan_state)
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
                 scope = (identity, scan_segment, occurrence)
@@ -1008,7 +1019,8 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                 and _independent_settings_key(m, not state[0] or bool(state[1]))
                 and not _spaced_equals_event(m, line, True)
-                and (_distinctive_key(m["key"], m["op"]) or _yaml_block_scalar_header(m))
+                and (_distinctive_key(m["key"], m["op"])
+                     or ((not state[0] or state[1]) and _yaml_block_scalar_header(m)))
                 and state[0] != _FENCED_SCOPE and kind != "yamlscalar" and segment is not None
                 and (state[0] or state[1]) and not _in_prose_sequence(state)
             )
@@ -1104,6 +1116,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
         assignment_shape = bool(m and not comment_val
                                 and _distinctive_key(m["key"], m["op"])
                                 and state[0] != _FENCED_SCOPE
+                                and state[12] is None
                                 and not _in_prose_sequence(state))
         value_shape = bool(assignment_shape
                            and not _spaced_equals_event(m, line, in_setting_scope))
@@ -1200,26 +1213,29 @@ def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> d
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
-        if kind:
+        if kind and kind != "yamlscalar":
             continue
+        non_setting = kind == "yamlscalar" or state[12] is not None
         log_closed = bool(len(state) > 8 and state[8])
         log_boundary = state[9] if len(state) > 9 else None
         previous = out.get(line)
         if previous is not None and len(previous) > 3:
+            if len(previous) > 6 and previous[6]:
+                continue
             # A repeated exact line can be both a live assignment and a later
             # log echo. Prefer the open occurrence's whole scope: one
             # pre-boundary occurrence is enough evidence that the value really
             # was assigned in the live section, and its segment is the one
             # that proves it.
-            if not previous[3] and log_closed:
+            if not non_setting and not previous[3] and log_closed:
                 continue
         parent_names = tuple(p for _indent, p in state[1])
         occurrences = tuple(
             state[10].get((state[0], parent_names[:index + 1]), 1)
             for index in range(len(parent_names))
         ) if len(state) > 10 else ()
-        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary,
-                     occurrences)
+        out[line] = ((state[0], tuple(state[1]), segment, log_closed, log_boundary,
+                      occurrences) + ((True,) if non_setting else ()))
     return out
 
 
@@ -1328,6 +1344,8 @@ def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bo
     DIFFERENT section is never read as this setting being redefined; a
     side whose scope is unknown compares unscoped, as before."""
     n_scope, o_scope = scopes or (None, None)
+    if any(scope and len(scope) > 6 and scope[6] for scope in (n_scope, o_scope)):
+        return False
     new_kv = _assignments_tracked(newer, _scope_state(n_scope), confirmed_scopes=confirmed_scopes)
     if not new_kv:
         return False
@@ -1532,7 +1550,8 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
                        start_segment_state: tuple[int, int | None, bool] | tuple[int, int | None] | None = None,
-                       start_string_state: str | None = None) -> bool:
+                       start_string_state: str | None = None,
+                       start_parser_state: tuple = ()) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
@@ -1543,6 +1562,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         return False
     state = _scope_state(scope)
     _config_segment_state(state)
+    if len(start_parser_state) > 3:
+        state[11], state[12] = start_parser_state[2:4]
     if start_segment_state is not None:
         state[6], state[7] = start_segment_state[:2]
         if len(start_segment_state) > 2:
@@ -1574,7 +1595,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
                             if confirmed_scopes is not None else positive_settings and scoped)
         if len(state) > 8 and state[8]:
             return False
-        if m and _in_prose_sequence(state):
+        if m and (state[12] is not None or _in_prose_sequence(state)):
             return False
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
@@ -1629,6 +1650,8 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     _config_segment_state(state)
     if len(parser_state) > 2:
         state[11] = parser_state[2]
+    if len(parser_state) > 3:
+        state[12] = parser_state[3]
     state[6] = segment[0]
     state[7] = segment[1]
     state[8] = bool(segment[2])
@@ -1867,7 +1890,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
         string_enters[i] = scope_state[5]
         parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
                             scope_state[4] if len(scope_state) > 4 else None,
-                            scope_state[11] if len(scope_state) > 11 else None)
+                            scope_state[11] if len(scope_state) > 11 else None,
+                            scope_state[12] if len(scope_state) > 12 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)
         defines[i] = minted
@@ -1907,7 +1931,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
     for bid, keys in superseded_keys.items():
         if (keys and set(block_kv[bid]) <= keys
                 and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes,
-                                      segment_enters.get(bid), string_enters.get(bid))):
+                                      segment_enters.get(bid), string_enters.get(bid),
+                                      parser_enters[bid])):
             stale.add(bid)
 
     dependency_enters = {

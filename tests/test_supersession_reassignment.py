@@ -1,5 +1,7 @@
 """Reassignment supersession: a later block assigning a distinctive key a
 different value supersedes the earlier block — last definition wins."""
+import pytest
+
 from tameru import supersession
 from tameru.supersession import _assignments, _supersedes, apply_supersession
 
@@ -2972,3 +2974,17 @@ def test_inlined_gap_counts_as_contiguous_sequence_context():
         gap_marker=InliningGapMarker(lambda omitted, total: "X" * 90),
         total_chars=100,
     ) == "\n".join(lines)
+
+
+@pytest.mark.parametrize("prefix,query,old,new", [
+    ('- First example\n  note_text: |\n    worker_ready = false\n- Second example\n  note_text: |\n    worker_ready = true', 'worker_ready', 'worker_ready = false', 'worker_ready = true'),
+    ('notes:\n  timeout_ms: 100\n  endpoints:\n  - first\n    endpoint_port = 1111\n  - second\n    endpoint_port = 2222', 'endpoint_port', 'endpoint_port = 1111', 'endpoint_port = 2222'),
+    ('[server]\nlog: |\n\nworker_status state=old\n\nworker_status state=new', 'worker_status', 'worker_status state=old', 'worker_status state=new'),
+])
+def test_yaml_sequence_and_scalar_values_survive_reassignment_filtering(prefix, query, old, new):
+    from tameru.compress_context import compress_context
+    text = prefix + '\n' + '\n'.join(f'ordinary filler row {i}' for i in range(100))
+    result = compress_context(text, query, ccr=False, citations=False)
+    assert not result.fail_open
+    assert old in result.compressed_text
+    assert new in result.compressed_text
