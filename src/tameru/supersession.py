@@ -752,14 +752,17 @@ def _whole_triple_quoted_scalar(value: str) -> bool:
     """The value is one complete TOML triple-quoted scalar."""
     if len(value) < 6 or value[:3] != value[-3:] or value[:3] not in ("'''", '"""'):
         return False
-    delimiter = value[:3]
-    inner = value[3:-3]
-    pos = inner.find(delimiter)
-    while pos >= 0:
-        if delimiter == "'''" or not _odd_backslashes(inner, pos):
-            return False
-        pos = inner.find(delimiter, pos + 1)
-    return True
+    quote = value[0]
+    pos = 3
+    while (start := value.find(quote, pos)) != -1:
+        pos = start + 1
+        while pos < len(value) and value[pos] == quote:
+            pos += 1
+        count = pos - start - (quote == '"' and _odd_backslashes(value, start))
+        if count >= 3:
+            # TOML allows one or two literal quotes just before the close.
+            return pos == len(value) and count <= 5
+    return False
 
 
 def _whole_quoted_scalar(value: str) -> bool:
@@ -792,9 +795,21 @@ def _typed_equals_value(value: str) -> bool:
     return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
 
 
-def _severity_log_assignment(m) -> bool:
+def _severity_comment_is_event(value: str) -> bool:
+    if value.startswith(";"):
+        return _EVENT_SEMICOLON_FIELD_RE.match(value, 1) is not None
+    ref = _NUMERIC_HASH_REF_RE.match(value, 1)
+    if ref is None:
+        return False
+    tail = value[ref.end():].lstrip()
+    if tail.startswith(":"):
+        tail = tail[1:].lstrip()
+    return _FIELD_START_RE.match(tail) is not None
+
+
+def _severity_log_assignment(m, in_setting_scope: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
-    if _comment_only_value(m):
+    if _comment_only_value(m) and not _severity_comment_is_event(m["val"].lstrip()):
         return False
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
@@ -807,10 +822,12 @@ def _severity_log_assignment(m) -> bool:
         key = m["key"].strip()
         if key.isupper() and key.casefold() in _SEVERITY_WORDS:
             # A plain-message uppercase severity assignment is a level plus
-            # message even with ``=``; typed scalars can still be settings.
+            # message even with ``=``; only confirmed settings scopes can
+            # interpret typed scalars as settings.
             raw_value = _code_part(m["val"]).strip()
             value = raw_value.casefold()
-            return value not in {"true", "false"} and not _typed_equals_value(raw_value)
+            return (value not in {"true", "false"}
+                    and not (in_setting_scope and _typed_equals_value(raw_value)))
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True
@@ -839,7 +856,8 @@ def _config_segment_state(state: list) -> None:
         state[6] = 0
 
 
-def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
+                    confirmed_scopes: set[tuple] | None = None) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -865,18 +883,20 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         _set_log_boundaries(state, boundaries)
     else:
         _set_log_boundaries(state, _active_log_boundaries(state))
+        in_setting_scope = (confirmed_scopes is not None and not state[8]
+                            and (_scope_identity(state), state[7]) in confirmed_scopes)
         if kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m)
+                        and not _severity_log_assignment(m, in_setting_scope)
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m):
+            if m is not None and _severity_log_assignment(m, in_setting_scope):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
@@ -905,7 +925,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
             m = _ASSIGN_RE.match(line)
-            segment = _config_segment(state, line, kind, in_string)
+            segment = _config_segment(state, line, kind, in_string, out)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                 and not _spaced_equals_event(m, line, True)
@@ -953,7 +973,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -1057,12 +1077,14 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str) -> dict[str, tuple]:
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
     but an open pre-boundary assignment occurrence is preferred over a later
     log-closed echo."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
@@ -1072,7 +1094,7 @@ def _document_scopes(text: str) -> dict[str, tuple]:
         prev_opener = state[4] if len(state) > 4 else None
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
@@ -1434,7 +1456,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1550,7 +1572,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        _config_segment(state, line, kind, in_string)
+        _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
                 state[0] == opener[1]

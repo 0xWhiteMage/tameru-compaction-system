@@ -1500,6 +1500,9 @@ def test_uppercase_equals_message_closes_configuration_scope():
         "ERROR=connection reset",
         "ERROR = [net] connection reset",
         'ERROR = "api" failed reading "settings"',
+        "ERROR = #42: status=failed",
+        "INFO worker_id= ; status=ready",
+        'ERROR = """api""" failed reading """settings"""',
     ):
         doc = "\n".join((
             "[server]",
@@ -1554,6 +1557,19 @@ def test_uppercase_typed_equals_settings_stay_configuration_scope():
         result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
         assert old not in result.compressed_text, marker
         assert new in result.compressed_text, marker
+
+
+def test_quoted_severity_without_earlier_settings_keeps_both_readings():
+    from tameru.compress_context import compress_context
+    old = "telemetry_reading = 41"
+    new = "telemetry_reading = 42"
+    prefix = ("[server]",)
+    text = "\n".join((*prefix, "DEBUG = \"verbose\"", old, new,
+                      *(f"ordinary filler row {i}" for i in range(100))))
+    result = compress_context(text, "telemetry_reading", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old in result.compressed_text
+    assert new in result.compressed_text
 
 
 def test_repeated_replacement_echo_after_log_boundary_still_supersedes():
