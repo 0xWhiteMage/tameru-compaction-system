@@ -4171,8 +4171,8 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
     orig_index = {ln: i for i, ln in enumerate(before.split("\n"))} if before is not None else None
     orig_first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, orig_index)
-    scope_of = _document_scopes(before) if before is not None else None
     confirmed_scopes = _confirmed_settings_scopes([before]) if before is not None else None
+    scope_of = _document_scopes(before, confirmed_scopes) if before is not None else None
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers) if before is not None else None
     marked = _marked_lines(kept)
@@ -4235,8 +4235,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     index = {ln: i for i, ln in enumerate(before.split("\n"))}
     first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, index)
-    scope_of = _document_scopes(before)
     confirmed_scopes = _confirmed_settings_scopes([before])
+    scope_of = _document_scopes(before, confirmed_scopes)
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers)
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
@@ -4488,9 +4488,9 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
 
     raw_terms = tuple(t for t in _extract_terms(query or "") if len(t) >= 3)
     hit_terms = tuple(t.casefold() for t in raw_terms)
-    scope_of = _document_scopes(original_text) if original_text is not None else None
     confirmed_scopes = (_confirmed_settings_scopes([original_text])
                         if original_text is not None else None)
+    scope_of = _document_scopes(original_text, confirmed_scopes) if original_text is not None else None
     marked = _marked_lines(kept)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``

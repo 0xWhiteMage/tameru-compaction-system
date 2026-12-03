@@ -141,11 +141,13 @@ def _single_quote_closes(line: str, i: int, bracket: str | None) -> bool:
     )
 
 
-def _code_comment_pos(line: str, pos: int = 0) -> int | None:
+def _code_comment_pos(line: str, pos: int = 0, semicolon: bool = True,
+                      semicolon_separator: bool = False) -> int | None:
     """Offset of the ``#``/``;`` that starts a comment — at column 0 or
     right after whitespace — or ``None``. Single- and double-quoted
     literals are skipped, so a ``#`` inside ``\"a # b\"`` is not one."""
-    if pos == 0 and "#" not in line and ";" not in line:
+    if (pos == 0 and "#" not in line
+            and (not (semicolon or semicolon_separator) or ";" not in line)):
         return None
     dq = sq = False
     prefixed_at: int | None = None
@@ -207,22 +209,26 @@ def _code_comment_pos(line: str, pos: int = 0) -> int | None:
             brackets.append(c)
         elif c in "]})" and brackets and _BRACKET_PAIRS[brackets[-1]] == c:
             brackets.pop()
-        elif c in "#;" and (i == 0 or line[i - 1] in " \t"):
-            return i
+        elif c in "#;":
+            if c == ";" and semicolon_separator and not brackets:
+                return i
+            if (c == "#" or semicolon) and (i == 0 or line[i - 1] in " \t"):
+                return i
         i += 1
     if prefixed_at is not None and (dq or sq):
         # An unterminated ``r"…"``/``b'…'`` is invalid Python — in a YAML
         # plain scalar the letter is text and ``"`` content, so a real
         # comment may still follow the quote.
         for j in range(prefixed_at + 1, len(line)):
-            if line[j] in "#;" and line[j - 1] in " \t":
+            if line[j] in "#;" and (line[j] == "#" or semicolon) and line[j - 1] in " \t":
                 return j
     return None
 
 
-def _code_part(line: str) -> str:
-    """The line before its ``#``/``;`` comment, if one starts there."""
-    cm = _code_comment_pos(line)
+def _code_part(line: str, semicolon: bool = True, semicolon_separator: bool = False) -> str:
+    """The line before its comment or enabled Python statement separator."""
+    cm = _code_comment_pos(line, semicolon=semicolon,
+                           semicolon_separator=semicolon_separator)
     return line[:cm] if cm is not None else line
 
 
@@ -299,6 +305,14 @@ _GENERIC_EQ_KEYS = frozenset(
 
 _SEVERITY_WORDS = {"info", "error", "warn", "warning", "debug", "trace",
                    "fatal", "critical", "panic", "notice"}
+_TYPED_EQUALS_VALUE_RE = re.compile(
+    r"(?:[+-]?(?:0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|"
+    r"\d[\d_]*(?:\.\d[\d_]*)?(?:e[+-]?\d[\d_]*)?|inf|nan)|"
+    r"\d{4}-\d{2}-\d{2}(?:[t ][0-2]\d:[0-5]\d:[0-5]\d(?:\.\d+)?"
+    r"(?:z|[+-][0-2]\d:[0-5]\d)?)?|"
+    r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def _severity_prefixed_key(key: str, *, uppercase: bool = False) -> bool:
@@ -740,8 +754,246 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
-def _severity_log_assignment(m) -> bool:
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_BASIC_ESCAPES = frozenset('btnfr"\\e')
+
+
+def _valid_basic_escapes(text: str) -> bool:
+    """Every backslash in a TOML basic string starts a valid escape."""
+    pos = 0
+    while pos < len(text):
+        if text[pos] != "\\":
+            pos += 1
+            continue
+        if pos + 1 >= len(text):
+            return False
+        escape = text[pos + 1]
+        if escape in _BASIC_ESCAPES:
+            pos += 2
+            continue
+        if escape not in {"u", "U", "x"}:
+            return False
+        digits = {"x": 2, "u": 4, "U": 8}[escape]
+        end = pos + 2 + digits
+        if end > len(text) or any(ch not in _HEX_DIGITS for ch in text[pos + 2:end]):
+            return False
+        codepoint = int(text[pos + 2:end], 16)
+        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            return False
+        pos = end
+    return True
+
+
+def _whole_triple_quoted_scalar(value: str, validate_escapes: bool = True) -> bool:
+    """The value is one complete TOML triple-quoted scalar."""
+    if len(value) < 6 or value[:3] != value[-3:] or value[:3] not in ("'''", '"""'):
+        return False
+    quote = value[0]
+    if quote == '"' and validate_escapes and not _valid_basic_escapes(value[3:-3]):
+        return False
+    pos = 3
+    while (start := value.find(quote, pos)) != -1:
+        pos = start + 1
+        while pos < len(value) and value[pos] == quote:
+            pos += 1
+        count = pos - start - (quote == '"' and _odd_backslashes(value, start))
+        if count >= 3:
+            # TOML allows one or two literal quotes just before the close.
+            return pos == len(value) and count <= 5
+    return False
+
+
+def _whole_quoted_scalar(value: str, validate_escapes: bool = True) -> bool:
+    """The value is one quoted scalar, not several quoted log fragments."""
+    if _whole_triple_quoted_scalar(value, validate_escapes):
+        return True
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in "'\"":
+        return False
+    quote = value[0]
+    inner = value[1:-1]
+    if quote == "'":
+        return quote not in inner
+    if validate_escapes and not _valid_basic_escapes(inner):
+        return False
+    for index, char in enumerate(inner):
+        if char != quote:
+            continue
+        backslashes = 0
+        pos = index - 1
+        while pos >= 0 and inner[pos] == "\\":
+            backslashes += 1
+            pos -= 1
+        if backslashes % 2 == 0:
+            return False
+    return True
+
+
+def _whole_python_quoted_scalar(value: str) -> bool:
+    """The value is one complete Python quoted scalar."""
+    if len(value) >= 6 and value[:3] == value[-3:] and value[:3] in ("'''", '\"\"\"'):
+        delimiter = value[:3]
+        if _odd_backslashes(value, len(value) - 3):
+            return False
+        inner = value[3:-3]
+        pos = 0
+        while (start := inner.find(delimiter, pos)) != -1:
+            if not _odd_backslashes(inner, start):
+                return False
+            pos = start + 1
+        return True
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in "'\"":
+        return False
+    if _odd_backslashes(value, len(value) - 1):
+        return False
+    quote = value[0]
+    inner = value[1:-1]
+    for index, char in enumerate(inner):
+        if char == quote and not _odd_backslashes(inner, index):
+            return False
+    return True
+
+
+def _unclosed_python_multiline_string_start(value: str) -> bool:
+    """The value is one still-open Python triple-quoted string."""
+    for delimiter in ("'''", '\"\"\"'):
+        if not value.startswith(delimiter):
+            continue
+        inner = value[3:]
+        pos = 0
+        while (start := inner.find(delimiter, pos)) != -1:
+            if not _odd_backslashes(inner, start):
+                return False
+            pos = start + 1
+        return True
+    return False
+
+
+def _valid_open_basic_escapes(text: str) -> bool:
+    """TOML escapes so far in a multiline basic string's first line."""
+    if _valid_basic_escapes(text):
+        return True
+    if not text.endswith("\\"):
+        return False
+    backslashes = 0
+    pos = len(text) - 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return backslashes % 2 == 1 and _valid_basic_escapes(text[:-1])
+
+
+def _unclosed_multiline_string_start(value: str) -> bool:
+    """The value is one still-open TOML multiline string opener."""
+    for delimiter in ("'''", '\"\"\"'):
+        if not value.startswith(delimiter):
+            continue
+        inner = value[3:]
+        if delimiter == '\"\"\"' and not _valid_open_basic_escapes(inner):
+            return False
+        pos = 0
+        while pos < len(inner):
+            if inner.startswith(delimiter, pos):
+                return False
+            pos += 2 if delimiter == '\"\"\"' and inner[pos] == "\\" else 1
+        return True
+    return False
+
+
+def _typed_equals_value(value: str, validate_escapes: bool = True,
+                        python_strings: bool = False) -> bool:
+    """A scalar shape configuration or Python code can express directly."""
+    if python_strings:
+        return (_whole_python_quoted_scalar(value)
+                or _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None)
+    if _whole_quoted_scalar(value, validate_escapes):
+        return True
+    return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
+
+
+_TOML_VALUE_TOKEN_RE = re.compile(r'''(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^ \t,\[\]{}="'#]+)''')
+_TOML_INLINE_KEY_PART = r'''(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')'''
+_TOML_INLINE_KEY_RE = re.compile(rf"{_TOML_INLINE_KEY_PART}(?:[ \t]*\.[ \t]*{_TOML_INLINE_KEY_PART})*[ \t]*=")
+_TOML_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_TOML_SPACE_TIME_RE = re.compile(
+    r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
+    r"(?:[zZ]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?"
+)
+
+
+def _typed_equals_collection(value: str) -> bool:
+    """Recognize a bounded, complete TOML array or inline table, not a log tag."""
+    if len(value) > 4096 or not value.startswith(("[", "{")):
+        return False
+    stack = [("]", "array_start") if value[0] == "[" else ("}", "table_start")]
+    pos = 1
+    while stack:
+        while pos < len(value) and value[pos] in " \t":
+            pos += 1
+        if pos == len(value):
+            return False
+        close, phase = stack[-1]
+        char = value[pos]
+        if char == close and phase in {"array_start", "table_start", "after"}:
+            stack.pop()
+            pos += 1
+        elif phase == "after":
+            if char != ",":
+                return False
+            stack[-1] = (close, "array_start" if close == "]" else "key")
+            pos += 1
+        elif phase in {"table_start", "key"}:
+            key = _TOML_INLINE_KEY_RE.match(value, pos)
+            if key is None:
+                return False
+            stack[-1] = (close, "value")
+            pos = key.end()
+        else:
+            stack[-1] = (close, "after")
+            if char in "[{":
+                stack.append(("]", "array_start") if char == "[" else ("}", "table_start"))
+                pos += 1
+            else:
+                token = _TOML_VALUE_TOKEN_RE.match(value, pos)
+                if token is None:
+                    return False
+                item = token.group()
+                end = token.end()
+                if _TOML_DATE_RE.fullmatch(item):
+                    spaced = end
+                    while spaced < len(value) and value[spaced] in " \t":
+                        spaced += 1
+                    time_part = _TOML_SPACE_TIME_RE.match(value, spaced)
+                    if time_part is not None and (time_part.end() == len(value)
+                                                  or value[time_part.end()] in " \t,]}"):
+                        combined = value[token.start():time_part.end()]
+                        if _typed_equals_value(combined):
+                            item = combined
+                            end = time_part.end()
+                if item not in {"true", "false"} and not _typed_equals_value(item):
+                    return False
+                pos = end
+    return pos == len(value)
+
+
+def _severity_comment_is_event(value: str) -> bool:
+    if value.startswith(";"):
+        return _EVENT_SEMICOLON_FIELD_RE.match(value, 1) is not None
+    ref = _NUMERIC_HASH_REF_RE.match(value, 1)
+    if ref is None:
+        return False
+    tail = value[ref.end():].lstrip()
+    if tail.startswith(":"):
+        tail = tail[1:].lstrip()
+    return _FIELD_START_RE.match(tail) is not None
+
+
+def _severity_log_assignment(m, in_setting_scope: bool = False, *, in_code_scope: bool = False,
+                             opens_multiline: bool = False, ini_semicolon: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
+    if _comment_only_value(m):
+        payload = m["val"].lstrip()
+        if not _severity_comment_is_event(payload):
+            return False
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
@@ -750,6 +1002,31 @@ def _severity_log_assignment(m) -> bool:
             return False
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
+        key = m["key"].strip()
+        if key.isupper() and key.casefold() in _SEVERITY_WORDS:
+            # A plain-message uppercase severity assignment is a level plus
+            # message even with ``=``. Complete typed values in a recognized
+            # setting/code scope do not break it; complete collections are
+            # settings only in a confirmed settings scope.
+            comment_at = _code_comment_pos(m["val"], semicolon=ini_semicolon)
+            if (ini_semicolon and comment_at is not None
+                    and _severity_comment_is_event(m["val"][comment_at:].lstrip())):
+                return True
+            raw_value = _code_part(m["val"], semicolon=ini_semicolon,
+                                   semicolon_separator=in_code_scope).strip()
+            value = raw_value.casefold()
+            if value in {"true", "false"}:
+                return False
+            if (in_setting_scope or in_code_scope) and _typed_equals_value(
+                    raw_value, validate_escapes=not in_code_scope,
+                    python_strings=in_code_scope):
+                return False
+            python_multiline = (in_code_scope and opens_multiline
+                                and _unclosed_python_multiline_string_start(raw_value))
+            toml_multiline = (in_setting_scope and opens_multiline
+                              and _unclosed_multiline_string_start(raw_value))
+            return not ((in_setting_scope and (toml_multiline or _typed_equals_collection(raw_value)))
+                        or python_multiline)
         return False
     if _severity_prefixed_key(m["key"], uppercase=True):
         return True
@@ -778,7 +1055,8 @@ def _config_segment_state(state: list) -> None:
         state[6] = 0
 
 
-def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
+                    confirmed_scopes: set[tuple] | None = None) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -804,18 +1082,34 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
         _set_log_boundaries(state, boundaries)
     else:
         _set_log_boundaries(state, _active_log_boundaries(state))
+        in_setting_scope = (confirmed_scopes is not None and not state[8]
+                            and (_scope_identity(state), state[7]) in confirmed_scopes)
+        in_code_scope = any(name.startswith(("fn ", "cls ")) for _indent, name in state[1])
+        ini_semicolon = bool(state[0] and not state[1])
         if kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
+                severity_log = bool(m and not _comment_only_value(m)
+                                    and _severity_log_assignment(
+                                        m, in_setting_scope, in_code_scope=in_code_scope,
+                                        opens_multiline=True, ini_semicolon=ini_semicolon))
+                if severity_log and (state[0] or state[1]):
+                    boundaries = _active_log_boundaries(state)
+                    current = _scope_identity(state)
+                    if current not in boundaries:
+                        boundaries.append(current)
+                    _set_log_boundaries(state, boundaries)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m)
+                        and not severity_log
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            if m is not None and _severity_log_assignment(m):
+            if m is not None and _severity_log_assignment(
+                    m, in_setting_scope, in_code_scope=in_code_scope,
+                    ini_semicolon=ini_semicolon):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
@@ -844,7 +1138,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
             m = _ASSIGN_RE.match(line)
-            segment = _config_segment(state, line, kind, in_string)
+            segment = _config_segment(state, line, kind, in_string, out)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                 and not _spaced_equals_event(m, line, True)
@@ -892,7 +1186,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -996,12 +1290,14 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str) -> dict[str, tuple]:
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
     but an open pre-boundary assignment occurrence is preferred over a later
     log-closed echo."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
@@ -1011,7 +1307,7 @@ def _document_scopes(text: str) -> dict[str, tuple]:
         prev_opener = state[4] if len(state) > 4 else None
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind == "fence":
             out[line] = (_FENCED_SCOPE, (prev_opener or line,))
             continue
@@ -1373,7 +1669,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1489,7 +1785,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        _config_segment(state, line, kind, in_string)
+        _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
                 state[0] == opener[1]
