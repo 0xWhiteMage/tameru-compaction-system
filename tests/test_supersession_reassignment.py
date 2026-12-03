@@ -1629,6 +1629,27 @@ def test_multiline_severity_setting_keeps_confirmed_scope():
         assert new in result.compressed_text
 
 
+def test_multiline_severity_line_continuation_keeps_confirmed_scope():
+    from tameru.compress_context import compress_context
+    old = "connect_timeout value=30000"
+    new = "connect_timeout value=5000"
+    doc = "\n".join((
+        "[server]",
+        "server_port = 8000",
+        'ERROR = """temporary\\',
+        'failure text"""',
+        "",
+        old,
+        "",
+        new,
+        *(f"ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old not in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_yaml_semicolon_severity_log_preserves_independent_readings():
     from tameru.compress_context import compress_context
     old = "  telemetry_reading = 41"

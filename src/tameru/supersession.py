@@ -819,13 +819,27 @@ def _whole_quoted_scalar(value: str, validate_escapes: bool = True) -> bool:
     return True
 
 
+def _valid_open_basic_escapes(text: str) -> bool:
+    """TOML escapes so far in a multiline basic string's first line."""
+    if _valid_basic_escapes(text):
+        return True
+    if not text.endswith("\\"):
+        return False
+    backslashes = 0
+    pos = len(text) - 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return backslashes % 2 == 1 and _valid_basic_escapes(text[:-1])
+
+
 def _unclosed_multiline_string_start(value: str) -> bool:
     """The value is one still-open TOML multiline string opener."""
     for delimiter in ("'''", '\"\"\"'):
         if not value.startswith(delimiter):
             continue
         inner = value[3:]
-        if delimiter == '\"\"\"' and not _valid_basic_escapes(inner):
+        if delimiter == '\"\"\"' and not _valid_open_basic_escapes(inner):
             return False
         pos = 0
         while pos < len(inner):
