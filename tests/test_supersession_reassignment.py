@@ -2145,3 +2145,54 @@ def test_supersession_stays_linear_on_a_large_unique_key_configuration():
     supersession.apply_supersession(blocks, set(range(4000)))
     elapsed = time.perf_counter() - started
     assert elapsed < 1.0, f"supersession took {elapsed:.2f}s on 4000 unique settings"
+
+
+def test_nested_example_does_not_erase_a_live_setting_when_the_bullet_is_not_kept():
+    """A populated aligned candidate is a mapping whatever confirms it, so the example cannot become the live value.
+
+    `pool:` already holds `timeout_ms: 100`, then an aligned `- example` follows with its own `timeout_ms: 200`. The
+    bullet block itself may be omitted by selection while both assignments survive; the prose scan then cannot see the
+    bullet, so the populated-candidate rule has to reject the dash on its own.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:",
+        "  max_workers: 8",
+        "  pool:",
+        "",
+        "    timeout_ms: 100",
+        "  - example",
+        "",
+        "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
+def test_live_reassignment_after_a_fenced_example_still_supersedes():
+    """A fenced example must not leave a prose context open for the live document after it.
+
+    The prose scan used a Boolean that stayed set until it saw a parent header, so a live `cache_limit = 200` after a
+    fenced example was treated as prose and could not replace the stale `cache_limit = 100`.
+    """
+    from tameru import supersession
+    fence = "`" * 3
+    doc = "\n".join(("cache_limit = 100", fence, "settings:", "  timeout_ms: 100", "- example",
+                     "  timeout_ms: 200", fence, "cache_limit = 200"))
+    lines = doc.split("\n")
+    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
+    assert 0 not in kept, "the stale 100 must be dropped"
+    assert len(lines) - 1 in kept, "the current 200 must be kept"
+
+
+def test_live_reassignment_after_a_dedented_example_still_supersedes():
+    """A dedent to or above the bullet ends the example, so the live line below it supersedes again."""
+    from tameru import supersession
+    doc = "\n".join(("cache_limit = 100", "settings:", "  timeout_ms: 100", "- example",
+                     "  timeout_ms: 200", "cache_limit = 200"))
+    lines = doc.split("\n")
+    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
+    assert 0 not in kept, "the stale 100 must be dropped"
+    assert len(lines) - 1 in kept, "the current 200 must be kept"

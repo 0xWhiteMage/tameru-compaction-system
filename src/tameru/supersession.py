@@ -377,11 +377,15 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     # `timeout_ms` would erase the other.
     deepest = len(path)
     candidate_populated = populated.get((state[0], path))
+    # A POPULATED aligned candidate is a mapping, never a sequence, whatever confirms it: an ancestor holding settings
+    # cannot make an already-populated child a sequence. So a populated candidate always rejects the dash, and only an
+    # EMPTY candidate may borrow an ancestor's settings evidence (which is what keeps sibling indentless lists distinct).
+    if candidate_populated:
+        return False
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
-        and (depth < deepest or not candidate_populated)
-        for depth in range(1, len(path) + 1)
+        for depth in range(1, deepest + 1)
     )
 
 
@@ -1193,12 +1197,34 @@ def _prose_bullet_lines(text: str) -> set[int]:
     section = ""
     parents: list[tuple[int, str]] = []
     populated: set[tuple] = set()
-    under_prose = False
+    # The bullet whose context we are inside: its indent, so a dedent to or above it ends the example. A Boolean alone kept
+    # marking assignments after the example ended (a dedented live reassignment, or content after a closing fence), which made
+    # `apply_supersession` skip valid reassignments and leave both the stale and the current value in the output.
+    prose_indent: int | None = None
+    fence: str | None = None
     for index, line in enumerate((text or "").split("\n")):
         stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
+        if not stripped:
+            continue
+        lstripped = line.lstrip()
+        # Fenced content is documentation, the same rule `_advance` applies: its lines are not structure, so they neither mark
+        # an example nor end one. A fence also ENDS any prose context open before it — a bullet inside a fence belongs to the
+        # example, not to the live document — and the fence's own content never leaves a context open for what follows it.
+        if fence is not None:
+            if lstripped.startswith(fence):
+                fence = None
+            continue
+        marker = re.match(r"(`{3,}|~{3,})", lstripped)
+        if marker is not None:
+            fence = marker.group(1)
+            prose_indent = None
+            continue
+        if stripped.startswith(("#", ";")):
             continue
         indent = len(line) - len(line.lstrip())
+        # A dedent to or above the bullet ends the example: the line below belongs to the document, not to the bullet.
+        if prose_indent is not None and indent <= prose_indent:
+            prose_indent = None
         sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
         popped_populated = False
         while parents and parents[-1][0] >= indent:
@@ -1215,18 +1241,19 @@ def _prose_bullet_lines(text: str) -> set[int]:
         # A sequence item is checked BEFORE the parent shape: `- example` can look like a heading, and a dash that popped a
         # populated mapping is prose, not a new mapping to descend into.
         if sequence_item and pm is None:
-            under_prose = popped_populated or under_prose
+            if popped_populated:
+                prose_indent = indent
             continue
         if pm is not None and _FUNC_DEF_RE.match(line) is None:
             section = ""
             parents.append((indent, pm.group("yaml")))
-            under_prose = False
+            prose_indent = None
             continue
         m = _ASSIGN_RE.match(line)
         if m is not None and not _severity_log_assignment(m) and not _spaced_equals_event(m, line, True):
             # An assignment under a prose bullet is an EXAMPLE value, even though the dash popped its parent and left it
             # unscoped — that is exactly why it must be marked: unscoped, it would otherwise match a real scoped setting.
-            if under_prose:
+            if prose_indent is not None and indent > prose_indent:
                 marks.add(index)
             if parents:
                 populated.add((section, tuple(p for _i, p in parents)))
