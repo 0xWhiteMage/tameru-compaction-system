@@ -2322,10 +2322,20 @@ def _fact_superseded_in(
                         pos = o_last
                     else:
                         pos = None
+                    c_first, c_last = candidate
                     if pos is None:
-                        newer_is_later = None
+                        # A middle copy's exact position is unknown, but the outer
+                        # bounds still prove the order when the candidate lies
+                        # entirely outside them: before every copy means before this
+                        # one too. Overlapping ranges stay unknown — guessing there
+                        # would invent evidence the source does not carry.
+                        if c_last < o_first:
+                            newer_is_later = True
+                        elif o_last < c_first:
+                            newer_is_later = False
+                        else:
+                            newer_is_later = None
                     else:
-                        c_first, c_last = candidate
                         newer_is_later = True if c_last < pos else (False if pos < c_first else False)
         return _supersedes(
             o,

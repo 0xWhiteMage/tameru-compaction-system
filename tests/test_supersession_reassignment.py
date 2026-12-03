@@ -3204,3 +3204,60 @@ def test_fully_retained_update_still_protects_sections_without_a_replacement():
     )
     result = cc.compress_context(doc, query="timeout_ms", ccr=False, citations=False)
     assert "3000" in result.compressed_text
+
+
+def test_middle_copy_with_proven_order_still_supersedes():
+    """A resolved middle copy has no exact position, but the outer bounds prove the
+    order when the candidate lies before every copy: before all of them means before
+    this one too. INI repeated sections share a same-named scope identity, so the
+    live copies are proven replacements for the candidate's own section."""
+    before = (
+        "[server]\n"
+        "timeout_ms = 3000\n"
+        "connect_retries = 7\n"
+        "```\n"
+        "timeout_ms = 5000\n"
+        "```\n"
+        "[server]\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+    )
+    # four copies survive; the fenced one is data, so the resolved live occurrence
+    # is the middle copy — exact position unknown, order proven by the outer bounds
+    assert _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
+
+
+def test_middle_copy_with_overlapping_ranges_stays_ambiguous():
+    """Control: when the candidate's position overlaps the copies' outer range, order
+    is genuinely unknown — the surviving copies are interchangeable, so none of them
+    can be proven to follow the candidate. The stale value is kept."""
+    before = (
+        "[server]\n"
+        "connect_retries = 7\n"
+        "```\n"
+        "timeout_ms = 5000\n"
+        "```\n"
+        "[server]\n"
+        "timeout_ms = 3000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+    )
+    assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
+
+
+def test_middle_copy_after_every_copy_never_supersedes():
+    """A candidate after every copy proves the replacement is EARLIER, not later:
+    bare reassignment has no direction of its own, so the veto stands."""
+    before = (
+        "```\n"
+        "timeout_ms = 5000\n"
+        "```\n"
+        "[server]\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 5000\n"
+        "timeout_ms = 3000\n"
+    )
+    assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
