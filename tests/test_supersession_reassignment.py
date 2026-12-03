@@ -2196,3 +2196,58 @@ def test_live_reassignment_after_a_dedented_example_still_supersedes():
     kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
     assert 0 not in kept, "the stale 100 must be dropped"
     assert len(lines) - 1 in kept, "the current 200 must be kept"
+
+
+def test_two_multi_item_sibling_lists_keep_their_own_settings():
+    """A field under a list ITEM is the item's field, not proof that the owning key holds a mapping.
+
+    `primary:` and `backup:` each own an indentless sequence; each first item carries `retries` and each second item a
+    `timeout_ms`. Recording the item field as a mapping field made the next dash pop the owning key, so the later item
+    fields fell under the enclosing mapping and the two lists merged — one timeout erased the other when selection
+    omitted the earlier items.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8",
+        "  primary:", "  - name: api", "    retries: 3", "", "  - name: api", "    timeout_ms: 100",
+        "  backup:", "  - name: api", "    retries: 3", "", "  - name: api", "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+def test_sibling_example_bullets_all_stay_prose():
+    """A second example bullet at the same indent continues the list, so its value is still an example.
+
+    The first bullet popped the populated mapping; a sibling bullet at the same indent must not be re-classified (there is
+    no mapping left to pop), and it must not be read as the end of the example either.
+    """
+    from tameru import supersession
+    doc = "\n".join((
+        "settings:", "  timeout_ms: 100",
+        "- Example for local testing", "  timeout_ms: 200",
+        "- Example for CI testing", "  timeout_ms: 300",
+    ))
+    assert supersession._prose_bullet_lines(doc) == {3, 5}
+    from tameru.compress_context import compress_context
+    result = compress_context(doc, "timeout_ms Example local CI", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
+def test_fence_nested_inside_an_example_bullet_does_not_end_the_example():
+    """A Markdown list item can contain a fenced snippet; the bullet's remaining lines are still examples."""
+    from tameru import supersession
+    fence = "`" * 3
+    doc = "\n".join((
+        "settings:", "  timeout_ms: 100",
+        "- Example for local testing",
+        "  " + fence + "sh",
+        "  npm run build",
+        "  " + fence,
+        "  timeout_ms: 200",
+    ))
+    assert supersession._prose_bullet_lines(doc) == {6}
+    from tameru.compress_context import compress_context
+    result = compress_context(doc, "timeout_ms Example build", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text

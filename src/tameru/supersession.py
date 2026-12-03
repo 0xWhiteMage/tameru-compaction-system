@@ -572,6 +572,12 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         if (sequence_item and state[1][-1][0] == indent
                 and not state[1][-1][1].startswith(("fn ", "cls "))
                 and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
+            # This parent now owns an indentless sequence: a later field under it is the ITEM's field, not proof that the
+            # parent holds a mapping (`state[12]`), so `_config_segment` must not record it as a mapping field.
+            if len(state) > 12:
+                owners = state[12] if state[12] else {}
+                owners[(state[0], tuple(p for _i, p in state[1]))] = True
+                state[12] = owners
             break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
@@ -798,13 +804,14 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 11:
+    while len(state) <= 12:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
-        elif len(state) in (10, 11):
-            # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field.
+        elif len(state) in (10, 11, 12):
+            # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field;
+            # 12: identities that own an indentless sequence (their item fields are not mapping fields).
             state.append({})
         else:
             state.append(None)
@@ -852,11 +859,17 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             # A direct mapping field under the current parent chain means that parent holds a MAPPING, so it can never
             # also hold an indentless sequence: record it so a later aligned dash pops the parent instead of nesting
             # an example bullet under it (see `_confirmed_yaml_sequence_context`).
+            #
+            # EXCEPT when the parent owns an indentless sequence: a field under a list item (`primary:\n- name: api\n
+            # retries: 3`) is the ITEM's field, not proof that `primary` holds a mapping. Recording it as one made the next
+            # dash pop `primary`, so later item fields fell under the enclosing mapping and two separate lists could merge
+            # and drop a setting (`state[12]` holds the identities that own a sequence).
             if m is not None and state[1] and len(state) > 11 and not _severity_log_assignment(m) \
                     and not _spaced_equals_event(m, line, True):
                 populated = state[11] if state[11] else {}
                 identity = _scope_identity(state)
-                if identity[1]:
+                owns_sequence = state[12] if len(state) > 12 and state[12] else {}
+                if identity[1] and not owns_sequence.get((identity[0], identity[1])):
                     populated[(identity[0], identity[1])] = True
                 state[11] = populated
             if m is not None and _severity_log_assignment(m):
@@ -1198,40 +1211,47 @@ def _prose_bullet_lines(text: str) -> set[int]:
     parents: list[tuple[int, str]] = []
     populated: set[tuple] = set()
     # The bullet whose context we are inside: its indent, so a dedent to or above it ends the example. A Boolean alone kept
-    # marking assignments after the example ended (a dedented live reassignment, or content after a closing fence), which made
-    # `apply_supersession` skip valid reassignments and leave both the stale and the current value in the output.
+    # marking assignments after the example ended (a dedented live reassignment), which made `apply_supersession` skip valid
+    # reassignments and leave both the stale and the current value in the output.
     prose_indent: int | None = None
+    # The bullet's own list: once a dash has been accepted for a key, that key OWNS an indentless sequence, so a later dash at
+    # the same indent belongs to the same list — it must not be judged as a populated mapping candidate again. A sibling bullet
+    # (`- Example for CI testing` after `- Example for local testing`) is a NEW item of that same list and stays prose.
+    bullet_list_indent: int | None = None
     fence: str | None = None
     for index, line in enumerate((text or "").split("\n")):
         stripped = line.strip()
         if not stripped:
             continue
         lstripped = line.lstrip()
-        # Fenced content is documentation, the same rule `_advance` applies: its lines are not structure, so they neither mark
-        # an example nor end one. A fence also ENDS any prose context open before it — a bullet inside a fence belongs to the
-        # example, not to the live document — and the fence's own content never leaves a context open for what follows it.
+        indent = len(line) - len(line.lstrip())
+        marker = re.match(r"(`{3,}|~{3,})", lstripped)
         if fence is not None:
             if lstripped.startswith(fence):
                 fence = None
             continue
-        marker = re.match(r"(`{3,}|~{3,})", lstripped)
         if marker is not None:
             fence = marker.group(1)
-            prose_indent = None
+            # A fence INDENTED INSIDE the bullet does not end the bullet: a Markdown list item can contain a fenced snippet, and
+            # the bullet's remaining lines are still examples. Only an opener at or above the bullet's indent ends the context.
+            if prose_indent is not None and indent <= prose_indent:
+                prose_indent = None
+                bullet_list_indent = None
             continue
         if stripped.startswith(("#", ";")):
             continue
-        indent = len(line) - len(line.lstrip())
-        # A dedent to or above the bullet ends the example: the line below belongs to the document, not to the bullet.
-        if prose_indent is not None and indent <= prose_indent:
-            prose_indent = None
         sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+        # A dash at the bullet's own indent continues the bullet's LIST — a sibling example item, not the end of the example.
+        # This must be computed BEFORE the dedent clears the context: the sibling sits at the same indent as the bullet, so the
+        # dedent test below would otherwise end the example and the second bullet's value would stop being prose.
+        continuing_bullet_list = sequence_item and bullet_list_indent is not None and indent == bullet_list_indent
+        # A dedent to or above the bullet ends the example: the line below belongs to the document, not to the bullet.
+        if prose_indent is not None and indent <= prose_indent and not continuing_bullet_list:
+            prose_indent = None
+            bullet_list_indent = None
         popped_populated = False
         while parents and parents[-1][0] >= indent:
             if sequence_item and parents[-1][0] == indent:
-                # A dash at the parent's own indent: keep the parent only while it is still a sequence, not a mapping.
-                # Only the ALIGNED candidate key is rejected for being populated; an ancestor that merely holds a field
-                # still confirms the sequence below it, so two sibling lists under a populated mapping stay distinct.
                 if (section, tuple(p for _i, p in parents)) in populated:
                     popped_populated = True
                     parents.pop()
@@ -1241,13 +1261,15 @@ def _prose_bullet_lines(text: str) -> set[int]:
         # A sequence item is checked BEFORE the parent shape: `- example` can look like a heading, and a dash that popped a
         # populated mapping is prose, not a new mapping to descend into.
         if sequence_item and pm is None:
-            if popped_populated:
+            if popped_populated or continuing_bullet_list:
                 prose_indent = indent
+                bullet_list_indent = indent
             continue
         if pm is not None and _FUNC_DEF_RE.match(line) is None:
             section = ""
             parents.append((indent, pm.group("yaml")))
             prose_indent = None
+            bullet_list_indent = None
             continue
         m = _ASSIGN_RE.match(line)
         if m is not None and not _severity_log_assignment(m) and not _spaced_equals_event(m, line, True):
@@ -1255,7 +1277,10 @@ def _prose_bullet_lines(text: str) -> set[int]:
             # unscoped — that is exactly why it must be marked: unscoped, it would otherwise match a real scoped setting.
             if prose_indent is not None and indent > prose_indent:
                 marks.add(index)
-            if parents:
+            # A field under a LIST ITEM is the item's field, not proof that the owning key holds a mapping. Recording it as a
+            # mapping field made the NEXT dash pop the owning key, so later item fields fell under the enclosing mapping and
+            # separate lists could merge and drop a setting.
+            if parents and prose_indent is None:
                 populated.add((section, tuple(p for _i, p in parents)))
     return marks
 
