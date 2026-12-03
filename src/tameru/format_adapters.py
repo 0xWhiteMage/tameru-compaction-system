@@ -1215,6 +1215,10 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 1
             continue
         if text.startswith("--", index):
+            if index + 2 >= len(text) or text[index + 2] not in " \t\r\n\v\f":
+                # SQL treats every ``--`` as a comment, while MySQL requires
+                # whitespace after it (``1--1`` is subtraction of a negative).
+                return None
             line_comment = True
             index += 2
             continue

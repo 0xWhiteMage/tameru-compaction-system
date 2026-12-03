@@ -235,6 +235,24 @@ CREATE TABLE archive (id int);
         self.assertFalse(result.structurally_valid)
         self.assertEqual(result.reason, "unsafe SQL statement boundaries")
 
+    def test_dash_dash_without_space_declines_because_mysql_parses_operators(self):
+        source = "select 1--1;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_dash_dash_comment_with_space_still_splits_statements(self):
+        source = "select 1; -- mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(
+            result.text,
+            "-- mysql comment ; still comment\nselect 'target';",
+        )
+        self.assertNotIn("select tail", result.text)
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
