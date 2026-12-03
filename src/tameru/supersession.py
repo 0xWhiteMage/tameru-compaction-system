@@ -350,10 +350,19 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
     A YAML key can hold an indentless sequence (`key:\\n- item`) OR a mapping of
     named fields, but never both: `settings:\\n  timeout_ms: 100` is a mapping,
     so a later aligned `- example` under it is prose, not a sequence of
-    `settings`. A parent that already carries a direct mapping field therefore
-    cannot be the sequence this dash belongs to — the dash pops it and the
-    example field beneath the bullet becomes its own scope, instead of
-    shadowing the real setting (`state[11]` records those identities).
+    `settings`. The ALIGNED CANDIDATE — the parent the dash actually lines up
+    with — therefore cannot be the sequence this dash belongs to when it
+    already carries a direct field; the dash pops it and the example field
+    beneath the bullet becomes its own scope, instead of shadowing the real
+    setting (`state[11]` records those identities).
+
+    Only the aligned candidate is rejected for being populated. An ANCESTOR
+    that merely holds a field still confirms the sequence below it, so two
+    sibling indentless lists under one populated mapping stay distinct: with
+    `settings:\\n  max_workers: 8\\n  primary:\\n  - name: api\\n    timeout_ms:
+    100\\n  backup:\\n  - name: api\\n    timeout_ms: 200`, `primary` and
+    `backup` are unpopulated candidates, and rejecting them for their parent's
+    field made both lists share a scope so one timeout erased the other.
     """
     if not confirmed_scopes or not state[1]:
         return False
@@ -361,10 +370,17 @@ def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
         return False
     populated = state[11] if len(state) > 11 and state[11] else {}
     path = tuple(p for _indent, p in state[1])
+    # The ALIGNED CANDIDATE is the top of the stack: the parent the dash lines up with (`_advance` only calls this when the
+    # top entry sits at the dash's own indent). If that one already carries a direct field it is a mapping, so the dash is
+    # prose. An ANCESTOR that merely holds a field still confirms the sequence below it — otherwise two sibling indentless
+    # lists under one populated mapping (`primary:` / `backup:` each with `- name: api`) would share a scope and one
+    # `timeout_ms` would erase the other.
+    deepest = len(path)
+    candidate_populated = populated.get((state[0], path))
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
-        and not populated.get((state[0], path[:depth]))
+        and (depth < deepest or not candidate_populated)
         for depth in range(1, len(path) + 1)
     )
 
@@ -1159,8 +1175,8 @@ def _same_setting(k1: str, k2: str, scopes: dict[str, set[str]]) -> bool:
 
 
 
-def _block_under_prose_bullet(block_id: int, texts: dict, document_text: str) -> bool:
-    """True when this block sits under a PROSE bullet in the document.
+def _prose_bullet_lines(text: str) -> set[int]:
+    """Line indices of ``text`` whose assignment sits under a PROSE bullet.
 
     `settings:\\n  timeout_ms: 100` is a mapping, so the aligned `- example`
     that follows is prose, and the `timeout_ms: 200` under it is an example —
@@ -1168,71 +1184,53 @@ def _block_under_prose_bullet(block_id: int, texts: dict, document_text: str) ->
     of named fields or an indentless sequence, never both, so a dash aligned
     with a parent that already carries a field starts prose.
 
-    Blocks are scored separately, so a block holding only `  timeout_ms: 200`
-    cannot see the bullet above it; this walks the document up to the block's
-    first line instead.
+    ONE forward pass over the lines, so the caller can ask about every
+    assignment without rescanning the document (a per-block prefix rebuild
+    was quadratic on a large configuration: 4,000 settings went from 0.09 s
+    to 7.97 s).
     """
-    if not document_text:
-        return False
-    lines = document_text.split("\n")
-    # Blocks are ordered and non-overlapping, so the block's lines are the first lines of its own text, found in order.
-    own = [line for line in (texts.get(block_id) or "").split("\n") if line.strip()]
-    if not own:
-        return False
-    first = own[0]
-    # Locate the block's first line in the document, preferring the occurrence after the previous blocks' text.
-    at = -1
-    cursor = 0
-    for line in lines:
-        if cursor < len(lines) and line == first:
-            at = cursor
-            break
-        cursor += 1
-    if at < 0:
-        return False
-    prefix = lines[:at]
-    return _prose_bullet_below("\n".join(prefix + [first]))
-
-
-def _prose_bullet_below(text: str) -> bool:
-    """The last assignment in ``text`` sits under a dash whose parent already held a field."""
-    lines = [line for line in (text or "").split("\n") if line.strip()]
-    if not lines:
-        return False
+    marks: set[int] = set()
     section = ""
     parents: list[tuple[int, str]] = []
     populated: set[tuple] = set()
     under_prose = False
-    for line in lines:
+    for index, line in enumerate((text or "").split("\n")):
         stripped = line.strip()
-        if stripped.startswith(("#", ";")):
+        if not stripped or stripped.startswith(("#", ";")):
             continue
         indent = len(line) - len(line.lstrip())
         sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
         popped_populated = False
         while parents and parents[-1][0] >= indent:
             if sequence_item and parents[-1][0] == indent:
-                # A dash at the parent's own indent: keep the parent only when it is still a sequence, not a mapping.
+                # A dash at the parent's own indent: keep the parent only while it is still a sequence, not a mapping.
+                # Only the ALIGNED candidate key is rejected for being populated; an ancestor that merely holds a field
+                # still confirms the sequence below it, so two sibling lists under a populated mapping stay distinct.
                 if (section, tuple(p for _i, p in parents)) in populated:
                     popped_populated = True
                     parents.pop()
-                    break
                 break
             parents.pop()
         pm = _PARENT_RE.match(line[:_MAX_HEADER_LINE])
+        # A sequence item is checked BEFORE the parent shape: `- example` can look like a heading, and a dash that popped a
+        # populated mapping is prose, not a new mapping to descend into.
+        if sequence_item and pm is None:
+            under_prose = popped_populated or under_prose
+            continue
         if pm is not None and _FUNC_DEF_RE.match(line) is None:
             section = ""
             parents.append((indent, pm.group("yaml")))
             under_prose = False
             continue
-        if sequence_item:
-            under_prose = popped_populated or under_prose
-            continue
         m = _ASSIGN_RE.match(line)
-        if m is not None and parents and not _severity_log_assignment(m) \
-                and not _spaced_equals_event(m, line, True):
-            populated.add((section, tuple(p for _i, p in parents)))
-    return under_prose
+        if m is not None and not _severity_log_assignment(m) and not _spaced_equals_event(m, line, True):
+            # An assignment under a prose bullet is an EXAMPLE value, even though the dash popped its parent and left it
+            # unscoped — that is exactly why it must be marked: unscoped, it would otherwise match a real scoped setting.
+            if under_prose:
+                marks.add(index)
+            if parents:
+                populated.add((section, tuple(p for _i, p in parents)))
+    return marks
 
 
 def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bool:
@@ -1249,9 +1247,9 @@ def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bo
         return False
     # An example value under a PROSE bullet is not a reassignment of a real setting: `settings:\n  timeout_ms: 100` then
     # an aligned `- example\n  timeout_ms: 200` keeps the 100, because `settings` already holds a mapping field and so cannot
-    # also hold the sequence the dash would belong to. Without this the example row is unscoped, `_scope_sets` sees a single
-    # scoped parent for the name, and the unscoped example is allowed to match and evict the live setting.
-    if _prose_bullet_below(newer):
+    # also hold the sequence the dash would belong to. `apply_supersession` handles this for whole blocks (it has the document);
+    # here, with only the two texts, a line under such a bullet is prose.
+    if _prose_bullet_lines(newer):
         return False
     old_kv = _assignments_tracked(older, _scope_state(o_scope), confirmed_scopes=confirmed_scopes)
     scopes = _scope_sets((new_kv, old_kv))
@@ -1668,8 +1666,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     texts = {i: scored[i].get("text", "") for i in analysis_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
-    # The whole document, in block order, so a block can be judged in the context it actually sits in (`start`/`end` are line
-    # indices; blocks are non-overlapping and ordered). `_block_under_prose_bullet` walks it up to the block's first line.
+    # The whole document, in block order, so prose-bullet context can be computed in one forward pass and attributed to blocks by
+    # line offset (`_prose_bullet_lines`). Blocks are non-overlapping and ordered, so the offsets line up.
     document_text = "\n".join(texts[i] for i in sorted(texts))
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
@@ -1767,25 +1765,33 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         # telemetry; their shaped presence still makes unscoped matching ambiguous.
         scopes.setdefault(base, set()).update(parents)
 
+    # Which blocks hold an assignment under a PROSE bullet, computed in ONE forward pass over the document. `settings:\n  timeout_ms: 100`
+    # holds a mapping field, so an aligned `- example` bullet is prose and the `timeout_ms: 200` under it is an example — the live 100 must
+    # survive. Such a block must not act as a newer definition in EITHER match loop: the exact-match loop would mark the earlier value stale
+    # before the prose check ran, and the cross-basename loop would treat the example as a lost-header reassignment.
+    prose_blocks: set[int] = set()
+    if document_text:
+        offset = 0
+        prose_lines = _prose_bullet_lines(document_text)
+        for i in sorted(texts):
+            own = texts[i].split("\n")
+            if any((offset + index) in prose_lines for index in range(len(own))):
+                prose_blocks.add(i)
+            offset += len(own)
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
     for i in analysis_ids:
         kv = block_kv.get(i)
         if kv is None:
             continue
+        under_prose = i in prose_blocks
         for k, v in kv.items():
-            if i in kept_set:
+            if i in kept_set and not under_prose:
                 for prev_id, prev_val, prev_key in seen.get(k, ()):
                     if prev_val != v:
                         superseded_keys.setdefault(prev_id, set()).add(prev_key)
                 base = _key_parts(k)[1]
-                # An example value under a PROSE bullet does not reassign a real setting. `settings:\n  timeout_ms: 100` holds a
-                # mapping field, so an aligned `- example` bullet is prose, and the `timeout_ms: 200` under it is an example — the
-                # live 100 must survive. The example row is unscoped, so the cross-basename match below would otherwise evict it
-                # (`scopes` holds a single parent for the name, which reads as "the header was lost"). A block that sits under such
-                # a bullet in the document is exempt from that match.
-                under_prose = _block_under_prose_bullet(i, texts, document_text)
-                if len(scopes.get(base, ())) <= 1 and not under_prose:
+                if len(scopes.get(base, ())) <= 1:
                     for other in basename_index.get(base, ()):
                         if other == k:
                             continue

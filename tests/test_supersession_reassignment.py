@@ -2080,3 +2080,68 @@ def test_prose_bullet_after_populated_mapping_keeps_the_real_setting():
     result = compress_context(doc, "timeout_ms", ccr=False, citations=False)
     assert "timeout_ms: 100" in result.compressed_text
     assert "timeout_ms: 200" in result.compressed_text
+
+
+def test_sibling_indentless_lists_under_a_populated_mapping_stay_distinct():
+    """Two sibling indentless lists below a populated mapping must keep their own settings.
+
+    `settings:` holds a real `max_workers: 8`, so it is a mapping — but `primary:` and `backup:` each own an
+    indentless sequence, which is legal YAML. Rejecting a sequence candidate merely because an ANCESTOR holds a
+    field made both lists share the enclosing mapping's scope, so the backup timeout erased the primary one.
+    Only the aligned candidate key is rejected for being populated.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:",
+        "  max_workers: 8",
+        "  primary:",
+        "  - name: api",
+        "",
+        "    timeout_ms: 100",
+        "  backup:",
+        "  - name: api",
+        "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "max_workers timeout_ms primary backup", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+def test_prose_example_does_not_erase_an_unscoped_setting():
+    """An example value under a prose bullet must not evict an earlier bare setting through the exact-match path.
+
+    `  timeout_ms: 100` is unscoped. With two named sections also holding the key, the cross-basename fallback is
+    blocked — but the exact-match loop compares the bare row's key directly, so it marked the 100 stale before the
+    prose check ran. Prose blocks must be excluded from BOTH loops.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "  timeout_ms: 100",
+        "primary:",
+        "  timeout_ms: 700",
+        "settings:",
+        "  timeout_ms: 300",
+        "- example",
+        "  timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout_ms primary settings example", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
+def test_supersession_stays_linear_on_a_large_unique_key_configuration():
+    """Supersession must not rescan the document per assignment.
+
+    The prose-bullet check originally rebuilt a document prefix for every retained assignment, even unique keys with
+    no earlier match: 4,000 settings went from 0.09 s to 7.97 s. One forward pass now records prose context by line
+    index, so cost stays linear in the document.
+    """
+    import time
+    from tameru import supersession
+    blocks = [
+        {"id": i, "start": i, "end": i, "text": f"feature_{i:05d} = enabled", "tokens": 5, "score": 1}
+        for i in range(4000)
+    ]
+    started = time.perf_counter()
+    supersession.apply_supersession(blocks, set(range(4000)))
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0, f"supersession took {elapsed:.2f}s on 4000 unique settings"
