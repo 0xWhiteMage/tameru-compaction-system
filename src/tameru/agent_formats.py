@@ -4316,7 +4316,7 @@ def _shorten_pytest_banner(line: str) -> str:
     return line
 
 
-@content_memo("detect-test-runner", version=lambda: _engine_version())
+@content_memo("detect-test-runner", version=lambda: _engine_version(), cache_strings=True)
 def _detect_test_runner_memo(text: str) -> str | None:
     return detect_test_runner_uncached(text)
 

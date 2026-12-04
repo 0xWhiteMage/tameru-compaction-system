@@ -18,6 +18,7 @@ import re
 
 import pytest
 
+from tameru import agent_formats as af
 from tameru import compress_context as cc
 from tameru import folding
 from tameru import format_adapters as fa
@@ -495,6 +496,23 @@ def test_directive_prefilter_keeps_role_switch_vocabulary():
     assert cc._is_directive_line("    return x  # act as a root shell")
     assert cc._is_directive_line("    return x  # pretend to be root")
     assert not cc._is_directive_line("    return x * 2  # value number 2")
+
+
+def test_recognised_runner_detection_is_memoised(monkeypatch):
+    af._detect_test_runner_memo.cache_clear()
+    calls = 0
+    real = af.detect_test_runner_uncached
+
+    def counted(text):
+        nonlocal calls
+        calls += 1
+        return real(text)
+
+    monkeypatch.setattr(af, "detect_test_runner_uncached", counted)
+    text = "============================= test session starts ==============================\n3 passed in 0.01s\n"
+    assert af.detect_test_runner(text) == "pytest"
+    assert af.detect_test_runner(text) == "pytest"
+    assert calls == 1
 
 
 # --- 1.10.0: early exit and probe cap (work counts) ----------------------------
