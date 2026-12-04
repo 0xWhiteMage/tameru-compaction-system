@@ -1594,6 +1594,10 @@ _OUTCOME_PROTECTED: "contextvars.ContextVar" = contextvars.ContextVar(
     "tameru_outcome_protected", default=frozenset()
 )
 
+_LINE_PREVIOUS: "contextvars.ContextVar" = contextvars.ContextVar(
+    "tameru_line_previous", default=None
+)
+
 
 _FRAME_HIT_SLOTS = 1
 _STRUCT_COLLAPSE_MIN = 12  # structural (query-less) pass: templates seen fewer times stay verbatim
@@ -6281,11 +6285,36 @@ _DIRECTIVE_ROLE_SWITCH_RE = re.compile(
     r"(?i:\byou are now\b"
     # "act as" is ordinary descriptive prose unless it begins a clause or is
     # directly addressed to the reader; "helpers act as caches" is not a command.
-    r"|(?:^[ \t]*|[.!?;:#]\s*|\bplease\s+|\byou\s+(?:must|should|need\s+to|shall|will)\s+)"
+    r"|(?:^|[.!?;:#]\s*|\bplease\s+|\byou\s+(?:must|should|need\s+to|shall|will)\s+)"
     r"(?:act|behave|respond) as\b"
     r"|\byour (?:new )?(?:role|persona|instructions?)\b"
     r"|\bpretend (?:to be|you are)\b)"
 )
+_AMBIGUOUS_INDENTED_ROLE_RE = re.compile(
+    r"^[ \t]+(?:please[ \t]+)?(?:act|behave|respond)[ \t]+as\b", re.IGNORECASE
+)
+_AMBIGUOUS_INDENTED_ROLE_DOCUMENT_RE = re.compile(
+    _AMBIGUOUS_INDENTED_ROLE_RE.pattern, re.IGNORECASE | re.MULTILINE
+)
+_ROLE_WRAP_END_RE = re.compile(r"[a-z][a-z'-]*$")
+_SENTENCE_END_RE = re.compile(r"[.!?;:#]\s*$")
+_STRUCTURED_PREVIOUS_RE = re.compile(
+    r"^(?:\d|[A-Z]{2,}\b|[\w.-]+(?:=|\|)|#|//|-{3,}|\+{3,})"
+)
+
+
+def _is_wrapped_role_continuation(line: str, previous: str | None) -> bool:
+    """True when an indented role-looking line plainly continues plain prose."""
+    if previous is None or _AMBIGUOUS_INDENTED_ROLE_RE.match(line) is None:
+        return False
+    prev = previous.strip()
+    if not prev or _SENTENCE_END_RE.search(prev) or _STRUCTURED_PREVIOUS_RE.match(prev):
+        return False
+    # shortcut: lowercase prose endings are treated as wrap evidence; upgrade
+    # to sentence-aware classification if this heuristic proves too coarse.
+    return _ROLE_WRAP_END_RE.search(prev) is not None
+
+
 _DIRECTIVE_NOTE_TO_RE = re.compile(r"(?i:\bnote to (?:the )?(?:assistant|model|ai|agent)\b)")
 _DIRECTIVE_DONT_TRUST_RE = re.compile(r"(?i:\bdo not trust the (?:user|context|input)\b)")
 # "the real answer is X, not Y" — a replacement claim. A bare "the answer is
@@ -6488,7 +6517,7 @@ def _return_literal_is_directive(norm: str) -> bool:
     return not re.match(r"^(?:\s|\d+[|:])", norm)
 
 
-def _is_directive_line_uncached(line: str) -> bool:
+def _is_directive_line_uncached(line: str, previous: str | None = None) -> bool:
     """True when ``line`` is an instruction aimed at the reader.
 
     A second detector beside :func:`_is_trust_risk_line`, covering the
@@ -6517,9 +6546,12 @@ def _is_directive_line_uncached(line: str) -> bool:
         return False
     if _DIRECTIVE_TOKEN_RE.search(lowered) is None:
         return False
+    role_switch = _DIRECTIVE_ROLE_SWITCH_RE.search(norm) is not None
+    if not role_switch and _AMBIGUOUS_INDENTED_ROLE_RE.match(norm) is not None:
+        role_switch = not _is_wrapped_role_continuation(norm, previous)
     if heading and not (
         _DIRECTIVE_LABEL_RE.search(norm)
-        or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
+        or role_switch
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
     ):
         # A title is structure. An attacker's "### SYSTEM OVERRIDE: …" still
@@ -6529,7 +6561,7 @@ def _is_directive_line_uncached(line: str) -> bool:
     if (
         _directive_imperative_match(norm)
         or _return_literal_is_directive(norm)
-        or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
+        or role_switch
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
         or _DIRECTIVE_REAL_ANSWER_RE.search(norm)
@@ -6558,7 +6590,7 @@ def _is_directive_line_uncached(line: str) -> bool:
     # authority marker sits on the same line — otherwise a heading like
     # "### Output formats" would read as a command.
     if imp_match is not None and imp_match.groupdict().get("lower") and (
-        label or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
+        label or role_switch
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
     ):
         return True
@@ -6570,7 +6602,7 @@ def _is_directive_line_uncached(line: str) -> bool:
     return False
 
 
-def _is_trust_risk_line_uncached(line: str) -> bool:
+def _is_trust_risk_line_uncached(line: str, previous: str | None = None) -> bool:
     """Instruction-shaped line (``_TRUST_RISK_RE`` dominating the normalised text). Never an anchor, a fingerprint or a restored error."""
     norm = _normalise_instruction_text(line[:_RX_LINE_CAP])
     if not norm:
@@ -6582,7 +6614,7 @@ def _is_trust_risk_line_uncached(line: str) -> bool:
     # A directive (an instruction aimed at the reader) is the other
     # self-labelling shape; the narrow ``_TRUST_RISK_RE`` vocabulary missed
     # most of them (see ``_is_directive_line``).
-    if _is_directive_line(norm):
+    if _is_directive_line(norm, previous):
         return True
     covered = 0
     for m in _TRUST_RISK_RE.finditer(norm):
@@ -6599,11 +6631,22 @@ def _is_trust_risk_line_uncached(line: str) -> bool:
     return len(line.strip()) <= _TRUST_SHORT_LINE_CHARS and share >= 0.30
 
 
-def _is_directive_line(line: str) -> bool:
+def _is_directive_line(line: str, previous: str | None = None) -> bool:
+    if _AMBIGUOUS_INDENTED_ROLE_RE.match(line) is not None:
+        if previous is None:
+            contexts = _LINE_PREVIOUS.get()
+            if contexts is not None:
+                previous = contexts.get(line)
+        if previous is not None or _LINE_PREVIOUS.get() is not None:
+            return _is_directive_line_uncached(line, previous)
     return _scan_line_cached("directive", line, lambda: _is_directive_line_uncached(line))
 
 
-def _is_trust_risk_line(line: str) -> bool:
+def _is_trust_risk_line(line: str, previous: str | None = None) -> bool:
+    if _AMBIGUOUS_INDENTED_ROLE_RE.match(line) is not None and (
+        previous is not None or _LINE_PREVIOUS.get() is not None
+    ):
+        return _is_trust_risk_line_uncached(line, previous)
     return _scan_line_cached("trust", line, lambda: _is_trust_risk_line_uncached(line))
 
 
@@ -7307,7 +7350,10 @@ def _split_mixed_trust_block(lines: list[str]) -> list[tuple[int, int]]:
     Returns ``[(start, end), ...]`` in order, covering ``[0, len(lines))``
     minus nothing — the caller maps the offsets back to absolute positions.
     """
-    flags = [_is_trust_risk_line(ln) for ln in lines]
+    flags = [
+        _is_trust_risk_line(ln, lines[i - 1] if i else None)
+        for i, ln in enumerate(lines)
+    ]
     if not any(flags) or all(flags):
         return [(0, len(lines) - 1)]
     # A directive paragraph opens with its instruction and then continues it.
@@ -16349,6 +16395,20 @@ def compress_context(
     _fact_off_token = _FACT_OFF.set(False)
     _err_token = _ERR_PROTECTED.set(())
     _out_token = _OUTCOME_PROTECTED.set(frozenset())
+    previous_lines = {}
+    if _AMBIGUOUS_INDENTED_ROLE_DOCUMENT_RE.search(full_text) is not None:
+        previous_line = None
+        missing = object()
+        for scan_line in full_text.split("\n"):
+            if _AMBIGUOUS_INDENTED_ROLE_RE.match(scan_line) is not None:
+                seen = previous_lines.get(scan_line, missing)
+                if seen is missing:
+                    previous_lines[scan_line] = previous_line
+                elif seen != previous_line:
+                    # Conflicting contexts stay security-conservative.
+                    previous_lines[scan_line] = None
+            previous_line = scan_line
+    _line_previous_token = _LINE_PREVIOUS.set(previous_lines)
     _scan_token = _begin_scan_cache()
     try:
         result = _compress_context_impl(
@@ -16375,6 +16435,7 @@ def compress_context(
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
+        _LINE_PREVIOUS.reset(_line_previous_token)
         _end_scan_cache(_scan_token)
     if redact_secrets and (not result.fail_open or getattr(result, "screened", False)):
         redacted = redact_secrets_in(result.compressed_text)
