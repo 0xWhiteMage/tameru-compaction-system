@@ -1282,7 +1282,10 @@ def _prose_bullet_lines(text: str) -> set[int]:
                 prose_indent = indent
                 bullet_list_indent = indent
             continue
-        if pm is not None and _FUNC_DEF_RE.match(line) is None:
+        # A mapping header indented inside the example bullet is example content too: treating it as a real parent
+        # ended the bullet and made every later example assignment live again.
+        in_prose = prose_indent is not None and indent > prose_indent
+        if pm is not None and _FUNC_DEF_RE.match(line) is None and not in_prose:
             section = ""
             parents.append((indent, pm.group("yaml")))
             prose_indent = None

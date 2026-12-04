@@ -2235,6 +2235,20 @@ def test_sibling_example_bullets_all_stay_prose():
     assert "timeout_ms: 100" in result.compressed_text
 
 
+def test_nested_mapping_inside_an_example_bullet_does_not_end_the_example():
+    """A mapping header indented inside the bullet is example content, not a live document branch."""
+    from tameru import supersession
+    doc = "\n".join((
+        "settings:", "  timeout_ms: 100",
+        "- Example local", "  extra:", "    nested: 1",
+        "- Example CI", "  timeout_ms: 300",
+    ))
+    assert supersession._prose_bullet_lines(doc) == {4, 6}
+    from tameru.compress_context import compress_context
+    result = compress_context(doc, "timeout_ms Example local CI nested", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
 def test_fence_nested_inside_an_example_bullet_does_not_end_the_example():
     """A Markdown list item can contain a fenced snippet; the bullet's remaining lines are still examples."""
     from tameru import supersession
