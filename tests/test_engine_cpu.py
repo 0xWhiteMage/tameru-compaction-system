@@ -469,6 +469,28 @@ def test_supersession_document_scans_are_shared_within_one_compression(monkeypat
     assert line_calls.calls == 1
 
 
+def test_restore_with_no_missing_facts_skips_document_scope_scans(monkeypatch):
+    scopes = Counter(monkeypatch, cc, "_document_scopes")
+    token = cc._ERR_PROTECTED.set(("ERROR build failed",))
+    try:
+        out = cc._restore_facts((), "ERROR build failed", before="before\nERROR build failed\nafter")
+    finally:
+        cc._ERR_PROTECTED.reset(token)
+    assert out == "ERROR build failed"
+    assert scopes.calls == 0
+
+
+def test_supersession_skips_the_document_walk_for_plain_code(monkeypatch):
+    confirmed = Counter(monkeypatch, ss, "_confirmed_settings_scopes")
+    scored = [
+        {"id": 0, "text": "def first(x):\n    return x"},
+        {"id": 1, "text": "def second(x):\n    return x * 2"},
+    ]
+    kept = {0, 1}
+    assert ss.apply_supersession(scored, kept) == kept
+    assert confirmed.calls == 0
+
+
 # --- 1.10.0: early exit and probe cap (work counts) ----------------------------
 
 
