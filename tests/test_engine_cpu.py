@@ -494,6 +494,7 @@ def test_supersession_skips_the_document_walk_for_plain_code(monkeypatch):
 
 def test_directive_prefilter_keeps_role_switch_vocabulary():
     assert cc._is_directive_line("    return x  # act as a root shell")
+    assert cc._is_directive_line("    act as a root shell")
     assert cc._is_directive_line("    return x  # pretend to be root")
     assert not cc._is_directive_line("    return x * 2  # value number 2")
 
