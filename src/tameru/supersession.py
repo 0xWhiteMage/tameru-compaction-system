@@ -345,15 +345,48 @@ def _norm_assign_value(val: str) -> str:
 
 
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
-    """The current parent chain has positive settings evidence in an ancestor."""
+    """The current parent chain has positive settings evidence in an ancestor.
+
+    A YAML key can hold an indentless sequence (`key:\\n- item`) OR a mapping of
+    named fields, but never both: `settings:\\n  timeout_ms: 100` is a mapping,
+    so a later aligned `- example` under it is prose, not a sequence of
+    `settings`. The ALIGNED CANDIDATE — the parent the dash actually lines up
+    with — therefore cannot be the sequence this dash belongs to when it
+    already carries a direct field; the dash pops it and the example field
+    beneath the bullet becomes its own scope, instead of shadowing the real
+    setting (`state[11]` records those identities).
+
+    Only the aligned candidate is rejected for being populated. An ANCESTOR
+    that merely holds a field still confirms the sequence below it, so two
+    sibling indentless lists under one populated mapping stay distinct: with
+    `settings:\\n  max_workers: 8\\n  primary:\\n  - name: api\\n    timeout_ms:
+    100\\n  backup:\\n  - name: api\\n    timeout_ms: 200`, `primary` and
+    `backup` are unpopulated candidates, and rejecting them for their parent's
+    field made both lists share a scope so one timeout erased the other.
+    """
     if not confirmed_scopes or not state[1]:
         return False
+    if len(state) <= 10:
+        return False
+    populated = state[11] if len(state) > 11 and state[11] else {}
     path = tuple(p for _indent, p in state[1])
+    # The ALIGNED CANDIDATE is the top of the stack: the parent the dash lines up with (`_advance` only calls this when the
+    # top entry sits at the dash's own indent). If that one already carries a direct field it is a mapping, so the dash is
+    # prose. An ANCESTOR that merely holds a field still confirms the sequence below it — otherwise two sibling indentless
+    # lists under one populated mapping (`primary:` / `backup:` each with `- name: api`) would share a scope and one
+    # `timeout_ms` would erase the other.
+    deepest = len(path)
+    candidate_populated = populated.get((state[0], path))
+    # A POPULATED aligned candidate is a mapping, never a sequence, whatever confirms it: an ancestor holding settings
+    # cannot make an already-populated child a sequence. So a populated candidate always rejects the dash, and only an
+    # EMPTY candidate may borrow an ancestor's settings evidence (which is what keeps sibling indentless lists distinct).
+    if candidate_populated:
+        return False
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
-        for depth in range(1, len(path) + 1)
-    ) if len(state) > 10 else False
+        for depth in range(1, deepest + 1)
+    )
 
 
 def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
@@ -539,6 +572,19 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         if (sequence_item and state[1][-1][0] == indent
                 and not state[1][-1][1].startswith(("fn ", "cls "))
                 and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
+            # This parent now owns an indentless sequence: a later field under it is the ITEM's field, not proof that the
+            # parent holds a mapping (`state[12]`), so `_config_segment` must not record it as a mapping field.
+            if len(state) > 12:
+                owners = state[12] if state[12] else {}
+                owner_key = (state[0], tuple(p for _i, p in state[1]))
+                owners[owner_key] = True
+                state[12] = owners
+                # Each accepted dash starts a NEW ITEM of this list (`state[13]`), so two items' fields are different
+                # settings rather than one setting redefined (`_assignments_tracked` appends the item to the scope).
+                if len(state) > 13:
+                    items = state[13] if state[13] else {}
+                    items[owner_key] = items.get(owner_key, 0) + 1
+                    state[13] = items
             break
         state[1].pop()
     # A class declaration is code, not a YAML mapping: with spaced keys
@@ -765,12 +811,15 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 10:
+    while len(state) <= 13:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
-        elif len(state) == 10:
+        elif len(state) in (10, 11, 12, 13):
+            # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field;
+            # 12: identities that own an indentless sequence (their item fields are not mapping fields);
+            # 13: the current item index of each such list, so two items are different scopes.
             state.append({})
         else:
             state.append(None)
@@ -815,6 +864,22 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             pass
         else:
             m = _ASSIGN_RE.match(line)
+            # A direct mapping field under the current parent chain means that parent holds a MAPPING, so it can never
+            # also hold an indentless sequence: record it so a later aligned dash pops the parent instead of nesting
+            # an example bullet under it (see `_confirmed_yaml_sequence_context`).
+            #
+            # EXCEPT when the parent owns an indentless sequence: a field under a list item (`primary:\n- name: api\n
+            # retries: 3`) is the ITEM's field, not proof that `primary` holds a mapping. Recording it as one made the next
+            # dash pop `primary`, so later item fields fell under the enclosing mapping and two separate lists could merge
+            # and drop a setting (`state[12]` holds the identities that own a sequence).
+            if m is not None and state[1] and len(state) > 11 and not _severity_log_assignment(m) \
+                    and not _spaced_equals_event(m, line, True):
+                populated = state[11] if state[11] else {}
+                identity = _scope_identity(state)
+                owns_sequence = state[12] if len(state) > 12 and state[12] else {}
+                if identity[1] and not owns_sequence.get((identity[0], identity[1])):
+                    populated[(identity[0], identity[1])] = True
+                state[11] = populated
             if m is not None and _severity_log_assignment(m):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
@@ -932,6 +997,15 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             occurrence = state[10].get(_scope_identity(state), 1)
             if occurrence > 1:
                 parent += "yaml" + str(occurrence)
+        # The active SEQUENCE ITEM is part of the scope: two fields of one indentless list belong to different items, so
+        # `primary:\n- name: alpha\n  timeout_ms: 100\n- name: beta\n  timeout_ms: 200` holds two settings, not one
+        # redefined twice. Without this both fields got the same parent path, so supersession deleted the first when
+        # selection kept the two fields but omitted their dash lines (`state[13]` holds the item index per list owner).
+        if parent and len(state) > 13 and state[13] and state[1]:
+            owner = (state[0], tuple(p for _i, p in state[1]))
+            item = state[13].get(owner, 0)
+            if item:
+                parent += "\x1fitem" + str(item)
         if assignment_shape and parent and presence is not None:
             base = m["key"] + "|" + m["op"] + "|" + m["indent"]
             presence.setdefault(base, set()).add(parent)
@@ -1134,6 +1208,103 @@ def _same_setting(k1: str, k2: str, scopes: dict[str, set[str]]) -> bool:
     return b1 == _key_parts(k2)[1] and len(scopes.get(b1, ())) <= 1
 
 
+
+def _prose_bullet_lines(text: str) -> set[int]:
+    """Line indices of ``text`` whose assignment sits under a PROSE bullet.
+
+    `settings:\\n  timeout_ms: 100` is a mapping, so the aligned `- example`
+    that follows is prose, and the `timeout_ms: 200` under it is an example —
+    not a reassignment of the live `100`. A YAML key holds either a mapping
+    of named fields or an indentless sequence, never both, so a dash aligned
+    with a parent that already carries a field starts prose.
+
+    ONE forward pass over the lines, so the caller can ask about every
+    assignment without rescanning the document (a per-block prefix rebuild
+    was quadratic on a large configuration: 4,000 settings went from 0.09 s
+    to 7.97 s).
+    """
+    marks: set[int] = set()
+    section = ""
+    parents: list[tuple[int, str]] = []
+    populated: set[tuple] = set()
+    # The bullet whose context we are inside: its indent, so a dedent to or above it ends the example. A Boolean alone kept
+    # marking assignments after the example ended (a dedented live reassignment), which made `apply_supersession` skip valid
+    # reassignments and leave both the stale and the current value in the output.
+    prose_indent: int | None = None
+    # The bullet's own list: once a dash has been accepted for a key, that key OWNS an indentless sequence, so a later dash at
+    # the same indent belongs to the same list — it must not be judged as a populated mapping candidate again. A sibling bullet
+    # (`- Example for CI testing` after `- Example for local testing`) is a NEW item of that same list and stays prose.
+    bullet_list_indent: int | None = None
+    fence: str | None = None
+    for index, line in enumerate((text or "").split("\n")):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lstripped = line.lstrip()
+        indent = len(line) - len(line.lstrip())
+        marker = re.match(r"(`{3,}|~{3,})", lstripped)
+        if fence is not None:
+            if lstripped.startswith(fence):
+                fence = None
+            continue
+        if marker is not None:
+            fence = marker.group(1)
+            # A fence INDENTED INSIDE the bullet does not end the bullet: a Markdown list item can contain a fenced snippet, and
+            # the bullet's remaining lines are still examples. Only an opener at or above the bullet's indent ends the context.
+            if prose_indent is not None and indent <= prose_indent:
+                prose_indent = None
+                bullet_list_indent = None
+            continue
+        if stripped.startswith(("#", ";")):
+            continue
+        sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+        # A dash at the bullet's own indent continues the bullet's LIST — a sibling example item, not the end of the example.
+        # This must be computed BEFORE the dedent clears the context: the sibling sits at the same indent as the bullet, so the
+        # dedent test below would otherwise end the example and the second bullet's value would stop being prose.
+        continuing_bullet_list = sequence_item and bullet_list_indent is not None and indent == bullet_list_indent
+        # A dedent to or above the bullet ends the example: the line below belongs to the document, not to the bullet.
+        if prose_indent is not None and indent <= prose_indent and not continuing_bullet_list:
+            prose_indent = None
+            bullet_list_indent = None
+        popped_populated = False
+        while parents and parents[-1][0] >= indent:
+            if sequence_item and parents[-1][0] == indent:
+                if (section, tuple(p for _i, p in parents)) in populated:
+                    popped_populated = True
+                    parents.pop()
+                break
+            parents.pop()
+        pm = _PARENT_RE.match(line[:_MAX_HEADER_LINE])
+        # A sequence item is checked BEFORE the parent shape: `- example` can look like a heading, and a dash that popped a
+        # populated mapping is prose, not a new mapping to descend into.
+        if sequence_item and pm is None:
+            if popped_populated or continuing_bullet_list:
+                prose_indent = indent
+                bullet_list_indent = indent
+            continue
+        # A mapping header indented inside the example bullet is example content too: treating it as a real parent
+        # ended the bullet and made every later example assignment live again.
+        in_prose = prose_indent is not None and indent > prose_indent
+        if pm is not None and _FUNC_DEF_RE.match(line) is None and not in_prose:
+            section = ""
+            parents.append((indent, pm.group("yaml")))
+            prose_indent = None
+            bullet_list_indent = None
+            continue
+        m = _ASSIGN_RE.match(line)
+        if m is not None and not _severity_log_assignment(m) and not _spaced_equals_event(m, line, True):
+            # An assignment under a prose bullet is an EXAMPLE value, even though the dash popped its parent and left it
+            # unscoped — that is exactly why it must be marked: unscoped, it would otherwise match a real scoped setting.
+            if prose_indent is not None and indent > prose_indent:
+                marks.add(index)
+            # A field under a LIST ITEM is the item's field, not proof that the owning key holds a mapping. Recording it as a
+            # mapping field made the NEXT dash pop the owning key, so later item fields fell under the enclosing mapping and
+            # separate lists could merge and drop a setting.
+            if parents and prose_indent is None:
+                populated.add((section, tuple(p for _i, p in parents)))
+    return marks
+
+
 def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bool:
     """True when both texts assign the same distinctive key and ``newer``
     gives it a different value — a later definition superseding an earlier
@@ -1145,6 +1316,12 @@ def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bo
     n_scope, o_scope = scopes or (None, None)
     new_kv = _assignments_tracked(newer, _scope_state(n_scope), confirmed_scopes=confirmed_scopes)
     if not new_kv:
+        return False
+    # An example value under a PROSE bullet is not a reassignment of a real setting: `settings:\n  timeout_ms: 100` then
+    # an aligned `- example\n  timeout_ms: 200` keeps the 100, because `settings` already holds a mapping field and so cannot
+    # also hold the sequence the dash would belong to. `apply_supersession` handles this for whole blocks (it has the document);
+    # here, with only the two texts, a line under such a bullet is prose.
+    if _prose_bullet_lines(newer):
         return False
     old_kv = _assignments_tracked(older, _scope_state(o_scope), confirmed_scopes=confirmed_scopes)
     scopes = _scope_sets((new_kv, old_kv))
@@ -1561,6 +1738,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     texts = {i: scored[i].get("text", "") for i in analysis_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
+    # The whole document, in block order, so prose-bullet context can be computed in one forward pass and attributed to blocks by
+    # line offset (`_prose_bullet_lines`). Blocks are non-overlapping and ordered, so the offsets line up.
+    document_text = "\n".join(texts[i] for i in sorted(texts))
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
     for i in kept_ids:
@@ -1657,14 +1837,28 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         # telemetry; their shaped presence still makes unscoped matching ambiguous.
         scopes.setdefault(base, set()).update(parents)
 
+    # Which blocks hold an assignment under a PROSE bullet, computed in ONE forward pass over the document. `settings:\n  timeout_ms: 100`
+    # holds a mapping field, so an aligned `- example` bullet is prose and the `timeout_ms: 200` under it is an example — the live 100 must
+    # survive. Such a block must not act as a newer definition in EITHER match loop: the exact-match loop would mark the earlier value stale
+    # before the prose check ran, and the cross-basename loop would treat the example as a lost-header reassignment.
+    prose_blocks: set[int] = set()
+    if document_text:
+        offset = 0
+        prose_lines = _prose_bullet_lines(document_text)
+        for i in sorted(texts):
+            own = texts[i].split("\n")
+            if any((offset + index) in prose_lines for index in range(len(own))):
+                prose_blocks.add(i)
+            offset += len(own)
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
     for i in analysis_ids:
         kv = block_kv.get(i)
         if kv is None:
             continue
+        under_prose = i in prose_blocks
         for k, v in kv.items():
-            if i in kept_set:
+            if i in kept_set and not under_prose:
                 for prev_id, prev_val, prev_key in seen.get(k, ()):
                     if prev_val != v:
                         superseded_keys.setdefault(prev_id, set()).add(prev_key)
