@@ -76,6 +76,7 @@ from .supersession import (
     _confirmed_settings_scopes,
     _distinctive_key,
     _line_scopes,
+    _scan_bool_cached,
     _scan_cached,
     _supersedes,
     _SUPERSESSION_MARKERS,
@@ -1237,6 +1238,8 @@ def _log_fingerprint_uncached(line: str) -> str | None:
 
 def _scan_line_cached(kind: str, line: str, compute):
     if len(line) <= 512:
+        if kind in {"directive", "trust", "error"}:
+            return _scan_bool_cached(kind, line, compute)
         return _scan_cached(kind, line, compute)
     return compute()
 

@@ -854,6 +854,28 @@ def _scan_cached(kind: str, key, compute):
     return cache[cache_key]
 
 
+_BOOL_SCAN_BITS = {
+    "directive": (1, 2),
+    "trust": (4, 8),
+    "error": (16, 32),
+}
+
+
+def _scan_bool_cached(kind: str, key: str, compute):
+    cache = _SCAN_CACHE.get()
+    if cache is None:
+        return compute()
+    present, truthy = _BOOL_SCAN_BITS[kind]
+    entry = cache.get(key, 0)
+    if entry & present:
+        return bool(entry & truthy)
+    result = compute()
+    # Generic scan entries use tuple keys, so the raw line cannot collide
+    # with them. One integer per line holds all three boolean classifiers.
+    cache[key] = entry | present | (truthy if result else 0)
+    return result
+
+
 def _confirmed_settings_scopes_uncached(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     state: list = ["", [], {}]
