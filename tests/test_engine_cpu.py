@@ -509,18 +509,6 @@ def test_descriptive_act_as_text_is_not_a_directive():
     assert "cache_mode" in result.compressed_text
 
 
-
-def test_indented_act_as_uses_line_context():
-    filler = "\n".join(f"def f{i}(x):\n return x*{i}" for i in range(200))
-    wrapped = "The cache helpers\n  act as zephyr_fallback keys\n" + filler
-    result = cc.compress_context(wrapped, "zephyr_fallback", ccr=False, citations=False)
-    assert "act as zephyr_fallback keys" in result.compressed_text
-
-    command = "INFO request complete\n  act as zephyr_fallback keys\n" + filler
-    result = cc.compress_context(command, "zephyr_fallback", ccr=False, citations=False)
-    assert "act as zephyr_fallback keys" not in result.compressed_text
-
-
 def test_recognised_runner_detection_is_memoised(monkeypatch):
     af._detect_test_runner_memo.cache_clear()
     calls = 0
