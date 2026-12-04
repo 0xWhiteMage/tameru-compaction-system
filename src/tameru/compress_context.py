@@ -68,7 +68,8 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
-    _clear_lexer_caches,
+    _begin_scan_cache,
+    _end_scan_cache,
     _comment_only_value,
     _document_headers,
     _document_scopes,
@@ -7774,7 +7775,6 @@ def _clear_memos() -> None:
         contract_gates._distinctive_query_terms_cached, contract_gates._source_blob,
     ):
         fn.cache_clear()
-    _clear_lexer_caches()
     _CONTENT.clear()
     _SCORED.clear()
 
@@ -16321,6 +16321,7 @@ def compress_context(
     _fact_off_token = _FACT_OFF.set(False)
     _err_token = _ERR_PROTECTED.set(())
     _out_token = _OUTCOME_PROTECTED.set(frozenset())
+    _scan_token = _begin_scan_cache()
     try:
         result = _compress_context_impl(
         context, query,
@@ -16346,6 +16347,7 @@ def compress_context(
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
+        _end_scan_cache(_scan_token)
     if redact_secrets and (not result.fail_open or getattr(result, "screened", False)):
         redacted = redact_secrets_in(result.compressed_text)
         if redacted is not result.compressed_text and redacted != result.compressed_text:

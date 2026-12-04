@@ -452,28 +452,21 @@ def test_threads_sharing_the_memos_get_the_same_answers():
     assert not failures
 
 
-def test_supersession_lexer_reuses_short_rows_across_document_scans(monkeypatch):
-    # Config/document analysis reads the same original rows in several passes;
-    # quote/comment lexing is pure, so only the distinct short row variants are
-    # lexed no matter how many passes consume them.
-    ss._clear_lexer_caches()
-    comment_calls = Counter(monkeypatch, ss, "_code_comment_pos_uncached")
-    triple_calls = Counter(monkeypatch, ss, "_triple_state_uncached")
-    row = 'key = "value # not a comment"  # live setting'
-    text = "\n".join([row] * 200)
-    ss._document_scopes(text)
-    ss._line_scopes(text, {})
-    ss._confirmed_settings_scopes([text])
-    assert comment_calls.calls <= 2
-    assert triple_calls.calls <= 2
-
-
-def test_supersession_lexer_cache_skips_long_rows(monkeypatch):
-    ss._clear_lexer_caches()
-    calls = Counter(monkeypatch, ss, "_code_comment_pos_uncached")
-    row = "x" * (ss._LEXER_CACHE_LINE_MAX + 1) + " # comment"
-    assert ss._code_comment_pos(row) == ss._code_comment_pos(row)
-    assert calls.calls == 2
+def test_supersession_document_scans_are_shared_within_one_compression(monkeypatch):
+    cc._clear_memos()
+    document_calls = Counter(monkeypatch, ss, "_document_scopes_uncached")
+    line_calls = Counter(monkeypatch, ss, "_line_scopes_uncached")
+    text = "\n".join(f"key_{i} = value_{i}" for i in range(80))
+    token = ss._begin_scan_cache()
+    try:
+        ss._document_scopes(text)
+        ss._document_scopes(text)
+        ss._line_scopes(text, {})
+        ss._line_scopes(text, {})
+    finally:
+        ss._end_scan_cache(token)
+    assert document_calls.calls == 1
+    assert line_calls.calls == 1
 
 
 # --- 1.10.0: early exit and probe cap (work counts) ----------------------------
