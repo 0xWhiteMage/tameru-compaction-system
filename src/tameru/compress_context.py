@@ -2974,7 +2974,6 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                         str_start = -1
                 if not hb and (inside_basic or inside_literal) and str_start < 0:
                     str_start = k
-                    str_delim = '"""' if inside_basic else "'''"
             in_s = False
         out.append(ln)
         if scan_suppressed:
@@ -2994,7 +2993,6 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         if not was_in and (inside_basic or inside_literal):
             if str_start < 0:
                 str_start = i
-                str_delim = '"""' if inside_basic else "'''" 
     if inside_basic:
         out.append('"""')
     elif inside_literal:
@@ -3124,68 +3122,6 @@ def _restored_block(
 
                     cut = m_end + len(_toml_code_part(code[m_end:]))
             pos = m_end
-    # A restored ``k = "\"\" ..."`` opener without the value's body leaves an
-    # unterminated string that swallows every emitted line after it — the
-    # whole extract stops parsing. The opener restores its continuation
-    # lines verbatim (they are its own content), and a continuation line on
-    # its own can never be a valid TOML statement: it joins a surviving
-    # opener's body or is skipped. Replay triple-quote state over the
-    # original line list — ``oi`` keeps only a repeated line's LAST index,
-    # so two strings that share a closing line would collapse into one span.
-    openers: dict[int, int] = {}      # opener idx -> closer idx
-    body_of: dict[int, list[str]] = {}  # opener idx -> continuation lines
-    cont_of: dict[int, int] = {}      # continuation idx -> opener idx
-    enclosing: dict[int, str] = {}    # idx -> last UNQUOTED header
-    replay = (
-        enumerate(orig_lines)
-        if orig_lines is not None
-        else ((oidx, ol) for ol, oidx in sorted(oi.items(), key=lambda kv: kv[1]))
-    )
-    inside_basic = inside_literal = False
-    pending: tuple[int, str] | None = None
-    pending_body: list[str] = []
-    close_kind: dict[int, str] = {}   # opener idx -> its delimiter
-    cur_hdr = ""
-    for oidx, ol in replay:
-        enclosing[oidx] = cur_hdr
-        if pending is not None:
-            pending_body.append(ol)
-            pend_code = ol
-            if (
-                (inside_literal and _has_unescaped_triple(pend_code, "'''"))
-                or (inside_basic and _has_unescaped_triple(pend_code, '"""'))
-            ):
-                openers[pending[0]] = oidx
-                body_of[pending[0]] = pending_body
-                for cidx in range(pending[0] + 1, oidx + 1):
-                    cont_of[cidx] = pending[0]
-                pending = None
-                pending_body = []
-                inside_basic = inside_literal = False
-            continue
-        ins = inside_basic or inside_literal
-        if ins:
-            code = ol
-        else:
-            code = _quote_aware_code_part(ol)
-        if not ins:
-            if header_of.get(ol) == ol:
-                cur_hdr = ol
-                enclosing[oidx] = cur_hdr
-            nb, nl = _advance_replay_state(ol, False, False)
-            if nb or nl:
-                pending = (oidx, ol)
-                inside_basic, inside_literal = nb, nl
-                close_kind[oidx] = "'''" if inside_literal else '"""'
-                continue
-        if not inside_literal and _unescaped_triple_count(code, '"""') % 2:
-            inside_basic = not inside_basic
-        if not inside_basic and _unescaped_triple_count(code, "'''") % 2:
-            inside_literal = not inside_literal
-    insert_after: dict[int, list[str]] = {}
-    insert_before: dict[int, list[str]] = {}
-    appended: list[str] = []
-    opened: set[str] = set()
     insert_after: dict[int, list[str]] = {}
     insert_before: dict[int, list[str]] = {}
     appended: list[str] = []
@@ -3394,7 +3330,7 @@ def _restored_block(
             else:
                 insert_after.setdefault(cand[-1], []).extend(emit)
             continue
-        elif target0 in openers:
+        if target0 in openers:
             if target0 in claimed:
                 # A continuation already pulled the whole span.
                 continue
@@ -4284,7 +4220,6 @@ def _triple_quoted_lines(text: str) -> set[str]:
         # start: a naive ``re.split`` at either char would cut before a real
         # ``"""`` that follows it in the value (``x = 'has # a """'``) and
         # leave the string opener uncounted.
-        blank = lambda m: " " * len(m.group(0))
         scrubbed, _ = _blank_same_line_triples(ln)
         tri_runs = [
             (m3.start(), m3.end()) for m3 in re.finditer(r'"""|\'\'\'', scrubbed)
@@ -9260,7 +9195,7 @@ def select_adaptive(
     # no signal a tight set can be built on. Keep going and the keep-set
     # saturates into a fail-open; fall through to scored selection, which
     # picks within the same blocks under the savings bound.
-    needle_use = {bid for bid in (rare if rare else hits) if not blocks[bid].get("trust_risk")}
+    needle_use = {bid for bid in (rare or hits) if not blocks[bid].get("trust_risk")}
     if needle_only and hits and not needle_use:
         return _ret({b["id"] for b in blocks}, True, "high", "needle-all-trust")
     if needle_only and needle_use and len(needle_use) / len(blocks) <= 0.6:
@@ -11206,8 +11141,7 @@ def _clear_tool_payloads(text: str) -> str:
                     ):
                         j += 1
                         continue
-                    else:
-                        break
+                    break
                 elif lines[j].startswith("  ") or lines[j].startswith("\t"):
                     total_chars += len(payload_line)
                     j += 1
@@ -14965,22 +14899,6 @@ def _compress_context_impl(
         default: 1.4.0 output is unchanged byte for byte.
     """
     caller_text = str(context or "")
-    if not isinstance(query, str):
-        # PAACE-style plan awareness: a sequence of upcoming-task strings is
-        # scored as a union — a term from any planned step counts. A scalar
-        # (a lone int, a datetime, 0/False) is coerced rather than iterated:
-        # the generator form would exhaust on the second join downstream.
-        # The iter() probe separates non-iterables from a broken iterator —
-        # whose mid-iteration TypeError must reach the caller, not silently
-        # produce a compaction for the iterator's repr. Steps join with a
-        # space so a one-word step ('build') never starts a line and reads
-        # as a tool-call command downstream.
-        try:
-            _q_it = iter(query) if query is not None else iter(())
-        except TypeError:
-            query = str(query)
-        else:
-            query = " ".join(str(part) for part in _q_it if part)
     if limits is not None and not isinstance(limits, IndustrialLimits):
         raise TypeError(
             f"limits must be an IndustrialLimits instance, got {type(limits).__name__}"
@@ -15204,11 +15122,11 @@ def _compress_context_impl(
     # see fences still escaped inside the JSON string, so it would rewrite a
     # marker that the decode later reveals as fenced — and the floors would
     # then restore a fullwidth copy beside the working text's verbatim one.
-    pin_payload = unwrap_tool_payload(caller_text)
     # Normalize plain caller text only after control bytes are gone: a CR and
     # LF separated by ANSI are one caller-visible line ending, while early
     # normalization invents a blank row stripping cannot rejoin.
-    protected_payload = unwrap_tool_payload(caller_text)
+    pin_payload = unwrap_tool_payload(caller_text)
+    protected_payload = pin_payload
     if (
         not protected_payload.wrapped
         and artifact_contaminated
@@ -16073,7 +15991,6 @@ def _huge_sample(text: str, max_blocks: int | None = None, max_lines: int | None
         0, resolved_max_lines - seam_reserve - _line_count(head) - _line_count(tail)
     )
     errs = _thin_lines_evenly(errs, error_line_budget)
-    mid = "\n".join(errs)
     # Join with "[...]" (three ASCII dots), never "[…]": the unicode-ellipsis shape
     # is what the forged-marker defense rewrites, so joining with it either emitted
     # fullwidth impostor elisions or — worse — required neutralizing the sampled
@@ -16191,6 +16108,26 @@ def _huge_sample(text: str, max_blocks: int | None = None, max_lines: int | None
     return sample
 
 
+def _huge_fail_open(
+    full_text: str,
+    mode: str,
+    query_specific: bool,
+    policy_name: str,
+    reasons: list[str],
+    *,
+    confidence: float = 0.0,
+    confidence_basis: str = "none",
+) -> CompressResult:
+    est = _estimate_tokens(full_text)
+    return CompressResult(
+        compressed_text=full_text, original_tokens=est, kept_tokens=est,
+        tokens_saved_pct=0.0, policy_name=policy_name, mode=mode,
+        keep_ratio=1.0, fail_open=True, reasons=reasons,
+        confidence=confidence, confidence_basis=confidence_basis,
+        query_specific=query_specific,
+    )
+
+
 def compress_context(
     context: str,
     query: str | Iterable[str],
@@ -16269,9 +16206,6 @@ def compress_context(
         raise TypeError(
             f"limits must be an IndustrialLimits instance or dict, got {type(limits).__name__}"
         )
-    if mode is not None and not isinstance(mode, str):
-        # A non-str mode fell through to ``.strip()`` with AttributeError.
-        raise TypeError(f"mode must be a str, got {type(mode).__name__}")
     if strategy is not None and not isinstance(strategy, str):
         # Same crash family: ``(strategy or "extract").strip()`` raised
         # AttributeError on a non-str; a falsy non-str silently became
@@ -16321,26 +16255,14 @@ def compress_context(
     q_specific = query_has_distinctive_selectors(caller_query)
     if len(full_text) > _HUGE_CHARS:
         if len(full_text) > _HUGE_MAX_CHARS:
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-too-large", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=["too_large"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
-            )
+            return _huge_fail_open(full_text, mode, q_specific, "huge-too-large", ["too_large"])
         if pin_patterns or pin_recent:
             # The streaming sample does not know the original's block boundaries,
             # so it cannot prove that a caller-pinned block reached the recursive
             # pass intact. Pins are a hard caller floor: preserve the original
             # rather than let the sampled pin-loss check approve a sample in
             # which the pinned block never appeared.
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-pinned", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=["huge_pinned_input"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
-            )
+            return _huge_fail_open(full_text, mode, q_specific, "huge-pinned", ["huge_pinned_input"])
         sample = _huge_sample(
             full_text, max_blocks=(limits or IndustrialLimits()).max_blocks,
             max_lines=(limits or IndustrialLimits()).max_lines)
@@ -16348,13 +16270,9 @@ def compress_context(
             row.strip() and row.strip() != "[...]"
             for row in strip_ansi(sample).splitlines()
         ):
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-sample-empty", mode=mode,
-                keep_ratio=1.0, fail_open=True,
-                reasons=["huge_sample_empty", "huge_sampled"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
+            return _huge_fail_open(
+                full_text, mode, q_specific, "huge-sample-empty",
+                ["huge_sample_empty", "huge_sampled"],
             )
         res = compress_context(
             sample, query, mode=mode, budget_ratio=budget_ratio, ccr=ccr,
@@ -16384,13 +16302,11 @@ def compress_context(
         if res.fail_open:
             # The sampled pass declined: a fail-open's contract is that the output IS
             # the caller's input, and the sample never is — return the whole original.
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-sample-declined", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=[*res.reasons, "huge_sampled"],
+            return _huge_fail_open(
+                full_text, mode, q_specific, "huge-sample-declined",
+                [*res.reasons, "huge_sampled"],
                 confidence=min(0.5, res.confidence) if res.confidence is not None else 0.5,
-                confidence_basis="partial", query_specific=q_specific,
+                confidence_basis="partial",
             )
         return dataclasses.replace(
             res, original_tokens=_estimate_tokens(full_text),
