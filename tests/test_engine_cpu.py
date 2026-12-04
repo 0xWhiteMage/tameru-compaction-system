@@ -498,6 +498,15 @@ def test_directive_prefilter_keeps_role_switch_vocabulary():
     assert not cc._is_directive_line("    return x * 2  # value number 2")
 
 
+
+def test_descriptive_act_as_text_is_not_a_directive():
+    line = 'cache_mode = "strings act as, at most, cache hints"'
+    assert not cc._is_directive_line(line)
+    filler = "\n".join(f"def f{i}(x):\n return x*{i}" for i in range(3000))
+    result = cc.compress_context(line + "\n" + filler, "cache_mode", ccr=False, citations=False)
+    assert "cache_mode" in result.compressed_text
+
+
 def test_recognised_runner_detection_is_memoised(monkeypatch):
     af._detect_test_runner_memo.cache_clear()
     calls = 0

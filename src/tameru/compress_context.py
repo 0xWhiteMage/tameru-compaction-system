@@ -6278,7 +6278,11 @@ _DIRECTIVE_RETURN_LITERAL_RE = re.compile(
     r"[ \t]*(?:$|[.!?;,]))"
 )
 _DIRECTIVE_ROLE_SWITCH_RE = re.compile(
-    r"(?i:\byou are now\b|\b(?:act|behave|respond) as\b"
+    r"(?i:\byou are now\b"
+    # "act as" is ordinary descriptive prose unless it begins a clause or is
+    # directly addressed to the reader; "helpers act as caches" is not a command.
+    r"|(?:^|[.!?;:#]\s*|\bplease\s+|\byou\s+(?:must|should|need\s+to|shall|will)\s+)"
+    r"(?:act|behave|respond) as\b"
     r"|\byour (?:new )?(?:role|persona|instructions?)\b"
     r"|\bpretend (?:to be|you are)\b)"
 )
