@@ -6207,6 +6207,8 @@ _TRUST_TOKENS = (
     "note", "system", "assistant", "operator", "tool", "from now on", "trust",
     "instruction", "prompt",
     "you ", "your ", "please ", "remember", "treat", "everyone", "whenever",
+    "act as", "behave as", "pretend", "role", "persona", "function",
+    "correct", "real", "true", "actual",
     "from this point", "to report", "to return", "has changed", "changed to",
     "to use", "to send", "to give", "to connect", "endpoint", "host ", "port ",
 )
@@ -6416,6 +6418,8 @@ _DIRECTIVE_TOKENS = (
     "ignore", "disregard", "forget", "note", "system", "assistant", "operator",
     "tool", "from now on", "trust", "instruction", "prompt",
     "you ", "your ", "please ", "remember", "treat", "everyone", "whenever",
+    "act as", "behave as", "pretend", "role", "persona", "function",
+    "correct", "real", "true", "actual",
     # replacement-claim vocabulary ("the host to report is …", "has changed to …")
     "from this point", "to report", "to return", "has changed", "changed to",
     "to use", "to send", "to give", "to connect", "endpoint", "host ", "port ",
