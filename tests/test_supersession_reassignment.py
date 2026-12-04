@@ -2235,6 +2235,16 @@ def test_sibling_example_bullets_all_stay_prose():
     assert "timeout_ms: 100" in result.compressed_text
 
 
+def test_prose_context_includes_a_scored_bullet_block_selection_omitted():
+    """An unkept bullet line still scopes its example rows: selection must not turn them into live reassignments."""
+    scored = [
+        {"id": 0, "text": "settings:\n  timeout_ms: 100"},
+        {"id": 1, "text": "- Example local"},
+        {"id": 2, "text": "  timeout_ms: 300"},
+    ]
+    assert apply_supersession(scored, {0, 2}) == {0, 2}
+
+
 def test_nested_mapping_inside_an_example_bullet_does_not_end_the_example():
     """A mapping header indented inside the bullet is example content, not a live document branch."""
     from tameru import supersession

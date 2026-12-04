@@ -1738,9 +1738,17 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     texts = {i: scored[i].get("text", "") for i in analysis_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
-    # The whole document, in block order, so prose-bullet context can be computed in one forward pass and attributed to blocks by
-    # line offset (`_prose_bullet_lines`). Blocks are non-overlapping and ordered, so the offsets line up.
-    document_text = "\n".join(texts[i] for i in sorted(texts))
+    # The whole scored document, in block order, so prose-bullet context can be computed in one forward pass and attributed
+    # to blocks by line offset (`_prose_bullet_lines`). Context blocks selection omitted still shape the rows around them;
+    # leaving them out would make an example assignment look like a live reassignment.
+    document_texts = {}
+    for block in scored:
+        block_id = block.get("id")
+        if isinstance(block_id, int):
+            text = block.get("text", "")
+            document_texts[block_id] = text if isinstance(text, str) else ""
+    document_ids = sorted(document_texts)
+    document_text = "\n".join(document_texts[i] for i in document_ids)
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
     for i in kept_ids:
@@ -1845,11 +1853,15 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     if document_text:
         offset = 0
         prose_lines = _prose_bullet_lines(document_text)
-        for i in sorted(texts):
+        offsets = {}
+        for i in document_ids:
+            offsets[i] = offset
+            offset += len(document_texts[i].split("\n"))
+        for i in analysis_ids:
             own = texts[i].split("\n")
-            if any((offset + index) in prose_lines for index in range(len(own))):
+            block_offset = offsets.get(i)
+            if block_offset is not None and any((block_offset + index) in prose_lines for index in range(len(own))):
                 prose_blocks.add(i)
-            offset += len(own)
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
     for i in analysis_ids:
