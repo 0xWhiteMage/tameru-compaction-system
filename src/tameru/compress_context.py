@@ -68,6 +68,7 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
+    _clear_lexer_caches,
     _comment_only_value,
     _document_headers,
     _document_scopes,
@@ -7773,6 +7774,7 @@ def _clear_memos() -> None:
         contract_gates._distinctive_query_terms_cached, contract_gates._source_blob,
     ):
         fn.cache_clear()
+    _clear_lexer_caches()
     _CONTENT.clear()
     _SCORED.clear()
 

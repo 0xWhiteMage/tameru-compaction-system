@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import functools
 import re
 from typing import Any
 
@@ -141,7 +142,7 @@ def _single_quote_closes(line: str, i: int, bracket: str | None) -> bool:
     )
 
 
-def _code_comment_pos(line: str, pos: int = 0) -> int | None:
+def _code_comment_pos_uncached(line: str, pos: int = 0) -> int | None:
     """Offset of the ``#``/``;`` that starts a comment — at column 0 or
     right after whitespace — or ``None``. Single- and double-quoted
     literals are skipped, so a ``#`` inside ``\"a # b\"`` is not one."""
@@ -220,13 +221,31 @@ def _code_comment_pos(line: str, pos: int = 0) -> int | None:
     return None
 
 
+# The quote/comment lexer is pure and most config/code lines are short. Several
+# document scans lex the same lines in one compression, so bound the reuse by
+# line length and entry count rather than pinning whole documents.
+_LEXER_CACHE_LINE_MAX = 128
+_LEXER_CACHE_ENTRIES = 32768
+
+
+@functools.lru_cache(maxsize=_LEXER_CACHE_ENTRIES)
+def _code_comment_pos_cached(line: str, pos: int = 0) -> int | None:
+    return _code_comment_pos_uncached(line, pos)
+
+
+def _code_comment_pos(line: str, pos: int = 0) -> int | None:
+    if len(line) <= _LEXER_CACHE_LINE_MAX:
+        return _code_comment_pos_cached(line, pos)
+    return _code_comment_pos_uncached(line, pos)
+
+
 def _code_part(line: str) -> str:
     """The line before its ``#``/``;`` comment, if one starts there."""
     cm = _code_comment_pos(line)
     return line[:cm] if cm is not None else line
 
 
-def _triple_state(open_kind: str | None, line: str) -> str | None:
+def _triple_state_uncached(open_kind: str | None, line: str) -> str | None:
     """The still-open triple-quote delimiter after ``line``, or ``None``.
 
     ``'''`` toggles unconditionally — TOML literals do not escape — while
@@ -285,6 +304,22 @@ def _triple_state(open_kind: str | None, line: str) -> str | None:
             if cut is None:
                 cm = _code_comment_pos(line, pos)
                 cut = cm if cm is not None else len(line)
+
+
+@functools.lru_cache(maxsize=_LEXER_CACHE_ENTRIES)
+def _triple_state_cached(open_kind: str | None, line: str) -> str | None:
+    return _triple_state_uncached(open_kind, line)
+
+
+def _triple_state(open_kind: str | None, line: str) -> str | None:
+    if len(line) <= _LEXER_CACHE_LINE_MAX:
+        return _triple_state_cached(open_kind, line)
+    return _triple_state_uncached(open_kind, line)
+
+
+def _clear_lexer_caches() -> None:
+    _code_comment_pos_cached.cache_clear()
+    _triple_state_cached.cache_clear()
 
 
 _TRAILING_COMMENT_RE = re.compile(r"\s+(?:#|;).*$")
