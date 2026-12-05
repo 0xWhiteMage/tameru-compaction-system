@@ -240,7 +240,7 @@ class HtmlAdapterTests(unittest.TestCase):
         self.assertEqual(result.format, "html")
         self.assertIn("<!doctype html>", result.text)
         self.assertIn('<section id="prod-77">critical</section>', result.text)
-        self.assertNotIn("ordinary", result.text)
+        self.assertIn("ordinary", result.text)
         self.assertNotIn("archive", result.text)
 
 
@@ -1516,3 +1516,284 @@ def test_comma_run_after_scalar_tag_remains_log_shaped():
     from tameru.structured_reports import _json_structured_suffix
     text = '[0x0001] [2024-01-02]' + ',' * 2000 + ' heartbeat'
     assert not _json_structured_suffix(text)
+
+
+def test_ndjson_error_context_stays_in_source_order_when_recompressed():
+    rows = ['{"event":"noise","id":%d}' % index for index in range(80)]
+    rows.append('{"event":"failure","host":"db-prod-01","code":"XYZZY-778"}')
+    rows.extend('{"event":"tail","id":%d}' % index for index in range(80))
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        '{"event":"noise","id":79}\n'
+        '{"event":"failure","host":"db-prod-01","code":"XYZZY-778"}'
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_ndjson_null_error_field_does_not_pull_every_predecessor():
+    rows = []
+    for index in range(20):
+        rows.append('{"id":"noise-%d","error":null}' % index)
+        rows.append('{"id":"match-XYZ-%d","event":"ok","error":null}' % index)
+
+    result = adapt_format("\n".join(rows), "find XYZ")
+
+    assert result.applied
+    assert result.kept_records == 20
+    assert "noise-0" not in result.text
+    assert "match-XYZ-0" in result.text
+
+
+def test_ndjson_error_context_survives_small_extract_recompression():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"id":"9182","status":"ok"}',
+            '{"id":"9183","status":"ok"}',
+            '{"id":"9184","status":"failed 9182"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+    query = "find 9182"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        '{"id":"9182","status":"ok"}\n'
+        '{"id":"9183","status":"ok"}\n'
+        '{"id":"9184","status":"failed 9182"}'
+    )
+    assert second.compressed_text == first.compressed_text
+
+
+def test_ndjson_percentage_measurement_is_failure_context_not_progress_noise():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"disk":"99% capacity"}',
+            '{"event":"failed","code":"XYZZY-778"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False
+    )
+
+    assert result.compressed_text == (
+        '{"disk":"99% capacity"}\n'
+        '{"event":"failed","code":"XYZZY-778"}'
+    )
+
+
+def test_ndjson_hex_error_code_keeps_failure_context():
+    rows = [
+        '{"kind":"noise%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    ]
+    rows.extend(
+        [
+            '{"event":"context","id":"ctx"}',
+            '{"error":"0x80070005","code":"XYZZY"}',
+        ]
+    )
+    rows.extend(
+        '{"kind":"tail%d","value":%d}' % (index % 7, index)
+        for index in range(80)
+    )
+
+    result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+    assert result.compressed_text == (
+        '{"event":"context","id":"ctx"}\n'
+        '{"error":"0x80070005","code":"XYZZY"}'
+    )
+
+
+def test_ndjson_zero_valued_error_fields_do_not_pull_context():
+    for target in (
+        '{"error":0.0,"code":"XYZZY"}',
+        '{"error":0e0,"code":"XYZZY"}',
+        '{"test_failed":false,"code":"XYZZY"}',
+    ):
+        rows = [
+            '{"kind":"noise%d","value":%d}' % (index % 7, index)
+            for index in range(80)
+        ]
+        rows.extend(['{"event":"context","id":"ctx"}', target])
+        rows.extend(
+            '{"kind":"tail%d","value":%d}' % (index % 7, index)
+            for index in range(80)
+        )
+
+        result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+        assert result.compressed_text == target
+
+
+def test_csv_error_context_stays_in_source_order_when_recompressed():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(80))
+    rows.append("db-prod-01,failed XYZZY-778")
+    rows.extend(f"tail-{index},ok" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = "host,status\nhost-79,ok\ndb-prod-01,failed XYZZY-778"
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_csv_error_context_screen_drops_credential_shaped_row():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(80))
+    rows[-1] = "host-79,password=supersecretvalue123"
+    rows.append("db-prod-01,failed XYZZY-778")
+    rows.extend(f"tail-{index},ok" for index in range(80))
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False
+    )
+
+    assert result.compressed_text == "host,status\ndb-prod-01,failed XYZZY-778"
+    assert "supersecretvalue123" not in result.compressed_text
+
+
+def test_csv_error_context_skips_dominant_stream_template():
+    rows = ["host,status"]
+    rows.extend(f"host-{index},ok" for index in range(300))
+    rows.append("db-prod-01,failed XYZZY-778")
+
+    result = compress_context(
+        "\n".join(rows), "find XYZZY-778", ccr=False, citations=False,
+        min_savings_ratio=0,
+    )
+
+    assert result.compressed_text == "host,status\ndb-prod-01,failed XYZZY-778"
+
+
+def test_table_error_context_does_not_count_as_outlier_noise():
+    rows = ["host,latency,status"]
+    for index in range(80):
+        if index % 8 == 7:
+            rows.append(f"db-{index},100,failed")
+        else:
+            rows.append(f"host{'abcdefg'[index % 7]}-{index},10,ok")
+
+    result = adapt_format("\n".join(rows), "status")
+
+    assert result.applied
+    assert result.kept_records == 20
+    assert result.text.splitlines()[1:4] == [
+        "hostg-6,10,ok",
+        "db-7,100,failed",
+        "hosta-14,10,ok",
+    ]
+
+
+def test_pipe_table_error_context_is_kept_with_matching_failure_row():
+    rows = ["| host | status |", "|---|---|"]
+    rows.extend(f"| host-{index} | ok |" for index in range(80))
+    rows.append("| db-prod-01 | failed |")
+    rows.extend(f"| tail-{index} | ok |" for index in range(80))
+
+    result = adapt_format("\n".join(rows), "which host failed")
+
+    assert result.applied
+    assert result.kept_records == 2
+    assert result.text.splitlines()[:4] == [
+        "| host | status |",
+        "|---|---|",
+        "| host-79 | ok |",
+        "| db-prod-01 | failed |",
+    ]
+
+
+def test_xml_zero_error_count_does_not_pull_unrelated_context():
+    rows = ["<events>"]
+    rows.extend(
+        f"<event><id>{index}</id><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append('<event errors="0"><id>target</id><code>XYZZY</code></event>')
+    rows.extend(
+        f"<event><id>tail-{index}</id><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("</events>")
+
+    result = compress_context("\n".join(rows), "find XYZZY", ccr=False, citations=False)
+
+    assert result.compressed_text == (
+        "<events>\n"
+        '<event errors="0"><id>target</id><code>XYZZY</code></event>\n'
+        "</events>"
+    )
+
+
+def test_xml_error_context_stays_inside_root_when_recompressed():
+    rows = ["<events>"]
+    rows.extend(
+        f"<event><host>host-{index}</host><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("<event><host>db-prod-01</host><status>failed XYZZY-778</status></event>")
+    rows.extend(
+        f"<event><host>tail-{index}</host><status>ok</status></event>"
+        for index in range(80)
+    )
+    rows.append("</events>")
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        "<events>\n"
+        "<event><host>host-79</host><status>ok</status></event>\n"
+        "<event><host>db-prod-01</host><status>failed XYZZY-778</status></event>\n"
+        "</events>"
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+
+
+def test_html_error_context_stays_inside_wrappers_when_recompressed():
+    rows = ["<html>", "<body>"]
+    rows.extend(f"<p>host-{index} ok</p>" for index in range(80))
+    rows.append("<p>db-prod-01 failed XYZZY-778</p>")
+    rows.extend(f"<p>tail-{index} ok</p>" for index in range(80))
+    rows.extend(["</body>", "</html>"])
+    query = "find XYZZY-778"
+
+    first = compress_context("\n".join(rows), query, ccr=False, citations=False)
+    expected = (
+        "<html>\n<body>\n"
+        "<p>host-79 ok</p>\n"
+        "<p>db-prod-01 failed XYZZY-778</p>\n"
+        "</body>\n</html>"
+    )
+    assert first.compressed_text == expected
+
+    second = compress_context(first.compressed_text, query, ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
