@@ -487,6 +487,18 @@ def test_outcome_scan_bounded_windows_preserve_late_failure_and_real_frame_edges
     assert not cc._outcome_is_doc_link_line("---- Link: uplink handshake refused")
     assert not cc._outcome_is_error_line(" " * 3000 + "--- Docs: https://example.invalid error")
 
+def test_inert_error_count_requires_a_complete_null_or_false_value():
+    """A value that merely starts with null/false is not an inert count: YAML reads
+    ``warnings: null value`` as the string "null value", and numpy-style warnings
+    like ``WARNING: null value encountered`` must keep their failure classification."""
+    assert cc._outcome_is_error_line("WARNING: null value encountered")
+    assert cc._outcome_is_error_line('error: "null pointer at startup"')
+    assert not cc._outcome_is_error_line("warnings: null")
+    assert not cc._outcome_is_error_line("failed: false")
+    assert not cc._outcome_is_error_line("errors: 0")
+    assert not cc._outcome_is_error_line('{"errors": 0, "suite": "orders"}')
+    assert not cc._outcome_is_error_line('{"warnings": null}')
+
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
     """A singleton assignment is a landmark in a non-assignment stream, invisible in a
