@@ -1048,7 +1048,62 @@ def _uses_uniform_crlf(text: str) -> bool:
     return crlf > 0 and text.count("\n") == crlf and text.count("\r") == crlf
 
 
+def _uses_mixed_newlines(text: str) -> bool:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    return (crlf > 0) + (lf > 0) + (cr > 0) > 1
+
+
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+def _lines_with_endings(text: str) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _PIN_LINE_BREAK_RE.finditer(text):
+        lines.append((text[start:match.start()], match.group(0)))
+        start = match.end()
+    if start < len(text):
+        lines.append((text[start:], ""))
+    return lines
+
+
+def _restore_source_line_endings(output: str, source: str) -> str:
+    """Restore each recognizable output line's own source ending.
+
+    Engine-written lines have no source counterpart and keep the ending the
+    renderer already gave them. Repeated source lines with conflicting endings
+    are ambiguous, so only occurrence-order matches or unambiguous endings are
+    restored."""
+    source_lines = _lines_with_endings(source)
+    output_lines = _lines_with_endings(output)
+    if not source_lines or not output_lines:
+        return output
+    positions: dict[str, list[int]] = collections.defaultdict(list)
+    endings: dict[str, str | None] = {}
+    for index, (content, ending) in enumerate(source_lines):
+        positions[content].append(index)
+        if content not in endings:
+            endings[content] = ending
+        elif endings[content] != ending:
+            endings[content] = None
+    cursor = 0
+    restored: list[str] = []
+    for content, current_ending in output_lines:
+        ending: str | None = None
+        candidates = positions.get(content, [])
+        at = bisect.bisect_left(candidates, cursor)
+        if at < len(candidates):
+            source_index = candidates[at]
+            ending = source_lines[source_index][1]
+            cursor = source_index + 1
+        if ending is None:
+            ending = endings.get(content)
+        if ending is None:
+            ending = current_ending
+        restored.append(content + ending)
+    return "".join(restored)
 
 
 _CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
@@ -16898,11 +16953,8 @@ def _compress_context_impl(
     # escapes can introduce semantic LF characters that were never CRLF line
     # endings in the serialized caller text. Decide only after artifact
     # cleanup has had a chance to recover an envelope hidden behind noise.
-    preserve_crlf_output = (
-        not pin_payload.wrapped
-        and not tool_payload.wrapped
-        and _uses_uniform_crlf(caller_text)
-    )
+    plain_source_output = not pin_payload.wrapped and not tool_payload.wrapped
+    preserve_crlf_output = plain_source_output and _uses_uniform_crlf(caller_text)
     # JSON-decoded control bytes are payload text too: the outer strip ran before
     # decoding, when they were still spelled ``\u001b``. Keep the working copy in
     # the same ANSI-free spelling plain tool output already uses.
@@ -17235,6 +17287,8 @@ def _compress_context_impl(
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.
         result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
+    elif plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
+        result_text = _restore_source_line_endings(result_text, caller_text)
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

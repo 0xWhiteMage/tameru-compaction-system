@@ -2193,7 +2193,9 @@ def test_mixed_newline_input_does_not_claim_uniform_crlf():
     result = compress_context(text, "important", ccr=False, citations=False)
 
     assert not result.fail_open
-    assert "\r" not in result.compressed_text
+    assert "alpha important fact\r\n" in result.compressed_text
+    assert "omega important fact\n" in result.compressed_text
+    assert "noise 0\n" in result.compressed_text
 
 
 def test_uniform_crlf_output_does_not_double_existing_crlf_marker():
