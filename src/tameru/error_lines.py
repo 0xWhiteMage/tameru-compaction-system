@@ -64,25 +64,45 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
     depth = 0
     tag = False
     quote = ""
-    for i, ch in enumerate(ln):
+    i = 0
+    while i < n:
+        ch = ln[i]
         depth_at[i] = depth
         tag_at[i] = 1 if tag else 0
         quoted_at[i] = 1 if quote else 0
         if quote:
+            if ch == "\\" and i + 1 < n:
+                depth_at[i + 1] = depth
+                tag_at[i + 1] = tag_at[i]
+                quoted_at[i + 1] = 1
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
-        elif (tag or depth > 0) and ch in "\"'":
+        elif tag:
+            if ch in "\"'":
+                quote = ch
+            elif ch == ">":
+                tag = False
+                closes_tag[i] = 1
+        elif ch == "<" and i + 1 < n and ln[i + 1] == "!":
+            ends = [x + 3 for x in (ln.find("]]>", i + 2), ln.find("-->", i + 2)) if x != -1]
+            jump = min(ends) if ends else n
+            for k in range(i + 1, jump):
+                depth_at[k] = depth
+                tag_at[k] = tag_at[i]
+                quoted_at[k] = quoted_at[i]
+            i = jump
+            continue
+        elif ch == '"' or (ch == "'" and depth > 0):
             quote = ch
-        elif tag and ch == ">":
-            tag = False
-            closes_tag[i] = 1
-        elif not tag:
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth = max(0, depth - 1)
-            elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
-                tag = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
+            tag = True
+        i += 1
     depth_at[n] = depth
     in_brace = bytearray(n + 1)
     in_tag = bytearray(n + 1)
