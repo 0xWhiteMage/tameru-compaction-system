@@ -870,6 +870,10 @@ def test_warning_with_punctuation_led_continuation_survives_compaction():
     result = compress_context(text, "order 79", ccr=False, citations=False)
     assert warning in result.compressed_text
     assert before in result.compressed_text
+    bracketed = '[worker-3] ERROR: "null"> retrying'
+    text2 = bracketed + "\n" + logs
+    result2 = compress_context(text2, "order 79", ccr=False, citations=False)
+    assert bracketed in result2.compressed_text
 
 
 

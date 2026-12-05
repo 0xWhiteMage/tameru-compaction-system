@@ -49,8 +49,33 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
     return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
 
 
+def _outcome_field_in_structure(ln: str, pos: int) -> bool:
+    """True when the field at ``pos`` sits inside the JSON object or XML tag that
+    contains it: a JSON key directly follows its ``{`` or ``,`` separator, and an
+    XML attribute sits before the closing bracket of its own tag."""
+    i = pos - 1
+    while i >= 0 and ln[i] in " \t\"\'":
+        i -= 1
+    if i >= 0 and ln[i] in "{,":
+        return True
+    j = pos - 1
+    while j >= 0 and ln[j] not in "<>":
+        j -= 1
+    return j >= 0 and ln[j] == "<"
+
+
+def _outcome_strip_inert_counts(ln: str) -> str:
+    def repl(m: "re.Match[str]") -> str:
+        if _outcome_field_in_structure(ln, m.start()):
+            return ""
+        if _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE.match(ln, m.start()):
+            return ""
+        return m.group(0)
+
+    return _OUTCOME_INERT_ERROR_COUNT_RE.sub(repl, ln)
+
+
 def _outcome_is_error_line(ln: str) -> bool:
     if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
         return False
-    inert = _OUTCOME_INERT_ERROR_COUNT_RE if _OUTCOME_STRUCTURED_LINE_RE.search(ln) else _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE
-    return _OUTCOME_ERR_ANY_RE.search(inert.sub("", ln)) is not None
+    return _OUTCOME_ERR_ANY_RE.search(_outcome_strip_inert_counts(ln)) is not None

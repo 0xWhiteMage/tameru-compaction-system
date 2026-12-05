@@ -516,6 +516,7 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('WARNING: failed="false"> retrying the connection')
     assert cc._outcome_is_error_line('warning: "null"> see the details')
     assert not cc._outcome_is_error_line('2026-01-01\t{"failed": false}\tok')
+    assert cc._outcome_is_error_line('[worker-3] ERROR: "null"> retrying')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
