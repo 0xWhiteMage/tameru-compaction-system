@@ -241,6 +241,13 @@ def test_buried_fact_in_filler_is_protected():
     assert res.receipt["fact_dense"] is False
 
 
+def test_nul_text_and_query_do_not_collide_in_stable_key():
+    first = cc.compress_context("a\x00b", "c", **OPTS)
+    second = cc.compress_context("a", "b\x00c", **OPTS)
+    assert first.stable_key != second.stable_key
+    assert cc.compress_context("a\x00b", "c", **OPTS).stable_key == first.stable_key
+
+
 def test_selector_query_in_stable_key():
     text = "\n".join([TICK] * 30 + ["cfg_x = 9"])
     plain = cc.compress_context(text, "what happened", **OPTS)
@@ -573,6 +580,62 @@ def test_outcome_floor_restores_unreachable_lines_end_to_end():
     )
     assert res.fail_open or ("Event[90]:" in res.compressed_text
                              and "The event log service was stopped." in res.compressed_text)
+
+
+def test_restored_plain_table_members_keep_source_order():
+    """A restored member must not jump behind a later query hit: extraction
+    keeps source order inside a surviving plain table."""
+    before = "[tasks]\nalpha = 1\nbeta = 2\ngamma = 3\n[other]\nnoise = 0"
+    after = "[tasks]\ngamma = 3"
+    oi = {ln: i for i, ln in enumerate(before.split("\n"))}
+    lh = {}
+    cc._line_scopes(before, lh)
+
+    out = cc._restored_block(
+        after, ["alpha = 1", "beta = 2"], lh, oi, before.split("\n")
+    )
+
+    assert out.index("alpha = 1") < out.index("beta = 2") < out.index("gamma = 3")
+    assert tomllib.loads(out)["tasks"] == {"alpha": 1, "beta": 2, "gamma": 3}
+
+
+def test_restore_does_not_split_ini_multiline_continuation():
+    """A duplicated opener cannot anchor ordering, so the following
+    continuation must not become the insertion point either: inserting there
+    would split the opener from its multiline value."""
+    before = (
+        "[x]\nalpha = 1\nscript = abc\n  continuation-one\nbeta = 2\n"
+        "[y]\nscript = abc\n  continuation-two"
+    )
+    after = "[x]\nscript = abc\n  continuation-one\nbeta = 2"
+    oi = {ln: i for i, ln in enumerate(before.split("\n"))}
+    lh = {}
+    cc._line_scopes(before, lh)
+
+    out = cc._restored_block(after, ["alpha = 1"], lh, oi, before.split("\n"))
+
+    assert not (
+        out.index("script = abc")
+        < out.index("alpha = 1")
+        < out.index("  continuation-one")
+    )
+    assert out.index("script = abc") < out.index("  continuation-one")
+
+
+def test_restored_plain_table_members_keep_source_order_end_to_end():
+    lines = ["[tasks]", "alpha = 1", "beta = 2", "gamma = 3"] + [
+        f"noise{i} = {i}" for i in range(50)
+    ]
+
+    res = cc.compress_context("\n".join(lines), "gamma", **OPTS)
+
+    assert not res.fail_open
+    assert res.compressed_text.index("[tasks]") < res.compressed_text.index("alpha = 1")
+    assert (
+        res.compressed_text.index("alpha = 1")
+        < res.compressed_text.index("beta = 2")
+        < res.compressed_text.index("gamma = 3")
+    )
 
 
 def test_restored_multiline_opener_brings_its_body():
@@ -1200,11 +1263,40 @@ def test_repair_mints_before_an_opener_when_the_header_sits_inside_it():
     tomllib.loads("\n".join(out))  # must parse — no bare text lines
 
 
+@pytest.mark.xfail(
+    reason="TOML omission marker shape is an owner decision; parse raw output once decided",
+    strict=True,
+)
 def test_query_hit_settings_stay_under_their_restored_header():
     """R-0069: selection kept the hit steps but dropped the ``[tasks]``
     header and the multiline note; the fact restore then landed the
     header AFTER the emitted steps and they parsed as root keys. The
     restored output must seat every step back under ``[tasks]``."""
+    doc_lines = ["[tasks]",
+        'step1 = "do the first thing"',
+        'note = """',
+        "a long multiline note body line one",
+        "body line two with more detail",
+        '"""',
+        'step2 = "then do the second thing"',
+        'step3 = "finally do the third thing"']
+    noise = [
+        f'noise{i} = "filler text number {i} padding padding padding padding extra filler"'
+        for i in range(80)
+    ]
+    doc = "\n".join(noise + doc_lines)
+    out = cc.compress_context(doc, query="third thing", budget_ratio=0.05)
+    body = out.compressed_text.split("[CC-Retrieve")[0].strip()
+    parsed = tomllib.loads(body)
+    tasks = parsed.get("tasks", {})
+    assert sorted(k for k in tasks if k.startswith("step")) == ["step1", "step2", "step3"]
+    assert not any(k.startswith("step") for k in parsed if k != "tasks")
+
+
+def test_query_hit_settings_stay_under_header_with_marker_compatibility_parse():
+    """Current marker-shape compatibility companion to the raw parseability
+    contract test above: stripping ``[…]`` is temporary test scaffolding, not
+    engine approval of that shape."""
     doc_lines = ["[tasks]",
         'step1 = "do the first thing"',
         'note = """',

@@ -38,6 +38,7 @@ class ExtractiveToolPruneTests(unittest.TestCase):
             {"role": "user", "content": "What is the SKU of titanium-torsion-rod?"},
             {"role": "assistant", "content": "checking"},
             {"role": "tool", "content": raw, "tool_call_id": "t1"},
+            {"role": "assistant", "content": "found it"},
             {"role": "user", "content": "What is the SKU of titanium-torsion-rod?"},
         ]
         out, n = apply_extractive_tool_prune(msgs, protect_last_tool=0, min_chars=100)
@@ -75,6 +76,7 @@ class ExtractiveToolPruneTests(unittest.TestCase):
             {"role": "user", "content": "何が失敗しましたか？"},
             {"role": "assistant", "content": "looking"},
             {"role": "tool", "content": raw},
+            {"role": "assistant", "content": "seen"},
             {"role": "user", "content": "何が失敗しましたか？"},
         ]
         out, n = apply_extractive_tool_prune(msgs, protect_last_tool=0, min_chars=100)

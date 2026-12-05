@@ -24,6 +24,7 @@ from .agent_formats import (
 )
 from .contract_gates import GENERIC_WORDS, distinctive_query_terms
 from .gap_kind import call_gap_marker
+from .markers import ROW_OMISSION_RE
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
@@ -65,9 +66,15 @@ class FormatResult:
     kept_records: int = 0
     structurally_valid: bool = True
     reason: str = ""
+    preserve_original: bool = False
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.preserve_original:
+            # Keep the established serialized shape byte-compatible; the
+            # explicit marker is additive only when preservation is requested.
+            data.pop("preserve_original")
+        return data
 
 
 def _decline(
@@ -77,6 +84,7 @@ def _decline(
     *,
     total_records: int = 0,
     structurally_valid: bool = True,
+    preserve_original: bool = False,
 ) -> FormatResult:
     return FormatResult(
         format=format_name,
@@ -84,6 +92,7 @@ def _decline(
         text=text,
         total_records=total_records,
         structurally_valid=structurally_valid,
+        preserve_original=preserve_original,
         reason=reason,
     )
 
@@ -154,6 +163,29 @@ def _query_selectors(query: str) -> tuple[str, ...]:
         or any(ord(char) > 127 for char in value)
     ]
     return tuple(strong or selectors)
+
+
+def _query_union_selectors(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Union selectors across independent query strings.
+
+    ``_query_selectors`` prefers strong selectors within one task so ordinary
+    nouns do not dilute an exact identifier. Planned tasks are independent
+    objectives, though: a weak term in a task with no stronger selector still
+    counts beside an exact identifier from another task.
+    """
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        for value in _query_selectors(part):
+            if value not in seen:
+                seen.add(value)
+                selectors.append(value)
+            if len(selectors) > 128:
+                # One past the cap is enough for the caller to fail open;
+                # continuing would hide later tasks behind a truncated but
+                # apparently successful selection.
+                return tuple(selectors)
+    return tuple(selectors)
 
 
 # Prometheus text exposition: '# HELP' / '# TYPE' are metadata, not Markdown headings.
@@ -336,7 +368,11 @@ def _detect_delimiter(text: str) -> str | None:
         parsed = [_parse_delimited_record(record, delimiter, FormatLimits()) for record in sample]
         if any(row is None for row in parsed):
             continue
-        widths = [len(row or []) for row in parsed]
+        widths = [
+            len(row or [])
+            for record, row in zip(sample, parsed)
+            if not ROW_OMISSION_RE.fullmatch(record)
+        ]
         if widths and min(widths) >= 2 and len(set(widths)) == 1:
             return delimiter
     return None
@@ -361,6 +397,55 @@ def _looks_vertical(text: str) -> bool:
 _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0,120}:(?:[ \t]|$))\S")
 
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
+
+
+_YAML_BLOCK_START_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[^\s:#][^:\n]*:[ \t]*|-[ \t]+(?:[&!][^\s#]+[ \t]+)*)[|>](?:[+-]?[0-9]?|[0-9][+-])(?:[ \t]*(?:#.*)?)$")
+
+
+def _split_ascii_lines(text: str) -> list[str]:
+    """Split on LF, CRLF, or bare CR without treating Unicode separators as breaks."""
+    if not text:
+        return []
+    lines = re.split(r"\r\n|\r|\n", text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _mask_yaml_block_scalar_lines(lines: list[str]) -> list[str]:
+    """Input lines with YAML block-scalar contents blanked, preserving indexes."""
+    masked: list[str] = []
+    scalar_indent: int | None = None
+    toml_context = False
+    toml_string: str | None = None
+    for line in lines:
+        yaml_content = False
+        if scalar_indent is not None:
+            if line.strip():
+                indent = len(line) - len(line.lstrip(" \t"))
+                if indent <= scalar_indent:
+                    scalar_indent = None
+                else:
+                    yaml_content = True
+            else:
+                yaml_content = True
+        if yaml_content:
+            masked.append("")
+            continue
+        if toml_string is None:
+            match = _YAML_BLOCK_START_RE.match(line)
+            if match is not None:
+                scalar_indent = len(match.group("indent"))
+        masked.append(line)
+        stripped = line.strip()
+        if (
+            _TOML_ASSIGNMENT_START_RE.match(line) is not None
+            or re.match(r"^(?:\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])\s*(?:#.*)?$", stripped)
+        ):
+            toml_context = True
+        if toml_context:
+            toml_string = _advance_multiline_state(line, toml_string)
+    return masked
 
 
 def detect_format(text: str) -> str:
@@ -410,9 +495,23 @@ def detect_format(text: str) -> str:
     # whitespace only, which finds the same lines.
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
+    unfenced_value = "\n".join(_mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(_split_ascii_lines(value))))
+    unfenced_lines = _split_ascii_lines(unfenced_value)
+    markdown_heading = False
+    for index, line in enumerate(unfenced_lines):
+        if re.match(r"^#{1,6}\s+", line):
+            following = unfenced_lines[index + 1] if index + 1 < len(unfenced_lines) else ""
+            if not re.match(r"^\s*\[", following):
+                markdown_heading = True
+                break
+    array_header_count = len(re.findall(r"(?im)^\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$" if markdown_heading else r"(?im)^[^\S\n]*\[\[[^\[\]\n]+\]\]\s*(?:#.*)?$", unfenced_value))
+    table_header_count = len(re.findall(r"(?im)^\[[^\[\]\n]+\]\s*(?:#.*)?$" if markdown_heading else r"(?im)^[^\S\n]*\[[^\[\]\n]+\]\s*(?:#.*)?$", unfenced_value))
     if (
-        len(re.findall(r"(?m)^[^\S\n]*\[[^\]\n]+\]\s*$", value)) >= 2
-        and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", value)
+        array_header_count + table_header_count >= 2
+        and re.search(
+            r"(?m)^[^\S\n]*(?:[A-Za-z_][\w.-]*|\"[^\"\n]+\"|'[^'\n]+')\s*=",
+            unfenced_value,
+        )
     ):
         return "ini"
     if _PROM_TYPE_LINE_RE.search(value) and re.search(r"(?m)^# HELP ", value):
@@ -516,15 +615,20 @@ def _adapt_delimited(
     parsed = [_parse_delimited_record(record, delimiter, limits) for record in records]
     if not parsed or any(row is None for row in parsed):
         return _decline(text, format_name, "invalid delimited record", structurally_valid=False)
-    width = len(parsed[0] or [])
-    if width < 2 or any(len(row or []) != width for row in parsed[1:]):
+    gap_rows = [bool(ROW_OMISSION_RE.fullmatch(record)) for record in records]
+    width_rows = [row for row, is_gap in zip(parsed, gap_rows) if not is_gap]
+    width = len(width_rows[0] or []) if width_rows else 0
+    if width < 2 or any(len(row or []) != width for row in width_rows[1:]):
         return _decline(text, format_name, "inconsistent field count", structurally_valid=False)
+    data_rows = [not is_gap for is_gap in gap_rows[1:]]
     flags = [
-        _contains_selector("\t".join(row or []), selectors) for row in parsed[1:]
+        is_gap or _contains_selector("\t".join(row or []), selectors)
+        for row, is_gap in zip(parsed[1:], gap_rows[1:])
     ]
     kept = [record for record, hit in zip(records[1:], flags) if hit]
-    total = max(0, len(records) - 1)
-    if not kept or len(kept) == total:
+    kept_data = sum(1 for hit, is_data in zip(flags, data_rows) if hit and is_data)
+    total = sum(data_rows)
+    if not kept_data or kept_data == total:
         return _decline(text, format_name, "no selective record match", total_records=total)
     if gap_marker is None:
         result_records = [records[0], *kept]
@@ -538,7 +642,7 @@ def _adapt_delimited(
         applied=True,
         text=_line_separator(text).join(result_records),
         total_records=total,
-        kept_records=len(kept),
+        kept_records=kept_data,
         reason="header plus exact matching records",
     )
 
@@ -562,6 +666,9 @@ def _adapt_delimited_outliers(
     parsed = [_parse_delimited_record(record, delimiter, limits) for record in records]
     if not parsed or any(row is None for row in parsed):
         return _decline(text, format_name, "invalid delimited record", structurally_valid=False)
+    if any(ROW_OMISSION_RE.fullmatch(record) for record in records):
+        return _decline(text, format_name, "existing row omission provenance")
+
     width = len(parsed[0] or [])
     if width < 2 or any(len(row or []) != width for row in parsed[1:]):
         return _decline(text, format_name, "inconsistent field count", structurally_valid=False)
@@ -661,12 +768,17 @@ def _select_table_outliers(
     }
     guard_words: set[str] = set()
     query_words: set[str] = set()
+    selective_query_words: set[str] = set()
+    header_words = set(re.findall(r"[a-z]{3,}", (text.splitlines() or [""])[0].lower()))
     for word in re.findall(r"[a-z]{3,}", (query or "").lower()):
         if word in stop_words or word in filler_words:
             continue
         guard_words.add(word)
         if word not in generic_words:
-            query_words.add(word)
+            if len(word) >= 4 and word not in header_words:
+                query_words.add(word)
+            else:
+                selective_query_words.add(word)
         for suffix in ("ing", "ed", "s"):
             if word.endswith(suffix) and len(word) - len(suffix) >= 3:
                 stem = word[: -len(suffix)]
@@ -674,16 +786,20 @@ def _select_table_outliers(
                     continue
                 guard_words.add(stem)
                 if word not in generic_words and stem not in generic_words:
-                    query_words.add(stem)
+                    selective_query_words.add(stem)
 
     lower_text = text.lower()
     if guard_words and not any(word in lower_text for word in guard_words):
         return [], "query unrelated to table"
 
     query_flags = [False] * total
-    if query_words:
+    if query_words or selective_query_words:
         lower_rows = [delimiter.join(row or []).lower() for row in data_rows]
         for word in query_words:
+            matches = [index for index, row in enumerate(lower_rows) if word in row]
+            for index in matches:
+                query_flags[index] = True
+        for word in selective_query_words:
             matches = [index for index, row in enumerate(lower_rows) if word in row]
             if len(matches) * 5 <= total:
                 for index in matches:
@@ -853,7 +969,7 @@ def _adapt_yaml(
     1.10.0: the per-match backward scans (list anchor, parent key), the prefix scan of ancestor keys and the
     forward subtree scan were O(lines) per match, so a large text with many matches was quadratic (600K chars:
     over two minutes). The same selection is now computed from monotone stacks and a next-line table, in
-    O(lines + matches log lines); ``tests/test_perf_regressions.py`` pins it against the previous
+    O(lines + matches); ``tests/test_perf_regressions.py`` pins it against the previous
     implementation on randomised documents."""
     if _YAML_BLOCK_SCALAR_RE.search(text):
         return _decline(text, "yaml", "block scalars require whole-document selection")
@@ -863,46 +979,77 @@ def _adapt_yaml(
     limited = _record_limit_result(text, "yaml", [lines[index] for index in nonblank], limits)
     if limited is not None:
         return limited
-    matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
-    has_document_separator = any(line.rstrip() == "---" for line in lines)
     indents = [_indent(line) for line in lines]
-    # content lines (what the backward scans look at): non-blank and not a comment
+    # content lines (what the scans look at): non-blank and not a comment.
+    # Comments cannot anchor a structural record by themselves; if one is the
+    # only hit, the adapter declines instead of emitting a fragment without it.
     content = [index for index in nonblank if not lines[index].lstrip().startswith("#")]
+    matches = [index for index in content if _contains_selector(lines[index], selectors)]
+    has_document_separator = any(line.rstrip() == "---" for line in lines)
     is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
     is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
+    same_indent_parent: dict[int, int] = {}
+    active_colons: dict[int, int] = {}
+    active_depths: list[int] = []
+    for index in content:
+        depth = indents[index]
+        while active_depths and active_depths[-1] > depth:
+            del active_colons[active_depths.pop()]
+        same_indent_parent[index] = active_colons.get(depth, -1)
+        if is_colon[index] and not is_list[index]:
+            if not active_depths or active_depths[-1] != depth:
+                active_depths.append(depth)
+            active_colons[depth] = index
     colon_nonblank = [index for index in nonblank
                      if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
     # next nonblank line (strictly after i) whose indent is <= indents[i]; n when none
     next_le = [n] * n
     stack: list[int] = []
-    for index in reversed(nonblank):
+    for index in reversed(content):
+        # YAML comments are annotations, not structure: their indentation does
+        # not end the record around them. Blank lines are already excluded.
         while stack and indents[stack[-1]] > indents[index]:
             stack.pop()
         next_le[index] = stack[-1] if stack else n
         stack.append(index)
 
+    list_owner = [-1] * n
+    list_root: dict[int, int] = {}
+    active_lists: list[int] = []
+    active_list_indents: list[int] = []
+
+    def pop_active_list() -> None:
+        active_lists.pop()
+        active_list_indents.pop()
+
+    for index in content:
+        depth = indents[index]
+        while active_lists and next_le[active_lists[-1]] <= index:
+            pop_active_list()
+        if is_list[index]:
+            while active_list_indents and active_list_indents[-1] >= depth:
+                pop_active_list()
+            while active_lists and next_le[active_lists[-1]] <= index:
+                pop_active_list()
+            list_root[index] = active_lists[0] if active_lists else index
+            list_owner[index] = index
+            active_lists.append(index)
+            active_list_indents.append(depth)
+        else:
+            owner_pos = bisect.bisect_right(active_list_indents, depth) - 1
+            if owner_pos >= 0:
+                list_owner[index] = active_lists[owner_pos]
+
     selected: set[int] = set()
+    same_indent_parents: set[int] = set()
     spans: list[tuple[int, int]] = []
     prefix_anchor: dict[int, int] = {}  # anchor indent -> largest anchor seen (its ancestor keys are a prefix)
-    list_stack: list[int] = []          # content list-item lines, strictly increasing indent bottom -> top
-    list_indents: list[int] = []
     colon_stack: list[int] = []         # content colon lines, strictly increasing indent bottom -> top
     colon_indents: list[int] = []
-    lpos = 0                            # next entry of `content` not yet pushed on the list stack
     cpos = 0                            # next entry of `content` not yet pushed on the colon stack
     for match in matches:
         match_indent = indents[match]
-        while lpos < len(content) and content[lpos] <= match:
-            line_index = content[lpos]
-            lpos += 1
-            if is_list[line_index]:
-                d = indents[line_index]
-                while list_indents and list_indents[-1] >= d:
-                    list_indents.pop()
-                    list_stack.pop()
-                list_stack.append(line_index)
-                list_indents.append(d)
         while cpos < len(content) and content[cpos] < match:
             line_index = content[cpos]
             cpos += 1
@@ -915,10 +1062,13 @@ def _adapt_yaml(
                 colon_indents.append(d)
         anchor = match
         list_anchor_found = False
-        # nearest list item at or before the match with indent <= match_indent
-        k = bisect.bisect_right(list_indents, match_indent) - 1
-        if k >= 0:
-            anchor = list_stack[k]
+        owner = list_owner[match]
+        if owner >= 0:
+            # A nested-list hit is evidence inside the enclosing sequence record,
+            # not a standalone fragment. ``list_root`` is precomputed from the
+            # active indentation spans, keeping the lookup bounded while avoiding
+            # unrelated earlier items whose spans already ended.
+            anchor = list_root.get(owner, owner)
             list_anchor_found = True
         if not list_anchor_found:
             # nearest content colon line before the match with indent < match_indent
@@ -934,6 +1084,13 @@ def _adapt_yaml(
             if doc_end - doc_start <= 60:
                 selected.update(range(doc_start, doc_end))
                 continue
+        if is_list.get(anchor):
+            parent = same_indent_parent.get(anchor, -1)
+            if parent >= 0:
+                # YAML permits an indentationless sequence as a mapping value:
+                # the parent key can have the same indent as its ``-`` rows.
+                # Keep that key, or the selected rows read as a root sequence.
+                same_indent_parents.add(parent)
         if prefix_anchor.get(anchor_indent, -1) < anchor:
             prefix_anchor[anchor_indent] = anchor
         spans.append((anchor, max(anchor + 1, next_le[anchor])))
@@ -948,6 +1105,7 @@ def _adapt_yaml(
             deeper = bisect.bisect_right(anchor_indents, indents[index])
             if deeper < len(latest) and index < latest[deeper]:
                 selected.add(index)
+    selected.update(same_indent_parents)
     spans.sort()
     merged_end = -1
     for start, end in spans:
@@ -1288,10 +1446,584 @@ def _adapt_sql(
     )
 
 
+_TOML_SIMPLE_KEY_PART = r"[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*"
+_TOML_ARRAY_HEAD_RE = re.compile(
+    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\]\s*(?:#.*)?$"
+)
+_TOML_TABLE_HEAD_RE = re.compile(
+    rf"^\s*\[\s*({_TOML_SIMPLE_KEY_PART})\s*\]\s*(?:#.*)?$"
+)
+_TOML_SECTIONISH_RE = re.compile(r"^\s*\[+\s*[^\n\]]+")
+
+
+def _odd_backslashes(ln: str, pos: int) -> bool:
+    """``True`` when an odd run of ``\\`` precedes ``pos`` — the delimiter
+    at ``pos`` is escaped (a backslash-quoted triple opens nothing)."""
+    i = pos - 1
+    while i >= 0 and ln[i] == "\\":
+        i -= 1
+    return (pos - i) % 2 == 0
+
+
+def _advance_multiline_state(code: str, state: str | None) -> str | None:
+    """Advance TOML multiline-string state across one line, position
+    ordered. The first unescaped triple of either kind opens the string
+    (a same-line triple of the other kind after the opener is literal
+    content, not a competing opener); inside one only its own delimiter
+    closes it; and the remainder after a close is fresh code that may
+    open another string on the same line. In fresh code a ``#``/``;``
+    starts a comment — triples inside it are text, never delimiters —
+    and single-line quoted literals are skipped, so their quotes open
+    nothing."""
+    i = 0
+    n = len(code)
+    while i < n:
+        if state is not None:
+            if (
+                i + 3 <= n
+                and code.startswith(state, i)
+                and (state == "'''" or not _odd_backslashes(code, i))
+            ):
+                quote = state[0]
+                state = None
+                i += 3
+                # TOML lets one or two content quotes sit right against the
+                # closing delimiter (``"""say "hi"""""``); they are string
+                # content, not the start of fresh code. The run tells the two
+                # grammars apart: in TOML a value's close can only be
+                # followed by ``,`` ``]`` ``}`` a comment or the line end, so
+                # trailing quotes are content only when the maximal run is
+                # five or fewer AND such a follower comes next — otherwise
+                # (Python's adjacent-literal concatenation, where the next
+                # quote opens a new string) they are fresh code.
+                # The count caps at three: the decision below only needs
+                # two-or-fewer versus more, and scanning the whole maximal
+                # run at every close re-reads the suffix once per open/close
+                # cycle of a long quote run — quadratic.
+                extra = 0
+                while extra < 3 and i + extra < n and code[i + extra] == quote:
+                    extra += 1
+                if extra <= 2 and (i + extra >= n or code[i + extra] in ",]}#; \t"):
+                    i += extra
+                continue
+            i += 1
+            continue
+        ch = code[i]
+        if ch in "#;":
+            break
+        if ch == '"' and i + 3 <= n and code.startswith('"""', i):
+            if not _odd_backslashes(code, i):
+                state = '"""'
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and code.startswith("'''", i):
+            state = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and code[i] != '"':
+                i += 2 if code[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and code[i] != "'":
+                i += 1
+            i += 1
+            continue
+        i += 1
+    return state
+
+def _first_toml_multiline_opener_index(code: str) -> int | None:
+    """First unescaped TOML multiline-string opener in fresh code, if any."""
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "#;":
+            break
+        if ch == '"' and i + 3 <= n and code.startswith('"""', i):
+            if not _odd_backslashes(code, i):
+                return i
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and code.startswith("'''", i):
+            return i
+        if ch == '"':
+            i += 1
+            while i < n and code[i] != '"':
+                i += 2 if code[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and code[i] != "'":
+                i += 1
+            i += 1
+            continue
+        i += 1
+    return None
+
+
+_TOML_KEY_PART_RE = r'(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\')'
+_TOML_ASSIGNMENT_START_RE = re.compile(
+    r"^\s*" + _TOML_KEY_PART_RE + r"(?:\s*\.\s*" + _TOML_KEY_PART_RE + r")*\s*="
+)
+
+
+def _line_can_open_toml_multiline(line: str) -> bool:
+    """Whether a line contains a possible TOML multiline-string delimiter."""
+    return '\"\"\"' in line or "'''" in line
+
+
+def _mask_markdown_fenced_lines_naive(lines: list[str]) -> list[str]:
+    """Input lines with Markdown fenced-code contents blanked, preserving indexes."""
+    masked: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in lines:
+        stripped = line.strip()
+        if fence is None:
+            opener = re.match(r"(`{3,}|~{3,})", stripped)
+            if opener is not None:
+                fence = (opener.group(1)[0], len(opener.group(1)))
+                masked.append("")
+                continue
+            masked.append(line)
+            continue
+        closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
+        if (
+            closer is not None
+            and closer.group(1)[0] == fence[0]
+            and len(closer.group(1)) >= fence[1]
+        ):
+            fence = None
+        masked.append("")
+    return masked
+
+
+def _has_toml_scan_context(lines: list[str]) -> bool:
+    """Whether visible unfenced lines already look like TOML/INI assignments or sections."""
+    has_section = any(
+        re.match(r"^\s*(?:\[[^\[\]\n]+\]|\[\[[^\[\]\n]+\]\])\s*(?:#.*)?$", line)
+        for line in lines
+    )
+    if has_section:
+        return True
+    if any(re.match(r"^#{1,6}\s+", line) for line in lines):
+        return False
+    return any(_TOML_ASSIGNMENT_START_RE.match(line) is not None for line in lines)
+
+
+def _mask_markdown_fenced_lines(lines: list[str]) -> list[str]:
+    """Input lines with Markdown fenced-code contents blanked, preserving indexes.
+
+    Markdown input uses the naive fence mask directly. When unfenced lines already
+    establish TOML/INI context, fence-shaped lines inside multiline strings are
+    string content rather than Markdown structure.
+    """
+    naive = _mask_markdown_fenced_lines_naive(lines)
+    if not _has_toml_scan_context(naive):
+        return naive
+    masked: list[str] = []
+    fence: tuple[str, int] | None = None
+    toml_string: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if fence is None:
+            opener = re.match(r"(`{3,}|~{3,})", stripped)
+            if toml_string is None and opener is not None:
+                fence = (opener.group(1)[0], len(opener.group(1)))
+                masked.append("")
+                continue
+            masked.append(line)
+            if toml_string is not None or _line_can_open_toml_multiline(line):
+                toml_string = _advance_multiline_state(line, toml_string)
+            continue
+        closer = re.fullmatch(r"(`{3,}|~{3,})", stripped)
+        if (
+            closer is not None
+            and closer.group(1)[0] == fence[0]
+            and len(closer.group(1)) >= fence[1]
+        ):
+            fence = None
+        masked.append("")
+    return masked
+
+
+def _has_multiline_array_value(lines: list[str]) -> bool:
+    """Whether a TOML assignment opens an array literal that continues past its line.
+
+    This lexical scan only needs conservatively correct depth: bracket-shaped
+    string content and comments do not count, while array-of-tables headers are
+    not assignments and never open the tracked value depth.
+    """
+    depth = 0
+    quote: str | None = None
+    for line in lines:
+        escaped = False
+        assignment = False
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quote is not None:
+                if quote == '"' and char == "\\" and not escaped:
+                    escaped = True
+                    index += 1
+                    continue
+                if char == quote and not escaped:
+                    quote = None
+                escaped = False
+                index += 1
+                continue
+            if char in {'"', "'"}:
+                quote = char
+            elif char == "#":
+                break
+            elif char == "=" and depth == 0:
+                assignment = True
+            elif char == "[":
+                if depth > 0 or assignment:
+                    depth += 1
+            elif char == "]" and depth > 0:
+                depth -= 1
+            index += 1
+        if depth > 0:
+            return True
+    return False
+
+
+def _simple_toml_header(line: str, *, array: bool) -> str | None:
+    match = (_TOML_ARRAY_HEAD_RE if array else _TOML_TABLE_HEAD_RE).match(line)
+    if match is None:
+        return None
+    return re.sub(r"\s*\.\s*", ".", match.group(1))
+
+
+@dataclass(frozen=True)
+class _TomlArrayRecords:
+    records: list[str]
+    first_header: int
+    ambiguous_reason: str | None = None
+
+
+_TOML_DOTTED_KEY_RE = (
+    _TOML_KEY_PART_RE + r"(?:\s*\.\s*" + _TOML_KEY_PART_RE + r")*"
+)
+_TOML_ARRAY_TABLE_HEADER_RE = re.compile(
+    r"^\s*\[\[\s*" + _TOML_DOTTED_KEY_RE + r"\s*\]\]\s*(?:#.*)?$"
+)
+_TOML_TABLE_HEADER_RE = re.compile(
+    r"^\s*\[\s*" + _TOML_DOTTED_KEY_RE + r"\s*\]\s*(?:#.*)?$"
+)
+
+
+def _scan_toml_value_fragment(
+    fragment: str, state: str | None, depth: int
+) -> tuple[str | None, int]:
+    """Advance multiline-string and bracket depth across a TOML value fragment.
+
+    This is a lexical evidence scan, not validation: quoted strings and comments
+    do not affect depth, while bracketed array/inline-table continuations remain
+    part of the value even when their contents are unusual.
+    """
+    i = 0
+    n = len(fragment)
+    while i < n:
+        if state is not None:
+            if (
+                i + 3 <= n
+                and fragment.startswith(state, i)
+                and (state == "'''" or not _odd_backslashes(fragment, i))
+            ):
+                quote = state[0]
+                state = None
+                i += 3
+                extra = 0
+                while extra < 3 and i + extra < n and fragment[i + extra] == quote:
+                    extra += 1
+                if extra <= 2 and (i + extra >= n or fragment[i + extra] in ",]}#; \t"):
+                    i += extra
+                continue
+            i += 1
+            continue
+        ch = fragment[i]
+        if ch == "#":
+            break
+        if ch == '"' and i + 3 <= n and fragment.startswith('"""', i):
+            if not _odd_backslashes(fragment, i):
+                state = '"""'
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "'" and i + 3 <= n and fragment.startswith("'''", i):
+            state = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and fragment[i] != '"':
+                i += 2 if fragment[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and fragment[i] != "'":
+                i += 1
+            i += 1
+            continue
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}" and depth:
+            depth -= 1
+        i += 1
+    return state, depth
+
+
+def _has_document_level_toml_array_evidence(lines: list[str]) -> bool:
+    """Whether visible document structure remains TOML-like through the end.
+
+    Indented Markdown examples can contain array-shaped lines, while valid TOML
+    permits indentation. Do not decide at the first array header: prose after
+    the example is document-level evidence that the input is Markdown. TOML
+    comments are indistinguishable from Markdown headings, so the decision is
+    based on whether any meaningful visible line is neither a TOML table,
+    assignment, array header, nor bracketed-value continuation. Multiline-string
+    contents are excluded.
+    """
+    saw_array_header = False
+    toml_string: str | None = None
+    value_depth = 0
+    for line in _mask_markdown_fenced_lines(lines):
+        if toml_string is not None:
+            toml_string, value_depth = _scan_toml_value_fragment(line, toml_string, value_depth)
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if value_depth:
+            toml_string, value_depth = _scan_toml_value_fragment(line, toml_string, value_depth)
+            continue
+        if _TOML_ARRAY_TABLE_HEADER_RE.match(line) is not None:
+            saw_array_header = True
+            continue
+        if _TOML_TABLE_HEADER_RE.match(line) is not None:
+            continue
+        assignment = _TOML_ASSIGNMENT_START_RE.match(line)
+        if assignment is not None:
+            toml_string, value_depth = _scan_toml_value_fragment(
+                line[assignment.end() :], toml_string, value_depth
+            )
+            continue
+        return False
+    return saw_array_header
+
+
+def _repeated_toml_array_entries(lines: list[str]) -> bool:
+    """Whether TOML array-of-tables ownership repeats or cannot be proven outside Markdown fences."""
+    counts: dict[str, int] = {}
+    array_headers = 0
+    unclear = False
+    for line in _mask_markdown_fenced_lines(lines):
+        stripped = line.strip()
+        if not stripped.startswith("[["):
+            continue
+        array_headers += 1
+        name = _simple_toml_header(stripped, array=True)
+        if name is None:
+            unclear = True
+        else:
+            counts[name] = counts.get(name, 0) + 1
+    return any(count > 1 for count in counts.values()) or unclear
+
+
+def _toml_array_records(
+    text: str, lines: list[str]
+) -> _TomlArrayRecords | None:
+    """Record strings for TOML repeated array-of-tables, plus preamble length.
+
+    The INI section splitter cannot represent ``[[deps]]`` ownership: direct
+    entry fields before the first ``[deps.sub]`` otherwise become unconditional
+    preamble, while the subtable becomes a sibling record. Group each array
+    header with its dotted child tables only when that ownership is contiguous
+    and lexically clear. Quoted keys, nested arrays, header-shaped multiline
+    content, multiline array values, non-contiguous subtables and other
+    ambiguous spellings require the original document rather than the unsafe
+    generic INI fallback.
+    """
+    scan_lines = _mask_markdown_fenced_lines(lines)
+    scan_text = "\n".join(scan_lines)
+    array_counts: dict[str, int] = {}
+    array_header_count = 0
+    has_unclear_array_header = False
+    for line in scan_lines:
+        stripped = line.strip()
+        if not stripped.startswith("[["):
+            continue
+        array_header_count += 1
+        array_name = _simple_toml_header(stripped, array=True)
+        if array_name is None:
+            has_unclear_array_header = True
+        else:
+            array_counts[array_name] = array_counts.get(array_name, 0) + 1
+
+    def ambiguous(reason: str) -> _TomlArrayRecords:
+        return _TomlArrayRecords([], -1, reason)
+
+    if array_header_count == 0:
+        return None
+    if has_unclear_array_header:
+        return ambiguous("quoted TOML array keys require the original document")
+
+    simple_counts: dict[str, int] = {}
+    for line in scan_lines:
+        stripped = line.strip()
+        if not stripped.startswith("["):
+            continue
+        array = _simple_toml_header(stripped, array=True)
+        if array is not None:
+            simple_counts[array] = simple_counts.get(array, 0) + 1
+    if any(count > 1 for count in simple_counts.values()):
+        return ambiguous("repeated TOML array entries require the original document")
+    array_owners = set(simple_counts)
+    if not array_owners:
+        return ambiguous("TOML array keys require the original document")
+    if chr(34) * 3 in scan_text or chr(39) * 3 in scan_text:
+        return ambiguous("TOML multiline strings require the original document")
+    if _has_multiline_array_value(scan_lines):
+        return ambiguous("TOML multiline array values require the original document")
+
+    spans: list[tuple[int, int]] = []
+    current_start: int | None = None
+    current_array: str | None = None
+    first_header: int | None = None
+    closed_arrays: set[str] = set()
+
+    def close(before: int) -> None:
+        nonlocal current_start, current_array
+        if current_start is not None:
+            spans.append((current_start, max(current_start, before)))
+            current_start = None
+            current_array = None
+
+    for index, line in enumerate(scan_lines):
+        stripped = line.strip()
+        array = _simple_toml_header(stripped, array=True)
+        table = _simple_toml_header(stripped, array=False) if array is None else None
+        if array is None and table is None:
+            if stripped.startswith("[") and _TOML_SECTIONISH_RE.match(stripped):
+                return ambiguous("unrecognized TOML header spelling requires the original document")
+            continue
+        if first_header is None:
+            first_header = index
+        if array is not None:
+            array_parts = array.split(".")
+            if any(
+                ".".join(array_parts[:length]) in array_owners
+                for length in range(1, len(array_parts))
+            ):
+                return ambiguous("nested TOML arrays require the original document")
+            if current_array is not None and array.startswith(current_array + "."):
+                return ambiguous("nested TOML arrays require the original document")
+            if array in closed_arrays:
+                return ambiguous("non-contiguous TOML array entries require the original document")
+            if current_array is not None and current_array != array:
+                closed_arrays.add(current_array)
+            close(index - 1)
+            current_start = index
+            current_array = array
+        elif table is not None:
+            if current_array is not None and table.startswith(current_array + "."):
+                continue
+            if current_array is not None and re.fullmatch(r"\d+(?:\.\d+)*", table):
+                return ambiguous("array item shaped like a TOML table requires the original document")
+            table_parts = table.split(".")
+            if any(
+                ".".join(table_parts[:length]) in array_owners
+                for length in range(1, len(table_parts))
+            ):
+                return ambiguous("non-contiguous TOML array subtable ownership requires the original document")
+            if current_array is not None:
+                closed_arrays.add(current_array)
+            close(index - 1)
+            current_start = index
+            current_array = None
+    close(len(lines) - 1)
+    if first_header is None or not spans:
+        return ambiguous("TOML array ownership requires the original document")
+    records = ["\n".join(lines[start:end + 1]).strip("\n") for start, end in spans]
+    return _TomlArrayRecords(records, first_header)
+
+
+def _has_bracketed_toml_multiline_content(lines: list[str]) -> bool:
+    """Whether a line-shaped TOML section header occurs inside a multiline string."""
+    state: str | None = None
+    for line in _mask_markdown_fenced_lines(lines):
+        scan_from = 0 if state is not None else None
+        if scan_from is None:
+            opener = _first_toml_multiline_opener_index(line)
+            if opener is not None:
+                scan_from = opener + 3
+        if scan_from is not None:
+            # U+2028/U+2029 are valid string content rather than TOML line
+            # endings, but downstream line-oriented passes using splitlines()
+            # still see them as boundaries. Treat fragments bounded by them as
+            # line-shaped for the conservative string-content guard. On the
+            # opener line the first fragment is preceded by the assignment,
+            # not a line boundary, so only later fragments can be line-shaped.
+            logical_lines = re.split("[\u2028\u2029]", line[scan_from:])
+            if scan_from:
+                logical_lines = logical_lines[1:]
+            for logical_line in logical_lines:
+                if re.match(r"^\s*\[[^\]]+\]\s*$", logical_line):
+                    return True
+        state = _advance_multiline_state(line, state)
+    return False
+
+
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
-    lines = text.splitlines()
+    lines = _split_ascii_lines(text)
+    array_records = _toml_array_records(text, lines)
+    if array_records is not None:
+        if array_records.ambiguous_reason is not None:
+            return _decline(
+                text,
+                "ini",
+                array_records.ambiguous_reason,
+                preserve_original=True,
+            )
+        sections = array_records.records
+        first_header = array_records.first_header
+        limited = _record_limit_result(text, "ini", sections, limits)
+        if limited is not None:
+            return limited
+        flags = [_contains_selector(section, selectors) for section in sections]
+        if not any(flags):
+            return _decline(text, "ini", "no selective section match", total_records=len(sections))
+        kept = [section for section, hit in zip(sections, flags) if hit]
+        if not kept or len(kept) == len(sections):
+            return _decline(text, "ini", "no selective section match", total_records=len(sections))
+        body = kept if gap_marker is None else _with_gaps(sections, flags, "\n\n", gap_marker, len(text))
+        return FormatResult(
+            format="ini",
+            applied=True,
+            text="\n".join([*lines[:first_header], "\n\n".join(body)]),
+            total_records=len(sections),
+            kept_records=len(kept),
+            reason="exact matching INI/TOML sections",
+        )
+    if _has_bracketed_toml_multiline_content(lines):
+        return _decline(
+            text,
+            "ini",
+            "bracketed TOML multiline string content requires the original document",
+            preserve_original=True,
+        )
     starts = [index for index, line in enumerate(lines) if re.match(r"^\s*\[[^\]]+\]\s*$", line)]
     if len(starts) < 2:
         return _decline(text, "ini", "fewer than two complete sections")
@@ -1504,13 +2236,13 @@ def _adapt_pipe_table_outliers(text, query, limits, gap_marker):
 
 
 def adapt_report(text: str, query: str, limits: FormatLimits | None = None,
-                 *, gap_marker=None) -> FormatResult | None:
+                 *, gap_marker=None, selector_terms: tuple[str, ...] | None = None) -> FormatResult | None:
     """Run only the recognized report selectors; None when text is not a report."""
     value = str(text or "")
     stripped = value.lstrip()
     if not stripped.startswith(("{", "<", "\ufeff", "TN:", "SF:")):
         return None
-    selectors = _query_selectors(query)
+    selectors = _query_selectors(query) if selector_terms is None else selector_terms
     resolved = _coerce_limits(limits) or FormatLimits()
     if stripped.startswith("{"):
         report = select_report(
@@ -1554,6 +2286,7 @@ def adapt_format(
     format_name: str | None = None,
     gap_marker: _GapMarker = None,
     allow_reports: bool = True,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> FormatResult:
     """Run the requested or detected format adapter.
 
@@ -1579,11 +2312,13 @@ def adapt_format(
     resolved_format = format_name or detect_format(value)
 
     if allow_reports:
-        report = adapt_report(value, query, limits, gap_marker=gap_marker)
+        report = adapt_report(
+            value, query, limits, gap_marker=gap_marker, selector_terms=selector_terms
+        )
         if report is not None:
             return report
 
-    selectors = _query_selectors(query)
+    selectors = _query_selectors(query) if selector_terms is None else selector_terms
     if resolved_format in {"csv", "tsv"}:
         if not selectors:
             return _adapt_delimited_outliers(

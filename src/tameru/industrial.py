@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from .content_cache import _engine_version, content_memo
+import csv
 import hashlib
+import io
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Mapping
 
@@ -192,6 +194,26 @@ def _profile_input(text: str, limits: IndustrialLimits | None = None) -> InputPr
     )
 
 
+def _delimited_has_multiline_records(value: str, format_name: str) -> bool:
+    """Whether CSV/TSV records contain embedded newlines that line selection cannot cut safely."""
+    if format_name not in {"csv", "tsv"}:
+        return False
+    try:
+        rows = csv.reader(
+            io.StringIO(value.replace("\r\n", "\n").replace("\r", "\n")),
+            delimiter="," if format_name == "csv" else "	",
+        )
+        return any(
+            "\n" in field or "\r" in field
+            for row in rows
+            for field in row
+        )
+    except csv.Error:
+        # A parser/field-size failure is uncertainty about record framing;
+        # pinned input must not fall through to line selection either.
+        return True
+
+
 def industrial_preprocess(
     text: str,
     query: str,
@@ -200,6 +222,8 @@ def industrial_preprocess(
     gap_marker: Callable[[int, int], str] | None = None,
     allow_reports: bool = True,
     reports_only: bool = False,
+    preserve_pins: bool = False,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> IndustrialResult:
     value = str(text or "")
     resolved = _coerce_limits(limits) or IndustrialLimits()
@@ -218,15 +242,35 @@ def industrial_preprocess(
             f"{resolved.max_query_chars}"
         )
         return fail_open(reason)
+    if selector_terms is not None and len(selector_terms) > 128:
+        return fail_open(
+            f"query selector limit exceeded: {len(selector_terms)} > 128"
+        )
     if profile.limit_reason:
         return fail_open(profile.limit_reason)
     if profile.malformed_surrogates:
         return fail_open("malformed surrogate code point detected")
     if profile.format == 'yaml' and yaml_requires_original(value):
         return fail_open('YAML anchors and aliases require the original document')
-    if reports_only:
-        format_result = (adapt_report(value, query, resolved.format_limits(), gap_marker=gap_marker)
-                         if allow_reports else None)
+    if preserve_pins and _delimited_has_multiline_records(value, profile.format):
+        return fail_open("pinned multiline delimited records require the original document")
+    if preserve_pins:
+        # Caller-pinned blocks are positional source evidence. Row/report
+        # adapters select and re-emit records before block pinning runs, so
+        # even a correct adapter can erase the exact block it was asked to
+        # preserve; leave structured reduction to the pin-aware line path.
+        format_result = None
+    elif reports_only:
+        format_result = (
+            adapt_report(
+                value,
+                query,
+                resolved.format_limits(),
+                gap_marker=gap_marker,
+                selector_terms=selector_terms,
+            )
+            if allow_reports else None
+        )
     else:
         format_result = adapt_format(
             value,
@@ -235,9 +279,15 @@ def industrial_preprocess(
             format_name=profile.format,
             gap_marker=gap_marker,
             allow_reports=allow_reports,
+            selector_terms=selector_terms,
         )
-    if format_result is not None and not format_result.structurally_valid:
-        return fail_open(format_result.reason or "malformed structured input", format_result)
+    if format_result is not None and (
+        format_result.preserve_original or not format_result.structurally_valid
+    ):
+        return fail_open(
+            format_result.reason or "structured input requires the original document",
+            format_result,
+        )
     if format_result is not None and format_result.applied and len(format_result.text) < len(value):
         return IndustrialResult(
             text=format_result.text,
@@ -255,5 +305,9 @@ def industrial_preprocess(
         profile=profile,
         limits=resolved,
         format_result=format_result,
-        reason=format_result.reason if format_result is not None else 'no recognized structured report',
+        reason=(
+            'format adaptation disabled for pinned input'
+            if preserve_pins
+            else format_result.reason if format_result is not None else 'no recognized structured report'
+        ),
     )

@@ -214,6 +214,28 @@ class CcrRecallTests(unittest.TestCase):
             self.assertEqual(len(list_ccr(td, limit=1)), 1)
             self.assertEqual(len(list_ccr(td, offset=1)), 1)
 
+    def test_ccr_pagination_and_directory_type_errors_fail_closed(self):
+        ctx = _needle_context()
+        with tempfile.TemporaryDirectory() as td:
+            out = compress_context(ctx, "quixotic configuration", ccr_dir=td)
+            record_hash = out.ccr["hash"]
+            bad_pagination = (
+                {"offset": float("nan")},
+                {"offset": float("inf")},
+                {"limit": float("nan")},
+                {"limit": float("inf")},
+                {"offset": None},
+                {"limit": object()},
+            )
+            for kwargs in bad_pagination:
+                with self.subTest(kwargs=kwargs):
+                    self.assertIsNone(retrieve(record_hash, td, **kwargs))
+                    self.assertEqual(list_ccr(td, **kwargs), [])
+            self.assertIsNone(retrieve(record_hash, None))
+            self.assertEqual(list_ccr(None), [])
+            self.assertEqual(retrieve(record_hash, td), ctx)
+            self.assertEqual(len(list_ccr(td)), 1)
+
 
 class SelectionReceiptTests(unittest.TestCase):
     def test_needle_path_reported(self):

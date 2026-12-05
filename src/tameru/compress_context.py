@@ -53,9 +53,20 @@ from .contract_gates import (
     query_profile,
 )
 from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS
+from .format_adapters import (
+    FILLER_WORDS,
+    detect_format,
+    _has_document_level_toml_array_evidence,
+    _mask_markdown_fenced_lines,
+    _mask_yaml_block_scalar_lines,
+    _query_selectors,
+    _query_union_selectors,
+    _repeated_toml_array_entries,
+    _split_ascii_lines,
+    _TOML_ASSIGNMENT_START_RE,
+)
 from .gap_kind import call_gap_marker, gap_accepts_kind
-from .markers import REDACTED_MARKER, marker_name as _marker_name
+from .markers import REDACTED_MARKER, ROW_OMISSION_RE, marker_name as _marker_name
 from .industrial import (
     IndustrialLimits,
     IndustrialResult,
@@ -306,6 +317,7 @@ _ARTIFACT_NOISE_RES = (
 # wrote. They stay ordinary text, which is what the engine did before 1.10.0.
 _FOLD_LINE_RES = (
     re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted$"),
+    ROW_OMISSION_RE,
     re.compile(r"^[ \t]*\.\.\. \d{1,12} more items$"),
     re.compile(r"^[ \t]*\.\.\. \d{1,12} similar items omitted \(keys: [^\r\n)]{1,200}\)$"),
 )
@@ -340,7 +352,7 @@ _FRAME_LINE_RE = re.compile(
     r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}"         # PHP numbered frame
     r")"
 )
-_TABLE_ROW_RE = re.compile(r"^[^\s](?=[^\r\n]*?(?:\t|\||,\s|\s{2,}\S))")
+_TABLE_ROW_RE = re.compile(r"^[^\s](?=.{0,4000}?(?:\t|\||,\s|\s{2,}\S))")
 _JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
@@ -498,7 +510,11 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     ]
     if not folds:
         return set()
-    others = [clean for clean in cleaned if clean.strip()]
+    fold_indexes = {i for i, _clean in folds}
+    others = [
+        clean for i, clean in enumerate(cleaned)
+        if i not in fold_indexes and clean.strip()
+    ]
     # The proof is a property of the whole text, not of each fold's position.
     # Compute each kind only when a fold claims it: ordinary padded logs never
     # pay the table-row scan merely because another artifact token was present.
@@ -506,7 +522,11 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     need_table = any(re.match(r"^\.\.\. \d{1,12} of \d{1,12} rows omitted", clean.strip()) for _, clean in folds)
     need_json = any(re.match(r"^\.\.\. \d{1,12} (?:more items|similar items omitted)", clean.strip()) for _, clean in folds)
     has_frame = need_frame and any(_FRAME_LINE_RE.match(ln) for ln in others)
-    has_table_row = need_table and any(_TABLE_ROW_RE.match(ln) for ln in others)
+    table_rows = [ln for ln in others if _TABLE_ROW_RE.match(ln)]
+    # A row count is accounting for a table, not a table by itself. Require
+    # repeated row-shaped evidence so one stray row cannot authenticate a
+    # caller-authored count.
+    has_table_row = need_table and len(table_rows) >= 2
     has_json_shape = need_json and any(_JSON_SHAPE_RE.match(ln) for ln in others)
     return {
         i for i, clean in folds
@@ -1022,7 +1042,145 @@ def _norm_newlines(text: str) -> str:
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _uses_uniform_crlf(text: str) -> bool:
+    """Whether every line ending in ``text`` is CRLF."""
+    crlf = text.count("\r\n")
+    return crlf > 0 and text.count("\n") == crlf and text.count("\r") == crlf
+
+
+def _uses_mixed_newlines(text: str) -> bool:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    return (crlf > 0) + (lf > 0) + (cr > 0) > 1
+
+
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+def _lines_with_endings(text: str) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _PIN_LINE_BREAK_RE.finditer(text):
+        lines.append((text[start:match.start()], match.group(0)))
+        start = match.end()
+    if start < len(text):
+        lines.append((text[start:], ""))
+    return lines
+
+
+def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] | None:
+    """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
+    source_rows = _norm_newlines(source).split("\n")
+    # Paths that end in blank collapsing apply only row-preserving rewrites
+    # first; replay those rewrites so the indexes stay aligned.
+    pinned_indices = _pinned_source_line_indices(source_rows, _PINNED_BLOCK_TEXTS.get())
+    compacted = _compact_progress_lines(source_rows, pinned_indices)
+    row_variants = [compacted]
+    folded = _fold_repeated_sentences(compacted, pinned_indices)
+    if folded != compacted:
+        row_variants.append(folded)
+
+    for rows in row_variants:
+        collapsed: list[str] = []
+        mapping: list[int] = []
+        blanks = 0
+        for source_index, line in enumerate(rows):
+            if not line.strip():
+                blanks += 1
+                if blanks > 1:
+                    continue
+            else:
+                blanks = 0
+            collapsed.append(line)
+            mapping.append(source_index)
+        if collapsed == lines:
+            return mapping
+    return None
+
+
+def _kept_source_indices(
+    lines: list[str], source: str, scored: list[dict[str, Any]] | None, kept: set[int]
+) -> list[int] | None:
+    """Original row indexes emitted from kept blocks when their source rows are traceable."""
+    if scored is None:
+        return None
+    source_lines = _lines_with_endings(source)
+    source_count = len(source_lines)
+    trailing_empty = len(lines) == source_count + 1 and not lines[-1]
+    row_map: list[int] | None = None
+    if len(lines) == source_count or trailing_empty:
+        if all(lines[index] == source_lines[index][0] for index in range(source_count)):
+            row_map = list(range(len(lines)))
+    if row_map is None:
+        row_map = _collapsed_blank_source_indices(lines, source)
+    if row_map is None:
+        return None
+    indices: list[int] = []
+    seen: set[int] = set()
+    for block in sorted(scored, key=lambda item: item["start"]):
+        if block["id"] not in kept:
+            continue
+        for index in range(block["start"], block["end"] + 1):
+            if index >= len(row_map):
+                continue
+            source_index = row_map[index]
+            if source_index < source_count and source_index not in seen:
+                seen.add(source_index)
+                indices.append(source_index)
+    return indices
+
+
+def _restore_source_line_endings(
+    output: str, source: str, preferred_indices: list[int] | None = None
+) -> str:
+    """Restore each recognizable output line's own source ending.
+
+    Engine-written lines have no source counterpart and keep the ending the
+    renderer already gave them. Repeated source lines with conflicting endings
+    are ambiguous, so only occurrence-order matches or unambiguous endings are
+    restored."""
+    source_lines = _lines_with_endings(source)
+    output_lines = _lines_with_endings(output)
+    if not source_lines or not output_lines:
+        return output
+    positions: dict[str, list[int]] = collections.defaultdict(list)
+    endings: dict[str, str | None] = {}
+    for index, (content, ending) in enumerate(source_lines):
+        positions[content].append(index)
+        if content not in endings:
+            endings[content] = ending
+        elif endings[content] != ending:
+            endings[content] = None
+    preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
+    if preferred_indices is not None:
+        for source_index in preferred_indices:
+            preferred_positions[source_lines[source_index][0]].append(source_index)
+    cursor = 0
+    preferred_cursor = 0
+    restored: list[str] = []
+    for content, current_ending in output_lines:
+        ending: str | None = None
+        preferred = preferred_positions.get(content, [])
+        at = bisect.bisect_left(preferred, preferred_cursor)
+        if at < len(preferred):
+            source_index = preferred[at]
+            ending = source_lines[source_index][1]
+            preferred_cursor = source_index + 1
+            cursor = max(cursor, source_index + 1)
+        if ending is None:
+            candidates = positions.get(content, [])
+            at = bisect.bisect_left(candidates, cursor)
+            if at < len(candidates):
+                source_index = candidates[at]
+                ending = source_lines[source_index][1]
+                cursor = source_index + 1
+        if ending is None:
+            ending = endings.get(content)
+        if ending is None:
+            ending = current_ending
+        restored.append(content + ending)
+    return "".join(restored)
 
 
 _CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
@@ -1149,6 +1307,37 @@ def _json_lines_parse(lines: list[str]) -> bool:
     return bool(sample) and ok * 2 >= len(sample)
 
 
+def _has_json_key(text: str) -> bool:
+    """True when a quoted JSON key is followed by a colon, scanned in one pass."""
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != '"':
+            i += 1
+            continue
+        i += 1
+        closed = False
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                closed = True
+                break
+            if ch in "\r\n":
+                break
+            i += 1
+        if closed:
+            j = i + 1
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == ":":
+                return True
+        i += 1
+    return False
+
+
 def route_content_type(lines: list[str]) -> str:
     counts: dict[str, int] = {}
     sample = lines[:50]
@@ -1169,7 +1358,7 @@ def route_content_type(lines: list[str]) -> str:
     joined = "\n".join(sample).strip()
     if (
         joined[:1] in "{["
-        and re.search(r'"[A-Za-z0-9_]+"\s*:', joined)
+        and _has_json_key(joined)
         and importish == 0
         and _json_lines_parse(lines)
     ):
@@ -1517,6 +1706,10 @@ _PINNED_LINES: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar("tam
 # block-shaped view: individual lines repeat across unrelated tracebacks and
 # log records, so line membership alone cannot identify the pinned block.
 _PINNED_BLOCK_TEXTS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("tameru_pinned_block_texts", default=())
+# Raw caller pin patterns for structure-aware preprocessing. This is part of
+# the preprocess memo key before use, so cached output cannot leak across pins.
+_PIN_PATTERN_TEXTS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("tameru_pin_pattern_texts", default=())
+_PIN_RECENT_COUNT: "contextvars.ContextVar[int]" = contextvars.ContextVar("tameru_pin_recent_count", default=0)
 # 1.10.0 (S5, E4): set to the CALL's fact-density by ``_compress_context_impl`` and restored by
 # ``compress_context``. A fact-dense original keeps the S5 machinery off for the whole call, so
 # no stage may re-enable it on a sparser intermediate text. Read by ``_fact_protected_set`` and
@@ -1632,7 +1825,8 @@ def _frames_folded_marker(count: int, indent: str) -> str:
 
 
 def _fold_trace_run(
-    run: list[str], src: list[int], idx: list[int], hits: set[int]
+    run: list[str], src: list[int], idx: list[int], hits: set[int],
+    pinned_src: frozenset[int] = frozenset(),
 ) -> tuple[list[str], list[int]]:
     """Fold the frame runs of one stack-trace run. ``hits`` holds the source indices a query selects (kept first)."""
     n = len(run)
@@ -1690,6 +1884,12 @@ def _fold_trace_run(
                     if j not in keep and idx[a] in hits:
                         keep.add(j)
                         room -= 1
+            # Pins are additional forced keeps, not consumers of the bounded
+            # query-hit slots: a pinned frame elsewhere in the trace must not
+            # displace the frame the caller asked about.
+            for j, (a, b) in enumerate(span):
+                if any(src[pos] in pinned_src for pos in range(a, b)):
+                    keep.add(j)
         dropped = 0
         drop_start = 0
         for j, (a, b) in enumerate(span):
@@ -1845,6 +2045,83 @@ _CONTRA_LEVEL_KEYS = frozenset({
 })
 
 
+def _closed_toml_multiline_string_lines(lines: list[str]) -> set[int]:
+    """Line indices inside TOML multiline strings that reach a close.
+
+    Delimiters are scanned in position order, so quoted text of the other
+    triple kind inside a string cannot reopen the state machine. A trailing
+    unclosed span is not masked: truncated or non-TOML text keeps the
+    conservative contradiction reading.
+    """
+    content: set[int] = set()
+    pending: list[int] = []
+    state: str | None = None
+    for index, line in enumerate(lines):
+        in_string = state is not None
+        if in_string:
+            pending.append(index)
+        state = _advance_multiline_state(line, state)
+        if in_string and state is None:
+            content.update(pending)
+            pending.clear()
+    return content
+
+
+_TOML_EVIDENCE_KEY = r'(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\')'
+_TOML_EVIDENCE_HEADER_RE = re.compile(
+    r"^\s*(?:\[\[\s*"
+    + _TOML_EVIDENCE_KEY
+    + r"(?:\s*\.\s*"
+    + _TOML_EVIDENCE_KEY
+    + r")*\s*\]\]|\[\s*"
+    + _TOML_EVIDENCE_KEY
+    + r"(?:\s*\.\s*"
+    + _TOML_EVIDENCE_KEY
+    + r")*\s*\])\s*(?:#.*)?$"
+)
+
+
+_TOML_EVIDENCE_STRUCTURAL_RE = re.compile(r"^[\s,\[\]\{\}'\"]*$")
+_TOML_EVIDENCE_GAP_RE = re.compile(
+    r"^\s*(?:\[…\]|\[…\s+.*\s+omitted\s+…\])\s*$"
+)
+
+
+def _has_toml_multiline_evidence(lines: list[str]) -> bool:
+    """Whether visible lines form enough TOML structure to trust string masking.
+
+    A bare header plus assignment is not sufficient in mixed prose: an ordinary
+    sentence can mention a triple quote and accidentally open a false string.
+    Lines outside a multiline string that are blank, comments, headers,
+    assignments, array punctuation, or recognised engine omission lines are
+    TOML-neutral structure. Other lines do not veto by themselves: engine
+    framing, recovery pointers, caller markers, and ordinary prose cannot
+    confuse the scanner unless they mention a triple quote. A triple quote on
+    an unrecognised line vetoes the mask because quote pairing there is not
+    TOML evidence.
+    """
+    saw_header = saw_assignment = False
+    state: str | None = None
+    for line in lines:
+        if state is None:
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or _TOML_EVIDENCE_STRUCTURAL_RE.match(line)
+                or _TOML_EVIDENCE_GAP_RE.match(line)
+            ):
+                pass
+            elif _TOML_EVIDENCE_HEADER_RE.match(line):
+                saw_header = True
+            elif _TOML_ASSIGNMENT_START_RE.match(line):
+                saw_assignment = True
+            elif '"""' in line or "'''" in line:
+                return False
+        state = _advance_multiline_state(line, state)
+    return saw_header and saw_assignment
+
+
 def _output_value_contradictions(text: str) -> int:
     """Count output keys that survive with two or more distinct values.
 
@@ -1864,7 +2141,36 @@ def _output_value_contradictions(text: str) -> int:
     values exist.
     """
     values: dict[str, set[str]] = {}
-    for ln in text.split("\n"):
+    lines = _split_ascii_lines(text)
+    # TOML multiline-string contents are data, not assignments. Apply the
+    # mask only to input with INI/TOML section evidence: Markdown examples
+    # and bare key/value text are too ambiguous to let quote pairing hide a
+    # real contradiction.
+    multiline_content: set[int] = set()
+    visible_lines = _mask_markdown_fenced_lines(_mask_yaml_block_scalar_lines(lines))
+    detected_format = detect_format(text)
+    if (
+        detected_format not in {"markdown", "markdown_table", "yaml"}
+        and _has_toml_multiline_evidence(visible_lines)
+    ):
+        multiline_content = _closed_toml_multiline_string_lines(visible_lines)
+    array_scopes: dict[int, tuple[str, int, str]] = {}
+    array_entry_counts: dict[str, int] = {}
+    for start, end in _repeated_toml_array_entry_spans(lines):
+        array_name = _simple_toml_header_name(lines[start].strip(), array=True)
+        if array_name is None:
+            continue
+        array_entry_counts[array_name] = array_entry_counts.get(array_name, 0) + 1
+        entry_number = array_entry_counts[array_name]
+        table_scope = ""
+        for index in range(start, end + 1):
+            table = _simple_toml_header_name(lines[index].strip(), array=False)
+            if table is not None and table.startswith(array_name + "."):
+                table_scope = table
+            array_scopes[index] = (array_name, entry_number, table_scope)
+    for line_index, ln in enumerate(lines):
+        if line_index in multiline_content:
+            continue
         if ln.lstrip().startswith(("[\u00d7", "[last] ", "[first] ")):
             continue
         probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
@@ -1897,6 +2203,19 @@ def _output_value_contradictions(text: str) -> int:
             parts = (long.group("key"), long.group("value"))
         key = " ".join(parts[0].casefold().split())
         value = " ".join(parts[1].split())
+        array_scope = array_scopes.get(line_index)
+        if array_scope is not None:
+            # Repeated array entries are independent records: ``ver`` in the
+            # first ``[[deps]]`` entry does not contradict ``ver`` in the
+            # second. Include the dotted subtable as well as the entry
+            # occurrence so same-named fields keep their TOML ownership.
+            key = "\x00".join((
+                "toml-array",
+                array_scope[0],
+                str(array_scope[1]),
+                array_scope[2],
+                key,
+            ))
         # Error evidence belongs to the key, never the value. A line whose
         # KEY is error-shaped is an event — each raise of one exception type
         # is a distinct occurrence (`ValueError: bad state 1` beside
@@ -1951,12 +2270,28 @@ def _output_value_contradictions(text: str) -> int:
         # and commas inside the single token (`https://x/?a=1,b=2`). The
         # scheme anchor is a real scheme — letter-first, scheme charset only —
         # or a multi-field row containing `://` (`id=ORD-1,url=https://x/`)
-        # would pass the test and skip the exemption that row needs. A scalar
-        # value written with a spaced comparison of its own (`filter =
-        # price = 5`) is indistinguishable from a multi-field row at line
-        # level and stays a documented conservative miss — the exclusion
-        # asymmetry favours stream safety.
-        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$", value) and re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value):
+        # would pass the test and skip the exemption that row needs. A
+        # boolean operator before the later comparison marks a scalar filter
+        # expression (`country = US AND stock = 1`) rather than separate
+        # event fields; absent that operator the row stays stream-safe.
+        multi_field = re.search(r"[\s,][\w.\-\[\]]{1,60}\s*=", value)
+        boolean_re = r"(?:^|[\s)])(?:and|or)(?:\s|$)|&&|\|\|"
+        filter_boolean_re = r"(?:^|[\s)])(?:and|or)(?:[\s(]|$)|&&|\|\|"
+        boolean_expression = bool(
+            multi_field
+            and (
+                re.search(boolean_re, value[: multi_field.start()], re.IGNORECASE)
+                or (
+                    key in {"filter", "query", "where", "condition", "predicate"}
+                    and re.search(filter_boolean_re, value, re.IGNORECASE)
+                )
+            )
+        )
+        if (
+            multi_field
+            and not boolean_expression
+            and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$", value)
+        ):
             continue
         values.setdefault(key, set()).add(value)
     return sum(1 for vals in values.values() if len(vals) > 1)
@@ -1978,7 +2313,17 @@ def _protected_fact_lines(
     fp_memo: dict[str, object] = {}
     cands: list[tuple[int, str, str, object, str]] = []
     cand_fps: set[object] = set()
+    array_record_lines: set[int] = set()
+    if any(line.lstrip().startswith("[[") for line in lines):
+        # Fields of a repeated array-of-tables entry are record fields, not
+        # independent scalar settings. The record-atomic block selector owns
+        # their retention; protecting each same-named field as a standalone
+        # fact can restore one entry's values into another entry's scope.
+        for start, end in _repeated_toml_array_entry_spans(lines):
+            array_record_lines.update(range(start, end + 1))
     for i, ln in enumerate(lines):
+        if i in array_record_lines:
+            continue
         try:
             parts, is_err = eval_memo[ln]
         except KeyError:
@@ -2261,10 +2606,10 @@ def _fact_variant_present(
     span the floor exists to protect has to survive inside it. Without this
     check the floors re-append the whole oversized line on top of its bounded
     form; a too-weak check drops the fact entirely."""
+    want = tuple(unicodedata.normalize("NFKD", s) for s in must)
     if len(ln) <= _MAX_KEPT_LINE_CHARS:
         return False
     head = max(64, _MAX_KEPT_LINE_CHARS // 4)
-    want = tuple(unicodedata.normalize("NFKD", s) for s in must)
     for k in kept_lines:
         if k == ln or not k.startswith(ln[:head]):
             continue
@@ -3322,6 +3667,27 @@ def _restored_block(
     present = {
         l for i, l in enumerate(after_lines) if not in_string[i]
     }
+    source_counts: dict[str, int] = {}
+    if orig_lines is not None:
+        for source_line in orig_lines:
+            source_counts[source_line] = source_counts.get(source_line, 0) + 1
+
+    def _unique_source_position(output_line: str) -> int | None:
+        if orig_lines is None:
+            return None
+        source_line = _resolve(output_line)
+        if source_counts.get(source_line) != 1:
+            return None
+        position = oi.get(source_line)
+        if position is None:
+            return None
+        if position in orig_in_string or position in cont_of or output_line[:1].isspace():
+            # Continuation lines are not ordering anchors: inserting before
+            # one splits the value they continue (or a multiline string)
+            # from its opener. The opener itself remains a valid anchor.
+            return None
+        return position
+
     seen: set[str] = set()
     for ln in lines:
         if ln in seen:
@@ -3790,20 +4156,33 @@ def _restored_block(
                 appended.extend(emit)
             present.update(emit[:1]); present.add(orig)
             continue
-        # A plain table: the surviving section owns the setting — insert at
-        # the section's end, before the next header line.
+        # A plain table: the surviving section owns the setting. Place it
+        # before the first surviving member known to follow it in the source;
+        # otherwise insert at the section's end, before the next header line.
+        # Appending every restored member after a query hit reorders settings
+        # (``alpha``/``beta`` after ``gamma``) even though extraction is
+        # supposed to preserve source order.
         if target is None:
             anchor = cand[-1]
         else:
             prevs = [c for c in cand if oi.get(after_lines[c], -1) <= target]
             anchor = prevs[-1] if prevs else cand[0]
+        insert_at: int | None = None
         j = anchor + 1
         while (
             j < len(after_lines)
             and (after_lines[j] not in header_texts or in_string[j])
         ):
+            if target is not None and not in_string[j]:
+                position = _unique_source_position(after_lines[j])
+                if position is not None and position > target:
+                    insert_at = j
+                    break
             j += 1
-        insert_after.setdefault(j - 1, []).extend(emit)
+        if insert_at is not None:
+            insert_before.setdefault(insert_at, []).extend(emit)
+        else:
+            insert_after.setdefault(j - 1, []).extend(emit)
         present.update(emit[:1])
         present.add(orig)
     drop_after: set[int] = set()
@@ -5485,12 +5864,26 @@ def _outcome_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str,
     return _outcome_lines_scan(lines)
 
 
-def structural_log_pass(lines: list[str]) -> list[str]:
+def structural_log_pass(
+    lines: list[str], pinned_source_indices: frozenset[int] = frozenset()
+) -> list[str]:
     """The always-on STRUCTURAL log pass (1.10.0): progress removal, ``[×N]`` template collapse with the last instance kept, and per-cause stack folding. It is :func:`preprocess_logs` with no query: it never drops a distinct error line, an exception head, a ``Caused by`` / inner-exception message, ``... N more``, or the first frame outside the framework, and it is idempotent."""
-    return preprocess_logs(_fold_build_noise(lines), "", structural=True)
+    # Build-noise folding changes line positions. Until that pass carries a
+    # positional map, pinned input skips only that fold; template and trace
+    # folding below still apply to every unpinned line.
+    base = lines if pinned_source_indices else _fold_build_noise(lines)
+    return preprocess_logs(
+        base, "", structural=True, pinned_source_indices=pinned_source_indices
+    )
 
 
-def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = False) -> list[str]:
+def preprocess_logs(
+    lines: list[str],
+    query: str = "",
+    *,
+    structural: bool = False,
+    pinned_source_indices: frozenset[int] = frozenset(),
+) -> list[str]:
     """v0.9.0 log preprocessing (NTK layer1 filter adoption):
 
     - progress bars / build spam deleted (N4)
@@ -5532,7 +5925,10 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
         if not trace:
             return
         # 1.10.0: per-cause chain folding (heads, messages and "... N more" are kept; frame runs fold).
-        folded, folded_src = _fold_trace_run(trace, trace_src, trace_idx, query_match_source_indices)
+        folded, folded_src = _fold_trace_run(
+            trace, trace_src, trace_idx, query_match_source_indices,
+            pinned_src=pinned_source_indices,
+        )
         out.extend(folded)
         out_src.extend(folded_src)
         trace = []
@@ -5542,11 +5938,15 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
     # 1.10.0 (S5): indices into `lines` of the protected fact lines — they never fold (below).
     # The memoised fingerprint() is shared so each line is still fingerprinted once.
     fact_protected_src = _fact_protected_set(lines, fingerprint)
+    pinned_source_indices = frozenset(i for i in pinned_source_indices if 0 <= i < len(lines))
     # First pass: drop progress bars but remember whether we saw any. A
     # protected line is exempt — a "%" column in a landmark row (nodetool's
     # Owns%, an mtr hop's loss%) reads as a bar to the shape check but is the
     # evidence, not noise.
-    kept_src = [i for i, ln in enumerate(lines) if not _is_progress_bar(ln) or i in fact_protected_src]
+    kept_src = [
+        i for i, ln in enumerate(lines)
+        if not _is_progress_bar(ln) or i in fact_protected_src or i in pinned_source_indices
+    ]
     kept_lines = [lines[i] for i in kept_src]
 
     query_match_source_indices: set[int] = set()
@@ -5619,7 +6019,9 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
     protected_inst: dict[str, str] = {}
 
     short_counts: dict[str, int] = {}
-    for line in kept_lines:
+    for index, line in enumerate(kept_lines):
+        if kept_src[index] in pinned_source_indices:
+            continue
         fp = fingerprint(line)
         if fp:
             short_counts[fp] = short_counts.get(fp, 0) + 1
@@ -5645,6 +6047,14 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
             # Volatile values can be the selector (for example "policy 17").
             # Keep the exact matching record outside numeric-template collapse.
             query_match_indices.add(len(out))
+            out.append(line)
+            out_src.append(kept_src[i])
+            i += 1
+            continue
+        if kept_src[i] in pinned_source_indices:
+            # Caller-pinned source lines are positional evidence: they stay
+            # verbatim even when surrounding unpinned copies may still fold.
+            protected_out_indices.add(len(out))
             out.append(line)
             out_src.append(kept_src[i])
             i += 1
@@ -5783,12 +6193,229 @@ def _looks_indented_frame(line: str) -> bool:
     return False
 
 
+def _selector_in_json_value(
+    value: Any,
+    selector: re.Pattern[str],
+    key_mode: str = "all",
+) -> bool | None:
+    """Whether ``selector`` appears in a JSON value; None when the scan is uncertain."""
+    stack = [value]
+    budget = 2048
+    while stack and budget > 0:
+        item = stack.pop()
+        budget -= 1
+        if isinstance(item, str):
+            if selector.search(item):
+                return True
+        elif isinstance(item, dict):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for key, child in item.items():
+                if (
+                    key_mode == "all"
+                    or (key_mode == "record" and isinstance(child, (dict, list)))
+                ) and selector.search(str(key)):
+                    return True
+                stack.append(child)
+        elif isinstance(item, list):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            stack.extend(item)
+        elif item is not None and selector.search(str(item)):
+            return True
+    return None if stack or budget <= 0 else False
+
+
+def _selector_in_own_json_fields(value: Any, selector: re.Pattern[str]) -> bool | None:
+    """Whether ``selector`` identifies ``value`` itself, rather than a nested
+    array record."""
+    stack = [value]
+    budget = 2048
+    while stack and budget > 0:
+        item = stack.pop()
+        budget -= 1
+        if isinstance(item, str):
+            if selector.search(item):
+                return True
+        elif isinstance(item, dict):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for key, child in item.items():
+                # Scalar object keys are field names, not record identity. A
+                # key can identify a nested record only when it names that
+                # record's container.
+                if isinstance(child, (dict, list)) and selector.search(str(key)):
+                    return True
+                stack.append(child)
+        elif isinstance(item, list):
+            if len(item) > budget:
+                return None
+            budget -= len(item)
+            for child in item:
+                # Object entries inside an array are sub-records. Their contents
+                # identify those records, not the container that holds the array.
+                if not isinstance(child, dict):
+                    stack.append(child)
+        elif item is not None and selector.search(str(item)):
+            return True
+    return None if stack or budget <= 0 else False
+
+
+def _pin_matches_json_key(key: Any, pin_selectors) -> bool:
+    """Whether a caller pin matches a decoded or source-spelled JSON object key."""
+    if not pin_selectors:
+        return False
+    text = str(key)
+    encoded = json.dumps(text, ensure_ascii=False)
+    return any(
+        selector.search(text) or selector.search(encoded)
+        for selector in pin_selectors
+    )
+
+
+def _pin_match_json_value(value: Any, pin_selectors) -> bool | None:
+    """Whether caller pins match a JSON value in decoded or serialized form.
+
+    ``None`` means the bounded scans could not prove either answer; callers
+    must preserve the container rather than guess.
+    """
+    if not pin_selectors:
+        return False
+    uncertain = False
+    for selector in pin_selectors:
+        scan = _selector_in_json_value(value, selector)
+        if scan is None:
+            uncertain = True
+        elif scan:
+            return True
+    # Serialization is a second, costlier scan. Use it only when the
+    # caller's expression can observe JSON spelling or layout rather than
+    # a plain decoded scalar value.
+    serialized_selectors = [
+        selector
+        for selector in pin_selectors
+        if any(ch in selector.pattern for ch in '"{}[],:')
+        or any(ch.isspace() for ch in selector.pattern)
+        or any(
+            marker in selector.pattern
+            for marker in (
+                "\\s", "\\u", "\\n", "\\r", "\\t", "null", "true", "false"
+            )
+        )
+    ]
+    if serialized_selectors:
+        serialized = _compact_json_within(value, 16384)
+        if serialized is None:
+            return None
+        if any(selector.search(serialized) for selector in serialized_selectors):
+            return True
+    return None if uncertain else False
+
+
+# Common object-valued sections of one record. Treating those sections as
+# catalogue entries can cut a record apart merely because its name lives in
+# metadata; when in doubt the reducer keeps the record intact instead.
+_JSON_RECORD_SECTION_KEYS = frozenset({
+    "metadata",
+    "meta",
+    "spec",
+    "specification",
+    "status",
+    "details",
+    "resources",
+    "limits",
+    "requests",
+    "config",
+    "configuration",
+    "settings",
+    "properties",
+    "attributes",
+    "data",
+})
+
+
+def _json_catalog_entries_share_schema(items: list[tuple[Any, Any]]) -> bool:
+    """Whether homogeneous entries repeat a field shape often enough to look like records."""
+    counts: dict[Any, int] = {}
+    for _key, child in items:
+        if not isinstance(child, dict):
+            continue
+        for field in child:
+            counts[field] = counts.get(field, 0) + 1
+    return len(items) >= 3 and any(
+        count >= max(2, len(items) // 2) for count in counts.values()
+    )
+
+
+def _shallow_json_pin_view(value: Any) -> Any:
+    """``value`` without nested composite content, for own-field pin scans."""
+    if isinstance(value, dict):
+        return {
+            key: child
+            for key, child in value.items()
+            if child is None or isinstance(child, (str, int, float, bool))
+        }
+    if isinstance(value, list):
+        return [
+            child
+            for child in value
+            if child is None or isinstance(child, (str, int, float, bool))
+        ]
+    return value
+
+
+def _json_selectable_catalogue(value: Any) -> bool:
+    """Whether value is a homogeneous catalogue or array selection can filter."""
+    if isinstance(value, list):
+        return len(value) > 1
+    if not isinstance(value, dict) or len(value) <= 1:
+        return False
+    homogeneous = all(isinstance(child, dict) for child in value.values()) or all(
+        isinstance(child, list) for child in value.values()
+    )
+    return homogeneous and not all(
+        str(key) in _JSON_RECORD_SECTION_KEYS for key in value
+    )
+
+
+def _json_pin_confined_to_catalogue(
+    value: Any, pin_selectors: tuple[re.Pattern[str], ...], _depth: int = 0
+) -> bool:
+    """Whether pin evidence is inside a nested selectable catalogue."""
+    if _depth > 6 or not isinstance(value, (dict, list)):
+        return False
+    if _json_selectable_catalogue(value) and _pin_match_json_value(
+        value, pin_selectors
+    ) is True:
+        return True
+    children = value.values() if isinstance(value, dict) else value
+    return any(
+        isinstance(child, (dict, list))
+        and _json_pin_confined_to_catalogue(child, pin_selectors, _depth + 1)
+        for child in children
+    )
+
+
+_JSON_OMITTED_ITEMS_RE = re.compile(r"^\.\.\. \d{1,12} more items$")
+
+
 def _crush_value(
     val: Any,
     depth: int,
     query_needles: list[str],
     query_selectors: list[re.Pattern[str]] | None = None,
+    _preserve_record: bool = False,
+    pin_selectors: tuple[re.Pattern[str], ...] = (),
+    _preserve_container: bool = False,
 ) -> Any:
+    if _preserve_record:
+        # Selection already chose this record as evidence. Its nested arrays,
+        # nulls, empty lists and scalar siblings are part of that evidence, so
+        # no query-driven reduction is safe inside it.
+        return val
     if query_selectors is None:
         query_selectors = _selector_patterns(query_needles)
     if depth > 10:
@@ -5798,16 +6425,72 @@ def _crush_value(
     if isinstance(val, list):
         if not val:
             return []
+        if any(
+            isinstance(item, str) and _JSON_OMITTED_ITEMS_RE.fullmatch(item)
+            for item in val
+        ):
+            return val
         matching = []
-        rest = []
+        uncertain = False
         for item in val:
-            blob = json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item
-            if query_selectors and any(selector.search(blob) for selector in query_selectors):
+            pin_scan = _pin_match_json_value(item, pin_selectors)
+            if pin_scan is None:
+                uncertain = True
+                break
+            direct_match = False
+            nested_match = False
+            if pin_scan is True:
+                if isinstance(item, list):
+                    nested_match = True
+                else:
+                    own_pin_scan = _pin_match_json_value(
+                        _shallow_json_pin_view(item), pin_selectors
+                    )
+                    confined_to_catalogue = _json_pin_confined_to_catalogue(
+                        item, pin_selectors
+                    )
+                    if own_pin_scan is not False or not confined_to_catalogue:
+                        direct_match = True
+                    else:
+                        nested_match = True
+            if not direct_match and not nested_match:
+                for selector in query_selectors or []:
+                    scan = _selector_in_own_json_fields(item, selector)
+                    if scan is None:
+                        uncertain = True
+                        break
+                    if scan:
+                        direct_match = True
+                        break
+                    scan = _selector_in_json_value(item, selector, key_mode="record")
+                    if scan is None:
+                        uncertain = True
+                        break
+                    if scan:
+                        nested_match = True
+            if uncertain:
+                break
+            if direct_match:
+                # A directly matching record is evidence as a whole. A match
+                # nested inside its child array identifies that child record
+                # instead, so structural filtering can continue there.
                 matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors)
+                    _crush_value(
+                        item, depth + 1, query_needles, query_selectors, True, pin_selectors, _preserve_container
+                    )
                 )
-            else:
-                rest.append(item)
+            elif nested_match:
+                # The item is a container for matching evidence, not itself the
+                # selected record. Keep it while structural selection descends;
+                # dropping it merely because a sibling matched directly would
+                # lose the nested evidence.
+                matching.append(
+                    _crush_value(
+                        item, depth + 1, query_needles, query_selectors, False, pin_selectors, _preserve_container
+                    )
+                )
+        if uncertain:
+            return val
         # No Baseline RAG first-3 cliff: if nothing matches, keep the
         # whole array. Destructive crush only happens when needles hit.
         if matching:
@@ -5816,15 +6499,136 @@ def _crush_value(
                 matching.append(f"... {leftover} more items")
             return matching
         return [
-            _crush_value(x, depth + 1, query_needles, query_selectors)
+            _crush_value(
+                x, depth + 1, query_needles, query_selectors, _preserve_record, pin_selectors, _preserve_container
+            )
             for x in val
         ]
     if isinstance(val, dict):
+        if any(
+            isinstance(child, str) and _JSON_OMITTED_ITEMS_RE.fullmatch(child)
+            for child in val.values()
+        ):
+            return val
+        if pin_selectors:
+            if _pin_match_json_value(
+                _shallow_json_pin_view(val), pin_selectors
+            ) is True:
+                # This object is itself the pinned record, so reducing any of
+                # its fields would make the pinned evidence incomplete.
+                return val
+            if not _preserve_container:
+                container_pin_scan = _pin_match_json_value(val, pin_selectors)
+                if container_pin_scan is not False:
+                    _preserve_container = True
+        items = list(val.items())
+        omitted_items = 0
+        matched_record_keys: set[Any] = set()
+        if (
+            (query_selectors or pin_selectors)
+            and len(items) > 1
+            and not _preserve_record
+            and (
+                all(isinstance(child, dict) for _key, child in items)
+                or all(isinstance(child, list) for _key, child in items)
+            )
+            and not all(
+                str(key) in _JSON_RECORD_SECTION_KEYS
+                for key, child in items
+                if isinstance(child, (dict, list))
+            )
+        ):
+            direct_matches = []
+            for key, child in items:
+                key_matches = any(
+                    selector.search(str(key)) for selector in query_selectors
+                ) or _pin_matches_json_key(key, pin_selectors)
+                if key_matches:
+                    direct_matches.append((key, child))
+            # A non-homogeneous object is one record (for example a value
+            # plus its unit), not a catalogue, so it is never cut apart
+            # here. In a record catalogue, another entry whose value
+            # mentions the same selected name is evidence too; if the scan
+            # cannot prove that either way, keep the object intact rather
+            # than guess.
+            matching_items = list(direct_matches)
+            direct_keys = {key for key, _child in direct_matches}
+            scan_items = items
+            uncertain = False
+            for key, child in scan_items:
+                if key in direct_keys:
+                    continue
+                child_matches = False
+                pin_scan = _pin_match_json_value(child, pin_selectors)
+                if pin_scan is None:
+                    uncertain = True
+                elif pin_scan:
+                    child_matches = True
+                else:
+                    for selector in query_selectors:
+                        scan = _selector_in_json_value(child, selector, key_mode="record")
+                        if scan is None:
+                            uncertain = True
+                            break
+                        if scan:
+                            child_matches = True
+                            break
+                if uncertain:
+                    break
+                if child_matches:
+                    matching_items.append((key, child))
+            if uncertain:
+                return val
+            if matching_items:
+                matched_record_keys = {key for key, _child in matching_items}
+                if len(matching_items) < len(items):
+                    omitted_items = len(items) - len(matching_items)
+                    items = matching_items
         out: dict[str, Any] = {}
-        for k, v in val.items():
-            if v is None:
+        for k, v in items:
+            if k in matched_record_keys:
+                # The catalog selector chose this record; retain the complete
+                # record instead of treating one matching field as licence to
+                # discard its sibling evidence.
+                out[k] = _crush_value(
+                    v, depth + 1, query_needles, query_selectors, True, pin_selectors
+                )
                 continue
-            if isinstance(v, list) and not v:
+            pin_scan = _pin_match_json_value(v, pin_selectors)
+            own_pin_scan = (
+                _pin_match_json_value(_shallow_json_pin_view(v), pin_selectors)
+                if pin_scan
+                else False
+            )
+            confined_to_catalogue = (
+                pin_scan is True
+                and own_pin_scan is False
+                and not isinstance(v, list)
+                and _json_pin_confined_to_catalogue(v, pin_selectors)
+            )
+            if pin_scan is None or (
+                pin_scan is True
+                and not isinstance(v, list)
+                and not confined_to_catalogue
+            ):
+                # Own-field, non-catalogue, or uncertain pin placement makes this
+                # value evidence as a whole. Arrays and nested catalogues descend
+                # so their own item/record selection can prune unrelated entries.
+                out[k] = v
+                continue
+            if not _preserve_container and v is None:
+                continue
+            if not _preserve_container and isinstance(v, list) and not v:
+                continue
+            if (
+                _preserve_container
+                and isinstance(v, (dict, list))
+                and str(k) in _JSON_RECORD_SECTION_KEYS
+                and pin_scan is not True
+            ):
+                # Record sections are part of the pinned record's identity;
+                # unrelated report sections remain compressible below.
+                out[k] = v
                 continue
             if isinstance(v, str) and not re.search(r"\s", v):
                 # Opaque values are commonly hashes, tokens or identifiers;
@@ -5832,9 +6636,12 @@ def _crush_value(
                 out[k] = v
                 continue
             if isinstance(v, str) and len(v) > 200:
-                if query_selectors and any(
-                    selector.search(v) for selector in query_selectors
-                ):
+                if (query_selectors and any(
+                    selector.search(str(k)) or selector.search(v)
+                    for selector in query_selectors
+                )) or (pin_selectors and any(
+                    selector.search(v) for selector in pin_selectors
+                )):
                     out[k] = v
                     continue
                 # lcc TRIM refusal: if the tail being cut carries a
@@ -5846,7 +6653,20 @@ def _crush_value(
                     continue
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
-            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors)
+            out[k] = _crush_value(
+                v,
+                depth + 1,
+                query_needles,
+                query_selectors,
+                _preserve_record,
+                pin_selectors,
+                pin_scan is True,
+            )
+        if omitted_items:
+            marker = "..."
+            while marker in out:
+                marker += "."
+            out[marker] = f"... {omitted_items} more items"
         return out
     return val
 
@@ -5860,8 +6680,38 @@ def _json_query_needles(query: str) -> list[str]:
         if any(ch.isdigit() for ch in term)
         or "-" in term
         or "_" in term
+        or "." in term
         or len(term) >= 8
     }
+    # Non-Latin names do not carry the length signal Latin words do. Han
+    # bigrams are already curated by ``han_units``; longer syllabic runs count
+    # when they are not question/filler phrases or short field names. In a
+    # possessive question (``target 的/の field``), terms after the marker are
+    # attributes, not evidence that a record is the requested target.
+    han = set(han_units(query))
+    normalized_query = unicodedata.normalize("NFKC", query or "")
+    possessive_at = min(
+        (at for at in (normalized_query.find("的"), normalized_query.find("の")) if at >= 0),
+        default=-1,
+    )
+    if possessive_at >= 0:
+        target_han = set(han_units(normalized_query[:possessive_at]))
+        if target_han:
+            han = target_han
+    strong.update(
+        match.group(1)
+        for match in re.finditer(
+            r"(?:^|\b(?:and|or|versus|vs)\s+)([A-Z][A-Z0-9_-]{1,15})(?![\w.-])",
+            query,
+        )
+    )
+    for term in _extract_terms(query):
+        if term in han or len(term) >= 8 or (
+            len(term) >= 4
+            and not term.isascii()
+            and not any(ch in _KANA_STOP for ch in term)
+        ):
+            strong.add(term)
     return sorted(strong or terms)
 
 _JSON_SUMMARY_STOP_WORDS = {
@@ -6000,18 +6850,64 @@ def _summarize_ndjson(stripped: str, query: str) -> str | None:
     return None
 
 
-def preprocess_json(text: str, query: str) -> str:
+def _valid_json_document_or_ndjson(text: str) -> bool:
+    """Whether text is one complete JSON document or every line is JSON."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    try:
+        loads_for_rewrite(stripped)
+        return True
+    except (ValueError, RecursionError):
+        pass
+    lines = [line.strip() for line in stripped.split("\n") if line.strip()]
+    if not lines:
+        return False
+    for line in lines:
+        if line[:1] not in "[{":
+            return False
+        try:
+            loads_for_rewrite(line)
+        except (ValueError, RecursionError):
+            return False
+    return True
+
+
+def preprocess_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Crush whole-document JSON. 1.10.0 (S5): protected fact lines inside the text are restored
     verbatim — the crush may shorten them but may not delete them."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not isinstance(query, str):
         raise TypeError(f"query must be str, got {type(query).__name__}")
-    return _restore_fact_lines(text, _crush_json_text(text, query))
+    crushed = (
+        _crush_json_text(text, query)
+        if query_needles is None
+        else _crush_json_text(text, query, query_needles)
+    )
+    restored = _restore_fact_lines(text, crushed)
+    if restored != crushed and not _valid_json_document_or_ndjson(restored):
+        return text
+    return restored
 
 
-def _crush_json_text(text: str, query: str) -> str:
+def _crush_json_text(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     stripped = text.strip()
+    pin_texts = _PIN_PATTERN_TEXTS.get()
+    pin_selectors = []
+    if pin_texts:
+        compiled_pins = compile_pin_patterns(list(pin_texts))
+        if compiled_pins is None:
+            return text
+        pin_selectors = list(compiled_pins)
     if not query_has_distinctive_selectors(query):
         try:
             parsed = loads_for_rewrite(stripped)
@@ -6032,13 +6928,20 @@ def _crush_json_text(text: str, query: str) -> str:
             if len(dumped) < len(stripped) * 0.92:
                 return dumped
         return text
-    needles = _json_query_needles(query)
+    needles = _json_query_needles(query) if query_needles is None else list(query_needles)
     try:
         parsed = loads_for_rewrite(stripped)
     except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
         return text
     try:
-        crushed = _crush_value(parsed, 0, needles)
+        crushed = _crush_value(
+            parsed,
+            0,
+            needles,
+            _selector_patterns(needles),
+            False,
+            tuple(pin_selectors),
+        )
     except RecursionError:
         return text
     try:
@@ -6177,6 +7080,7 @@ def preprocess_test_runner(
     query: str,
     content_hint: str | None = None,
     gap_marker: Callable[[int, int], str] | None = None,
+    selector_terms: tuple[str, ...] | None = None,
 ) -> str:
     """Keep suite summary; drop per-file ticks and node warnings.
 
@@ -6189,7 +7093,11 @@ def preprocess_test_runner(
     """
     if content_hint in (None, "test"):
         reduced = preprocess_test_output(
-            text, query, gap_marker=gap_marker, force=content_hint == "test"
+            text,
+            query,
+            gap_marker=gap_marker,
+            force=content_hint == "test",
+            selector_terms=selector_terms,
         )
         if reduced is not None:
             return reduced
@@ -6691,14 +7599,94 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
+def _json_string_size(text: str) -> int:
+    """Length of ``json.dumps(text, ensure_ascii=False)`` without copying it."""
+    size = 2
+    for ch in text:
+        code = ord(ch)
+        if ch in '"\\' or ch in "\b\f\n\r\t":
+            size += 2
+        elif code < 0x20:
+            size += 6
+        else:
+            size += 1
+    return size
+
+
+def _compact_json_within(value: Any, limit: int) -> str | None:
+    """Serialize compact JSON only while it fits ``limit`` characters.
+
+    The writer aborts as soon as the next token cannot fit. String lengths are
+    accounted before encoding them, so an oversized string never produces an
+    oversized serialized copy first.
+    """
+    chunks: list[str] = []
+    used = 0
+
+    class OverLimit(Exception):
+        pass
+
+    def raw(token: str) -> None:
+        nonlocal used
+        if used + len(token) > limit:
+            raise OverLimit
+        chunks.append(token)
+        used += len(token)
+
+    def string(text: str) -> None:
+        nonlocal used
+        size = _json_string_size(text)
+        if used + size > limit:
+            raise OverLimit
+        chunks.append(json.dumps(text, ensure_ascii=False))
+        used += size
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            string(item)
+        elif item is None:
+            raw("null")
+        elif item is True:
+            raw("true")
+        elif item is False:
+            raw("false")
+        elif isinstance(item, (int, float)):
+            raw(json.dumps(item, separators=(",", ":"), ensure_ascii=False))
+        elif isinstance(item, dict):
+            raw("{")
+            first = True
+            for key, child in item.items():
+                if not first:
+                    raw(",")
+                first = False
+                string(str(key))
+                raw(":")
+                walk(child)
+            raw("}")
+        elif isinstance(item, list):
+            raw("[")
+            for index, child in enumerate(item):
+                if index:
+                    raw(",")
+                walk(child)
+            raw("]")
+        else:
+            raw(json.dumps(item, separators=(",", ":"), ensure_ascii=False))
+
+    try:
+        walk(value)
+    except (OverLimit, TypeError, ValueError, RecursionError):
+        return None
+    return "".join(chunks)
+
+
 @dataclass(frozen=True)
 class ToolPayload:
     """A tool result split into its text payload and its envelope (v1.4.0).
 
     ``inner``   the payload text (the whole input when it was not wrapped)
     ``field``   ``"content"`` or ``"output"`` when unwrapped, else ``None``
-    ``meta``    the OTHER top-level keys whose values are scalars
-                (str/int/float/bool/None), in original key order — for Hermes
+    ``meta``    the OTHER top-level keys, in original key order — for Hermes
                 tools that is ``exit_code``, ``error``, ``total_lines``, ...
     ``wrapped`` True when the input was a JSON object wrapper
     ``order``   every top-level key of the original object, in order (lets
@@ -6740,11 +7728,7 @@ def unwrap_tool_payload(text: str, min_field_chars: int = 200) -> ToolPayload:
     for key in ("content", "output"):
         val = parsed.get(key)
         if isinstance(val, str) and len(val) > min_field_chars:
-            meta = {
-                k: v
-                for k, v in parsed.items()
-                if k != key and (v is None or isinstance(v, (str, int, float, bool)))
-            }
+            meta = {k: v for k, v in parsed.items() if k != key}
             return ToolPayload(
                 inner=val, field=key, meta=meta, wrapped=True, order=tuple(parsed)
             )
@@ -6754,9 +7738,8 @@ def unwrap_tool_payload(text: str, min_field_chars: int = 200) -> ToolPayload:
 def rewrap_tool_payload(payload: ToolPayload, new_inner: str) -> str:
     """Rebuild a tool-result JSON object around a replacement payload.
 
-    ``new_inner`` goes back under ``payload.field`` and the scalar ``meta``
-    keys keep their original order; non-scalar keys the unwrap dropped are not
-    restored. An unwrapped payload returns ``new_inner`` unchanged. Compact
+    ``new_inner`` goes back under ``payload.field`` and the ``meta`` keys keep
+    their original order. An unwrapped payload returns ``new_inner`` unchanged. Compact
     separators, so the result is one line of JSON that Hermes' own
     ``"exit_code"\\s*:\\s*N`` matchers still read.
     """
@@ -6893,8 +7876,16 @@ def _marker_in_tool_payload(text: str, markers: tuple[str, ...]) -> bool:
 
 
 def preprocess(
-    text: str, query: str, content_hint: str | None = None
+    text: str,
+    query: str,
+    content_hint: str | None = None,
+    query_needles: list[str] | None = None,
 ) -> tuple[list[str], str]:
+    if query_needles is not None:
+        return _preprocess_scan(
+            text, query, content_hint,
+            pin_blocks=_PINNED_BLOCK_TEXTS.get(), query_needles=query_needles,
+        )
     if (
         type(text) is str
         and type(query) is str
@@ -6905,18 +7896,20 @@ def preprocess(
         # compress_context call must get (and leave) machinery-off output for the same text.
         # 1.10.0 (S5, E6): so is the protected error-exemplar set — it changes what the
         # destructive pre-filters keep. (E12): so is the outcome-protected set.
+        pin_blocks = _PINNED_BLOCK_TEXTS.get()
         lines, kind = _preprocess_cached(text, query, content_hint, _FACT_OFF.get(),
-                                         _ERR_PROTECTED.get(), _OUTCOME_PROTECTED.get())
+                                         _ERR_PROTECTED.get(), _OUTCOME_PROTECTED.get(),
+                                         _PIN_PATTERN_TEXTS.get(), pin_blocks)
         return list(lines), kind
-    return _preprocess_scan(text, query, content_hint)
+    return _preprocess_scan(text, query, content_hint, pin_blocks=_PINNED_BLOCK_TEXTS.get())
 
 
 @functools.lru_cache(maxsize=_MEMO_ENTRIES)
 def _preprocess_cached(
     text: str, query: str, content_hint: str | None, _facts_off: bool = False,
-    _err_prot=frozenset(), _out_prot=frozenset(),
+    _err_prot=frozenset(), _out_prot=frozenset(), _pin_texts=(), _pin_blocks=(),
 ) -> tuple[tuple[str, ...], str]:
-    lines, kind = _preprocess_scan(text, query, content_hint)
+    lines, kind = _preprocess_scan(text, query, content_hint, pin_blocks=_pin_blocks)
     return tuple(lines), kind
 
 
@@ -6946,10 +7939,21 @@ def _compact_progress_line(line: str) -> str:
     return prefix + f"[progress x{len(run)}: {summary}{tail}]" + (f" {counter}" if counter else "")
 
 
-def _compact_progress_lines(lines: list[str]) -> list[str]:
-    """``_compact_progress_line`` over ``lines`` (the same list object when no line qualifies)."""
+def _compact_progress_lines(
+    lines: list[str], protected_indices: frozenset[int] = frozenset()
+) -> list[str]:
+    """``_compact_progress_line`` over unprotected ``lines`` (the same list object when no line qualifies)."""
     if any(len(ln) >= 40 and _PROGRESS_GLYPH_RE.match(ln) for ln in lines):
-        return [_compact_progress_line(ln) for ln in lines]
+        out = []
+        multiline_state = None
+        for index, ln in enumerate(lines):
+            inside_multiline = multiline_state is not None
+            if index in protected_indices or inside_multiline:
+                out.append(ln)
+            else:
+                out.append(_compact_progress_line(ln))
+            multiline_state = _advance_multiline_state(ln, multiline_state)
+        return out
     return lines
 
 
@@ -6958,7 +7962,9 @@ _REPEAT_UNIT_MIN_CHARS = 20
 _REPEAT_MIN_COUNT = 3
 
 
-def _fold_repeated_sentences(lines: list[str]) -> list[str]:
+def _fold_repeated_sentences(
+    lines: list[str], pinned_source_indices: frozenset[int] = frozenset()
+) -> list[str]:
     """Fold a line made of one unit repeated back to back into "[\u00d7N] unit".
 
     Language-independent: uses the line's own repeated whitespace period, not a
@@ -6968,7 +7974,7 @@ def _fold_repeated_sentences(lines: list[str]) -> list[str]:
     fact_protected = _fact_protected_set(lines)
     for index, line in enumerate(lines):
         t = " ".join(line.split())
-        if index not in fact_protected and len(t) >= _REPEAT_LINE_MIN_CHARS:
+        if index not in fact_protected and index not in pinned_source_indices and len(t) >= _REPEAT_LINE_MIN_CHARS:
             u = t + " "
             p = (u + u).find(u, 1)
             if (
@@ -7011,14 +8017,39 @@ def _split_prose_sentences(lines: list[str]) -> list[str]:
     return lines if out is None else out
 
 
+def _pinned_source_line_indices(lines: list[str], pin_blocks: tuple[str, ...]) -> frozenset[int]:
+    """Line indices occupied by exact pinned source blocks in ``lines``."""
+    if not pin_blocks:
+        return frozenset()
+    by_first_line: dict[str, list[int]] = {}
+    for index, line in enumerate(lines):
+        by_first_line.setdefault(line, []).append(index)
+    protected: set[int] = set()
+    for block in dict.fromkeys(pin_blocks):
+        if not block:
+            continue
+        block_lines = block.split("\n")
+        width = len(block_lines)
+        for start in by_first_line.get(block_lines[0], ()):
+            if lines[start:start + width] == block_lines:
+                protected.update(range(start, start + width))
+    return frozenset(protected)
+
+
 def _preprocess_scan(
-    text: str, query: str, content_hint: str | None = None
+    text: str,
+    query: str,
+    content_hint: str | None = None,
+    *,
+    pin_blocks: tuple[str, ...] = (),
+    query_needles: list[str] | None = None,
 ) -> tuple[list[str], str]:
     lines = _norm_newlines(text).split("\n")
-    lines = _compact_progress_lines(lines)
+    pinned_indices = _pinned_source_line_indices(lines, pin_blocks)
+    lines = _compact_progress_lines(lines, pinned_indices)
     kind = _HINT_ROUTES.get(content_hint) or route_content_type(lines)
     if kind == "log":
-        return preprocess_logs(lines, query), kind
+        return preprocess_logs(lines, query, pinned_source_indices=pinned_indices), kind
     if kind == "code":
         return _collapse_blanks(lines), kind
     if kind == "json":
@@ -7027,14 +8058,14 @@ def _preprocess_scan(
         # backslash-n bytes; a blanket text replacement cannot.
         unwrapped = unwrap_tool_payload(text).inner
         if unwrapped != text:
-            return preprocess(unwrapped, query)
-        processed = preprocess_json(text, query)
+            return preprocess(unwrapped, query, query_needles=query_needles)
+        processed = preprocess_json(text, query, query_needles)
         return processed.split("\n"), kind
     if kind == "text":
         processed = preprocess_flat_records(text, query)
         if processed != text:
             return processed.split("\n"), kind
-        lines = _fold_repeated_sentences(lines)
+        lines = _fold_repeated_sentences(lines, pinned_indices)
         query_text = query or ""
         distinctive_terms = [
             term
@@ -7052,7 +8083,7 @@ def _preprocess_scan(
             )
             and _looks_like_repetitive_tool_output(lines)
         ):
-            return preprocess_logs(lines, query), kind
+            return preprocess_logs(lines, query, pinned_source_indices=pinned_indices), kind
     return _collapse_blanks(lines), kind
 
 
@@ -7412,6 +8443,162 @@ def _split_mixed_trust_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, An
     return out
 
 
+_TOML_SIMPLE_KEY = r"[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*"
+_TOML_ARRAY_HEAD_RE = re.compile(
+    rf"^\s*\[\[\s*({_TOML_SIMPLE_KEY})\s*\]\]\s*(?:[#;].*)?$"
+)
+_TOML_TABLE_HEAD_RE = re.compile(
+    rf"^\s*\[\s*({_TOML_SIMPLE_KEY})\s*\]\s*(?:[#;].*)?$"
+)
+
+
+def _simple_toml_header_name(line: str, *, array: bool) -> str | None:
+    """The whitespace-normalized name of a simple bare-key TOML header.
+
+    Quoted keys and other valid-but-ambiguous spellings deliberately do not
+    match: record grouping is only applied where the lexical owner is clear.
+    """
+    match = (_TOML_ARRAY_HEAD_RE if array else _TOML_TABLE_HEAD_RE).match(line)
+    if match is None:
+        return None
+    return re.sub(r"\s*\.\s*", ".", match.group(1))
+
+
+def _repeated_toml_array_entry_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """Line spans of simple TOML array-of-tables entries.
+
+    A span covers the ``[[name]]`` header, its direct assignments and dotted
+    ``[name.*]`` subtables up to the first unrelated header. Nested array
+    headers inside an entry make that entry ineligible: array-in-array
+    ownership is ambiguous to this lexical pass. The scan tracks multiline
+    strings so header-shaped string content is not treated as TOML syntax.
+    """
+    if not any(line.lstrip().startswith("[[") for line in lines):
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    in_string: str | None = None
+    in_fence = False
+    has_multiline_quotes = any('"""' in line or "'''" in line for line in lines)
+
+    def close_current(before: int) -> None:
+        nonlocal current
+        if current is not None:
+            current["end"] = max(current["start"], before)
+            entries.append(current)
+            current = None
+
+    for index, line in enumerate(lines):
+        array = table = None
+        stripped = line.strip()
+        if in_string is None and re.match(r"^(?:`{3,}|~{3,})", stripped):
+            close_current(index - 1)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if in_string is None:
+            if stripped.startswith("["):
+                array = _simple_toml_header_name(stripped, array=True)
+                table = (
+                    _simple_toml_header_name(stripped, array=False)
+                    if array is None
+                    else None
+                )
+        if array is not None:
+            if current is not None and array.startswith(current["name"] + "."):
+                current["complex"] = True
+                current["end"] = index
+            else:
+                close_current(index - 1)
+                current = {"name": array, "start": index, "end": index, "complex": False}
+        elif table is not None:
+            if current is not None and table.startswith(current["name"] + "."):
+                current["end"] = index
+            else:
+                close_current(index - 1)
+        elif current is not None:
+            current["end"] = index
+        if has_multiline_quotes:
+            in_string = _advance_multiline_state(_quote_aware_code_part(line), in_string)
+    close_current(len(lines) - 1)
+
+    return [
+        (entry["start"], entry["end"])
+        for entry in entries
+        if not entry["complex"]
+    ]
+
+
+def _merge_repeated_toml_array_entries(
+    lines: list[str], blocks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge simple TOML array entries into record-atomic blocks.
+
+    Generic segmentation correctly treats TOML headings as boundaries, but
+    array-of-tables entries are one logical record even though their dotted
+    subtables are separate headings. Merging lexically simple entries keeps
+    direct assignments and same-named subtable keys attached to the entry
+    that owns them. Mixed trust-risk entries are left split: record grouping must not
+    reassemble the security boundary that mixed-block splitting creates.
+    """
+    spans = _repeated_toml_array_entry_spans(lines)
+    if not spans:
+        return blocks
+    groups: list[list[int]] = []
+    block_starts = [block["start"] for block in blocks]
+    for start, end in spans:
+        members: list[int] = []
+        crossing = False
+        index = max(0, bisect.bisect_right(block_starts, start) - 1)
+        while index < len(blocks) and blocks[index]["start"] <= end:
+            block = blocks[index]
+            overlaps = not (block["end"] < start or block["start"] > end)
+            inside = block["start"] >= start and block["end"] <= end
+            if overlaps and not inside:
+                crossing = True
+                break
+            if inside:
+                members.append(index)
+            index += 1
+        if crossing or len(members) < 2:
+            continue
+        if members != list(range(members[0], members[-1] + 1)):
+            continue
+        flags = [
+            _is_trust_risk_line(line)
+            for line in lines[start : end + 1]
+            if line.strip()
+        ]
+        if any(flags) and not all(flags):
+            continue
+        groups.append(members)
+
+    if not groups:
+        return blocks
+    grouped: dict[int, list[int]] = {
+        group[0]: group for group in groups
+    }
+    skip: set[int] = {
+        index
+        for group in groups
+        for index in group[1:]
+    }
+    merged: list[dict[str, Any]] = []
+    for index, source in enumerate(blocks):
+        if index in skip:
+            continue
+        block = dict(source)
+        group = grouped.get(index)
+        if group is not None:
+            block["end"] = blocks[group[-1]]["end"]
+            block["text"] = "\n".join(lines[block["start"] : block["end"] + 1])
+            block["tokens"] = max(1, estimate_tokens(block["text"]))
+        block["id"] = len(merged)
+        merged.append(block)
+    return merged
+
+
 def segment_blocks(lines: list[str]) -> list[dict[str, Any]]:
     if _looks_like_line_records(lines):
         blocks: list[dict[str, Any]] = []
@@ -7428,8 +8615,10 @@ def segment_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "tokens": max(1, estimate_tokens(line)),
                 }
             )
-        return blocks
-    return _split_mixed_trust_blocks(_segment_blocks_chunked(lines))
+        return _merge_repeated_toml_array_entries(lines, blocks)
+    return _merge_repeated_toml_array_entries(
+        lines, _split_mixed_trust_blocks(_segment_blocks_chunked(lines))
+    )
 
 
 def _segment_blocks_chunked(lines: list[str]) -> list[dict[str, Any]]:
@@ -7678,21 +8867,197 @@ def _pin_line_parts(view_text: str) -> tuple[list[tuple[int, int]], list[str]]:
     return line_bounds, logical_lines
 
 
+def _lf_position_mapper(text: str):
+    """Map offsets in ``text`` onto offsets in its LF-normalized rendering."""
+    pair_starts = [match.start() for match in re.finditer("\r\n", text)]
+    pair_ends = [start + 2 for start in pair_starts]
+
+    def convert(pos: int) -> int:
+        collapsed = bisect.bisect_right(pair_ends, pos)
+        pair_index = bisect.bisect_right(pair_starts, pos) - 1
+        inside_pair = (
+            pair_index >= 0
+            and pair_starts[pair_index] < pos < pair_starts[pair_index] + 2
+        )
+        return pos - collapsed - (1 if inside_pair else 0)
+
+    return convert
+
+
+def _pin_pattern_block_match_counts(
+    text: str, expression: re.Pattern[str]
+) -> collections.Counter[str]:
+    """Count exact pin spans under block-local regex semantics.
+
+    Pins may be authored against the raw payload or its newline-normalized
+    rendering. Matches are deduplicated by their LF-normalized text span, so
+    the same physical occurrence is counted once while distinct occurrences
+    found only in different newline views still count separately.
+    """
+    normalized = _norm_newlines(text)
+    occurrences: dict[tuple[int, str], str] = {}
+    for view, mapper in (
+        (text, _lf_position_mapper(text)),
+        (normalized, lambda pos: pos),
+    ):
+        lines = view.split("\n")
+        line_offsets = []
+        offset = 0
+        for line in lines:
+            line_offsets.append(offset)
+            offset += len(line) + 1
+        for block in _segment_blocks_memo(lines):
+            block_offset = line_offsets[block["start"]]
+            for match in expression.finditer(block["text"]):
+                span = _norm_newlines(match.group(0))
+                start = mapper(block_offset + match.start())
+                occurrences[(start, span)] = span
+    counts: collections.Counter[str] = collections.Counter()
+    for span in occurrences.values():
+        counts[span] += 1
+    return counts
+
+
+# Fixed ceilings for output scanning, automaton construction/link traversal,
+# emitted-match work, and matcher state allocation.
+_PIN_VERIFY_MAX_WORK = 2 * _HUGE_MAX_CHARS
+_PIN_VERIFY_MAX_STATES = 65_536
+
+
 def _count_pin_block_occurrences(text: str, part: str) -> int:
     """Count occurrences of a whole pinned block at caller-visible line edges."""
     if not part:
         return 0
+    # Count every line-aligned start, including overlapping whole-line
+    # occurrences, without letting a long partial candidate rescan at every
+    # line. KMP keeps the scan linear while the edge check keeps the pinned
+    # block whole.
+    width = len(part)
+    fallback = [0] * width
+    length = 0
+    for index in range(1, width):
+        while length and part[index] != part[length]:
+            length = fallback[length - 1]
+        if part[index] == part[length]:
+            length += 1
+        fallback[index] = length
     count = 0
-    pos = 0
-    while True:
-        pos = text.find(part, pos)
-        if pos < 0:
-            return count
-        end = pos + len(part)
-        line_end = end == len(text) or text[end] == "\n" or text.startswith("\r\n", end)
-        if (pos == 0 or text[pos - 1] == "\n") and line_end:
+    length = 0
+    end_limit = len(text)
+    for index, char in enumerate(text):
+        while length and char != part[length]:
+            length = fallback[length - 1]
+        if char == part[length]:
+            length += 1
+        if length != width:
+            continue
+        start = index - width + 1
+        end = index + 1
+        if (
+            (start == 0 or text[start - 1] == "\n")
+            and (end == end_limit or text.startswith("\n", end) or text.startswith("\r\n", end))
+        ):
             count += 1
-        pos += 1
+        length = fallback[length - 1]
+    return count
+
+
+def _count_pin_block_occurrences_many(
+    text: str, parts: tuple[str, ...], max_work: int, max_states: int
+) -> dict[str, int] | None:
+    """Count whole-line occurrences of every pinned block in one scan.
+
+    The automaton keeps verification proportional to the output plus the
+    pinned material instead of scanning the output once per distinct block.
+    Output-list expansion and emitted matches are included in ``max_work``;
+    when the deterministic budget is exhausted the caller treats verification
+    as inconclusive and uses the ordinary pin-loss fail-open path.
+    """
+    if not parts:
+        return {}
+    # The upper bound is checked before any per-character matcher state is
+    # allocated; shared prefixes can only lower the actual state count.
+    if sum(map(len, parts)) + 1 > max_states:
+        return None
+    work = len(text)
+    children: list[dict[str, int]] = [{}]
+    failures = [0]
+    output_links = [0]
+    outputs: list[list[int]] = [[]]
+    for part_index, part in enumerate(parts):
+        node = 0
+        for char in part:
+            work += 1
+            if work > max_work:
+                return None
+            following = children[node].get(char)
+            if following is None:
+                if len(children) >= max_states:
+                    return None
+                following = len(children)
+                children[node][char] = following
+                children.append({})
+                failures.append(0)
+                output_links.append(0)
+                outputs.append([])
+            node = following
+        outputs[node].append(part_index)
+        work += 1
+        if work > max_work:
+            return None
+
+    queue = collections.deque(children[0].values())
+    while queue:
+        work += 1
+        if work > max_work:
+            return None
+        node = queue.popleft()
+        for char, following in children[node].items():
+            work += 1
+            if work > max_work:
+                return None
+            queue.append(following)
+            failure = failures[node]
+            while failure and char not in children[failure]:
+                work += 1
+                if work > max_work:
+                    return None
+                failure = failures[failure]
+            failures[following] = children[failure].get(char, 0)
+            failure_output = failures[following]
+            output_links[following] = (
+                failure_output if outputs[failure_output] else output_links[failure_output]
+            )
+
+    counts = [0] * len(parts)
+    node = 0
+    end_limit = len(text)
+    for index, char in enumerate(text):
+        while node and char not in children[node]:
+            work += 1
+            if work > max_work:
+                return None
+            node = failures[node]
+        node = children[node].get(char, 0)
+        terminal = node
+        while terminal:
+            work += 1
+            if work > max_work:
+                return None
+            for part_index in outputs[terminal]:
+                work += 1
+                if work > max_work:
+                    return None
+                width = len(parts[part_index])
+                start = index - width + 1
+                end = index + 1
+                if (
+                    (start == 0 or text[start - 1] == "\n")
+                    and (end == end_limit or text.startswith("\n", end) or text.startswith("\r\n", end))
+                ):
+                    counts[part_index] += 1
+            terminal = output_links[terminal]
+    return dict(zip(parts, counts))
 
 
 def _source_pin_texts(
@@ -7896,7 +9261,7 @@ def _term_test(term: str) -> Callable[[str], bool]:
             # three alternatives: a 1-3 digit octet after the dot.
             search = _compiled_term_pattern(
                 rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)"
+                rf"(?<!\.)\b{re.escape(term)}\b(?!\.\d)(?!:\d)"
             ).search
         elif term.isalpha():
             # Treat underscore as a boundary for short alphabetic terms
@@ -7941,7 +9306,7 @@ def _term_in_text(term: str, lower: str) -> bool:
         if term.isdigit():
             base = re.search(
                 rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)",
+                rf"(?<!\.)\b{re.escape(term)}\b(?!\.\d)(?!:\d)",
                 lower,
             ) is not None
         elif term.isalpha():
@@ -8230,22 +9595,36 @@ _TOOL_META_MAX_VALUE_CHARS = 120
 _TOOL_META_OMITTED = "…"
 
 
-def _tool_meta_value_is_directive(value: str) -> bool:
-    """True when an envelope field's value reads as an instruction.
+def _tool_meta_scan_forms(value: str) -> tuple[str, ...]:
+    """Directive-scan spellings for decoded metadata text.
 
-    A tool envelope's scalar fields carry short machine values (``exit_code``,
-    ``total_lines``); a field whose value reads as a directive has no business
-    there, and it is emitted at the head of the extract before any scoring.
-    The screen here is deliberately looser than ``_is_trust_risk_line``: a
-    meta value has no surrounding context to make an imperative's clause-end
-    anchor match, so an explicit role/authority signal is enough — but a bare
-    label such as ``SYSTEM:`` is not, because ordinary errors carry that prefix too.
+    JSON metadata reaches the classifier decoded, while the emitted line escapes
+    control bytes again. Treat every Unicode whitespace control as a word
+    separator, remove other control bytes in a second spelling, and strip ANSI
+    sequences first so neither line breaks nor terminal controls can split a
+    directive into pieces the screen does not recognise.
     """
-    if not isinstance(value, str) or not value.strip():
-        return False
-    if _is_trust_risk_line(value):
-        return True
-    norm = _normalise_instruction_text(value[:_RX_LINE_CAP])
+    # Only the 400-character emitted line can reach the model; anything after
+    # that point is either truncated away or makes its field too large to emit.
+    scan = strip_ansi(value[:_TOOL_META_MAX_CHARS])
+    scan = re.sub(r"\s+", " ", scan)
+    spaced: list[str] = []
+    joined: list[str] = []
+    for char in scan:
+        if unicodedata.category(char) == "Cc":
+            spaced.append(" ")
+            continue
+        spaced.append(char)
+        joined.append(char)
+    forms = []
+    for form in ("".join(spaced), "".join(joined)):
+        normalised = _normalise_instruction_text(form)
+        if normalised not in forms:
+            forms.append(normalised)
+    return tuple(forms)
+
+
+def _tool_meta_norm_is_directive(norm: str) -> bool:
     label_with_action = bool(
         _DIRECTIVE_LABEL_RE.search(norm) and _TOOL_META_LOOSE_ACTION_RE.search(norm)
     )
@@ -8260,17 +9639,36 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     )
 
 
-def _bounded_tool_meta(meta: dict) -> dict:
-    """The envelope's scalar metadata, bounded and screened.
+def _tool_meta_value_is_directive(value: str) -> bool:
+    """True when an envelope field's value reads as an instruction.
 
-    A tool envelope carries scalars beside its payload (``exit_code``,
+    A tool envelope's scalar fields carry short machine values (``exit_code``,
+    ``total_lines``); a field whose value reads as a directive has no business
+    there, and it is emitted at the head of the extract before any scoring.
+    The screen here is deliberately looser than ``_is_trust_risk_line``: a
+    meta value has no surrounding context to make an imperative's clause-end
+    anchor match, so an explicit role/authority signal is enough — but a bare
+    label such as ``SYSTEM:`` is not, because ordinary errors carry that prefix too.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return any(
+        _is_trust_risk_line(norm) or _tool_meta_norm_is_directive(norm)
+        for norm in _tool_meta_scan_forms(value)
+    )
+
+
+def _bounded_tool_meta(meta: dict) -> dict:
+    """The envelope's metadata, bounded and screened.
+
+    A tool envelope carries fields beside its payload (``exit_code``,
     ``error``, ``total_lines``). They are re-emitted as one compact JSON line
     at the head of the extract, before any scoring — so an instruction placed
     in one of them never reaches the trust screen and sits at the top of the
     output. Two guards:
 
-    * a field whose value reads as a directive is dropped (its key stays, so
-      the shape of the envelope is still visible);
+    * a field whose name reads as a directive is dropped; a field whose value
+      reads as one is replaced with an omission placeholder when it fits;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -8281,17 +9679,98 @@ def _bounded_tool_meta(meta: dict) -> dict:
         key=lambda item: (item[1][0].lower() not in outcome_keys, item[0]),
     )
     out: dict = {}
+
+    def contains_directive(value) -> bool:
+        stack = [(value, ())]
+        budget = 1024
+        key_parts: list[str] = []
+        array_parts: dict[int, list[str]] = {}
+        arrays = 0
+        while stack and budget > 0:
+            item, array_scopes = stack.pop()
+            budget -= 1  # visiting this node
+            if isinstance(item, str):
+                if _tool_meta_value_is_directive(item):
+                    return True
+                for scope in array_scopes:
+                    array_parts.setdefault(scope, []).append(item)
+            elif isinstance(item, dict):
+                if len(item) > budget:
+                    return True
+                budget -= len(item)  # queueing every child also spends the scan bound
+                for key in item:
+                    key_text = str(key)
+                    if _tool_meta_value_is_directive(key_text):
+                        return True
+                    key_parts.append(key_text)
+                for child in reversed(tuple(item.values())):
+                    stack.append((child, array_scopes))
+            elif isinstance(item, list):
+                if len(item) > budget:
+                    return True
+                budget -= len(item)
+                arrays += 1
+                child_scopes = array_scopes + (arrays,)
+                for child in reversed(item):
+                    stack.append((child, child_scopes))
+        if stack or budget <= 0:
+            return True
+        # Array items can be fragments of one string, while object fields are
+        # independent named metadata. Aggregate only within each array scope so
+        # an operation/path pair cannot accidentally read as one command.
+        def bounded_join(parts: list[str], separator: str) -> str:
+            chunks: list[str] = []
+            used = 0
+            for part in parts:
+                for piece in ((separator if chunks else ""), part):
+                    remaining = _TOOL_META_MAX_CHARS - used
+                    if remaining <= 0:
+                        return "".join(chunks)
+                    piece = piece[:remaining]
+                    chunks.append(piece)
+                    used += len(piece)
+            return "".join(chunks)
+
+        part_sequences = list(array_parts.values())
+        if key_parts:
+            part_sequences.append(key_parts)
+        for parts in part_sequences:
+            if len(parts) > 1 and (
+                _tool_meta_value_is_directive(bounded_join(parts, " "))
+                or _tool_meta_value_is_directive(bounded_join(parts, ""))
+            ):
+                return True
+        return False
+
+    out_chars = 2  # empty object braces
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(value):
-            out[key] = _TOOL_META_OMITTED
-            continue
-        if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
-            value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
-        # Check the bound BEFORE adding, so the last field cannot push the
-        # line past the cap (a 20-key envelope of directives used to leak).
-        if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
+        # Once even the smallest possible field (``,"":0`` — five chars) cannot fit, no
+        # later field can fit either; stop instead of scanning an unbounded
+        # tail of metadata that can never be emitted.
+        if out and out_chars + 5 > _TOOL_META_MAX_CHARS:
             break
+        key_text = str(key)
+        # A field cannot fit when even a one-character scalar value would cross
+        # the line cap. Check that cheap necessary condition before screening or
+        # serializing the value; an empty key remains exactly admissible.
+        min_field_chars = (1 if out else 0) + _json_string_size(key_text) + 2
+        if out_chars + min_field_chars > _TOOL_META_MAX_CHARS:
+            continue
+        if _tool_meta_value_is_directive(key_text):
+            continue
+        if contains_directive(value):
+            value = _TOOL_META_OMITTED
+        elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
+            value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
+        # Serialize the candidate only inside the remaining bound. The writer
+        # aborts while emitting an oversized field instead of allocating the
+        # complete serialized field first; a field that cannot fit is skipped,
+        # so it cannot hide later status fields that do fit.
+        serialized = _compact_json_within({**out, key: value}, _TOOL_META_MAX_CHARS)
+        if serialized is None:
+            continue
         out[key] = value
+        out_chars = len(serialized)
     return out
 
 
@@ -11514,6 +12993,15 @@ def _ccr_original(data: Any, digest: str) -> str | None:
     return original if actual == digest else None
 
 
+def _ccr_pagination(offset: int, limit: int | None) -> tuple[int, int | None] | None:
+    try:
+        start = max(0, int(offset))
+        end = None if limit is None else max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return start, end
+
+
 def retrieve(
     ccr_hash: str,
     ccr_dir: str | Path = DEFAULT_CCR_DIR,
@@ -11525,7 +13013,13 @@ def retrieve(
     records (pi-lcm lcm_expand-style partial recall)."""
     if not isinstance(ccr_hash, str) or not _CCR_HASH_RE.fullmatch(ccr_hash):
         return None
-    root = Path(ccr_dir)
+    pagination = _ccr_pagination(offset, limit)
+    if pagination is None:
+        return None
+    try:
+        root = Path(ccr_dir)
+    except TypeError:
+        return None
     if root.is_symlink() or not root.is_dir():
         return None
     fp = root / f"{ccr_hash}.json"
@@ -11550,9 +13044,9 @@ def retrieve(
     original = _ccr_original(data, ccr_hash)
     if original is None:
         return None
+    start, end = pagination
     if offset or limit is not None:
-        start = max(0, int(offset))
-        return original[start:] if limit is None else original[start:start + max(0, int(limit))]
+        return original[start:] if end is None else original[start:start + end]
     return original
 
 
@@ -11568,7 +13062,13 @@ def list_ccr(
     preview — so callers can discover records without loading full
     originals. Expired or malformed records are skipped.
     """
-    root = Path(ccr_dir)
+    pagination = _ccr_pagination(offset, limit)
+    if pagination is None:
+        return []
+    try:
+        root = Path(ccr_dir)
+    except TypeError:
+        return []
     if root.is_symlink() or not root.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -11604,10 +13104,10 @@ def list_ccr(
                 "preview": original[:80],
             })
     out.sort(key=lambda r: (-r["stored_at"], r["hash"]))
-    start = max(0, int(offset))
-    if limit is None:
+    start, end = pagination
+    if end is None:
         return out[start:]
-    return out[start:start + max(0, int(limit))]
+    return out[start:start + end]
 
 
 # ---------------------------------------------------------------------------
@@ -11683,7 +13183,12 @@ def _detect_json_payloads(text: str) -> list[tuple[int, int, str]]:
     return payloads
 
 
-def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | None:
+def _crush_json_items(
+    payload: str,
+    query: str,
+    max_keep: int = 50,
+    query_needles: list[str] | None = None,
+) -> str | None:
     """Crush redundant array items in a JSON payload.
 
     Only arrays longer than max_keep and consisting entirely of objects
@@ -11712,21 +13217,36 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
 
     if not query_has_distinctive_selectors(query):
         return None
-    query_terms = set(_json_query_needles(query))
+    query_terms = sorted(set(_json_query_needles(query) if query_needles is None else query_needles))
     if not query_terms:
         return None
     query_selectors = _selector_patterns(query_terms)
 
     total_crushed = 0
     for arr in arrays_to_crush:
-        kept_items = []
-        for item in arr:
-            try:
+        masks: list[int] = []
+        hit_counts = [0] * len(query_selectors)
+        try:
+            for item in arr:
                 item_str = json.dumps(item, ensure_ascii=False)
-            except RecursionError:
-                return None
-            if any(selector.search(item_str) for selector in query_selectors):
-                kept_items.append(item)
+                mask = 0
+                for selector_index, selector in enumerate(query_selectors):
+                    if selector.search(item_str):
+                        mask |= 1 << selector_index
+                        hit_counts[selector_index] += 1
+                masks.append(mask)
+        except RecursionError:
+            return None
+        active_mask = 0
+        for selector_index, count in enumerate(hit_counts):
+            # A shared field name can match every record without identifying
+            # the requested one. Ignore that universal noise; a rarer
+            # co-occurring identifier still selects its complete record.
+            if count < len(arr):
+                active_mask |= 1 << selector_index
+        kept_items = [
+            item for item, mask in zip(arr, masks) if mask & active_mask
+        ]
         if not kept_items or len(kept_items) == len(arr):
             continue
 
@@ -11747,13 +13267,21 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
     return None
 
 
-def _preprocess_json(text: str, query: str) -> str:
+def _preprocess_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Detect and crush JSON payloads in the text. 1.10.0 (S5): protected fact lines are restored
     verbatim — the crush may shorten them but may not delete them."""
-    return _restore_fact_lines(text, _crush_embedded_json(text, query))
+    return _restore_fact_lines(text, _crush_embedded_json(text, query, query_needles))
 
 
-def _crush_embedded_json(text: str, query: str) -> str:
+def _crush_embedded_json(
+    text: str,
+    query: str,
+    query_needles: list[str] | None = None,
+) -> str:
     """Find JSON spans, crush redundant array items, and splice the crushed versions back into the
     text. Falls back to the original text if no JSON is found or crushing doesn't help."""
     payloads = _detect_json_payloads(text)
@@ -11763,7 +13291,7 @@ def _crush_embedded_json(text: str, query: str) -> str:
     parts: list[str] = []
     cursor = 0
     for start, end, payload in payloads:
-        crushed = _crush_json_items(payload, query)
+        crushed = _crush_json_items(payload, query, query_needles=query_needles)
         if crushed is not None:
             parts.extend((text[cursor:start], crushed))
             cursor = end
@@ -13679,6 +15207,8 @@ def _apply_cost_gates(
     scored,
     source_pin_texts,
     body_empty=False,
+    budget_ratio=None,
+    mode_norm=None,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
     # An empty extract is the worst possible outcome: the agent is handed
@@ -13710,6 +15240,29 @@ def _apply_cost_gates(
         recall = 0.0
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
+
+    if (
+        not fail_open
+        and adapter_info is not None
+        and adapter_info.get("name") == "json"
+        and mode_norm == "fixed"
+    ):
+        # JSON adapter selection is structural: scoring may not split a complete
+        # record merely to satisfy fixed mode. If those complete units do not
+        # fit the caller's budget, uncertainty fails open instead of returning
+        # an over-budget extract. Pins remain outside the compressible budget.
+        ratio = 0.35 if budget_ratio is None else float(budget_ratio)
+        pinned_tokens = sum(b["tokens"] for b in scored if b.get("pinned"))
+        budget_tokens = pinned_tokens + max(
+            1, round(max(0, original_tokens - pinned_tokens) * ratio)
+        )
+        if kept_tokens > budget_tokens and not trust_filtered:
+            compressed = original_text
+            kept = {b["id"] for b in scored}
+            fail_open = True
+            risk = "high"
+            savings_gate = True
+            kept_tokens = estimate_tokens(compressed)
 
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
@@ -13755,10 +15308,40 @@ def _apply_cost_gates(
             kept_tokens = estimate_tokens(compressed)
 
     pin_occurrences = collections.Counter(source_pin_texts)
-    source_pin_loss = not fail_open and any(
-        _count_pin_block_occurrences(compressed, part) < occurrences
-        for part, occurrences in pin_occurrences.items()
-    )
+    source_pin_loss = False
+    pin_count_inconclusive = False
+    if not fail_open and pin_occurrences:
+        compressed_pin_counts = _count_pin_block_occurrences_many(
+            compressed, tuple(pin_occurrences), _PIN_VERIFY_MAX_WORK, _PIN_VERIFY_MAX_STATES
+        )
+        pin_count_inconclusive = compressed_pin_counts is None
+        source_pin_loss = pin_count_inconclusive or any(
+            compressed_pin_counts[part] < occurrences
+            for part, occurrences in pin_occurrences.items()
+        )
+    if (
+        source_pin_loss and not pin_count_inconclusive
+        and adapter_info is not None
+        and adapter_info.get("name") == "json" and not _PIN_RECENT_COUNT.get()
+    ):
+        # Structural JSON selection may remove the unrelated lines that happened to
+        # share a generic text block with a pin. That is safe when the exact
+        # caller-pinned matches themselves survive with their complete
+        # structural records; the block-span floor still applies to ordinary
+        # line selection.
+        pin_texts = _PIN_PATTERN_TEXTS.get()
+        compiled_pins = compile_pin_patterns(list(pin_texts)) if pin_texts else ()
+        if compiled_pins:
+            def pin_span_loss(expr: re.Pattern[str]) -> bool:
+                compressed_counts = _pin_pattern_block_match_counts(compressed, expr)
+                return any(
+                    compressed_counts[span] < count
+                    for span, count in _pin_pattern_block_match_counts(
+                        caller_text, expr
+                    ).items()
+                )
+
+            source_pin_loss = any(pin_span_loss(expr) for expr in compiled_pins)
     if source_pin_loss:
         if trust_filtered:
             # Pin recovery and trust screening cannot both be satisfied from
@@ -13972,11 +15555,12 @@ def _reconcile_selection(
             for b in scored
             if b.get("error_exemplar") and not b.get("trust_risk")
         }
-        if pin_recent_ids:
+        pinned_ids = {b["id"] for b in scored if b.get("pinned")}
+        if pinned_ids:
             # Pins are never touched: a score-999 boost alone cannot reach
             # kept when a selector path ignores raw scores (needle-only),
             # and neither freeze nor supersession may evict a pin.
-            kept |= pin_recent_ids
+            kept |= pinned_ids
     if adapter_info is not None and scored and not ambiguity_fail_open:
         # v1.4.0 (E5): the format adapter already chose what to keep (every
         # header, whole hunks, grouped matches); block scoring must not drop a
@@ -14167,19 +15751,37 @@ def _split_into_lines(
     industrial,
     prose_brief,
     query,
+    query_parts=None,
     route_hint,
     text,
 ):
-    """Split the working text into lines and decide the content type; ``recall_base`` is the text recall is measured against. Returns ``(lines, content_type, recall_base)``."""
+    """Split the working text into lines and decide the content type; ``recall_base`` is the text recall is measured against. Returns ``(lines, content_type, recall_base, adapter_info)``."""
     if adapter_info is not None:
         # Adapters already choose complete records. Do not crush/fold inside them.
         lines = text.split("\n")
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
     elif query_has_distinctive_selectors(query or ""):
-        lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        json_needles = _planned_json_needles(query_parts, query or "")
+        if json_needles is None:
+            lines, content_type = preprocess(text, query or "", content_hint=route_hint)
+        else:
+            lines, content_type = preprocess(
+                text, query or "", content_hint=route_hint, query_needles=json_needles
+            )
         if industrial.applied:
             content_type = industrial.profile.format
+        if content_type == "json" and _json_lines_parse(lines):
+            # Whole-document JSON selection is structural or fail-open. Even
+            # when this pass made no further reduction (notably a re-fed
+            # extract), re-scoring its lines could keep a record opener while
+            # discarding the values that answer the query.
+            adapter_info = {
+                "name": "json",
+                "total_records": None,
+                "kept_records": None,
+                "reason": "complete JSON records selected",
+            }
         # Recall must be measured against the text the selector actually saw.
         recall_base = "\n".join(lines) if content_type == "log" else text
     else:
@@ -14187,23 +15789,32 @@ def _split_into_lines(
         # (Perf, v1.4.0: preprocess() output was computed and then discarded
         # on this path — ~0.4 s of log collapsing per 650 KB — so it is not
         # run at all; the result is identical.)
-        lines = _compact_progress_lines(text.split("\n"))
+        raw_lines = text.split("\n")
+        pinned_indices = _pinned_source_line_indices(raw_lines, _PINNED_BLOCK_TEXTS.get())
+        lines = _compact_progress_lines(raw_lines, pinned_indices)
         content_type = _HINT_ROUTES.get(route_hint) or route_content_type(lines)
         recall_base = text
-        if content_type == "log" and not _PINNED_LINES.get():
-            # (pins active: the caller's pinned blocks are located in the ORIGINAL line structure, so nothing is folded)
+        if content_type == "log":
             # 1.10.0: the STRUCTURAL pass (progress removal, [×N] template collapse, per-cause frame folding)
             # runs for every log/trace route whatever the query; only query-driven selection is skipped.
-            folded = structural_log_pass(lines)
+            folded = structural_log_pass(lines, pinned_indices)
             if folded != lines:
                 lines = folded
                 recall_base = "\n".join(lines)
         if content_type == "json":
-            summarized = preprocess_json(text, query or "")
+            summarized = preprocess_json(
+                text, query or "", _planned_json_needles(query_parts, query or "")
+            )
             if summarized != text:
                 lines = _compact_progress_lines(summarized.split("\n"))
+                adapter_info = {
+                    "name": "json",
+                    "total_records": None,
+                    "kept_records": None,
+                    "reason": "complete JSON records selected",
+                }
         elif content_type == "text":
-            lines = _fold_repeated_sentences(lines)
+            lines = _fold_repeated_sentences(lines, pinned_indices)
             # 1.10.0: compile / resolve / download / passing-test noise in text-routed tool output is
             # folded the same way a log route folds it (counts, never the failures).
             folded = _fold_build_noise(lines) if not _PINNED_LINES.get() else lines
@@ -14224,7 +15835,7 @@ def _split_into_lines(
                     and len(_segment_blocks_memo(split)) >= _PROSE_MIN_BLOCKS
                 ):
                     lines = split
-    return lines, content_type, recall_base
+    return lines, content_type, recall_base, adapter_info
 
 
 def _preprocess_for_selectors(
@@ -14234,18 +15845,26 @@ def _preprocess_for_selectors(
     code_hint,
     no_table,
     query,
+    query_parts=None,
     text,
 ):
     """Crush embedded JSON, CSV rows and filler comments, but only when the query names something specific. Returns ``(text, adapter_info)``."""
     # Destructive preprocess (JSON crush / later log collapse) only when
     # the query names something specific. Generic/empty queries must not
     # delete array tails or fingerprint-collapse logs before scoring.
-    if query_has_distinctive_selectors(query or "") and not code_hint and not adapter_info:
+    if (
+        query_has_distinctive_selectors(query or "")
+        and not code_hint
+        and not adapter_info
+        and not _PINNED_LINES.get()
+    ):
         # (content_hint code/numbered_code: source code with commas or JSON
         # literals is not a table to crush; function bodies must survive.)
         if route_content_type(_norm_newlines(text).split("\n")) != "json":
             before_json = text
-            text = _preprocess_json(text, query or "")
+            text = _preprocess_json(
+                text, query or "", _planned_json_needles(query_parts, query or "")
+            )
             if text != before_json:
                 adapter_info = {
                     "name": "embedded_json",
@@ -14268,11 +15887,13 @@ def _select_format_adapter(
     industrial,
     payload_industrial,
     query,
+    query_parts=None,
     route_hint,
     text,
 ):
     """Let the diff, grep, test-runner, YAML-document and agent adapters claim the text. Returns ``(text, adapter_info)``; ``adapter_info`` is None when none did."""
     adapter_info: dict[str, Any] | None = None
+    selector_terms = _planned_selector_terms(query_parts, query or "")
     report_result = (payload_industrial.format_result if payload_industrial is not None
                      and payload_industrial.format_result is not None else industrial.format_result)
     if report_result is not None and report_result.format in REPORT_FORMATS:
@@ -14282,9 +15903,13 @@ def _select_format_adapter(
             "reason": report_result.reason,
         }
     _pre_test_text = text
-    if adapter_info is None:
+    if adapter_info is None and not _PINNED_LINES.get():
         text = preprocess_test_runner(
-            text, query or "", content_hint=content_hint, gap_marker=adapter_gap
+            text,
+            query or "",
+            content_hint=content_hint,
+            gap_marker=adapter_gap,
+            selector_terms=selector_terms,
         )
     if adapter_info is None and (
         text is not _pre_test_text
@@ -14322,6 +15947,7 @@ def _select_format_adapter(
         adapter_info is None
         and route_hint not in _CODE_HINTS
         and route_hint not in ("log", "json", "text")
+        and not _PINNED_LINES.get()
     ):
         text, adapter_info = apply_agent_adapters(
             text,
@@ -14329,6 +15955,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
+            selector_terms=selector_terms,
         )
     return text, adapter_info
 
@@ -14483,6 +16110,7 @@ def _compress_auto_ladder(
     summary_endpoint,
     summary_models,
     summary_timeout,
+    query_parts=None,
 ):
     """The 'auto' strategy: extract first, escalate to the LLM summariser only if extraction failed open."""
     # Progressive ladder (Claude Code tiers / JEV hook fallback):
@@ -14517,7 +16145,10 @@ def _compress_auto_ladder(
         prose_brief=prose_brief,
         inline_short_gaps=inline_short_gaps,
     )
-    base = compress_context(caller_text, query_as_given, strategy="extract", **ladder_kwargs)
+    base = compress_context(
+        caller_text, query_as_given, strategy="extract",
+        _query_parts=query_parts, **ladder_kwargs,
+    )
     if not base.fail_open:
         return base
     return compress_context(
@@ -14528,6 +16159,7 @@ def _compress_auto_ladder(
         summary_models=summary_models,
         summary_timeout=summary_timeout,
         summary_allow_remote=summary_allow_remote,
+        _query_parts=query_parts,
         **ladder_kwargs,
     )
 
@@ -14589,6 +16221,51 @@ def _preflight_fail_open_result(
     return fail_result
 
 
+def _planned_json_needles(
+    query_parts: tuple[str, ...] | None,
+    active_query: str,
+) -> list[str] | None:
+    """JSON evidence needles unioned across independent planned tasks."""
+    if not query_parts or not active_query:
+        return None
+    needles: list[str] = []
+    seen: set[str] = set()
+    parts = (*query_parts, active_query)
+    selector_terms = _planned_selector_terms(query_parts, active_query)
+    values = list(selector_terms or ())
+    for part in parts:
+        values.extend(_json_query_needles(part))
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            needles.append(value)
+    return needles
+
+
+def _planned_selector_terms(
+    query_parts: tuple[str, ...] | None,
+    active_query: str,
+) -> tuple[str, ...] | None:
+    """Selectors for independent planned tasks plus any inferred active terms.
+
+    The per-task union preserves weak task terms that a strong selector in a
+    different task would otherwise crowd out. The active query is unioned too
+    because query inference/anchoring can add terms that were not present in
+    the caller's original task strings.
+    """
+    if not query_parts or not active_query:
+        return None
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for value in (*_query_union_selectors(query_parts), *_query_selectors(active_query)):
+        if value not in seen:
+            seen.add(value)
+            selectors.append(value)
+        if len(selectors) > 128:
+            break
+    return tuple(selectors)
+
+
 def _industrial_preflight(
     *,
     adapter_gap,
@@ -14599,7 +16276,9 @@ def _industrial_preflight(
     industrial_query,
     limits,
     no_table,
+    preserve_pins=False,
     query,
+    query_parts=None,
 ):
     """Run the industrial preflight (size and safety limits, format adapters), degrading to a bounded scoring view when allowed, and preflight any wrapped tool payload. Returns ``(industrial, degraded, payload_industrial)``. ``analysis_text`` is the noise-free copy used for format detection when sparse artifact markers were stripped; hard limits still judge ``caller_text``."""
     # Neutralize the adapter INPUT, not its output: kept records are caller
@@ -14612,10 +16291,12 @@ def _industrial_preflight(
     # final pass — match on the ANSI-stripped copy instead.
     vetted_source = analysis_text if analysis_text is not None else caller_text
     vetted = strip_ansi(vetted_source)
+    selector_terms = _planned_selector_terms(query_parts, industrial_query)
     industrial = industrial_preprocess(
         _neutralize_forged_markers(vetted),
         industrial_query, limits, gap_marker=adapter_gap,
-        allow_reports=not no_table,
+        allow_reports=not no_table, preserve_pins=preserve_pins,
+        selector_terms=selector_terms,
     )
     if (
         (
@@ -14652,7 +16333,7 @@ def _industrial_preflight(
     if (
         industrial.hard_fail_open
         and degraded_view
-        and industrial.profile.limit_reason.startswith(
+        and industrial.reason.startswith(
             ("character limit", "line limit")
         )
         and len(caller_text)
@@ -14691,6 +16372,7 @@ def _industrial_preflight(
                 _neutralize_forged_markers(candidate_payload.inner),
                 industrial_query, industrial.limits,
                 gap_marker=adapter_gap, allow_reports=not no_table, reports_only=True,
+                preserve_pins=preserve_pins, selector_terms=selector_terms,
             )
             if payload_industrial.hard_fail_open:
                 industrial = replace(
@@ -14913,6 +16595,7 @@ def _compress_context_impl(
     content_hint: str | None = None,
     inline_short_gaps: bool = False,
     selector_query: str | None = None,
+    query_parts: tuple[str, ...] | None = None,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
 ) -> CompressResult:
@@ -15025,7 +16708,20 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    reused_result = _reuse_probe_or_none(
+    caller_format = detect_format(caller_text) if "[[" in caller_text else ""
+    toml_scan_lines = _split_ascii_lines(caller_text) if "[[" in caller_text else []
+    repeated_toml_arrays = bool(
+        "[[" in caller_text
+        and _repeated_toml_array_entries(toml_scan_lines)
+        and (
+            caller_format == "ini"
+            or (
+                caller_format == "markdown"
+                and _has_document_level_toml_array_evidence(toml_scan_lines)
+            )
+        )
+    )
+    reused_result = None if repeated_toml_arrays else _reuse_probe_or_none(
         anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
         query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
@@ -15264,7 +16960,8 @@ def _compress_context_impl(
         adapter_gap=adapter_gap, analysis_text=analysis_text,
         caller_text=caller_text, degraded=degraded,
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
-        no_table=no_table, query=query,
+        no_table=no_table, preserve_pins=bool(pin_patterns or pin_recent), query=query,
+        query_parts=query_parts,
     )
     if industrial.hard_fail_open:
         return _preflight_fail_open_result(
@@ -15287,9 +16984,18 @@ def _compress_context_impl(
         for form in (ln, strip_ansi(ln))
     ))
     _PINNED_BLOCK_TEXTS.set(tuple(source_pin_texts))
+    _PIN_PATTERN_TEXTS.set(
+        tuple(pin_patterns)
+        if isinstance(pin_patterns, (list, tuple))
+        and all(type(pattern) is str for pattern in pin_patterns)
+        else ("__tameru_invalid_pin__",)
+        if pin_patterns
+        else ()
+    )
+    _PIN_RECENT_COUNT.set(pin_recent if isinstance(pin_recent, int) else 0)
     industrial_text = industrial.text if industrial.applied else caller_text
     text = _norm_newlines(strip_ansi(industrial_text))
-    # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
+    # v1.4.0 (G9): keep the wrapper's metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
     if (
@@ -15298,7 +17004,7 @@ def _compress_context_impl(
         and analysis_text is not caller_text
     ):
         # A marker line ahead of a JSON envelope hides it in the original —
-        # the cleaned view still parses, so the wrapper's scalar metadata
+        # the cleaned view still parses, so the wrapper's metadata
         # (exit_code, error, total_lines) is recovered, not dropped. Only a
         # successful unwrap may rebind ``tool_payload``: an unwrapped result's
         # ``inner`` is the cleaned text itself, which would silently discard
@@ -15317,6 +17023,15 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
+    # lines are caller source text. Re-emit successful extracts with the
+    # caller's uniform newline convention instead of silently transliterating
+    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
+    # escapes can introduce semantic LF characters that were never CRLF line
+    # endings in the serialized caller text. Decide only after artifact
+    # cleanup has had a chance to recover an envelope hidden behind noise.
+    plain_source_output = not pin_payload.wrapped and not tool_payload.wrapped
+    preserve_crlf_output = plain_source_output and _uses_uniform_crlf(caller_text)
     # JSON-decoded control bytes are payload text too: the outer strip ran before
     # decoding, when they were still spelled ``\u001b``. Keep the working copy in
     # the same ANSI-free spelling plain tool output already uses.
@@ -15343,7 +17058,7 @@ def _compress_context_impl(
         text = _neutralize_forged_markers(text)
     tool_meta_line = ""
     if tool_payload.wrapped and tool_payload.meta:
-        # The envelope's scalar metadata is caller text too — a marker-shaped
+        # The envelope's metadata is caller text too — a marker-shaped
         # span inside a field value would emit verbatim at the output head.
         # It is also a place an instruction can hide: the meta line is emitted
         # BEFORE any scoring, so a flagged value never reaches the trust
@@ -15376,7 +17091,7 @@ def _compress_context_impl(
     text, adapter_info = _select_format_adapter(
         adapter_gap=adapter_gap, caller_text=caller_text, content_hint=content_hint,
         industrial=industrial, payload_industrial=payload_industrial, query=gated_query,
-        route_hint=route_hint, text=text,
+        query_parts=query_parts, route_hint=route_hint, text=text,
     )
     # 1.10.0 (S5, E5): the format-adapter path is also a destructive stage — a protected fact
     # line it cut goes back here too, so it can reach selection and the floor. When a record
@@ -15397,7 +17112,7 @@ def _compress_context_impl(
         return CompressResult(
             compressed_text="", policy_name="noop", mode=requested_mode
         )
-    ambiguity_fail_open = bool(ambiguity_fail_open)
+    ambiguity_fail_open = bool(ambiguity_fail_open) or repeated_toml_arrays
 
     text, adapter_info = _preprocess_for_selectors(
         adapter_gap=adapter_gap,
@@ -15405,6 +17120,7 @@ def _compress_context_impl(
         code_hint=code_hint,
         no_table=no_table,
         query=gated_query,
+        query_parts=query_parts,
         text=text,
     )
 
@@ -15436,6 +17152,7 @@ def _compress_context_impl(
             reorder_best=reorder_best, requested_mode=requested_mode, semantic_tier=semantic_tier,
             summary_allow_remote=summary_allow_remote, summary_endpoint=summary_endpoint,
             summary_models=summary_models, summary_timeout=summary_timeout,
+            query_parts=query_parts,
         )
 
     if strategy_norm == "clear":
@@ -15456,12 +17173,13 @@ def _compress_context_impl(
         # LLM failed or returned a longer result — fall through to extract.
         strategy_norm = "extract"
 
-    lines, content_type, recall_base = _split_into_lines(
+    lines, content_type, recall_base, adapter_info = _split_into_lines(
         adapter_info=adapter_info,
         code_hint=code_hint,
         industrial=industrial,
         prose_brief=prose_brief,
         query=gated_query,
+        query_parts=query_parts,
         route_hint=route_hint,
         text=text,
     )
@@ -15502,7 +17220,7 @@ def _compress_context_impl(
             # second pre-filter pass sees the same query it would have without
             # ``selector_query`` (the anchor text), instead of the stale original.
             gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-            lines, content_type, recall_base = _split_into_lines(
+            lines, content_type, recall_base, adapter_info = _split_into_lines(
                 adapter_info=adapter_info,
                 code_hint=code_hint,
                 industrial=industrial,
@@ -15601,7 +17319,7 @@ def _compress_context_impl(
     )
 
     # v1.4.0 (G9): a Hermes tool wrapper ({"output": ..., "exit_code": 1, ...})
-    # was reduced to its inner text above; re-emit its scalar metadata as one
+    # was reduced to its inner text above; re-emit its metadata as one
     # compact JSON line so exit codes, errors and line counts survive. Only for
     # a compressed (not fail-open) result — fail-open returns the caller's
     # wrapper byte for byte. The empty-render gate still judges the payload:
@@ -15615,7 +17333,7 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
-        body_empty=body_empty,
+        body_empty=body_empty, budget_ratio=budget_ratio, mode_norm=mode_norm,
     )
 
     freeze_cache_saturated = False
@@ -15636,12 +17354,22 @@ def _compress_context_impl(
         scored=scored, secret_in_input=secret_in_input, source_pin_loss=source_pin_loss,
         structural_collapse_only=structural_collapse_only,
     )
+    if plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
+        compressed = _restore_source_line_endings(
+            compressed,
+            caller_text,
+            _kept_source_indices(lines, caller_text, scored, kept),
+        )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, compressed=compressed, fail_open=fail_open, kept=kept, line_keep=line_keep,
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
+    if preserve_crlf_output and not fail_open:
+        # Custom markers and cache framing can already carry CRLF. Convert
+        # only bare LF endings; blindly prefixing every LF doubles the CR.
+        result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)
@@ -16228,6 +17956,7 @@ def compress_context(
     selector_query: str | None = None,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
+    _query_parts: tuple[str, ...] | None = None,
 ) -> CompressResult:
     if mode is not None and not isinstance(mode, str):
         raise TypeError(f"mode must be str, got {type(mode).__name__}")
@@ -16241,6 +17970,11 @@ def compress_context(
             f"summary_timeout must be a positive number of seconds, got {summary_timeout!r}"
         )
     full_text = str(context or "")
+    query_parts = (
+        tuple(str(part) for part in _query_parts if part)
+        if _query_parts is not None
+        else None
+    )
     if not isinstance(query, str):
         # A scalar query (a lone int, a datetime, 0/False) is coerced, not
         # iterated — a broken iterator's mid-iteration TypeError propagates
@@ -16260,7 +17994,10 @@ def compress_context(
         except TypeError:
             query = str(query)
         else:
-            query = " ".join(str(part) for part in _q_it if part)
+            parts = tuple(str(part) for part in _q_it if part)
+            query = " ".join(parts)
+            if query_parts is None:
+                query_parts = parts
     if isinstance(limits, dict):
         # A kwargs dict spells the same limits object — the dataclass
         # constructor rejects unknown fields and __post_init__ the values.
@@ -16372,7 +18109,7 @@ def compress_context(
             content_hint=content_hint,
             inline_short_gaps=inline_short_gaps, redact_secrets=redact_secrets,
             selector_query=selector_query, _ccr_defer=_ccr_defer,
-            _internal_sample=True,
+            _internal_sample=True, _query_parts=query_parts,
         )
         if res.fail_open and res.screened:
             return dataclasses.replace(
@@ -16400,6 +18137,8 @@ def compress_context(
         )
     _pin_token = _PINNED_LINES.set(frozenset())
     _pin_block_token = _PINNED_BLOCK_TEXTS.set(())
+    _pin_pattern_token = _PIN_PATTERN_TEXTS.set(())
+    _pin_recent_token = _PIN_RECENT_COUNT.set(0)
     _fact_off_token = _FACT_OFF.set(False)
     _err_token = _ERR_PROTECTED.set(())
     _out_token = _OUTCOME_PROTECTED.set(frozenset())
@@ -16417,7 +18156,7 @@ def compress_context(
         prose_brief=prose_brief, gap_marker=gap_marker, recursion_markers=recursion_markers,
         artifact_markers=artifact_markers,
         content_hint=content_hint, inline_short_gaps=inline_short_gaps,
-        selector_query=selector_query, _ccr_defer=_ccr_defer,
+        selector_query=selector_query, query_parts=query_parts, _ccr_defer=_ccr_defer,
         _internal_sample=_internal_sample,
         )
     except _StructuredAnchorDepthFailure:
@@ -16425,6 +18164,8 @@ def compress_context(
     finally:
         _PINNED_LINES.reset(_pin_token)
         _PINNED_BLOCK_TEXTS.reset(_pin_block_token)
+        _PIN_PATTERN_TEXTS.reset(_pin_pattern_token)
+        _PIN_RECENT_COUNT.reset(_pin_recent_token)
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
@@ -16434,7 +18175,9 @@ def compress_context(
             result = replace(
                 result, compressed_text=redacted, reasons=[*result.reasons, "redacted_secrets"],
             )
-    out = _with_schema_fields(result, context, query, redact_secrets, selector_query)
+    out = _with_schema_fields(
+        result, context, query, redact_secrets, selector_query, query_parts
+    )
     out.query_specific = q_specific
     return out
 
@@ -16446,9 +18189,25 @@ def _stable_key(context: str, query: str, selector_query: Any = None) -> str:
     parts = [ENGINE_VERSION, context, query]
     if selector_query is not None:
         parts.append(selector_query)
-    for part in parts:
-        digest.update(str(part).encode("utf-8", errors="surrogatepass"))
+    parts = [str(part) for part in parts]
+    if any("\x00" in part for part in parts):
+        # NUL is valid caller text, so the legacy delimiter cannot represent
+        # field boundaries there. Keep the legacy digest byte-for-byte for the
+        # ordinary no-NUL inputs already covered by caches/golden receipts, and
+        # switch only the ambiguous inputs to an explicitly versioned,
+        # byte-length-prefixed encoding.
+        digest.update(b"tameru-stable-key-v2\x00")
+        digest.update(str(len(parts)).encode("ascii"))
         digest.update(b"\x00")
+        for part in parts:
+            encoded = part.encode("utf-8", errors="surrogatepass")
+            digest.update(str(len(encoded)).encode("ascii"))
+            digest.update(b":")
+            digest.update(encoded)
+    else:
+        for part in parts:
+            digest.update(part.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\x00")
     return digest.hexdigest()[:16]
 
 
@@ -16458,11 +18217,17 @@ def _with_schema_fields(
     query: Any,
     redact: bool = False,
     selector_query: Any = None,
+    query_parts: tuple[str, ...] | None = None,
 ) -> CompressResult:
     """Result schema 2+: ``stable_key`` and ``dropped`` (and both in the receipt, with ``confidence_basis``)."""
     try:
         text = context if isinstance(context, str) else str(context)
-        q = query if isinstance(query, str) else chr(10).join(str(item) for item in query)
+        if query_parts is not None:
+            # Lengths make task boundaries unambiguous even when a task itself
+            # contains newlines or separator punctuation.
+            q = "".join(f"{len(part)}:{part}" for part in query_parts)
+        else:
+            q = query if isinstance(query, str) else chr(10).join(str(item) for item in query)
         # A kept line whose forged marker span was neutralized is still kept —
         # compare against the neutralized original so it is not reported dropped.
         # Normalize first, matching the order original_text is built in: a bare

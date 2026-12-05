@@ -91,9 +91,10 @@ def test_pruning_only_copies_modified_message(monkeypatch):
         compressed_text="short", fail_open=False
     ))
     messages = [{"role": "user", "content": "task"},
-                {"role": "tool", "content": "payload " * 200}]
+                {"role": "tool", "content": "payload " * 200},
+                {"role": "assistant", "content": "seen"}]
     out, count = t.apply_extractive_tool_prune(messages, protect_last_tool=0)
-    assert count == 1 and out == [messages[0], {"role": "tool", "content": "short"}]
+    assert count == 1 and out == [messages[0], {"role": "tool", "content": "short"}, messages[2]]
     assert out[0] is messages[0] and out[1] is not messages[1]
     assert messages[1]["content"] == "payload " * 200
 
@@ -229,7 +230,11 @@ def test_ordinary_fail_open_still_retains_original(monkeypatch):
 
 def test_screened_size_boundary_cases(monkeypatch):
     payload = "x" * 100
-    base = [{"role": "user", "content": "q"}, {"role": "tool", "content": payload}]
+    base = [
+        {"role": "user", "content": "q"},
+        {"role": "tool", "content": payload},
+        {"role": "assistant", "content": "seen"},
+    ]
 
     class Result:
         fail_open = True
@@ -251,7 +256,11 @@ def test_both_adapter_aliases_honor_screened_results(monkeypatch):
         screened = True
 
     payload = "x" * 120
-    messages = [{"role": "user", "content": "q"}, {"role": "tool", "content": payload}]
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "tool", "content": payload},
+        {"role": "assistant", "content": "seen"},
+    ]
     monkeypatch.setattr(t, "compress_context", lambda *a, **k: Result())
     for adapter in (agent_extractive_engine, hermes_extractive_engine):
         out, count = adapter.apply_extractive_tool_prune(messages, protect_last_tool=0, min_chars=1, timing_gate=False)

@@ -18,6 +18,7 @@ What was quadratic in 1.3.0 (a 650 KB INFO/ERROR log took 28-35 s):
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
@@ -433,4 +434,34 @@ def test_yaml_subtree_adapter_scales_linearly():
         lambda: fa._adapt_yaml(small, ("needle",), None),
         lambda: fa._adapt_yaml(large, ("needle",), None),
         "_adapt_yaml",
+    )
+
+
+@pytest.mark.perf
+def test_json_key_probe_scales_linearly_over_escaped_exports():
+    def wrapped_csv(rows: int) -> str:
+        export = "a,b\n" + "".join(
+            f'"{"x" * 30}","{"y" * 30}"\n' for _ in range(rows)
+        )
+        return json.dumps([export])
+
+    small, large = wrapped_csv(250), wrapped_csv(1000)
+    assert_scales_linearly(
+        lambda: cc._has_json_key(small),
+        lambda: cc._has_json_key(large),
+        "JSON key probe over escaped export",
+    )
+
+
+@pytest.mark.perf
+def test_markdown_backtick_runs_do_not_make_fence_masking_quadratic():
+    from tameru.format_adapters import _mask_markdown_fenced_lines
+
+    def make_lines(count: int) -> list[str]:
+        return ["`" * (index % 7 + 1) + "inline code text" for index in range(count)]
+
+    assert_scales_linearly(
+        lambda: _mask_markdown_fenced_lines(make_lines(2000)),
+        lambda: _mask_markdown_fenced_lines(make_lines(8000)),
+        "Markdown fence masking over backtick runs",
     )
