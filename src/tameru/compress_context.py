@@ -17317,6 +17317,12 @@ def _compress_context_impl(
         scored=scored, secret_in_input=secret_in_input, source_pin_loss=source_pin_loss,
         structural_collapse_only=structural_collapse_only,
     )
+    if plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
+        compressed = _restore_source_line_endings(
+            compressed,
+            caller_text,
+            _kept_source_indices(lines, caller_text, scored, kept),
+        )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, compressed=compressed, fail_open=fail_open, kept=kept, line_keep=line_keep,
@@ -17327,12 +17333,6 @@ def _compress_context_impl(
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.
         result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
-    elif plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
-        result_text = _restore_source_line_endings(
-            result_text,
-            caller_text,
-            _kept_source_indices(lines, caller_text, scored, kept),
-        )
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

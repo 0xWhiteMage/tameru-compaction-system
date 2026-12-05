@@ -2213,6 +2213,40 @@ def test_mixed_newline_kept_duplicate_uses_later_source_ending():
     assert "duplicate fact\r\n" not in result.compressed_text
 
 
+def test_mixed_newline_unterminated_duplicate_does_not_fuse_recovery_pointer():
+    text = (
+        "intro noise\n\n"
+        "duplicate fact\r\nnoise a\n\n"
+        + "\n".join(f"noise {i}" for i in range(80))
+        + "\n\nneedle context\nduplicate fact"
+    )
+
+    result = compress_context(text, "needle context", ccr=True, citations=False)
+
+    assert not result.fail_open
+    assert "duplicate fact\n[CC-Retrieve: " in result.compressed_text
+    assert "duplicate fact[CC-Retrieve: " not in result.compressed_text
+
+
+def test_mixed_newline_cache_wrapper_boundaries_are_not_reused_as_source_lines():
+    text = (
+        "intro noise\n\n"
+        "duplicate fact\r\nnoise a\n\n"
+        + "\n".join(f"noise {i}" for i in range(80))
+        + "\n\nneedle context\nduplicate fact\n"
+    )
+
+    result = compress_context(
+        text, "needle context", ccr=False, citations=False, cache_prefix=True
+    )
+
+    assert not result.fail_open
+    assert "low-value blocks removed. Use it to answer the user.\n\n--- context ---\n" in result.compressed_text
+    assert "\n--- end context ---\n</compressed_context>\n" in result.compressed_text
+    assert "duplicate fact\n" in result.compressed_text
+    assert "duplicate fact\r\n" not in result.compressed_text
+
+
 def test_uniform_crlf_output_does_not_double_existing_crlf_marker():
     text = (
         "alpha important fact\r\n"
