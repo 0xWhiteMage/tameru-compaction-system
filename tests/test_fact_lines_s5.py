@@ -512,6 +512,9 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line("WARNING: null} check the output")
     assert cc._outcome_is_error_line("error: null] see the log")
     assert cc._outcome_is_error_line("WARNING: null> continuing")
+    assert cc._outcome_is_error_line('WARNING: "null", "reason": value missing')
+    assert cc._outcome_is_error_line('WARNING: failed="false"> retrying the connection')
+    assert cc._outcome_is_error_line('warning: "null"> see the details')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():

@@ -18,6 +18,13 @@ _OUTCOME_INERT_ERROR_COUNT_RE = re.compile(
     r"(?i)(?<![\w])(?P<kq>[\"'])?(?:\w+[_.-])?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
     r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)|(?:false|null)(?(ivq)(?P=ivq))(?=\s*(?:$|(?(kq)[}\]]|(?!))|(?(ivq)/?>|(?!))|(?(kq),\s*[\"'][\w@$+.-]+[\"']\s*:|(?!)))|\s+#))\s*,?"
 )
+_OUTCOME_INERT_ERROR_COUNT_PLAIN_RE = re.compile(
+    r"(?i)(?<![\w])(?P<kq>[\"'])?(?:\w+[_.-])?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
+    r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)|(?:false|null)(?(ivq)(?P=ivq))(?=\s*$|\s+#))\s*,?"
+)
+_OUTCOME_STRUCTURED_LINE_RE = re.compile(r"^\s*[{\[]|<[A-Za-z]")
+
+
 _OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
 _OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
 
@@ -45,4 +52,5 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
 def _outcome_is_error_line(ln: str) -> bool:
     if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
         return False
-    return _OUTCOME_ERR_ANY_RE.search(_OUTCOME_INERT_ERROR_COUNT_RE.sub("", ln)) is not None
+    inert = _OUTCOME_INERT_ERROR_COUNT_RE if _OUTCOME_STRUCTURED_LINE_RE.search(ln) else _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE
+    return _OUTCOME_ERR_ANY_RE.search(inert.sub("", ln)) is not None
