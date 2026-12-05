@@ -30,7 +30,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Fix: YAML prose-example context now uses the whole scored document, including bullet blocks selection omitted, so an example assignment cannot evict the live setting merely because its bullet label was compressed away.
-||||||| b348002
 - Fix: CSV/TSV, pipe-table, NDJSON, XML and line-oriented HTML extraction now keeps the data row or child element immediately preceding a selected failure record in source order, matching the outcome evidence contract; recompressing the resulting extract no longer drops that context on the second pass or restores it outside the structured wrapper. The same credential, injection, dominant-template and progress-noise screens that govern outcome context apply before those rows are retained.
 - Fix: semicolon-corrupted numeric JSONL records now count as bounded NDJSON candidates, so strict validation declines with the original text instead of missing the format and applying destructive text compaction.
 - Fix: retained YAML sequence items in positively confirmed settings scopes, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
