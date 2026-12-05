@@ -20,7 +20,7 @@ What is shared: the **bar**, the **icon meanings**, the **strength names**, the 
 | **Status phrase** | One phrase from the list below, tertiary, ellipsis, a button that opens the results. |
 | **Gauge** | A 14 px ring (r 6, stroke 2, round cap, filling clockwise from 12 o'clock), a 1.5 px notch where Tameru starts, then `55% full`. At narrow widths "full" hides first, then the figure; the ring never hides. Hover: tokens in use, where Tameru starts, where the host compacts. |
 | **Separator** | 1 × 16 px; everything after it is a control. |
-| **Strength** | One menu button: **Off · Less · Normal · More**, each with its one-line explanation and a scope line, plus an optional **Customize** entry on hosts that expose fine-grained controls. It replaces any pause button. When active settings do not match a preset, the control shows **Custom** and opens to the customize controls first. |
+| **Strength** | One menu button: **Off · Less · Normal · More**, each with its one-line explanation and a scope line, plus an optional **Customize** entry on hosts that expose fine-grained controls. It replaces any pause button. **Off** takes precedence: a saved custom value cannot make a paused plugin look active. Only when active settings do not match a preset does the control show **Custom** and open to the customize controls first. |
 | **Results launcher** | List icon and the number of outputs the AI currently sees shortened. Kept outputs are not counted; `0` stays clickable. Toggles the details on results. |
 | **Pins launcher** | Pin icon and the pin count. Toggles the details on pins. There is no chevron. |
 
@@ -93,6 +93,8 @@ Where a host differs, the difference is in the host, not in the words:
 | Sizes | characters | the table keeps exact tokens, which Hermes reports itself |
 | Removed-text figure | none | one line under the table (`about N% of the context removed`), never on the bar |
 | Extra phrases | none | `Open a chat`, `Loading…` and `Compacting…` (Hermes reports compaction as an event); they are host states, not part of the shared list |
+
+The DeepSeek Harness and Hermes **Customize** rows describe intended behavior while the companion implementation PRs remain open.
 | Off | sets `shorten` off | pauses the chat's tuner; choosing Less, Normal or More from Off turns Tameru on first |
 
 In Hermes, Less, Normal and More are the existing `/tameru bias` words `detail`, `balanced` and `save`, so commands and saved state did not change.
