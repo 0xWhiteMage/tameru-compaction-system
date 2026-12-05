@@ -509,6 +509,9 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('{"warnings": null, "suite": "orders"}')
     assert cc._outcome_is_error_line("WARNING: null#5f2a checksum mismatch")
     assert not cc._outcome_is_error_line("warnings: null # checksum mismatch")
+    assert cc._outcome_is_error_line("WARNING: null} check the output")
+    assert cc._outcome_is_error_line("error: null] see the log")
+    assert cc._outcome_is_error_line("WARNING: null> continuing")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
