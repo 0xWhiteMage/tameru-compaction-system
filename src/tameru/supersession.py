@@ -1275,6 +1275,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     texts = list(texts)
     yaml_values: dict[tuple, dict[str, set[str]]] = {}
     scan_state: list = ["", [], {}]
+    scan_evidence_scopes: set[tuple] = set()
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
@@ -1283,8 +1284,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             kind = _advance(scan_state, line)
             scan_identity = _scope_identity(scan_state)
             scan_segment_before = scan_state[7] if len(scan_state) > 7 else None
-            scan_evidence = any(scope[0] == scan_identity and scope[1] == scan_segment_before
-                                for scope in yaml_values)
+            scan_evidence = (scan_identity, scan_segment_before) in scan_evidence_scopes
             scan_segment = _config_segment(scan_state, line, kind, scan_in_string,
                                            provisional_settings=scan_evidence)
             m = _ASSIGN_RE.match(line)
@@ -1300,6 +1300,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
                 scope = (identity, scan_segment, occurrence)
                 yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
+                scan_evidence_scopes.add((identity, scan_segment))
     yaml_single_key_counts = {
         scope: sum(1 for values in by_key.values() if len(values) == 1)
         for scope, by_key in yaml_values.items()
