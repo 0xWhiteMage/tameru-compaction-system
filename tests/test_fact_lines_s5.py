@@ -526,6 +526,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('{"note": "q\\"}x", "failed": false}')
     assert cc._outcome_is_error_line('say "hi { there", "errors": null} end')
     assert cc._outcome_is_error_line('<test><![CDATA[<check failed="false"/>]]></test>')
+    assert not cc._outcome_is_error_line('<check home="C:\\path\\" failed="false"/>')
+    assert not cc._outcome_is_error_line('<!DOCTYPE xml><testcase failed="false"/>')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
