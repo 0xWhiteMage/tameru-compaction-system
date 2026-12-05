@@ -50,33 +50,55 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
 
 
 def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
-    """Per-position flags for JSON-object and XML-tag containment from one forward
-    pass, so each inert-count match is decided in constant time. Tag scanning is
-    quote-aware: a ``>`` inside an attribute value does not close the tag."""
+    """Per-position flags for confirmed JSON-object and XML-tag containment from
+    one forward pass plus one backward pass, so each inert-count match is decided
+    in constant time. Scanning is quote-aware inside structures: quoted ``>``,
+    ``{`` and ``}`` characters carry no structural meaning. Containment is only
+    confirmed when the object or tag actually closes after the position; when the
+    boundary is uncertain the flags stay unset and the plain-log rules apply."""
     n = len(ln)
-    in_brace = bytearray(n + 1)
-    in_tag = bytearray(n + 1)
+    depth_at = [0] * (n + 1)
+    tag_at = bytearray(n + 1)
+    quoted_at = bytearray(n + 1)
+    closes_tag = bytearray(n + 1)
     depth = 0
     tag = False
     quote = ""
     for i, ch in enumerate(ln):
-        in_brace[i] = 1 if depth > 0 else 0
-        in_tag[i] = 1 if tag else 0
-        if tag:
-            if quote:
-                if ch == quote:
-                    quote = ""
-            elif ch in "\"'":
-                quote = ch
-            elif ch == ">":
-                tag = False
-        else:
+        depth_at[i] = depth
+        tag_at[i] = 1 if tag else 0
+        quoted_at[i] = 1 if quote else 0
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif (tag or depth > 0) and ch in "\"'":
+            quote = ch
+        elif tag and ch == ">":
+            tag = False
+            closes_tag[i] = 1
+        elif not tag:
             if ch == "{":
                 depth += 1
             elif ch == "}":
                 depth = max(0, depth - 1)
             elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
                 tag = True
+    depth_at[n] = depth
+    in_brace = bytearray(n + 1)
+    in_tag = bytearray(n + 1)
+    min_future = depth_at[n]
+    tag_close_later = False
+    for i in range(n - 1, -1, -1):
+        if quoted_at[i]:
+            continue
+        if depth_at[i] > 0 and min_future < depth_at[i]:
+            in_brace[i] = 1
+        if tag_at[i] and tag_close_later:
+            in_tag[i] = 1
+        if closes_tag[i]:
+            tag_close_later = True
+        if depth_at[i] < min_future:
+            min_future = depth_at[i]
     return in_brace, in_tag
 
 

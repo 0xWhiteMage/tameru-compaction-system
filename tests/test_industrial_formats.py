@@ -880,6 +880,14 @@ def test_warning_with_punctuation_led_continuation_survives_compaction():
     result3 = compress_context(text3, "order 79", ccr=False, citations=False)
     assert comma_plain in result3.compressed_text
     assert before2 in result3.compressed_text
+    unfinished = 'deploy log {"errors": null, "x": 1'
+    quoted_diag = '{"errors: null}'
+    before3 = "INFO deploy worker-beta starting"
+    text4 = before3 + "\n" + unfinished + "\n" + quoted_diag + "\n" + logs
+    result4 = compress_context(text4, "order 79", ccr=False, citations=False)
+    assert unfinished in result4.compressed_text
+    assert quoted_diag in result4.compressed_text
+    assert before3 in result4.compressed_text
 
 
 

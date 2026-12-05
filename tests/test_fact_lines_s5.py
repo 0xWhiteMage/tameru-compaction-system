@@ -521,6 +521,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('a < comparison failed, "failed": "false"> retry')
     assert not cc._outcome_is_error_line('{"x": 1, "warnings": null}')
     assert not cc._outcome_is_error_line('<check timing="1 > 0" failed="false"/>')
+    assert cc._outcome_is_error_line('{"errors: null}')
+    assert cc._outcome_is_error_line('deploy log {"errors": null, "x": 1')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
