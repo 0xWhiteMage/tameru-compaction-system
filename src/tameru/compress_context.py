@@ -1069,7 +1069,34 @@ def _lines_with_endings(text: str) -> list[tuple[str, str]]:
     return lines
 
 
-def _restore_source_line_endings(output: str, source: str) -> str:
+def _kept_source_indices(
+    lines: list[str], source: str, scored: list[dict[str, Any]] | None, kept: set[int]
+) -> list[int] | None:
+    """Original row indexes emitted from kept blocks when ``lines`` still aligns with source rows."""
+    if scored is None:
+        return None
+    source_lines = _lines_with_endings(source)
+    source_count = len(source_lines)
+    trailing_empty = len(lines) == source_count + 1 and not lines[-1]
+    if len(lines) != source_count and not trailing_empty:
+        return None
+    if any(lines[index] != source_lines[index][0] for index in range(source_count)):
+        return None
+    indices: list[int] = []
+    seen: set[int] = set()
+    for block in sorted(scored, key=lambda item: item["start"]):
+        if block["id"] not in kept:
+            continue
+        for index in range(block["start"], block["end"] + 1):
+            if index < source_count and index not in seen:
+                seen.add(index)
+                indices.append(index)
+    return indices
+
+
+def _restore_source_line_endings(
+    output: str, source: str, preferred_indices: list[int] | None = None
+) -> str:
     """Restore each recognizable output line's own source ending.
 
     Engine-written lines have no source counterpart and keep the ending the
@@ -1088,16 +1115,29 @@ def _restore_source_line_endings(output: str, source: str) -> str:
             endings[content] = ending
         elif endings[content] != ending:
             endings[content] = None
+    preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
+    if preferred_indices is not None:
+        for source_index in preferred_indices:
+            preferred_positions[source_lines[source_index][0]].append(source_index)
     cursor = 0
+    preferred_cursor = 0
     restored: list[str] = []
     for content, current_ending in output_lines:
         ending: str | None = None
-        candidates = positions.get(content, [])
-        at = bisect.bisect_left(candidates, cursor)
-        if at < len(candidates):
-            source_index = candidates[at]
+        preferred = preferred_positions.get(content, [])
+        at = bisect.bisect_left(preferred, preferred_cursor)
+        if at < len(preferred):
+            source_index = preferred[at]
             ending = source_lines[source_index][1]
-            cursor = source_index + 1
+            preferred_cursor = source_index + 1
+            cursor = max(cursor, source_index + 1)
+        if ending is None:
+            candidates = positions.get(content, [])
+            at = bisect.bisect_left(candidates, cursor)
+            if at < len(candidates):
+                source_index = candidates[at]
+                ending = source_lines[source_index][1]
+                cursor = source_index + 1
         if ending is None:
             ending = endings.get(content)
         if ending is None:
@@ -17288,7 +17328,11 @@ def _compress_context_impl(
         # only bare LF endings; blindly prefixing every LF doubles the CR.
         result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
     elif plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
-        result_text = _restore_source_line_endings(result_text, caller_text)
+        result_text = _restore_source_line_endings(
+            result_text,
+            caller_text,
+            _kept_source_indices(lines, caller_text, scored, kept),
+        )
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

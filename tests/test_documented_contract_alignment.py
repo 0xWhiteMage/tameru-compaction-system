@@ -2198,6 +2198,21 @@ def test_mixed_newline_input_does_not_claim_uniform_crlf():
     assert "noise 0\n" in result.compressed_text
 
 
+def test_mixed_newline_kept_duplicate_uses_later_source_ending():
+    text = (
+        "intro noise\n\n"
+        "duplicate fact\r\nnoise a\n\n"
+        + "\n".join(f"noise {i}" for i in range(80))
+        + "\n\nneedle context\nduplicate fact\n"
+    )
+
+    result = compress_context(text, "needle context", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert "duplicate fact\n" in result.compressed_text
+    assert "duplicate fact\r\n" not in result.compressed_text
+
+
 def test_uniform_crlf_output_does_not_double_existing_crlf_marker():
     text = (
         "alpha important fact\r\n"
