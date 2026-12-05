@@ -5,6 +5,7 @@ compress_context (which consumes this module), so no import cycles.
 from __future__ import annotations
 
 import bisect
+import contextvars
 import copy
 import re
 from typing import Any
@@ -975,7 +976,28 @@ def _comment_only_value(m) -> bool:
     return val.startswith("#") or (val.startswith(";") and m["op"] == "=")
 
 
-def _confirmed_settings_scopes(texts) -> set[tuple]:
+_SCAN_CACHE = contextvars.ContextVar("tameru_supersession_scan_cache", default=None)
+
+
+def _begin_scan_cache():
+    return _SCAN_CACHE.set({})
+
+
+def _end_scan_cache(token) -> None:
+    _SCAN_CACHE.reset(token)
+
+
+def _scan_cached(kind: str, key, compute):
+    cache = _SCAN_CACHE.get()
+    if cache is None:
+        return compute()
+    cache_key = (kind, key)
+    if cache_key not in cache:
+        cache[cache_key] = compute()
+    return cache[cache_key]
+
+
+def _confirmed_settings_scopes_uncached(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     texts = list(texts)
     yaml_values: dict[tuple, dict[str, set[str]]] = {}
@@ -1057,6 +1079,11 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 if identity[1] and len(state) > 10:
                     out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
+
+
+def _confirmed_settings_scopes(texts) -> set[tuple]:
+    key = tuple(texts)
+    return set(_scan_cached("confirmed", key, lambda: _confirmed_settings_scopes_uncached(key)))
 
 
 def _assignments_tracked(text: str, state: list, minted: list | None = None,
@@ -1192,7 +1219,7 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
+def _document_scopes_uncached(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
@@ -1296,6 +1323,11 @@ def _document_occurrences(text: str, confirmed_scopes: set[tuple] | None = None)
             continue
         out.setdefault(line, []).append(entry[2])
     return out
+
+
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
+    key = (text, frozenset(confirmed_scopes) if confirmed_scopes is not None else None)
+    return dict(_scan_cached("document", key, lambda: _document_scopes_uncached(text, confirmed_scopes)))
 
 
 def _document_headers(text: str) -> dict[tuple, str]:
@@ -1453,7 +1485,7 @@ def _meaningful_overlap(newer_terms: set[str], older_terms: set[str]) -> bool:
     return len(distinctive) >= 2
 
 
-def _line_scopes(
+def _line_scopes_uncached(
     text: str,
     line_headers: dict[str, str] | None = None,
 ) -> dict[str, str]:
@@ -1547,6 +1579,19 @@ def _line_scopes(
         if line_headers is not None and section:
             line_headers[line] = cur_header
     return scopes
+
+
+def _line_scopes_cached_parts(text: str):
+    headers: dict[str, str] = {}
+    scopes = _line_scopes_uncached(text, headers)
+    return scopes, headers
+
+
+def _line_scopes(text: str, line_headers: dict[str, str] | None = None) -> dict[str, str]:
+    scopes, headers = _scan_cached("line", text, lambda: _line_scopes_cached_parts(text))
+    if line_headers is not None:
+        line_headers.update(headers)
+    return dict(scopes)
 
 
 def _supersedes(
