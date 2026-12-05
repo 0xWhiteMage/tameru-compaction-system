@@ -343,6 +343,13 @@ def test_plan_request_accepts_compact_mode_and_policy_fields():
     assert got.policy.ev.quantile == 0.9 and got.policy.ev.calibrator is None
 
 
+@pytest.mark.parametrize("ids", [("same", "same"), ("item\ud800", "item\udfff")])
+def test_plan_request_rejects_duplicate_normalized_item_ids(ids):
+    body = _plan_body()
+    body["items"][0]["id"], body["items"][1]["id"] = ids
+    assert plan_code(body) == "bad_plan"
+
+
 def test_plan_request_rejections():
     assert plan_code({"op": "plan"}) == "bad_event"
     assert plan_code(_plan_body(event="daily")) == "bad_event"
