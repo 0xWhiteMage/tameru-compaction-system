@@ -537,6 +537,7 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('<testcase name="x" failed="false"/>')
     assert not cc._outcome_is_error_line('{"errors": null, "row count": 5}')
     assert not cc._outcome_is_error_line('{"row count": 5, "errors": null}')
+    assert cc._outcome_is_error_line('{warning: null.0.0 is not a valid release version}')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
