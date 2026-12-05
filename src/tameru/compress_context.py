@@ -1072,21 +1072,31 @@ def _lines_with_endings(text: str) -> list[tuple[str, str]]:
 def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] | None:
     """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
     source_rows = _norm_newlines(source).split("\n")
-    collapsed: list[str] = []
-    mapping: list[int] = []
-    blanks = 0
-    for source_index, line in enumerate(source_rows):
-        if not line.strip():
-            blanks += 1
-            if blanks > 1:
-                continue
-        else:
-            blanks = 0
-        collapsed.append(line)
-        mapping.append(source_index)
-    if collapsed != lines:
-        return None
-    return mapping
+    # Paths that end in blank collapsing apply only row-preserving rewrites
+    # first; replay those rewrites so the indexes stay aligned.
+    pinned_indices = _pinned_source_line_indices(source_rows, _PINNED_BLOCK_TEXTS.get())
+    compacted = _compact_progress_lines(source_rows, pinned_indices)
+    row_variants = [compacted]
+    folded = _fold_repeated_sentences(compacted, pinned_indices)
+    if folded != compacted:
+        row_variants.append(folded)
+
+    for rows in row_variants:
+        collapsed: list[str] = []
+        mapping: list[int] = []
+        blanks = 0
+        for source_index, line in enumerate(rows):
+            if not line.strip():
+                blanks += 1
+                if blanks > 1:
+                    continue
+            else:
+                blanks = 0
+            collapsed.append(line)
+            mapping.append(source_index)
+        if collapsed == lines:
+            return mapping
+    return None
 
 
 def _kept_source_indices(

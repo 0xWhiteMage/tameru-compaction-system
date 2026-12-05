@@ -2215,7 +2215,7 @@ def test_mixed_newline_kept_duplicate_uses_later_source_ending():
 
 def test_mixed_newline_blank_collapse_keeps_later_duplicate_source_ending():
     duplicate = "    # duplicate fact"
-    lines = ["def intro():", "    pass", "", duplicate, "", ""]
+    lines = ["def intro():", "    pass", "", duplicate, "", "", "." * 60]
     for index in range(80):
         lines.extend((f"def noise_{index}():", f"    return {index}", ""))
     lines.extend(("def needle_function():", duplicate, "    return NeedleContext42", ""))
