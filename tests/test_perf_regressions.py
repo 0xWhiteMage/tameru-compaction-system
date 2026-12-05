@@ -234,6 +234,29 @@ def test_long_runs_do_not_backtrack_quadratically(pattern, shape):
 
 
 @pytest.mark.perf
+def test_outcome_frame_guard_scales_linearly_on_a_decorated_nonframe():
+    """The Hermes catalog review shape: an opening rule, an error word and no closing rule."""
+    def scan(n: int) -> None:
+        hostile = "-" * (n * 3 // 4) + " error x" + "y" * (n // 4)
+        lines = [f"ordinary step {i} completed with output {i}" for i in range(9)] + [hostile]
+        cc._outcome_lines_scan(lines)
+
+    assert_scales_linearly(lambda: scan(1000), lambda: scan(4000), "_outcome_lines_scan on a decorated non-frame")
+
+
+@pytest.mark.perf
+def test_outcome_credential_screen_scales_linearly_on_long_diagnostics():
+    """A long diagnostic with an ordinary documentation URL exercises the
+    connection-string credential screen without matching it."""
+    def scan(n: int) -> None:
+        diagnostic = "x" * (n // 2) + " error see https://example.com/docs " + "y" * (n // 2)
+        lines = [f"ordinary step {i} completed with output {i}" for i in range(9)] + [diagnostic]
+        cc._outcome_lines_scan(lines)
+
+    assert_scales_linearly(lambda: scan(5000), lambda: scan(20000), "_outcome_lines_scan credential screen")
+
+
+@pytest.mark.perf
 def test_a_20k_char_run_inside_a_document_is_cheap_end_to_end():
     def doc(n: int) -> str:
         blob = "k" * n
@@ -410,4 +433,19 @@ def test_yaml_subtree_adapter_scales_linearly():
         lambda: fa._adapt_yaml(small, ("needle",), None),
         lambda: fa._adapt_yaml(large, ("needle",), None),
         "_adapt_yaml",
+    )
+
+
+@pytest.mark.perf
+def test_failure_context_percentage_telemetry_scales_linearly():
+    from tameru.format_adapters import _include_error_context
+
+    def run(repetitions: int) -> None:
+        row = "telemetry " + ("alpha 99% " * repetitions)
+        _include_error_context([row, "failed xyz"], [False, True])
+
+    assert_scales_linearly(
+        lambda: run(450),
+        lambda: run(1800),
+        "failure-context percentage telemetry",
     )

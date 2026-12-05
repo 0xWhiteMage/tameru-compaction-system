@@ -344,49 +344,33 @@ def _norm_assign_value(val: str) -> str:
     return " ".join(v.casefold().split())
 
 
+_PROSE_SEQUENCE_PARENT = "\x1fprose-sequence"
+
+
+def _in_prose_sequence(state: list) -> bool:
+    return any(p.startswith(_PROSE_SEQUENCE_PARENT) for _indent, p in state[1])
+
+
+def _close_ended_prose_sequences(state: list, indent: int) -> None:
+    sequence_end = next(
+        (index for index, (parent_indent, parent) in enumerate(state[1])
+         if parent.startswith(_PROSE_SEQUENCE_PARENT) and parent_indent >= indent),
+        None,
+    )
+    if sequence_end is not None:
+        del state[1][sequence_end:]
+
+
 def _confirmed_yaml_sequence_context(state: list, confirmed_scopes) -> bool:
-    """The current parent chain has positive settings evidence in an ancestor.
-
-    A YAML key can hold an indentless sequence (`key:\\n- item`) OR a mapping of
-    named fields, but never both: `settings:\\n  timeout_ms: 100` is a mapping,
-    so a later aligned `- example` under it is prose, not a sequence of
-    `settings`. The ALIGNED CANDIDATE — the parent the dash actually lines up
-    with — therefore cannot be the sequence this dash belongs to when it
-    already carries a direct field; the dash pops it and the example field
-    beneath the bullet becomes its own scope, instead of shadowing the real
-    setting (`state[11]` records those identities).
-
-    Only the aligned candidate is rejected for being populated. An ANCESTOR
-    that merely holds a field still confirms the sequence below it, so two
-    sibling indentless lists under one populated mapping stay distinct: with
-    `settings:\\n  max_workers: 8\\n  primary:\\n  - name: api\\n    timeout_ms:
-    100\\n  backup:\\n  - name: api\\n    timeout_ms: 200`, `primary` and
-    `backup` are unpopulated candidates, and rejecting them for their parent's
-    field made both lists share a scope so one timeout erased the other.
-    """
+    """A strict ancestor has positive settings evidence for this occurrence."""
     if not confirmed_scopes or not state[1]:
         return False
-    if len(state) <= 10:
-        return False
-    populated = state[11] if len(state) > 11 and state[11] else {}
     path = tuple(p for _indent, p in state[1])
-    # The ALIGNED CANDIDATE is the top of the stack: the parent the dash lines up with (`_advance` only calls this when the
-    # top entry sits at the dash's own indent). If that one already carries a direct field it is a mapping, so the dash is
-    # prose. An ANCESTOR that merely holds a field still confirms the sequence below it — otherwise two sibling indentless
-    # lists under one populated mapping (`primary:` / `backup:` each with `- name: api`) would share a scope and one
-    # `timeout_ms` would erase the other.
-    deepest = len(path)
-    candidate_populated = populated.get((state[0], path))
-    # A POPULATED aligned candidate is a mapping, never a sequence, whatever confirms it: an ancestor holding settings
-    # cannot make an already-populated child a sequence. So a populated candidate always rejects the dash, and only an
-    # EMPTY candidate may borrow an ancestor's settings evidence (which is what keeps sibling indentless lists distinct).
-    if candidate_populated:
-        return False
     return any(
         ("yamlseq", state[0], path[:depth],
          state[10].get((state[0], path[:depth]), 1)) in confirmed_scopes
-        for depth in range(1, deepest + 1)
-    )
+        for depth in range(1, len(path))
+    ) if len(state) > 10 else False
 
 
 def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
@@ -405,10 +389,24 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     its own table too.
     Lines inside a ```/~~~ fenced block are documentation, not settings:
     a config example's ``k = v`` never redefines the live ``k = v``."""
+    line_indent = len(line) - len(line.lstrip())
+    scalar_indent = state[11] if len(state) > 11 else None
+    if scalar_indent is not None:
+        if line_indent > scalar_indent:
+            return "yamlscalar"
+        state[11] = None
     lstripped = line.lstrip()
+    indent = line_indent
+    if (len(state) > 12 and state[12] is not None and indent <= state[12]
+            and state[3] is None and state[5] is None
+            and not lstripped.startswith(("#", ";"))):
+        state[12] = None
+    if lstripped.startswith(("```", "~~~")):
+        _close_ended_prose_sequences(state, indent)
     fence = state[3] if len(state) > 3 else None
     if fence is not None:
-        if lstripped.startswith(fence):
+        closer = re.match(r"(`{3,}|~{3,})\s*$", lstripped)
+        if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
             state[3] = None
             if len(state) > 4:
                 state[4] = None
@@ -439,12 +437,16 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     # Comment text is not string syntax: ``note = 1 # see \"\"\"docs`` and
     # a flush-left ``# see \"\"\"`` line do not open a string.
     if lstripped.startswith(("#", ";")):
+        # Markdown headings are prose structure even though '#' is also a
+        # config comment marker: an uncertain bullet never scopes across one.
+        if re.match(r"#{1,6}(?:\s|$)", lstripped):
+            _close_ended_prose_sequences(state, indent)
         # Indentationless comments do not dedent YAML-style mappings. Leaving
         # the parent stack intact also keeps scoped log boundaries active for
         # indented rows after the comment.
         return None
     code_part = _code_part(line)
-    indent = len(line) - len(line.lstrip())
+    _close_ended_prose_sequences(state, indent)
     if _TQ_DELIM_RE.search(code_part) and _triple_state(None, code_part) is not None:
         while state[1] and state[1][-1][0] >= indent:
             state[1].pop()
@@ -472,6 +474,8 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         body = line[pm.end("ini" if pm["ini"] is not None else "yaml"):_MAX_HEADER_LINE]
         if not (tail == "" or tail[0] in "#;" or "#" in body or ";" in body):
             pm = None
+    if pm and pm["ini"] is not None and _in_prose_sequence(state):
+        pm = None
     if pm and pm["ini"] is not None:
         ini = pm["ini"].strip()
         # A quoted TOML name with no dot is the same table as its bare
@@ -568,25 +572,26 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
     # YAML permits an indentless sequence as a mapping value (`key:\n- item`):
     # the marker at the key's own indentation still belongs to that key.
     sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
+    if sequence_item:
+        while state[1] and state[1][-1][0] > indent:
+            state[1].pop()
+    sequence_yaml = (sequence_item
+                     and _confirmed_yaml_sequence_context(state, confirmed_scopes))
+    if sequence_yaml:
+        _config_segment_state(state)
+    if sequence_yaml and state[12] is None:
+        # A confirmed mapping identifies the list, not a reassignment
+        # history shared by its independent elements.
+        state[12] = indent
     while state[1] and state[1][-1][0] >= indent:
         if (sequence_item and state[1][-1][0] == indent
                 and not state[1][-1][1].startswith(("fn ", "cls "))
-                and _confirmed_yaml_sequence_context(state, confirmed_scopes)):
-            # This parent now owns an indentless sequence: a later field under it is the ITEM's field, not proof that the
-            # parent holds a mapping (`state[12]`), so `_config_segment` must not record it as a mapping field.
-            if len(state) > 12:
-                owners = state[12] if state[12] else {}
-                owner_key = (state[0], tuple(p for _i, p in state[1]))
-                owners[owner_key] = True
-                state[12] = owners
-                # Each accepted dash starts a NEW ITEM of this list (`state[13]`), so two items' fields are different
-                # settings rather than one setting redefined (`_assignments_tracked` appends the item to the scope).
-                if len(state) > 13:
-                    items = state[13] if state[13] else {}
-                    items[owner_key] = items.get(owner_key, 0) + 1
-                    state[13] = items
+                and sequence_yaml):
             break
         state[1].pop()
+    if sequence_item and not sequence_yaml:
+        label = " ".join(line.strip().split())[:80]
+        state[1].append((indent, _PROSE_SEQUENCE_PARENT + " " + label))
     # A class declaration is code, not a YAML mapping: with spaced keys
     # admitted, `class Widget:` is parent-shaped, and reading it as YAML
     # both hides the code scope and scopes the body under a fabricated
@@ -616,6 +621,11 @@ def _advance(state: list, line: str, confirmed_scopes=None) -> str | None:
         kind = "cls" if kw == "class" else "fn " + kw
         state[1].append((indent, kind + " " + fm.group("fn")))
         return "func"
+    assignment = _ASSIGN_RE.match(line)
+    if (assignment and _yaml_block_scalar_header(assignment)
+            and (not state[0] or state[1])):
+        _config_segment_state(state)
+        state[11] = indent
     return None
 
 
@@ -724,6 +734,61 @@ def _spaced_equals_event(m, line: str, in_setting_scope: bool = False) -> bool:
     return _unquoted_field_boundary(value) or not in_setting_scope
 
 
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:\d[+-]?|[+-]\d?)?\s*(?:#.*)?$")
+
+
+def _yaml_block_scalar_header(m) -> bool:
+    """A colon-form YAML block-scalar header (``key: |`` or ``key: >``)."""
+    return bool(m and m["op"] == ":" and _YAML_BLOCK_SCALAR_RE.match(_code_part(m["val"]).strip()))
+
+
+_OPERATIONAL_FIELD_SUFFIXES = frozenset({
+    "id", "uuid", "guid", "trace", "span", "request", "response", "correlation",
+    "transaction", "event", "status", "method", "path", "latency", "duration",
+    "level", "message", "error",
+})
+
+
+def _operational_reading_key(key: str) -> bool:
+    """A key shaped like per-event telemetry rather than a durable setting.
+
+    Such a row can appear in structured logs under a bracketed component heading,
+    so it is not independent proof that the surrounding scope is configuration.
+    A second durable setting can still confirm the scope; refusing telemetry keys
+    only preserves more text when the evidence is ambiguous.
+    """
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    parts = [part for part in re.split(r"[_.\-/ ]+", separated.casefold()) if part]
+    return bool(parts and parts[-1] in _OPERATIONAL_FIELD_SUFFIXES)
+
+
+def _boolean_severity_scalar(m) -> bool:
+    """An uppercase severity key assigning a plain boolean scalar."""
+    if not m:
+        return False
+    value = _code_part(m["val"]).strip().casefold()
+    key = m["key"].strip()
+    return value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS
+
+
+def _independent_settings_key(m, block_scalar_structure: bool = True) -> bool:
+    """Telemetry-shaped scalar keys do not independently prove configuration.
+
+    A block-scalar header is different inside YAML: ``message: |`` is explicit
+    YAML structure, not a one-line log field. Under a bracketed INI/log heading
+    it remains ambiguous, so it does not receive that exemption there. Boolean
+    uppercase severity rows have the same precedence: an indented YAML scalar
+    can be configuration, while the same row under a bracketed heading can be
+    a log boundary and must not erase earlier readings.
+    """
+    if not m:
+        return False
+    if _boolean_severity_scalar(m):
+        return bool(m["indent"] and block_scalar_structure)
+    return bool(not _operational_reading_key(m["key"])
+                or (block_scalar_structure and _yaml_block_scalar_header(m)))
+
+
 def _unambiguous_setting_line(m, line: str) -> bool:
     """This assignment shape is settings evidence independent of spaced ``key=value`` rows."""
     return bool(m and (m["op"] == ":" or " " not in m["key"]
@@ -749,7 +814,8 @@ def _positive_settings_context(text: str) -> bool:
             header = True
             continue
         m = _ASSIGN_RE.match(line)
-        if m and _unambiguous_setting_line(m, line):
+        if (m and _unambiguous_setting_line(m, line) and not _boolean_severity_scalar(m)
+                and _independent_settings_key(m)):
             evidence = True
     return header and evidence
 
@@ -786,14 +852,34 @@ def _active_log_boundaries(state: list) -> list:
             if _scope_within(current, b)]
 
 
-def _severity_log_assignment(m) -> bool:
+def _confirmed_yaml_mapping_scope(state: list, confirmed_scopes) -> bool:
+    """Positive evidence that the current parent chain is a YAML mapping.
+
+    The first confirmation scan is optimistic so later independent settings can
+    establish the chain; subsequent passes require that established evidence.
+    """
+    if not state[1]:
+        return False
+    if confirmed_scopes is None:
+        return True
+    section = state[0]
+    path = tuple(p for _indent, p in state[1])
+    segment = state[7] if len(state) > 7 else None
+    return any(("yamlmap", (section, path[:depth]), segment) in confirmed_scopes for depth in range(1, len(path) + 1))
+
+
+def _severity_log_assignment(m, in_yaml_scope: bool = False) -> bool:
     """Assignment-shaped text whose key/operator shape is a log prefix."""
     if m["op"] == ":":
         value = _code_part(m["val"]).strip().casefold()
         key = m["key"].strip()
-        if (value in {"true", "false"} and key.isupper()
-                and key.casefold() in _SEVERITY_WORDS):
-            return False
+        # Indented scalar keys inside a YAML mapping are nested configuration evidence; otherwise a boolean
+        # log prefix remains ambiguous even when log output indents it after a bracketed heading.
+        if value in {"true", "false"} and key.isupper() and key.casefold() in _SEVERITY_WORDS:
+            return not (m["indent"] and in_yaml_scope)
+        # Even `DEBUG: false` outside YAML is ambiguous after a bracketed heading: it can be a real
+        # setting, but it can also be a boolean log message. Treating it as configuration can delete
+        # independent readings, while treating it as a log boundary only preserves more text.
         return _severity_prefixed_key(m["key"])
     if " " not in m["key"]:
         return False
@@ -811,23 +897,23 @@ def _severity_log_assignment(m) -> bool:
 
 
 def _config_segment_state(state: list) -> None:
-    while len(state) <= 13:
+    while len(state) <= 12:
         if len(state) == 6:
             state.append(0)
         elif len(state) == 8:
             state.append(False)
-        elif len(state) in (10, 11, 12, 13):
-            # 10: YAML mapping occurrence counters; 11: identities whose parent holds a direct mapping field;
-            # 12: identities that own an indentless sequence (their item fields are not mapping fields);
-            # 13: the current item index of each such list, so two items are different scopes.
+        elif len(state) == 10:
             state.append({})
         else:
             state.append(None)
     if state[6] is None:
         state[6] = 0
+    if len(state) > 10 and state[10] is None:
+        state[10] = {}
 
 
-def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False) -> int | None:
+def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
+                    confirmed_scopes: set[tuple] | None = None) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -852,35 +938,27 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             boundaries = [b for b in boundaries if b != current]
         _set_log_boundaries(state, boundaries)
     else:
+        indent = len(line) - len(line.lstrip())
+        if (kind is None and re.match(r"\s*-(?:\s|$)", line)
+                and state[1] and state[1][-1][0] == indent
+                and state[1][-1][1].startswith(_PROSE_SEQUENCE_PARENT)):
+            current_identity = _scope_identity(state)
+            state[10][current_identity] = state[10].get(current_identity, 0) + 1
         _set_log_boundaries(state, _active_log_boundaries(state))
-        if kind == "str":
+        if kind == "yamlscalar":
+            pass
+        elif kind == "str":
             if not in_string:
                 m = _ASSIGN_RE.match(line)
                 if not (m and not _comment_only_value(m)
-                        and not _severity_log_assignment(m)
+                        and not _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes))
                         and not _spaced_equals_event(m, line, True)):
                     state[7] = None
         elif stripped.startswith(("#", ";")):
             pass
         else:
             m = _ASSIGN_RE.match(line)
-            # A direct mapping field under the current parent chain means that parent holds a MAPPING, so it can never
-            # also hold an indentless sequence: record it so a later aligned dash pops the parent instead of nesting
-            # an example bullet under it (see `_confirmed_yaml_sequence_context`).
-            #
-            # EXCEPT when the parent owns an indentless sequence: a field under a list item (`primary:\n- name: api\n
-            # retries: 3`) is the ITEM's field, not proof that `primary` holds a mapping. Recording it as one made the next
-            # dash pop `primary`, so later item fields fell under the enclosing mapping and two separate lists could merge
-            # and drop a setting (`state[12]` holds the identities that own a sequence).
-            if m is not None and state[1] and len(state) > 11 and not _severity_log_assignment(m) \
-                    and not _spaced_equals_event(m, line, True):
-                populated = state[11] if state[11] else {}
-                identity = _scope_identity(state)
-                owns_sequence = state[12] if len(state) > 12 and state[12] else {}
-                if identity[1] and not owns_sequence.get((identity[0], identity[1])):
-                    populated[(identity[0], identity[1])] = True
-                state[11] = populated
-            if m is not None and _severity_log_assignment(m):
+            if kind != "fence" and m is not None and _severity_log_assignment(m, _confirmed_yaml_mapping_scope(state, confirmed_scopes)):
                 if state[0] or state[1]:
                     boundaries = _active_log_boundaries(state)
                     current = _scope_identity(state)
@@ -899,6 +977,33 @@ def _comment_only_value(m) -> bool:
 
 def _confirmed_settings_scopes(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
+    texts = list(texts)
+    yaml_values: dict[tuple, dict[str, set[str]]] = {}
+    scan_state: list = ["", [], {}]
+    for text in texts:
+        for line in (text or "").split("\n"):
+            if not line.strip():
+                continue
+            scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
+            kind = _advance(scan_state, line)
+            scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
+            m = _ASSIGN_RE.match(line)
+            if (kind not in {"fence", "yamlscalar"} and not scan_in_string and m and m["op"] == ":"
+                    and scan_state[0] != _FENCED_SCOPE
+                    and not _TQ_DELIM_RE.search(m["val"])
+                    and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                    and not _operational_reading_key(m["key"])
+                    and not _spaced_equals_event(m, line, True)
+                    and (_distinctive_key(m["key"], m["op"])
+                         or ((not scan_state[0] or scan_state[1]) and _yaml_block_scalar_header(m)))):
+                identity = _scope_identity(scan_state)
+                occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
+                scope = (identity, scan_segment, occurrence)
+                yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
+    yaml_single_key_counts = {
+        scope: sum(1 for values in by_key.values() if len(values) == 1)
+        for scope, by_key in yaml_values.items()
+    }
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
@@ -912,10 +1017,12 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
             segment = _config_segment(state, line, kind, in_string)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
+                and _independent_settings_key(m, not state[0] or bool(state[1]))
                 and not _spaced_equals_event(m, line, True)
-                and _distinctive_key(m["key"], m["op"])
-                and state[0] != _FENCED_SCOPE and segment is not None
-                and (state[0] or state[1])
+                and (_distinctive_key(m["key"], m["op"])
+                     or ((not state[0] or state[1]) and _yaml_block_scalar_header(m)))
+                and state[0] != _FENCED_SCOPE and kind != "yamlscalar" and segment is not None
+                and (state[0] or state[1]) and not _in_prose_sequence(state)
             )
             if kind == "str":
                 if in_string:
@@ -932,9 +1039,22 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 continue
             if settings_evidence:
                 identity = _scope_identity(state)
+                occurrence = state[10].get(identity, 1) if len(state) > 10 else 1
+                if m["op"] == ":":
+                    # One colon-form row is also a common log field shape, and nested
+                    # colon headings can be log structure too. Only distinct scalar keys
+                    # in the same contiguous mapping occurrence — not repeated readings
+                    # of one key — prove the mapping strongly enough to admit the
+                    # boolean-setting exception.
+                    corroborated = yaml_single_key_counts.get((identity, segment, occurrence), 0) >= 2
+                    if corroborated:
+                        out.add(("yamlmap", identity, segment))
+                # Singular unambiguous evidence still confirms the scope for ordinary
+                # settings tracking: INI sections use it for spaced options, and YAML
+                # mappings use it to restore indentless sequence parents. The stricter
+                # corroboration gate above is only for boolean severity rows.
                 out.add((identity, segment))
                 if identity[1] and len(state) > 10:
-                    occurrence = state[10].get(identity, 1)
                     out.add(("yamlseq", identity[0], identity[1], occurrence))
     return out
 
@@ -957,7 +1077,7 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if minted is not None and kind == "ini":
                 minted.append(("sec", state[0], line))
@@ -973,6 +1093,15 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                     )
                 minted.append(("par", state[1][-1][1], line, occurrence, path, occurrences))
             continue
+        if (minted is not None and re.match(r"\s*-(?:\s|$)", line)
+                and state[1] and state[1][-1][1].startswith(_PROSE_SEQUENCE_PARENT)):
+            path = tuple(p for _indent, p in state[1])
+            occurrences = tuple(
+                state[10].get((state[0], path[:index + 1]), 1)
+                for index in range(len(path))
+            ) if len(state) > 10 else ()
+            occurrence = state[10].get(_scope_identity(state), 1) if len(state) > 10 else 1
+            minted.append(("par", state[1][-1][1], line, occurrence, path, occurrences))
         m = _ASSIGN_RE.match(line)
         # A comment-only value (``key = ; note``) is not an assignment —
         # two such lines differ only in their comment text and must never
@@ -986,7 +1115,9 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
                             if confirmed_scopes is not None else positive_settings and scoped)
         assignment_shape = bool(m and not comment_val
                                 and _distinctive_key(m["key"], m["op"])
-                                and state[0] != _FENCED_SCOPE)
+                                and state[0] != _FENCED_SCOPE
+                                and state[12] is None
+                                and not _in_prose_sequence(state))
         value_shape = bool(assignment_shape
                            and not _spaced_equals_event(m, line, in_setting_scope))
         # Path components can themselves contain `/` (`api/targets:`), so
@@ -997,15 +1128,6 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
             occurrence = state[10].get(_scope_identity(state), 1)
             if occurrence > 1:
                 parent += "yaml" + str(occurrence)
-        # The active SEQUENCE ITEM is part of the scope: two fields of one indentless list belong to different items, so
-        # `primary:\n- name: alpha\n  timeout_ms: 100\n- name: beta\n  timeout_ms: 200` holds two settings, not one
-        # redefined twice. Without this both fields got the same parent path, so supersession deleted the first when
-        # selection kept the two fields but omitted their dash lines (`state[13]` holds the item index per list owner).
-        if parent and len(state) > 13 and state[13] and state[1]:
-            owner = (state[0], tuple(p for _i, p in state[1]))
-            item = state[13].get(owner, 0)
-            if item:
-                parent += "\x1fitem" + str(item)
         if assignment_shape and parent and presence is not None:
             base = m["key"] + "|" + m["op"] + "|" + m["indent"]
             presence.setdefault(base, set()).add(parent)
@@ -1070,45 +1192,109 @@ def _scope_state(scope) -> list:
     return state
 
 
-def _document_scopes(text: str) -> dict[str, tuple]:
+def _document_scopes(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, tuple]:
     """``line → (section, parents)`` for every significant line of a
     document — the scope it stands under, for seeding per-line
     comparisons. A repeated line normally keeps its last occurrence's scope,
     but an open pre-boundary assignment occurrence is preferred over a later
     log-closed echo."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
     state: list = ["", [], {}]
     _config_segment_state(state)
     out: dict[str, tuple] = {}
-    for line in (text or "").split("\n"):
-        if not line.strip():
+    occ_lists: dict[str, list] = {}
+    for line, entry, special in _document_scope_walk(text, confirmed_scopes, state):
+        if special is not None:
+            occ_lists.setdefault(line, []).append(special)
+            # A fence occurrence never clobbers a setting classification: the fence
+            # scope exists to re-home fence-only lines, and a line that also appears
+            # as a live assignment keeps the more informative classification.
+            if line not in out:
+                out[line] = special
             continue
-        prev_opener = state[4] if len(state) > 4 else None
-        in_string = len(state) > 5 and state[5] is not None
-        kind = _advance(state, line)
-        segment = _config_segment(state, line, kind, in_string)
-        if kind == "fence":
-            out[line] = (_FENCED_SCOPE, (prev_opener or line,))
+        if entry is None:
             continue
-        if kind:
-            continue
-        log_closed = bool(len(state) > 8 and state[8])
-        log_boundary = state[9] if len(state) > 9 else None
+        occ_lists.setdefault(line, []).append(entry[2])
+        non_setting, log_closed = entry[0], entry[1]
         previous = out.get(line)
         if previous is not None and len(previous) > 3:
+            if len(previous) > 6 and previous[6]:
+                continue
             # A repeated exact line can be both a live assignment and a later
             # log echo. Prefer the open occurrence's whole scope: one
             # pre-boundary occurrence is enough evidence that the value really
             # was assigned in the live section, and its segment is the one
             # that proves it.
-            if not previous[3] and log_closed:
+            if not non_setting and not previous[3] and log_closed:
                 continue
+        out[line] = entry[2]
+    # Index 7 carries every occurrence's own scope tuple in document order. Positional
+    # consumers read indices 0-6 exactly as before; the final filter uses the list to
+    # resolve which occurrence a retained copy is when the literal line repeats.
+    for line, occ_list in occ_lists.items():
+        entry = out.get(line)
+        if entry is None or len(entry) < 6:
+            continue
+        if len(entry) == 6:
+            # pad the absent non-setting flag so the occurrence list always sits at
+            # index 7 and index-6 truthiness keeps its meaning for positional readers
+            entry = entry + (False,)
+        out[line] = entry + (occ_list,)
+    return out
+
+
+def _document_scope_walk(text: str, confirmed_scopes, state: list):
+    """Yield ``(line, entry, fence_scope)`` per significant occurrence in document order.
+
+    ``entry`` is ``(non_setting, log_closed, scope_tuple)`` for ordinary lines, ``None``
+    for lines the classification skips; ``fence_scope`` carries the fence scope tuple for
+    fence lines (with ``entry`` None). Sharing one walk keeps ``_document_scopes`` and
+    ``_document_occurrences`` consistent by construction."""
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        prev_opener = state[4] if len(state) > 4 else None
+        in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line, confirmed_scopes)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
+        if kind == "fence":
+            yield line, None, (_FENCED_SCOPE, (prev_opener or line,))
+            continue
+        if kind and kind != "yamlscalar":
+            continue
+        non_setting = kind == "yamlscalar" or state[12] is not None
+        log_closed = bool(len(state) > 8 and state[8])
+        log_boundary = state[9] if len(state) > 9 else None
         parent_names = tuple(p for _indent, p in state[1])
         occurrences = tuple(
             state[10].get((state[0], parent_names[:index + 1]), 1)
             for index in range(len(parent_names))
         ) if len(state) > 10 else ()
-        out[line] = (state[0], tuple(state[1]), segment, log_closed, log_boundary,
-                     occurrences)
+        scope_tuple = ((state[0], tuple(state[1]), segment, log_closed, log_boundary,
+                        occurrences) + ((True,) if non_setting else ()))
+        yield line, (non_setting, log_closed, scope_tuple), None
+
+
+def _document_occurrences(text: str, confirmed_scopes: set[tuple] | None = None) -> dict[str, list]:
+    """``line → [scope tuples]`` for every occurrence of each significant line, in
+    document order. The text-keyed ``_document_scopes`` collapse cannot distinguish a
+    literal line that appears both inside a YAML example and as a live setting; this
+    per-occurrence view lets the final filter use the original occurrence when the
+    retained output identifies it, falling back to the collapsed classification only
+    for ambiguous matches."""
+    if confirmed_scopes is None:
+        confirmed_scopes = _confirmed_settings_scopes((text,))
+    state: list = ["", [], {}]
+    _config_segment_state(state)
+    out: dict[str, list] = {}
+    for line, entry, special in _document_scope_walk(text, confirmed_scopes, state):
+        if special is not None:
+            out.setdefault(line, []).append(special)
+            continue
+        if entry is None:
+            continue
+        out.setdefault(line, []).append(entry[2])
     return out
 
 
@@ -1208,103 +1394,6 @@ def _same_setting(k1: str, k2: str, scopes: dict[str, set[str]]) -> bool:
     return b1 == _key_parts(k2)[1] and len(scopes.get(b1, ())) <= 1
 
 
-
-def _prose_bullet_lines(text: str) -> set[int]:
-    """Line indices of ``text`` whose assignment sits under a PROSE bullet.
-
-    `settings:\\n  timeout_ms: 100` is a mapping, so the aligned `- example`
-    that follows is prose, and the `timeout_ms: 200` under it is an example —
-    not a reassignment of the live `100`. A YAML key holds either a mapping
-    of named fields or an indentless sequence, never both, so a dash aligned
-    with a parent that already carries a field starts prose.
-
-    ONE forward pass over the lines, so the caller can ask about every
-    assignment without rescanning the document (a per-block prefix rebuild
-    was quadratic on a large configuration: 4,000 settings went from 0.09 s
-    to 7.97 s).
-    """
-    marks: set[int] = set()
-    section = ""
-    parents: list[tuple[int, str]] = []
-    populated: set[tuple] = set()
-    # The bullet whose context we are inside: its indent, so a dedent to or above it ends the example. A Boolean alone kept
-    # marking assignments after the example ended (a dedented live reassignment), which made `apply_supersession` skip valid
-    # reassignments and leave both the stale and the current value in the output.
-    prose_indent: int | None = None
-    # The bullet's own list: once a dash has been accepted for a key, that key OWNS an indentless sequence, so a later dash at
-    # the same indent belongs to the same list — it must not be judged as a populated mapping candidate again. A sibling bullet
-    # (`- Example for CI testing` after `- Example for local testing`) is a NEW item of that same list and stays prose.
-    bullet_list_indent: int | None = None
-    fence: str | None = None
-    for index, line in enumerate((text or "").split("\n")):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        lstripped = line.lstrip()
-        indent = len(line) - len(line.lstrip())
-        marker = re.match(r"(`{3,}|~{3,})", lstripped)
-        if fence is not None:
-            if lstripped.startswith(fence):
-                fence = None
-            continue
-        if marker is not None:
-            fence = marker.group(1)
-            # A fence INDENTED INSIDE the bullet does not end the bullet: a Markdown list item can contain a fenced snippet, and
-            # the bullet's remaining lines are still examples. Only an opener at or above the bullet's indent ends the context.
-            if prose_indent is not None and indent <= prose_indent:
-                prose_indent = None
-                bullet_list_indent = None
-            continue
-        if stripped.startswith(("#", ";")):
-            continue
-        sequence_item = re.match(r"\s*-(?:\s|$)", line) is not None
-        # A dash at the bullet's own indent continues the bullet's LIST — a sibling example item, not the end of the example.
-        # This must be computed BEFORE the dedent clears the context: the sibling sits at the same indent as the bullet, so the
-        # dedent test below would otherwise end the example and the second bullet's value would stop being prose.
-        continuing_bullet_list = sequence_item and bullet_list_indent is not None and indent == bullet_list_indent
-        # A dedent to or above the bullet ends the example: the line below belongs to the document, not to the bullet.
-        if prose_indent is not None and indent <= prose_indent and not continuing_bullet_list:
-            prose_indent = None
-            bullet_list_indent = None
-        popped_populated = False
-        while parents and parents[-1][0] >= indent:
-            if sequence_item and parents[-1][0] == indent:
-                if (section, tuple(p for _i, p in parents)) in populated:
-                    popped_populated = True
-                    parents.pop()
-                break
-            parents.pop()
-        pm = _PARENT_RE.match(line[:_MAX_HEADER_LINE])
-        # A sequence item is checked BEFORE the parent shape: `- example` can look like a heading, and a dash that popped a
-        # populated mapping is prose, not a new mapping to descend into.
-        if sequence_item and pm is None:
-            if popped_populated or continuing_bullet_list:
-                prose_indent = indent
-                bullet_list_indent = indent
-            continue
-        # A mapping header indented inside the example bullet is example content too: treating it as a real parent
-        # ended the bullet and made every later example assignment live again.
-        in_prose = prose_indent is not None and indent > prose_indent
-        if pm is not None and _FUNC_DEF_RE.match(line) is None and not in_prose:
-            section = ""
-            parents.append((indent, pm.group("yaml")))
-            prose_indent = None
-            bullet_list_indent = None
-            continue
-        m = _ASSIGN_RE.match(line)
-        if m is not None and not _severity_log_assignment(m) and not _spaced_equals_event(m, line, True):
-            # An assignment under a prose bullet is an EXAMPLE value, even though the dash popped its parent and left it
-            # unscoped — that is exactly why it must be marked: unscoped, it would otherwise match a real scoped setting.
-            if prose_indent is not None and indent > prose_indent:
-                marks.add(index)
-            # A field under a LIST ITEM is the item's field, not proof that the owning key holds a mapping. Recording it as a
-            # mapping field made the NEXT dash pop the owning key, so later item fields fell under the enclosing mapping and
-            # separate lists could merge and drop a setting.
-            if parents and prose_indent is None:
-                populated.add((section, tuple(p for _i, p in parents)))
-    return marks
-
-
 def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bool:
     """True when both texts assign the same distinctive key and ``newer``
     gives it a different value — a later definition superseding an earlier
@@ -1314,14 +1403,10 @@ def _reassigns(newer: str, older: str, scopes=None, confirmed_scopes=None) -> bo
     DIFFERENT section is never read as this setting being redefined; a
     side whose scope is unknown compares unscoped, as before."""
     n_scope, o_scope = scopes or (None, None)
+    if any(scope and len(scope) > 6 and scope[6] for scope in (n_scope, o_scope)):
+        return False
     new_kv = _assignments_tracked(newer, _scope_state(n_scope), confirmed_scopes=confirmed_scopes)
     if not new_kv:
-        return False
-    # An example value under a PROSE bullet is not a reassignment of a real setting: `settings:\n  timeout_ms: 100` then
-    # an aligned `- example\n  timeout_ms: 200` keeps the 100, because `settings` already holds a mapping field and so cannot
-    # also hold the sequence the dash would belong to. `apply_supersession` handles this for whole blocks (it has the document);
-    # here, with only the two texts, a line under such a bullet is prose.
-    if _prose_bullet_lines(newer):
         return False
     old_kv = _assignments_tracked(older, _scope_state(o_scope), confirmed_scopes=confirmed_scopes)
     scopes = _scope_sets((new_kv, old_kv))
@@ -1524,7 +1609,8 @@ _MAX_SUPERSESSION_TOKENS = 120
 
 def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None = None,
                        start_segment_state: tuple[int, int | None, bool] | tuple[int, int | None] | None = None,
-                       start_string_state: str | None = None) -> bool:
+                       start_string_state: str | None = None,
+                       start_parser_state: tuple = ()) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
@@ -1535,6 +1621,8 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
         return False
     state = _scope_state(scope)
     _config_segment_state(state)
+    if len(start_parser_state) > 3:
+        state[11], state[12] = start_parser_state[2:4]
     if start_segment_state is not None:
         state[6], state[7] = start_segment_state[:2]
         if len(start_segment_state) > 2:
@@ -1550,7 +1638,7 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        segment = _config_segment(state, line, kind, in_string)
+        segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
@@ -1558,11 +1646,15 @@ def _pure_assignments(text: str, scope=None, confirmed_scopes: set[tuple] | None
             continue
         if kind in {"ini", "yaml"}:
             continue
+        if kind == "yamlscalar":
+            return False
         m = _ASSIGN_RE.match(line)
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
         if len(state) > 8 and state[8]:
+            return False
+        if m and (state[12] is not None or _in_prose_sequence(state)):
             return False
         if m and not _spaced_equals_event(m, line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
@@ -1615,6 +1707,10 @@ def _entry_scope_state(entry: tuple, segment: tuple, in_string: str | None,
     """Reconstruct the parser state captured at a scored block boundary."""
     state = [entry[0], list(entry[1]), {}, parser_state[0], parser_state[1], in_string]
     _config_segment_state(state)
+    if len(parser_state) > 2:
+        state[11] = parser_state[2]
+    if len(parser_state) > 3:
+        state[12] = parser_state[3]
     state[6] = segment[0]
     state[7] = segment[1]
     state[8] = bool(segment[2])
@@ -1637,9 +1733,12 @@ def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | 
     state = _entry_scope_state(entry, segment, in_string, parser_state)
     for line in (text or "").split("\n"):
         stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
+        if not stripped:
             continue
-        _advance(state, line, confirmed_scopes)
+        kind = _advance(state, line, confirmed_scopes)
+        _config_segment(state, line, kind, in_string)
+        if stripped.startswith(("#", ";")):
+            continue
         break
     names = tuple(p for _indent, p in state[1])
     occurrences = tuple(
@@ -1647,6 +1746,28 @@ def _dependency_entry(entry: tuple, text: str, segment: tuple, in_string: str | 
         for index in range(len(names))
     ) if len(state) > 10 else ()
     return (state[0], tuple(state[1]), occurrences)
+
+
+def _has_uncertain_sequence_assignment(text: str, entry: tuple, segment: tuple,
+                                       in_string: str | None, parser_state: tuple,
+                                       confirmed_scopes=None) -> bool:
+    """True when assignment-shaped rows occur inside an uncertain bullet scope."""
+    state = _entry_scope_state(entry, segment, in_string, parser_state)
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        line_in_string = len(state) > 5 and state[5] is not None
+        kind = _advance(state, line, confirmed_scopes)
+        _config_segment(state, line, kind, line_in_string)
+        if stripped.startswith(("#", ";")):
+            continue
+        m = _ASSIGN_RE.match(line)
+        if (m and _in_prose_sequence(state)
+                and not _comment_only_value(m)
+                and _distinctive_key(m["key"], m["op"])):
+            return True
+    return False
 
 
 def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tuple,
@@ -1666,7 +1787,7 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
             continue
         in_string = len(state) > 5 and state[5] is not None
         kind = _advance(state, line, confirmed_scopes)
-        _config_segment(state, line, kind, in_string)
+        _config_segment(state, line, kind, in_string, confirmed_scopes)
         if kind:
             if opener[0] == "sec" and kind == "ini" and (
                 state[0] == opener[1]
@@ -1700,7 +1821,8 @@ def _opens_with_header(text: str, element: tuple, scope_state: list, opener: tup
     return False
 
 
-def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]:
+def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
+                       provenance_ids: set[int] | None = None) -> set[int]:
     """Drop kept blocks that a later kept block explicitly supersedes.
 
     Mutates and returns the caller's ``kept`` set. Runs after selection so
@@ -1711,6 +1833,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     ``emit_prefix`` — it renders beside the lines that need it rather than
     at the dead block's old position (which would mislabel intervening
     settings as belonging to the restored section).
+
+    ``provenance_ids`` are dropped blocks a later recall pass may rescue;
+    they receive sequence metadata only and are not retained by this pass.
 
     Performance: terms are tokenised once per block and an inverted
     term→id index proposes candidate pairs (shared vocabulary), so cost is
@@ -1732,23 +1857,18 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         and b.get("freeze_decision") == "drop"
         and b["id"] not in kept_set
     }
-    if len(kept_set | frozen_dropped) < 2:
+    extra_provenance_ids = {
+        i for i in (provenance_ids or ())
+        if isinstance(i, int) and 0 <= i < len(scored) and i not in kept_set
+    }
+    if not kept_set and not extra_provenance_ids:
         return kept
     analysis_ids = sorted(kept_set | frozen_dropped)
+    dependency_ids = sorted(kept_set | extra_provenance_ids)
+    text_ids = sorted(set(analysis_ids) | extra_provenance_ids)
 
-    texts = {i: scored[i].get("text", "") for i in analysis_ids}
+    texts = {i: scored[i].get("text", "") for i in text_ids}
     texts = {i: text if isinstance(text, str) else "" for i, text in texts.items()}
-    # The whole scored document, in block order, so prose-bullet context can be computed in one forward pass and attributed
-    # to blocks by line offset (`_prose_bullet_lines`). Context blocks selection omitted still shape the rows around them;
-    # leaving them out would make an example assignment look like a live reassignment.
-    document_texts = {}
-    for block in scored:
-        block_id = block.get("id")
-        if isinstance(block_id, int):
-            text = block.get("text", "")
-            document_texts[block_id] = text if isinstance(text, str) else ""
-    document_ids = sorted(document_texts)
-    document_text = "\n".join(document_texts[i] for i in document_ids)
     terms_by_id = {i: _content_terms(texts[i]) for i in analysis_ids}
     marker_ids = []
     for i in kept_ids:
@@ -1828,7 +1948,9 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
                              scope_state[9] if len(scope_state) > 9 else None)
         string_enters[i] = scope_state[5]
         parser_enters[i] = (scope_state[3] if len(scope_state) > 3 else None,
-                            scope_state[4] if len(scope_state) > 4 else None)
+                            scope_state[4] if len(scope_state) > 4 else None,
+                            scope_state[11] if len(scope_state) > 11 else None,
+                            scope_state[12] if len(scope_state) > 12 else None)
         kv = _assignments_tracked(text if isinstance(text, str) else "", scope_state, minted,
                                   confirmed_scopes, assignment_presence)
         defines[i] = minted
@@ -1845,32 +1967,14 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
         # telemetry; their shaped presence still makes unscoped matching ambiguous.
         scopes.setdefault(base, set()).update(parents)
 
-    # Which blocks hold an assignment under a PROSE bullet, computed in ONE forward pass over the document. `settings:\n  timeout_ms: 100`
-    # holds a mapping field, so an aligned `- example` bullet is prose and the `timeout_ms: 200` under it is an example — the live 100 must
-    # survive. Such a block must not act as a newer definition in EITHER match loop: the exact-match loop would mark the earlier value stale
-    # before the prose check ran, and the cross-basename loop would treat the example as a lost-header reassignment.
-    prose_blocks: set[int] = set()
-    if document_text:
-        offset = 0
-        prose_lines = _prose_bullet_lines(document_text)
-        offsets = {}
-        for i in document_ids:
-            offsets[i] = offset
-            offset += len(document_texts[i].split("\n"))
-        for i in analysis_ids:
-            own = texts[i].split("\n")
-            block_offset = offsets.get(i)
-            if block_offset is not None and any((block_offset + index) in prose_lines for index in range(len(own))):
-                prose_blocks.add(i)
     superseded_keys: dict[int, set[str]] = {}
     seen: dict[str, list[tuple[int, str, str]]] = {}
     for i in analysis_ids:
         kv = block_kv.get(i)
         if kv is None:
             continue
-        under_prose = i in prose_blocks
         for k, v in kv.items():
-            if i in kept_set and not under_prose:
+            if i in kept_set:
                 for prev_id, prev_val, prev_key in seen.get(k, ()):
                     if prev_val != v:
                         superseded_keys.setdefault(prev_id, set()).add(prev_key)
@@ -1886,15 +1990,32 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
     for bid, keys in superseded_keys.items():
         if (keys and set(block_kv[bid]) <= keys
                 and _pure_assignments(texts[bid], enters.get(bid), confirmed_scopes,
-                                      segment_enters.get(bid), string_enters.get(bid))):
+                                      segment_enters.get(bid), string_enters.get(bid),
+                                      parser_enters[bid])):
             stale.add(bid)
 
     dependency_enters = {
         i: _dependency_entry(enters[i], texts[i], segment_enters[i],
                              string_enters[i], parser_enters[i], confirmed_scopes)
-        for i in kept_ids
+        for i in dependency_ids
         if i in texts and i in enters
+        and (i in kept_set
+             or re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
+             or any(parent.startswith(_PROSE_SEQUENCE_PARENT)
+                    for _indent, parent in enters[i][1]))
     }
+
+    uncertain_sequence_blocks = {
+        i for i in kept_ids
+        if i in enters
+        and (re.search(r"(?m)^[ \t]*-(?:\s|$)", texts[i])
+             or any(parent.startswith(_PROSE_SEQUENCE_PARENT)
+                    for _indent, parent in enters[i][1]))
+        and _has_uncertain_sequence_assignment(
+            texts[i], enters[i], segment_enters[i], string_enters[i],
+            parser_enters[i], confirmed_scopes)
+    }
+    stale -= uncertain_sequence_blocks
 
     # A stale block still drops — but the scope elements it mints must not
     # go with it: '[database]\nctm = 30000' superseded by a later bare
@@ -1966,4 +2087,60 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int]) -> set[int]
 
     if stale:
         kept -= stale
+
+    provenance_by_key = {}
+    for j, elements in defines.items():
+        for element in elements:
+            if element[0] == "par" and len(element) > 5:
+                key = (element[1], element[4], element[5])
+                provenance_by_key.setdefault(key, []).append((j, element))
+    if provenance_by_key:
+        unframed = set()
+        for i in dependency_ids:
+            if i not in dependency_enters or (i in kept_set and i not in kept):
+                continue
+            parents = dependency_enters[i][1]
+            occurrences = dependency_enters[i][2]
+            path = tuple(parent for _indent, parent in parents)
+            if not any(parent.startswith(_PROSE_SEQUENCE_PARENT) for parent in path):
+                continue
+            chain = {}
+            first_sequence = min(
+                index for index, parent in enumerate(path)
+                if parent.startswith(_PROSE_SEQUENCE_PARENT)
+            )
+            for index in range(first_sequence, len(path)):
+                parent = path[index]
+                key = (parent, path[:index + 1], occurrences[:index + 1])
+                candidates = [
+                    (j, element) for j, element in provenance_by_key.get(key, ())
+                    if j < i and j not in stale
+                ]
+                if candidates:
+                    chain[index] = max(candidates, key=lambda item: item[0])
+            if first_sequence not in chain:
+                continue
+            if any(scored[j].get("trust_risk") for j, _element in chain.values()):
+                scored[i]["sequence_unframed"] = True
+                unframed.add(i)
+                continue
+            root = chain[first_sequence][1]
+            group = ("sequence-provenance", root[4], root[5])
+            for j, _element in chain.values():
+                scored[j]["sequence_group"] = group
+            scored[i]["sequence_group"] = group
+            ordered_chain = [chain[index] for index in sorted(chain)]
+            chain_targets = [j for j, _element in ordered_chain] + [i]
+            for position, (j, element) in enumerate(ordered_chain):
+                # A selected source line still supplies occurrence metadata to its
+                # descendants: after omitted text the renderer must be able to repeat
+                # that source even though it was originally kept. Carry the ancestor
+                # chain on every later sequence row and let the renderer suppress it
+                # while the original context is contiguous.
+                for target in chain_targets[position + 1:]:
+                    existing_prefix = scored[target].setdefault("sequence_prefix", [])
+                    item = ((j, element[1], element[4], element[5]), element[2])
+                    if item not in existing_prefix:
+                        existing_prefix.append(item)
+        kept -= unframed
     return kept
