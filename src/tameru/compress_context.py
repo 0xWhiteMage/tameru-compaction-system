@@ -52,6 +52,13 @@ from .contract_gates import (
     query_has_distinctive_selectors,
     query_profile,
 )
+from .error_lines import (
+    _OUTCOME_ANOMALY_RE,
+    _OUTCOME_ERR_NEAR_RE,
+    _outcome_is_error_line,
+    _outcome_is_doc_link_line,
+    _outcome_is_frame_line,
+)
 from .folding import fold_lossless, json_brief, mask_template
 from .format_adapters import FILLER_WORDS
 from .gap_kind import call_gap_marker, gap_accepts_kind
@@ -5031,13 +5038,6 @@ _OUTCOME_SUMMARY_RE = re.compile(
 _OUTCOME_PROMPT_RE = re.compile(r"^\s*([A-Za-z_][\w.-]{1,24})[>$#]\s+\S")
 _OUTCOME_SECTION_RE = re.compile(r"^\s*(?:[\w.-]+\[\d+\]|(?:Event|Record|Entry|Item|Block|Frame|Packet)\s+#?\d+)\s*:\s*$")
 _OUTCOME_KV_RE = re.compile(r"^\s*[a-z][\w.-]{1,39}[:=]\S{1,80}\s*$")
-_OUTCOME_ERR_NEAR_RE = re.compile(
-    r"(?i)(?:\(error\)|\bERROR\b|\berror[ s:]|fail(?:ed|ure)?"
-    r"|\bwarn(?:ing)?[ s:]|\bnot[ _]found\b"
-    r"|\b(?:panic|fatal|bug|denied|refused|unreachable|flooding|lockup|corrupt|"
-    r"critical|overrun\w*|exceed\w*|dropp\w*|destroy\w*|reject\w*|stale)\b"
-    r"|(?-i:\bALARM\b))"
-)
 _OUTCOME_LONE_KV_RE = re.compile(r"^\s*\S[^:=>]{1,40}\s*(?::|=|->)\s*\S{1,80}\s*$")
 # Credential material only when a keyword binds a value ("password=hunter2",
 # "Authorization: Bearer x"); prose that merely names it ("Failed password
@@ -5121,54 +5121,6 @@ def _outcome_uri_credential_hit(text: str) -> bool:
                     return True
         pos = text.find("://", pos + 3)
     return False
-
-
-# "???" in a result row is an unresolved/failed record (an mtr hop that never
-# answered, a missing field) — failure evidence even without an error word.
-# "!<word>!" is the same unresolved-marker idiom ("!missing!").
-_OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
-# A decorated header ("=== warnings summary ===") or a docs pointer line
-# ("-- Docs: https://...") is furniture even when its text holds a warning
-# word — the failure vocabulary wants events, not framing. Frame edges are
-# checked directly because regex edge quantifiers on a raw hostile line are a
-# needless backtracking hazard.
-_OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
-_OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
-_OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
-# Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
-# pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
-# either case already, so ERR_NEAR's leading `(?i)` changes nothing for it).
-# Composed from the source patterns so a vocabulary edit lands in both places.
-_OUTCOME_ERR_ANY_RE = re.compile(
-    _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
-)
-def _outcome_is_frame_line(ln: str) -> bool:
-    """True when the first and last three non-whitespace characters are frame
-    glyphs and the two edges do not overlap — the linear form of the former
-    frame regex, checked against the real ends of the original line."""
-    stripped = ln.strip()
-    return (
-        len(stripped) >= 6
-        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[:3])
-        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[-3:])
-    )
-
-
-def _outcome_is_doc_link_line(ln: str) -> bool:
-    """Direct form of the documentation-link guard; no backtracking whitespace
-    regex is needed for this anchored prefix test."""
-    text = ln.lstrip()
-    dashes = 0
-    while dashes < len(text) and text[dashes] == "-" and dashes < 3:
-        dashes += 1
-    text = text[dashes:].lstrip()
-    return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
-
-
-def _outcome_is_error_line(ln: str) -> bool:
-    if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
-        return False
-    return _OUTCOME_ERR_ANY_RE.search(ln) is not None
 
 
 # A run of 8+ box/block-drawing glyphs at line start is a download/progress
