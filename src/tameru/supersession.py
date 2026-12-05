@@ -1189,7 +1189,7 @@ def _config_segment_state(state: list) -> None:
 
 
 def _config_segment(state: list, line: str, kind: str | None, in_string: bool = False,
-                    confirmed_scopes: set[tuple] | None = None) -> int | None:
+                    confirmed_scopes: set[tuple] | None = None, provisional_settings: bool = False) -> int | None:
     """Current contiguous configuration-section generation.
 
     Blank lines and comments do not end a section; ordinary output does.
@@ -1221,8 +1221,9 @@ def _config_segment(state: list, line: str, kind: str | None, in_string: bool = 
             current_identity = _scope_identity(state)
             state[10][current_identity] = state[10].get(current_identity, 0) + 1
         _set_log_boundaries(state, _active_log_boundaries(state))
-        in_setting_scope = (confirmed_scopes is not None and not state[8]
-                            and (_scope_identity(state), state[7]) in confirmed_scopes)
+        in_setting_scope = ((confirmed_scopes is not None and not state[8]
+                             and (_scope_identity(state), state[7]) in confirmed_scopes)
+                            or (provisional_settings and not state[8] and bool(state[0] or state[1])))
         in_yaml_scope = _confirmed_yaml_mapping_scope(state, confirmed_scopes)
         in_code_scope = any(name.startswith(("fn ", "cls ")) for _indent, name in state[1])
         ini_semicolon = bool(state[0] and not state[1])
@@ -1274,13 +1275,17 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     texts = list(texts)
     yaml_values: dict[tuple, dict[str, set[str]]] = {}
     scan_state: list = ["", [], {}]
+    scan_evidence = False
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
             scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
             kind = _advance(scan_state, line)
-            scan_segment = _config_segment(scan_state, line, kind, scan_in_string)
+            if kind in {"ini", "yaml"}:
+                scan_evidence = False
+            scan_segment = _config_segment(scan_state, line, kind, scan_in_string,
+                                           provisional_settings=scan_evidence)
             m = _ASSIGN_RE.match(line)
             if (kind not in {"fence", "yamlscalar"} and not scan_in_string and m and m["op"] == ":"
                     and scan_state[0] != _FENCED_SCOPE
@@ -1294,6 +1299,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
                 scope = (identity, scan_segment, occurrence)
                 yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
+                scan_evidence = True
     yaml_single_key_counts = {
         scope: sum(1 for values in by_key.values() if len(values) == 1)
         for scope, by_key in yaml_values.items()
@@ -1301,14 +1307,18 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
+    settings_evidence_seen = False
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
             in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
+            if kind in {"ini", "yaml"}:
+                settings_evidence_seen = False
             m = _ASSIGN_RE.match(line)
-            segment = _config_segment(state, line, kind, in_string)
+            segment = _config_segment(state, line, kind, in_string,
+                                      provisional_settings=settings_evidence_seen)
             settings_evidence = bool(
                 m and _unambiguous_setting_line(m, line) and not _comment_only_value(m)
                 and _independent_settings_key(m, not state[0] or bool(state[1]))
@@ -1350,6 +1360,7 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 out.add((identity, segment))
                 if identity[1] and len(state) > 10:
                     out.add(("yamlseq", identity[0], identity[1], occurrence))
+                settings_evidence_seen = True
     return out
 
 

@@ -3546,3 +3546,15 @@ def test_repeated_stale_assignment_in_two_sections_never_drops_on_one_update():
         "timeout_ms = 5000\n"
     )
     assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
+
+
+def test_typed_severity_between_yaml_settings_does_not_split_corroboration():
+    from tameru import supersession
+    text = "\n".join((
+        "server:",
+        "  server_port: 8000",
+        "  ERROR = 500",
+        "  retry_limit: 3",
+        "  INFO: false",
+    ))
+    assert ("yamlmap", ("", ("server",)), 1) in supersession._confirmed_settings_scopes([text])
