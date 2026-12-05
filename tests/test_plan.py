@@ -127,6 +127,13 @@ def test_input_validation():
         PlanItem(id="x", position=0, tokens=1, chars=1, stock_action="explode")
 
 
+def test_plan_input_rejects_duplicate_item_ids():
+    demote = item(0, stock_action="demote")
+    keep = replace(item(1, stock_action="keep", candidate=None), id=demote.id)
+    with pytest.raises(ValueError, match="plan item IDs must be unique"):
+        inp([demote, keep], host_mode="compact")
+
+
 # --- prune mode -------------------------------------------------------------
 
 def test_prune_covers_every_cut_item():
@@ -140,6 +147,17 @@ def test_prune_covers_every_cut_item():
     assert acts["i1"].action == "stub" and acts["i1"].reason == "no_candidate"
     assert acts["i2"].action == "stub" and acts["i2"].reason == "fail_open"
     assert acts["i3"].action == "stub" and acts["i3"].reason == "longer_than_stock_cut"
+
+
+@pytest.mark.parametrize("compressed_chars, expected", [(50, "stub"), (10, "extract")])
+def test_prune_extract_must_fit_actual_stock_remnant(compressed_chars, expected):
+    row = item(0, chars=10, stock_kept_chars=100,
+               candidate=replace(GOOD, compressed_chars=compressed_chars))
+    planned = plan(inp([row], policy=Policy()))
+    assert planned.actions[0].action == expected
+    if expected == "stub":
+        assert planned.actions[0].reason == "longer_than_stock_cut"
+    assert planned.predicted_chars_after == planned.predicted_chars_stock == 10
 
 
 def test_prune_never_touches_non_cut_items():

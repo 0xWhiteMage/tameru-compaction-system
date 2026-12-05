@@ -23,12 +23,75 @@ from .agent_formats import (
     rejects_table,
 )
 from .contract_gates import GENERIC_WORDS, distinctive_query_terms
+from .error_lines import _outcome_is_error_line
 from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
 from .structured_reports import _json_hex_array_shape, _json_literal_array_shape, _json_nonfinite_array_shape, _json_numeric_array_shape, _unique_object, select_report
 from .unicode_profile import _sample_nonblank_lines, graphemes, matching_shadow, search_units
+
+
+def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:
+    """Add the worthy row immediately preceding each selected failure line."""
+    # compress_context owns the shared injection/secret/noise screen; the lazy
+    # import avoids a module cycle because it already imports these adapters.
+    from .compress_context import (
+        _is_progress_bar,
+        _LETTERS_RE,
+        _log_fingerprint,
+        _OUTCOME_BAR_RE,
+        _outcome_worthy,
+        _PROGRESS_BAR_RE,
+        _PROGRESS_WORD_RE,
+    )
+
+    def progress_noise(line: str) -> bool:
+        if not _is_progress_bar(line):
+            return False
+        if _PROGRESS_WORD_RE.search(line):
+            return True
+        letters_outside = False
+        position = 0
+        matched = False
+        for match in _PROGRESS_BAR_RE.finditer(line):
+            matched = True
+            if match.group(1) is not None:
+                return True
+            if not letters_outside and _LETTERS_RE.search(line, position, match.start()):
+                letters_outside = True
+            position = match.end()
+        if not matched:
+            return True
+        if not letters_outside:
+            letters_outside = _LETTERS_RE.search(line, position) is not None
+        return not letters_outside
+
+    fingerprint_counts: dict[str, int] = {}
+    exact_counts: dict[str, int] = {}
+    for line in lines:
+        fingerprint = _log_fingerprint(line) or line
+        fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
+        exact_counts[line] = exact_counts.get(line, 0) + 1
+    flags = list(selected)
+    for index, (hit, line) in enumerate(zip(selected, lines)):
+        if index and hit and _outcome_is_error_line(line):
+            previous = lines[index - 1]
+            fingerprint = _log_fingerprint(previous) or previous
+            # Template frequency is meaningful only on a large enough sample;
+            # in a small extract two rows that differ only by an identifier
+            # otherwise collapse into a false majority on recompression.
+            frequency_count = (
+                fingerprint_counts[fingerprint] if len(lines) >= 10 else exact_counts[previous]
+            )
+            if (
+                frequency_count * 2 <= len(lines)
+                and not progress_noise(previous)
+                and not _OUTCOME_BAR_RE.match(previous)
+                and _outcome_worthy(previous, allow_short=True)
+            ):
+                flags[index - 1] = True
+    return flags
 
 
 @dataclass(frozen=True)
@@ -460,7 +523,6 @@ def _adapt_ndjson(
     lines = [line for line in text.splitlines() if line.strip()]
     if len(lines) > limits.max_records:
         return _decline(text, "ndjson", "record limit exceeded", total_records=len(lines))
-    kept: list[str] = []
     flags: list[bool] = []
 
     def checked_object(pairs):
@@ -483,10 +545,9 @@ def _adapt_ndjson(
                 total_records=len(lines),
                 structurally_valid=False,
             )
-        hit = _contains_selector(line, selectors)
-        flags.append(hit)
-        if hit:
-            kept.append(line)
+        flags.append(_contains_selector(line, selectors))
+    flags = _include_error_context(lines, flags)
+    kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))
     out_lines = kept if gap_marker is None else _with_gaps(lines, flags, "\n", gap_marker, len(text))
@@ -522,6 +583,7 @@ def _adapt_delimited(
     flags = [
         _contains_selector("\t".join(row or []), selectors) for row in parsed[1:]
     ]
+    flags = _include_error_context(records[1:], flags)
     kept = [record for record, hit in zip(records[1:], flags) if hit]
     total = max(0, len(records) - 1)
     if not kept or len(kept) == total:
@@ -689,12 +751,13 @@ def _select_table_outliers(
                 for index in matches:
                     query_flags[index] = True
 
-    kept_indices = [
-        index for index in range(total) if outlier_flags[index] or query_flags[index]
-    ]
+    row_lines = [delimiter.join(row or []) for row in data_rows]
+    base_flags = [outlier_flags[index] or query_flags[index] for index in range(total)]
+    selected_flags = _include_error_context(row_lines, base_flags)
+    kept_indices = [index for index in range(total) if selected_flags[index]]
     if not kept_indices:
         return [], "no outliers"
-    if len(kept_indices) * 5 > total:
+    if sum(base_flags) * 5 > total:
         return [], "too many outliers"
     return kept_indices, ""
 
@@ -1146,6 +1209,7 @@ def _adapt_xml(
         except (ET.ParseError, RecursionError):
             return _decline(text, "xml", "child spans multiple lines", structurally_valid=True)
     flags = [_contains_selector(child, selectors) for child in children]
+    flags = _include_error_context(children, flags)
     kept = [child for child, hit in zip(children, flags) if hit]
     if not kept or len(kept) == len(children):
         return _decline(text, "xml", "no selective child match", total_records=len(children))
@@ -1366,6 +1430,7 @@ def _adapt_html(
     if limited is not None:
         return limited
     flags = [_contains_selector(child, selectors) for child in children]
+    flags = _include_error_context(children, flags)
     kept = [child for child, hit in zip(children, flags) if hit]
     if not kept or len(kept) == len(children):
         return _decline(text, "html", "no selective child match", total_records=len(children))
