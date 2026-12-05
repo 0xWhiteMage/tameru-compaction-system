@@ -481,6 +481,22 @@ def test_restore_with_no_missing_facts_skips_document_scope_scans(monkeypatch):
     assert scopes.calls == 0
 
 
+def test_fact_floor_shares_one_document_scope_scan(monkeypatch):
+    calls = Counter(monkeypatch, ss, "_document_scopes_uncached")
+    token = ss._begin_scan_cache()
+    try:
+        cc._apply_fact_floor(
+            compressed="key_1 = new",
+            facts=(),
+            query="",
+            budget_chars=100,
+            original_text="key_1 = old\nkey_1 = new",
+        )
+    finally:
+        ss._end_scan_cache(token)
+    assert calls.calls == 1
+
+
 def test_supersession_skips_the_document_walk_for_plain_code(monkeypatch):
     confirmed = Counter(monkeypatch, ss, "_confirmed_settings_scopes")
     scored = [
