@@ -50,18 +50,33 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
 
 
 def _outcome_field_in_structure(ln: str, pos: int) -> bool:
-    """True when the field at ``pos`` sits inside the JSON object or XML tag that
-    contains it: a JSON key directly follows its ``{`` or ``,`` separator, and an
-    XML attribute sits before the closing bracket of its own tag."""
+    """True when the field at ``pos`` belongs to a recognisable JSON object or XML
+    tag: a JSON key sits inside braces that are still open at the field's position
+    and directly follows the opening brace or a comma of that object, and an XML
+    attribute follows a tag-opening bracket that starts a tag name."""
+    depth = 0
     i = pos - 1
-    while i >= 0 and ln[i] in " \t\"\'":
+    json_open = -1
+    while i >= 0:
+        ch = ln[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                json_open = i
+                break
+            depth -= 1
         i -= 1
-    if i >= 0 and ln[i] in "{,":
-        return True
+    if json_open >= 0:
+        j = pos - 1
+        while j > json_open and ln[j] in " \t\"\'":
+            j -= 1
+        if ln[j] in "{,":
+            return True
     j = pos - 1
     while j >= 0 and ln[j] not in "<>":
         j -= 1
-    return j >= 0 and ln[j] == "<"
+    return j >= 0 and ln[j] == "<" and j + 1 < len(ln) and ln[j + 1].isalpha()
 
 
 def _outcome_strip_inert_counts(ln: str) -> str:

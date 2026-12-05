@@ -874,6 +874,12 @@ def test_warning_with_punctuation_led_continuation_survives_compaction():
     text2 = bracketed + "\n" + logs
     result2 = compress_context(text2, "order 79", ccr=False, citations=False)
     assert bracketed in result2.compressed_text
+    comma_plain = 'scan complete, "errors": null, "note": check'
+    before2 = "INFO scan worker-alpha starting"
+    text3 = before2 + "\n" + comma_plain + "\n" + logs
+    result3 = compress_context(text3, "order 79", ccr=False, citations=False)
+    assert comma_plain in result3.compressed_text
+    assert before2 in result3.compressed_text
 
 
 
