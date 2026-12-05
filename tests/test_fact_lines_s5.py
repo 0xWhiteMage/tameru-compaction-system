@@ -504,6 +504,7 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line("Warning: null.0.0 is not a valid release version")
     assert not cc._outcome_is_error_line('<testcase failed="false"/>')
     assert not cc._outcome_is_error_line('{"error": null, "@timestamp": "2026-12-05"}')
+    assert cc._outcome_is_error_line("WARNING: null, reason: value missing")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
