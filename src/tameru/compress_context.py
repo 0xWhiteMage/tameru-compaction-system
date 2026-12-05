@@ -14449,6 +14449,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
+            protected_lines=tuple(_ERR_PROTECTED.get()),
         )
     return text, adapter_info
 
@@ -15479,7 +15480,7 @@ def _compress_context_impl(
     # not count as code (it made blank source lines non-blank and split
     # function bodies at the cut).
     route_hint = content_hint
-    if route_hint in (None, "code") and is_numbered_code(text):
+    if route_hint in (None, "code") and is_numbered_code(text) and not detect_grep_lines(text):
         route_hint = "numbered_code"
         code_hint = True
         no_table = True
