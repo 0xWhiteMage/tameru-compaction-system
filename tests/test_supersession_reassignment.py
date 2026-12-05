@@ -3558,3 +3558,22 @@ def test_typed_severity_between_yaml_settings_does_not_split_corroboration():
         "  INFO: false",
     ))
     assert ("yamlmap", ("", ("server",)), 1) in supersession._confirmed_settings_scopes([text])
+
+
+def test_nested_yaml_settings_do_not_validate_parent_typed_severity_scope():
+    from tameru.compress_context import compress_context
+    old = "  telemetry_reading = 41"
+    new = "  telemetry_reading = 42"
+    doc = "\n".join((
+        "server:",
+        "  child:",
+        "    timeout_ms: 100",
+        "  ERROR = 500",
+        "  INFO: false",
+        old,
+        new,
+        *(f"  ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert old in result.compressed_text
+    assert new in result.compressed_text

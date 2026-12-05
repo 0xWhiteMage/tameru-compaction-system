@@ -1275,15 +1275,16 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     texts = list(texts)
     yaml_values: dict[tuple, dict[str, set[str]]] = {}
     scan_state: list = ["", [], {}]
-    scan_evidence = False
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
             scan_in_string = len(scan_state) > 5 and scan_state[5] is not None
             kind = _advance(scan_state, line)
-            if kind in {"ini", "yaml"}:
-                scan_evidence = False
+            scan_identity = _scope_identity(scan_state)
+            scan_segment_before = scan_state[7] if len(scan_state) > 7 else None
+            scan_evidence = any(scope[0] == scan_identity and scope[1] == scan_segment_before
+                                for scope in yaml_values)
             scan_segment = _config_segment(scan_state, line, kind, scan_in_string,
                                            provisional_settings=scan_evidence)
             m = _ASSIGN_RE.match(line)
@@ -1299,7 +1300,6 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 occurrence = scan_state[10].get(identity, 1) if len(scan_state) > 10 else 1
                 scope = (identity, scan_segment, occurrence)
                 yaml_values.setdefault(scope, {}).setdefault(m["key"], set()).add(_norm_assign_value(m["val"]))
-                scan_evidence = True
     yaml_single_key_counts = {
         scope: sum(1 for values in by_key.values() if len(values) == 1)
         for scope, by_key in yaml_values.items()
@@ -1307,15 +1307,15 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
     state: list = ["", [], {}]
     out: set[tuple] = set()
     pending_multiline: tuple | None = None
-    settings_evidence_seen = False
     for text in texts:
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
             in_string = len(state) > 5 and state[5] is not None
             kind = _advance(state, line)
-            if kind in {"ini", "yaml"}:
-                settings_evidence_seen = False
+            identity_before = _scope_identity(state)
+            segment_before = state[7] if len(state) > 7 else None
+            settings_evidence_seen = (identity_before, segment_before) in out
             m = _ASSIGN_RE.match(line)
             segment = _config_segment(state, line, kind, in_string,
                                       provisional_settings=settings_evidence_seen)
@@ -1360,7 +1360,6 @@ def _confirmed_settings_scopes(texts) -> set[tuple]:
                 out.add((identity, segment))
                 if identity[1] and len(state) > 10:
                     out.add(("yamlseq", identity[0], identity[1], occurrence))
-                settings_evidence_seen = True
     return out
 
 
