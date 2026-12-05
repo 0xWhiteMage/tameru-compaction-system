@@ -1069,18 +1069,42 @@ def _lines_with_endings(text: str) -> list[tuple[str, str]]:
     return lines
 
 
+def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] | None:
+    """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
+    source_rows = _norm_newlines(source).split("\n")
+    collapsed: list[str] = []
+    mapping: list[int] = []
+    blanks = 0
+    for source_index, line in enumerate(source_rows):
+        if not line.strip():
+            blanks += 1
+            if blanks > 1:
+                continue
+        else:
+            blanks = 0
+        collapsed.append(line)
+        mapping.append(source_index)
+    if collapsed != lines:
+        return None
+    return mapping
+
+
 def _kept_source_indices(
     lines: list[str], source: str, scored: list[dict[str, Any]] | None, kept: set[int]
 ) -> list[int] | None:
-    """Original row indexes emitted from kept blocks when ``lines`` still aligns with source rows."""
+    """Original row indexes emitted from kept blocks when their source rows are traceable."""
     if scored is None:
         return None
     source_lines = _lines_with_endings(source)
     source_count = len(source_lines)
     trailing_empty = len(lines) == source_count + 1 and not lines[-1]
-    if len(lines) != source_count and not trailing_empty:
-        return None
-    if any(lines[index] != source_lines[index][0] for index in range(source_count)):
+    row_map: list[int] | None = None
+    if len(lines) == source_count or trailing_empty:
+        if all(lines[index] == source_lines[index][0] for index in range(source_count)):
+            row_map = list(range(len(lines)))
+    if row_map is None:
+        row_map = _collapsed_blank_source_indices(lines, source)
+    if row_map is None:
         return None
     indices: list[int] = []
     seen: set[int] = set()
@@ -1088,9 +1112,12 @@ def _kept_source_indices(
         if block["id"] not in kept:
             continue
         for index in range(block["start"], block["end"] + 1):
-            if index < source_count and index not in seen:
-                seen.add(index)
-                indices.append(index)
+            if index >= len(row_map):
+                continue
+            source_index = row_map[index]
+            if source_index < source_count and source_index not in seen:
+                seen.add(source_index)
+                indices.append(source_index)
     return indices
 
 

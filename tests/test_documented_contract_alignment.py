@@ -2213,6 +2213,23 @@ def test_mixed_newline_kept_duplicate_uses_later_source_ending():
     assert "duplicate fact\r\n" not in result.compressed_text
 
 
+def test_mixed_newline_blank_collapse_keeps_later_duplicate_source_ending():
+    duplicate = "    # duplicate fact"
+    lines = ["def intro():", "    pass", "", duplicate, "", ""]
+    for index in range(80):
+        lines.extend((f"def noise_{index}():", f"    return {index}", ""))
+    lines.extend(("def needle_function():", duplicate, "    return NeedleContext42", ""))
+    text = "\n".join(lines).replace(
+        duplicate + "\n\n", duplicate + "\r\n\n", 1
+    )
+
+    result = compress_context(text, "NeedleContext42", ccr=False, citations=False)
+
+    assert not result.fail_open
+    assert duplicate + "\n" in result.compressed_text
+    assert duplicate + "\r\n" not in result.compressed_text
+
+
 def test_mixed_newline_unterminated_duplicate_does_not_fuse_recovery_pointer():
     text = (
         "intro noise\n\n"
