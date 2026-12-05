@@ -498,6 +498,9 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line("errors: 0")
     assert not cc._outcome_is_error_line('{"errors": 0, "suite": "orders"}')
     assert not cc._outcome_is_error_line('{"warnings": null}')
+    assert not cc._outcome_is_error_line('<testcase failed="false">')
+    assert cc._outcome_is_error_line('"error":"null, expected a value"')
+    assert not cc._outcome_is_error_line("warnings: null # comment")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
