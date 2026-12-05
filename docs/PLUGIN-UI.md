@@ -20,7 +20,7 @@ What is shared: the **bar**, the **icon meanings**, the **strength names**, the 
 | **Status phrase** | One phrase from the list below, tertiary, ellipsis, a button that opens the results. |
 | **Gauge** | A 14 px ring (r 6, stroke 2, round cap, filling clockwise from 12 o'clock), a 1.5 px notch where Tameru starts, then `55% full`. At narrow widths "full" hides first, then the figure; the ring never hides. Hover: tokens in use, where Tameru starts, where the host compacts. |
 | **Separator** | 1 × 16 px; everything after it is a control. |
-| **Strength** | One menu button: **Off · Less · Normal · More**, each with its one-line explanation and a scope line. It replaces any pause button. |
+| **Strength** | One menu button: **Off · Less · Normal · More**, each with its one-line explanation and a scope line, plus an optional **Customize** entry on hosts that expose fine-grained controls. It replaces any pause button. When active settings do not match a preset, the control shows **Custom** and opens to the customize controls first. |
 | **Results launcher** | List icon and the number of outputs the AI currently sees shortened. Kept outputs are not counted; `0` stays clickable. Toggles the details on results. |
 | **Pins launcher** | Pin icon and the pin count. Toggles the details on pins. There is no chevron. |
 
@@ -86,6 +86,7 @@ Where a host differs, the difference is in the host, not in the words:
 | | DeepSeek Harness plugin | Hermes plugin |
 |---|---|---|
 | Strength scope line | `Applies to all chats.` | `This chat.` |
+| Customize controls | opens inline controls for shortening, channel, policy and confidence gate (`Applies to all chats.`) | opens an inline control for per-chat detail vs. space (`This chat.`) |
 | Waiting phrase | `Applies at next step` | `Applies at next message` |
 | Strength menu | a pop-up menu | opens inline under the bar, because the app's composer area clips pop-ups |
 | Details view | floating card with two tabs | the results table (time, source, lines, reduction, tokens reduced, status, actions) and the pins list in the same container |

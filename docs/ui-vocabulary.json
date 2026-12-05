@@ -80,6 +80,14 @@
         "zh": "更频繁地缩短。"
       }
     },
+    "custom": {
+      "en": "Custom",
+      "zh": "自定义"
+    },
+    "customize": {
+      "en": "Customize",
+      "zh": "自定义"
+    },
     "scopeAll": {
       "en": "Applies to all chats.",
       "zh": "适用于所有对话。"
