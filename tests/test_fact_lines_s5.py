@@ -531,6 +531,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('<!DOCTYPE t [ <!ENTITY x "a>b"> ]><testcase failed="false"/>')
     assert not cc._outcome_is_error_line('<!DOCTYPE t SYSTEM "a>b"><testcase failed="false"/>')
     assert not cc._outcome_is_error_line('<!DOCTYPE t [ <!-- it\'s[ odd --> <!ENTITY x "y"> ]><testcase failed="false"/>')
+    assert not cc._outcome_is_error_line('<!DOCTYPE t [ <?pi data "[quoted]" ?> <!ENTITY x "y"> ]><testcase failed="false"/>')
+    assert cc._outcome_is_error_line('<!DOCTYPE t [ <?pi unterminated <!ENTITY x "y"> ]><testcase failed="false"/>')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():

@@ -108,6 +108,12 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
                             break
                         j = close + 3
                         continue
+                    elif ln.startswith("<?", j):
+                        close = ln.find("?>", j + 2)
+                        if close == -1:
+                            break
+                        j = close + 2
+                        continue
                     elif c2 in "\"'":
                         dquote = c2
                     elif c2 == "[":
