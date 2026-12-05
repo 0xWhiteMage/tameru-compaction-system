@@ -862,6 +862,16 @@ def test_error_count_summaries_before_logs_stay_compressible():
     assert "order=79" in result.compressed_text
 
 
+def test_warning_with_punctuation_led_continuation_survives_compaction():
+    warning = "WARNING: null, retrying connection"
+    before = "INFO connecting to worker-alpha"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = before + "\n" + warning + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert warning in result.compressed_text
+    assert before in result.compressed_text
+
+
 
 def test_json_prefix_scan_budget_with_pending_report_preserves_original():
     from tameru.industrial import IndustrialLimits
@@ -927,6 +937,16 @@ def test_quoted_error_count_before_logs_stays_compressible():
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
 
+
+def test_warning_with_punctuation_led_continuation_survives_compaction():
+    warning = "WARNING: null, retrying connection"
+    before = "INFO connecting to worker-alpha"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = before + "\n" + warning + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert warning in result.compressed_text
+    assert before in result.compressed_text
+
 def test_graphql_error_message_before_logs_preserves_original():
     report = '{"errors": "checkout failed", "data": {"order": 77}}'
     logs = "\n".join("INFO worker processed order=%d" % i for i in range(80))
@@ -962,6 +982,16 @@ def test_scientific_error_count_before_logs_stays_compressible():
     result = compress_context(text, "order 79", ccr=False, citations=False)
     assert result.compressed_text != text
     assert "order=79" in result.compressed_text
+
+
+def test_warning_with_punctuation_led_continuation_survives_compaction():
+    warning = "WARNING: null, retrying connection"
+    before = "INFO connecting to worker-alpha"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = before + "\n" + warning + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert warning in result.compressed_text
+    assert before in result.compressed_text
 
 
 def test_array_led_ndjson_detection_decodes_each_sample_once(monkeypatch):
