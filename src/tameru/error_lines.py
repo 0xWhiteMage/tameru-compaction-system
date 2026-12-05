@@ -93,8 +93,25 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
                 close = ln.find("]]>", i + 9)
                 jump = close + 3 if close != -1 else n
             else:
-                close = ln.find(">", i + 2)
-                jump = close + 1 if close != -1 else n
+                j = i + 2
+                dquote = ""
+                subset = 0
+                jump = n
+                while j < n:
+                    c2 = ln[j]
+                    if dquote:
+                        if c2 == dquote:
+                            dquote = ""
+                    elif c2 in "\"'":
+                        dquote = c2
+                    elif c2 == "[":
+                        subset += 1
+                    elif c2 == "]":
+                        subset = max(0, subset - 1)
+                    elif c2 == ">" and subset == 0:
+                        jump = j + 1
+                        break
+                    j += 1
             for k in range(i + 1, jump):
                 depth_at[k] = depth
                 tag_at[k] = tag_at[i]
@@ -143,12 +160,15 @@ def _outcome_field_in_structure(ln: str, pos: int, in_brace: "bytearray", in_tag
 
 
 def _outcome_strip_inert_counts(ln: str) -> str:
-    in_brace, in_tag = _outcome_structure_map(ln)
+    structure: "list[tuple[bytearray, bytearray] | None]" = [None]
 
     def repl(m: "re.Match[str]") -> str:
-        if _outcome_field_in_structure(ln, m.start(), in_brace, in_tag):
-            return ""
         if _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE.match(ln, m.start()):
+            return ""
+        if structure[0] is None:
+            structure[0] = _outcome_structure_map(ln)
+        in_brace, in_tag = structure[0]
+        if _outcome_field_in_structure(ln, m.start(), in_brace, in_tag):
             return ""
         return m.group(0)
 

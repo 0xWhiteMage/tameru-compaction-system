@@ -888,6 +888,12 @@ def test_warning_with_punctuation_led_continuation_survives_compaction():
     assert unfinished in result4.compressed_text
     assert quoted_diag in result4.compressed_text
     assert before3 in result4.compressed_text
+    decl_diag = 'WARNING: null> check the type definition'
+    decl_before = "LOADER-GAMMA boot context established"
+    text5 = '<!DOCTYPE t [ <!ENTITY x "a>b"> ]>' + "\n" + decl_before + "\n" + decl_diag + "\n" + logs
+    result5 = compress_context(text5, "order 79", ccr=False, citations=False)
+    assert decl_diag in result5.compressed_text
+    assert decl_before in result5.compressed_text
 
 
 
