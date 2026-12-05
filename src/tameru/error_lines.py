@@ -49,39 +49,55 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
     return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
 
 
-def _outcome_field_in_structure(ln: str, pos: int) -> bool:
-    """True when the field at ``pos`` belongs to a recognisable JSON object or XML
-    tag: a JSON key sits inside braces that are still open at the field's position
-    and directly follows the opening brace or a comma of that object, and an XML
-    attribute follows a tag-opening bracket that starts a tag name."""
+def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
+    """Per-position flags for JSON-object and XML-tag containment from one forward
+    pass, so each inert-count match is decided in constant time. Tag scanning is
+    quote-aware: a ``>`` inside an attribute value does not close the tag."""
+    n = len(ln)
+    in_brace = bytearray(n + 1)
+    in_tag = bytearray(n + 1)
     depth = 0
-    i = pos - 1
-    json_open = -1
-    while i >= 0:
-        ch = ln[i]
-        if ch == "}":
-            depth += 1
-        elif ch == "{":
-            if depth == 0:
-                json_open = i
-                break
-            depth -= 1
-        i -= 1
-    if json_open >= 0:
+    tag = False
+    quote = ""
+    for i, ch in enumerate(ln):
+        in_brace[i] = 1 if depth > 0 else 0
+        in_tag[i] = 1 if tag else 0
+        if tag:
+            if quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch == ">":
+                tag = False
+        else:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
+                tag = True
+    return in_brace, in_tag
+
+
+def _outcome_field_in_structure(ln: str, pos: int, in_brace: "bytearray", in_tag: "bytearray") -> bool:
+    """True when the field at ``pos`` belongs to a recognisable JSON object or XML
+    tag: a JSON key sits inside braces open at its position and directly follows
+    the object's own opening brace or comma, and an XML attribute sits inside a tag."""
+    if in_brace[pos]:
         j = pos - 1
-        while j > json_open and ln[j] in " \t\"\'":
+        while j >= 0 and ln[j] in " \t\"\'":
             j -= 1
-        if ln[j] in "{,":
+        if j >= 0 and ln[j] in "{,":
             return True
-    j = pos - 1
-    while j >= 0 and ln[j] not in "<>":
-        j -= 1
-    return j >= 0 and ln[j] == "<" and j + 1 < len(ln) and ln[j + 1].isalpha()
+    return bool(in_tag[pos])
 
 
 def _outcome_strip_inert_counts(ln: str) -> str:
+    in_brace, in_tag = _outcome_structure_map(ln)
+
     def repl(m: "re.Match[str]") -> str:
-        if _outcome_field_in_structure(ln, m.start()):
+        if _outcome_field_in_structure(ln, m.start(), in_brace, in_tag):
             return ""
         if _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE.match(ln, m.start()):
             return ""
