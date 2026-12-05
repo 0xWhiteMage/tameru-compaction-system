@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: sequence provenance metadata is retained even when the source bullet was already selected, so a dependent separated by omitted text re-renders its full bullet hierarchy instead of continuing unframed.
 - Fix: short gaps inlined verbatim now count as rendered sequence context, so a selected bullet is not repeated as a duplicate list item before its dependent.
 - Fix: malformed hexadecimal array rows with an extra closing bracket or a concatenated array/object now remain structured evidence, so mixed JSON output fails open instead of falling through to destructive text compaction.
+- Fix: the prune planner fits extracts against the actual stock remnant, which cannot be longer than the original item.
 - Fix: adjacent colon-delimited log tags after hexadecimal arrays no longer masquerade as malformed JSON and block compaction.
 - Fix: punctuation-bearing logger tags and integer thread tags in log rows no longer masquerade as structured JSON evidence.
 - Fix: concatenated singleton arrays scan iteratively, and extra closing braces remain malformed structured evidence.
