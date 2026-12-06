@@ -132,6 +132,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Documentation: clarify that the core imports the lightweight semantic resolver, model dependencies load only during tier construction, and unavailable dependencies raise `SemanticUnavailable` for direct construction.
 
 ### Refactored
+- Refactor: compression-scoped supersession scans share cached results, format detection uses one non-runner registry, and dead TOML replay helpers are removed; output is byte-identical on the golden corpus.
 - Cleanup: share one compiled WARN/WARNING token pattern across evidence, weak-failure and isolated-warning detection without changing matching behavior.
 - Cleanup: remove unused gutter and summary-count helpers, an unused host-prefix constant and a redundant import; public package exports are unchanged.
 - Refactor: table outlier selection reuses each column for categorical and numeric analysis, counts low-cardinality values once, and reuses static table, scoring, bridge-name and transcript-word regexes without changing output.

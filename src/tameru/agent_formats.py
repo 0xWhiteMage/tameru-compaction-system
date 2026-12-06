@@ -2597,9 +2597,7 @@ def _classify_openssl_sclient(lines: list[str]) -> tuple[list[bool], list[int], 
             in_certificate = False
             continue
 
-        if in_certificate:
-            keep[i] = False
-        elif _SCLIENT_PKEY_RE.match(line):
+        if in_certificate or _SCLIENT_PKEY_RE.match(line):
             keep[i] = False
 
     return keep, [0] * n, [0] * n
@@ -3088,85 +3086,7 @@ def detect_test_runner(text: str) -> str | None:
     line with many ``N passed`` fragments made the old whole-text regex cubic).
     """
     if _RUNNER_HINT_RE.search(text) is None:
-        if _detect_lint(text):
-            return "lint"
-        if _detect_slowlog(text):
-            return "slowlog"
-        if _detect_env_dump(text):
-            return "env_dump"
-        if _detect_terraform_plan(text):
-            return "terraform_plan"
-        if _detect_bundle_assets(text):
-            return "bundle_assets"
-        if _detect_ansible(text):
-            return "ansible"
-        if _detect_pip_install(text):
-            return "pip_install"
-        if _detect_rust_build(text):
-            return "rust_build"
-        if _detect_git_status(text):
-            return "git_status"
-        if _detect_package_install(text):
-            return "package_install"
-        if _detect_ps_aux(text):
-            return "ps_aux"
-        if _detect_docker_ps(text):
-            return "docker_ps"
-        if _detect_requirements(text):
-            return "requirements"
-        if _detect_npm_audit(text):
-            return "npm_audit"
-        if _detect_playwright(text):
-            return "playwright"
-        if _detect_top(text):
-            return "top"
-        if _detect_cmake(text):
-            return "cmake"
-        if _detect_npm_tree(text):
-            return "npm_tree"
-        if _detect_curl_verbose(text):
-            return "curl_verbose"
-        if _detect_rollout_wait(text):
-            return "rollout_wait"
-        if _detect_systemd_blame(text):
-            return "systemd_blame"
-        if _detect_zero_rows(text):
-            return "zero_rows"
-        if _detect_ping(text):
-            return "ping"
-        if _detect_progress(text):
-            return "progress"
-        if _detect_traceroute(text):
-            return "traceroute"
-        if _detect_openssl_sclient(text):
-            return "openssl_sclient"
-        if _detect_ps_table(text):
-            return "ps_table"
-        if _detect_ps_error(text):
-            return "ps_error"
-        if _detect_msi_log(text):
-            return "msi_log"
-        if _detect_netstat(text):
-            return "netstat"
-        if _detect_ipconfig(text):
-            return "ipconfig"
-        if _detect_indexed_list(text):
-            return "indexed_list"
-        if _detect_nmap(text):
-            return "nmap"
-        if _detect_pg_settings(text):
-            return "pg_settings"
-        if _detect_macos_log(text):
-            return "macos_log"
-        if _detect_vmstat(text):
-            return "vmstat"
-        if _detect_apt_upgradable(text):
-            return "apt_upgradable"
-        if _detect_git_log(text):
-            return "git_log"
-        if _detect_docker_build(text):
-            return "docker_build"
-        return "status_table" if _detect_status_table(text) else None
+        return _detect_non_runner_format(text)
     running = cargo_result = jest_suites = jest_tests = go = pytest_open = pytest_sum = False
     cargo_test = False
     gradle_task = gradle_end = rspec = phpunit = dotnet = pytest_q = pytest_prog = False
@@ -3274,87 +3194,7 @@ def detect_test_runner(text: str) -> str | None:
                     return "kubectl_pods"
             else:
                 break
-    if _detect_lint(text):
-        return "lint"
-    if _detect_slowlog(text):
-        return "slowlog"
-    if _detect_env_dump(text):
-        return "env_dump"
-    if _detect_terraform_plan(text):
-        return "terraform_plan"
-    if _detect_bundle_assets(text):
-        return "bundle_assets"
-    if _detect_ansible(text):
-        return "ansible"
-    if _detect_pip_install(text):
-        return "pip_install"
-    if _detect_rust_build(text):
-        return "rust_build"
-    if _detect_git_status(text):
-        return "git_status"
-    if _detect_package_install(text):
-        return "package_install"
-    if _detect_ps_aux(text):
-        return "ps_aux"
-    if _detect_docker_ps(text):
-        return "docker_ps"
-    if _detect_requirements(text):
-        return "requirements"
-    if _detect_npm_audit(text):
-        return "npm_audit"
-    if _detect_playwright(text):
-        return "playwright"
-    if _detect_top(text):
-        return "top"
-    if _detect_cmake(text):
-        return "cmake"
-    if _detect_npm_tree(text):
-        return "npm_tree"
-    if _detect_curl_verbose(text):
-        return "curl_verbose"
-    if _detect_rollout_wait(text):
-        return "rollout_wait"
-    if _detect_systemd_blame(text):
-        return "systemd_blame"
-    if _detect_zero_rows(text):
-        return "zero_rows"
-    if _detect_ping(text):
-        return "ping"
-    if _detect_progress(text):
-        return "progress"
-    if _detect_traceroute(text):
-        return "traceroute"
-    if _detect_openssl_sclient(text):
-        return "openssl_sclient"
-    if _detect_ps_table(text):
-        return "ps_table"
-    if _detect_ps_error(text):
-        return "ps_error"
-    if _detect_msi_log(text):
-        return "msi_log"
-    if _detect_netstat(text):
-        return "netstat"
-    if _detect_ipconfig(text):
-        return "ipconfig"
-    if _detect_indexed_list(text):
-        return "indexed_list"
-    if _detect_nmap(text):
-        return "nmap"
-    if _detect_pg_settings(text):
-        return "pg_settings"
-    if _detect_macos_log(text):
-        return "macos_log"
-    if _detect_vmstat(text):
-        return "vmstat"
-    if _detect_apt_upgradable(text):
-        return "apt_upgradable"
-    if _detect_git_log(text):
-        return "git_log"
-    if _detect_docker_build(text):
-        return "docker_build"
-    if _detect_status_table(text):
-        return "status_table"
-    return None
+    return _detect_non_runner_format(text)
 
 def _classify_kubectl_pods(lines):
     n = len(lines)
@@ -3621,9 +3461,7 @@ def _classify_jest(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
             keep[i] = True
         elif re.match(r"^\s*● Console\b", ln):
             in_block = False
-        elif re.match(r"^\s*› ", ln):
-            keep[i] = True
-        elif in_block:
+        elif re.match(r"^\s*› ", ln) or in_block:
             keep[i] = True
         elif _JEST_TICK_RE.match(ln):
             tests[i] = 1
@@ -4012,9 +3850,7 @@ def _classify_kubectl(lines):
             first = toks[0] if toks else ""
             status = toks[1] if len(toks) > 1 else ""
             if status in ("True", "False", "Unknown"):
-                if first == "Ready" or status != "False":
-                    keep[i] = True
-                elif is_diagnostic_line(lines[i]) and status != "False":
+                if first == "Ready" or status != "False" or is_diagnostic_line(lines[i]) and status != "False":
                     keep[i] = True
                 else:
                     keep[i] = False
@@ -4371,9 +4207,59 @@ def _classify_git_log(lines):
     return keep, [0] * n, [0] * n
 
 
+_NON_RUNNERS = (
+    ("lint", _detect_lint, _classify_lint),
+    ("slowlog", _detect_slowlog, _classify_slowlog),
+    ("env_dump", _detect_env_dump, _classify_env_dump),
+    ("terraform_plan", _detect_terraform_plan, _classify_terraform_plan),
+    ("bundle_assets", _detect_bundle_assets, _classify_bundle_assets),
+    ("ansible", _detect_ansible, _classify_ansible),
+    ("pip_install", _detect_pip_install, _classify_pip_install),
+    ("rust_build", _detect_rust_build, _classify_rust_build),
+    ("git_status", _detect_git_status, _classify_git_status),
+    ("package_install", _detect_package_install, _classify_package_install),
+    ("ps_aux", _detect_ps_aux, _classify_ps_aux),
+    ("docker_ps", _detect_docker_ps, _classify_docker_ps),
+    ("requirements", _detect_requirements, _classify_requirements),
+    ("npm_audit", _detect_npm_audit, _classify_npm_audit),
+    ("playwright", _detect_playwright, _classify_playwright),
+    ("top", _detect_top, _classify_top),
+    ("cmake", _detect_cmake, _classify_cmake),
+    ("npm_tree", _detect_npm_tree, _classify_npm_tree),
+    ("curl_verbose", _detect_curl_verbose, _classify_curl_verbose),
+    ("rollout_wait", _detect_rollout_wait, _classify_rollout_wait),
+    ("systemd_blame", _detect_systemd_blame, _classify_systemd_blame),
+    ("zero_rows", _detect_zero_rows, _classify_zero_rows),
+    ("ping", _detect_ping, _classify_ping),
+    ("progress", _detect_progress, _classify_progress),
+    ("traceroute", _detect_traceroute, _classify_traceroute),
+    ("openssl_sclient", _detect_openssl_sclient, _classify_openssl_sclient),
+    ("ps_table", _detect_ps_table, _classify_ps_table),
+    ("ps_error", _detect_ps_error, _classify_ps_error),
+    ("msi_log", _detect_msi_log, _classify_msi_log),
+    ("netstat", _detect_netstat, _classify_netstat),
+    ("ipconfig", _detect_ipconfig, _classify_ipconfig),
+    ("indexed_list", _detect_indexed_list, _classify_indexed_list),
+    ("nmap", _detect_nmap, _classify_nmap),
+    ("pg_settings", _detect_pg_settings, _classify_pg_settings),
+    ("macos_log", _detect_macos_log, _classify_macos_log),
+    ("vmstat", _detect_vmstat, _classify_vmstat),
+    ("apt_upgradable", _detect_apt_upgradable, _classify_apt_upgradable),
+    ("git_log", _detect_git_log, _classify_git_log),
+    ("docker_build", _detect_docker_build, _classify_docker_build),
+    ("status_table", _detect_status_table, _classify_status_table),
+)
+
+
+def _detect_non_runner_format(text: str) -> str | None:
+    for name, detect, _classify in _NON_RUNNERS:
+        if detect(text):
+            return name
+    return None
+
+
 _RUNNERS = {
     "pytest": _classify_pytest,
-    "git_log": _classify_git_log,
     "jest": _classify_jest,
     "go": _classify_go,
     "cargo": _classify_cargo,
@@ -4385,46 +4271,8 @@ _RUNNERS = {
     "kubectl": _classify_kubectl,
     "kubectl_events": _classify_kubectl_events,
     "kubectl_pods": _classify_kubectl_pods,
-    "status_table": _classify_status_table,
-    "docker_build": _classify_docker_build,
-    "lint": _classify_lint,
-    "slowlog": _classify_slowlog,
-    "env_dump": _classify_env_dump,
-    "terraform_plan": _classify_terraform_plan,
-    "bundle_assets": _classify_bundle_assets,
-    "ansible": _classify_ansible,
-    "pip_install": _classify_pip_install,
-    "rust_build": _classify_rust_build,
-    "git_status": _classify_git_status,
-    "package_install": _classify_package_install,
-    "ps_aux": _classify_ps_aux,
-    "docker_ps": _classify_docker_ps,
-    "requirements": _classify_requirements,
-    "npm_audit": _classify_npm_audit,
-    "playwright": _classify_playwright,
-    "top": _classify_top,
-    "cmake": _classify_cmake,
-    "npm_tree": _classify_npm_tree,
-    "curl_verbose": _classify_curl_verbose,
-    "rollout_wait": _classify_rollout_wait,
-    "systemd_blame": _classify_systemd_blame,
-    "zero_rows": _classify_zero_rows,
-    "ping": _classify_ping,
-    "progress": _classify_progress,
-    "traceroute": _classify_traceroute,
-    "openssl_sclient": _classify_openssl_sclient,
-    "ps_table": _classify_ps_table,
-    "ps_error": _classify_ps_error,
-    "msi_log": _classify_msi_log,
-    "netstat": _classify_netstat,
-    "ipconfig": _classify_ipconfig,
-    "indexed_list": _classify_indexed_list,
-    "nmap": _classify_nmap,
-    "pg_settings": _classify_pg_settings,
-    "macos_log": _classify_macos_log,
-    "vmstat": _classify_vmstat,
-    "apt_upgradable": _classify_apt_upgradable,
 }
+_RUNNERS.update({name: classify for name, _detect, classify in _NON_RUNNERS})
 
 
 def _strip_object_name_terms(query: str, lines: list[str]) -> str:
@@ -4541,7 +4389,7 @@ def preprocess_test_output(
         tests,
         suites,
         gap_marker,
-        total_chars if total_chars else len(text),
+        total_chars or len(text),
         captured=captured,
         other_label=(
             "unchanged diff lines"
