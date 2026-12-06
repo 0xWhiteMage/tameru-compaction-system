@@ -315,7 +315,8 @@ def decide(
             before, after, unit = len(original), len(text), "chars"
         else:
             try:
-                before, after, unit = int(result.original_tokens), int(result.kept_tokens), "tokens"
+                before = int(getattr(result, "original_tokens", None))
+                after, unit = int(getattr(result, "kept_tokens", None)), "tokens"
             except (TypeError, ValueError, OverflowError):
                 return Decision(False, "malformed", "token counts not numeric")
         saved = before - after
@@ -327,7 +328,7 @@ def decide(
             return Decision(False, "low_confidence", "confidence=None")
         try:
             confidence = float(confidence)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return Decision(False, "low_confidence", "confidence not numeric")
         if not isfinite(confidence) or not 0.0 <= confidence <= 1.0 or confidence < policy.min_confidence:
             return Decision(False, "low_confidence", f"confidence={confidence:.3f}<{policy.min_confidence}")
