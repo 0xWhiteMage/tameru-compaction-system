@@ -1203,6 +1203,7 @@ def _inserted_indices_in_output(
     output: str,
     source_lines: list[tuple[str, str]],
     added_indices: list[int],
+    candidate_mask: list[bool] | None = None,
 ) -> list[int | None]:
     """Output-line source indexes for original rows inserted by the fact floor.
 
@@ -1216,6 +1217,10 @@ def _inserted_indices_in_output(
             added_by_key[strip_ansi(source_lines[source_index][0])].append(source_index)
     output_indices: list[int | None] = [None] * len(output_lines)
     for position, content in enumerate(output_lines):
+        if candidate_mask is not None and (
+            position >= len(candidate_mask) or not candidate_mask[position]
+        ):
+            continue
         key = strip_ansi(content)
         if added_by_key.get(key):
             output_indices[position] = added_by_key[key].pop(0)
@@ -1226,7 +1231,7 @@ def _positions_after_ordered_insert(
     before_lines: list[str],
     before_positions: list[int | None],
     after_lines: list[str],
-) -> list[int | None]:
+) -> tuple[list[int | None], list[bool]]:
     """Positions after line insertion when every prior line survives in order.
 
     Any deletion or reorder makes the alignment uncertain, so all inherited
@@ -1234,16 +1239,18 @@ def _positions_after_ordered_insert(
     still be overlaid exactly by the fact-floor scan.
     """
     aligned: list[int | None] = [None] * len(after_lines)
+    matched = [False] * len(after_lines)
     if len(before_lines) != len(before_positions):
-        return aligned
+        return aligned, matched
     cursor = 0
     for position, line in enumerate(after_lines):
         if cursor < len(before_lines) and line == before_lines[cursor]:
             aligned[position] = before_positions[cursor]
+            matched[position] = True
             cursor += 1
     if cursor != len(before_lines):
-        return [None] * len(after_lines)
-    return aligned
+        return [None] * len(after_lines), [False] * len(after_lines)
+    return aligned, matched
 
 
 def _restore_source_line_endings(
@@ -16021,23 +16028,28 @@ def _compress_context_impl(
                         if source_index is not None:
                             mapped_source_indices.append(source_index)
                     restored_source_indices = mapped_source_indices
-                inserted_indices = _inserted_indices_in_output(
-                    compressed,
-                    newline_source_lines,
-                    restored_source_indices,
-                )
                 if newline_output_indices is not None:
-                    aligned = _positions_after_ordered_insert(
+                    aligned, matched = _positions_after_ordered_insert(
                         _PIN_LINE_BREAK_RE.split(before_floor),
                         newline_output_indices,
                         _PIN_LINE_BREAK_RE.split(compressed),
+                    )
+                    inserted_indices = _inserted_indices_in_output(
+                        compressed,
+                        newline_source_lines,
+                        restored_source_indices,
+                        [not was_matched for was_matched in matched],
                     )
                     newline_output_indices = [
                         inserted if inserted is not None else inherited
                         for inherited, inserted in zip(aligned, inserted_indices)
                     ]
                 else:
-                    newline_output_indices = inserted_indices
+                    newline_output_indices = _inserted_indices_in_output(
+                        compressed,
+                        newline_source_lines,
+                        restored_source_indices,
+                    )
 
     # v1.4.0 (E3): for content routed as a log, report how many level-tagged
     # error fingerprints survive. The engine keeps one exemplar per

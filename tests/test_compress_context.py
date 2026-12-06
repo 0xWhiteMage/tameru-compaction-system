@@ -1092,6 +1092,33 @@ class LineEndingPreservationTests(unittest.TestCase):
             pos = match.end()
         self.assertEqual(endings, ["\n", "\r\n"])
 
+    def test_ansi_colliding_gap_marker_does_not_steal_restored_fact_provenance(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+            gap_marker=lambda omitted, total: "\x1b[31mset\x1b[0mting = 1",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("\x1b[31mset\x1b[0mting = 1\n", result.compressed_text)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
     def test_bare_cr_gap_marker_does_not_shift_following_row_provenance(self):
         noise = "\n".join(f"noise filler {i}" for i in range(140))
         text = (
