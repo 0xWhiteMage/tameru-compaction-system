@@ -187,7 +187,12 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
     if i < n and ln[i] in "\"'":
         q = ln[i]
         i += 1
-        while i < n and ln[i] != q:
+        while i < n:
+            if ln[i] == q:
+                if q == "'" and i + 1 < n and ln[i + 1] == "'":
+                    i += 2
+                    continue
+                break
             if ln[i] == "\\" and q == '"':
                 i += 1
             i += 1
@@ -210,7 +215,12 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
     if i < n and ln[i] in "\"'":
         q = ln[i]
         i += 1
-        while i < n and ln[i] != q:
+        while i < n:
+            if ln[i] == q:
+                if q == "'" and i + 1 < n and ln[i + 1] == "'":
+                    i += 2
+                    continue
+                break
             if ln[i] == "\\" and q == '"':
                 i += 1
             i += 1

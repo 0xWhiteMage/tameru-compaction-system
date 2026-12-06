@@ -565,6 +565,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('[WARNING: null, reason: missing} x]')
     assert not cc._outcome_is_error_line('{warnings: null, state: <_pending}')
     assert not cc._outcome_is_error_line("""[errors: null, path: 'C:\\']""")
+    assert not cc._outcome_is_error_line("""[errors: null, msg: 'it''s fine']""")
+    assert cc._outcome_is_error_line("""[errors: 3, msg: 'it''s fine']""")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
