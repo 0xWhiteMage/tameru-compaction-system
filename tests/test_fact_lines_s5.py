@@ -554,7 +554,7 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('[WARNING: null, the value was missing]')
     assert not cc._outcome_is_error_line('{"errors": null, "details": {"state": "ok"}}')
     assert not cc._outcome_is_error_line('{"errors": null, "details": [1, 2]}')
-    assert not cc._outcome_is_error_line('{"errors": null, "details": {"msg": "say \\"hi\\" ok"}}')
+    assert not cc._outcome_is_error_line('{"errors": null, "details": {"msg": "a \\"} b"}}')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
