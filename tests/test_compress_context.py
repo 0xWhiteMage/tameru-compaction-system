@@ -1166,6 +1166,62 @@ class LineEndingPreservationTests(unittest.TestCase):
 
         self.assertEqual(out.count("shared"), 2)
 
+    def test_fence_completion_duplicate_uses_extended_row_provenance(self):
+        from tameru.compress_context import (
+            _kept_source_indices,
+            _render,
+            _render_block_order,
+            _restore_source_line_endings,
+        )
+
+        source = "shared\n```\nneedle code\nshared\r\n```\n"
+        lines = source.split("\n")
+        block = {
+            "id": 0,
+            "start": 0,
+            "end": 2,
+            "type": "text",
+            "text": "\n".join(lines[:3]),
+            "tokens": 4,
+            "score": 1.0,
+        }
+        scored = [block]
+
+        compressed = _render(lines, scored, {0}, citations=False)
+        preferred = _kept_source_indices(
+            lines, source, scored, {0}, _render_block_order(scored, {0}, False)
+        )
+        restored = _restore_source_line_endings(compressed, source, preferred)
+
+        self.assertEqual(block.get("render_end"), 4)
+        self.assertIn("needle code\nshared\r\n```", restored)
+        self.assertTrue(restored.startswith("shared\n```\n"))
+
+    def test_fact_floor_restored_duplicate_uses_its_source_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertEqual(result.compressed_text.count("setting = 1"), 1)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
     def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
         parts = [
             "shared\r\nneedle0 unique fact\r\n",

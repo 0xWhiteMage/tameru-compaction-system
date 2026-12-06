@@ -25,6 +25,7 @@ import time
 import unicodedata
 import warnings
 import dataclasses
+import difflib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -1117,7 +1118,8 @@ def _kept_source_indices(
     for block in block_order:
         if block["id"] not in kept:
             continue
-        for index in range(block["start"], block["end"] + 1):
+        end = block.get("render_end", block["end"])
+        for index in range(block["start"], end + 1):
             if index >= len(row_map):
                 continue
             source_index = row_map[index]
@@ -1139,8 +1141,43 @@ def _source_endings_by_line(source_lines: list[tuple[str, str]]) -> dict[str, st
     return endings
 
 
+def _inserted_indices_after_edit(
+    before: str,
+    after: str,
+    source_lines: list[tuple[str, str]],
+    added_indices: list[int],
+) -> list[int | None]:
+    """Output-line source indexes for original rows inserted by the fact floor."""
+    before_lines = before.split("\n")
+    after_lines = after.split("\n")
+    if len(before_lines) * len(after_lines) > 4_000_000:
+        return [None] * len(after_lines)
+    added_by_key: dict[str, list[int]] = collections.defaultdict(list)
+    for source_index in added_indices:
+        if source_index < len(source_lines):
+            added_by_key[strip_ansi(source_lines[source_index][0])].append(source_index)
+    after_indices: list[int | None] = [None] * len(after_lines)
+    matcher = difflib.SequenceMatcher(
+        None,
+        [strip_ansi(line) for line in before_lines],
+        [strip_ansi(line) for line in after_lines],
+        autojunk=False,
+    )
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        for position in range(j1, j2):
+            key = strip_ansi(after_lines[position])
+            if added_by_key.get(key):
+                after_indices[position] = added_by_key[key].pop(0)
+    return after_indices
+
+
 def _restore_source_line_endings(
-    output: str, source: str, preferred_indices: list[int] | None = None
+    output: str,
+    source: str,
+    preferred_indices: list[int] | None = None,
+    output_indices: list[int | None] | None = None,
 ) -> str:
     """Restore each recognizable output line's own source ending.
 
@@ -1163,9 +1200,13 @@ def _restore_source_line_endings(
     for output_index, (content, current_ending) in enumerate(output_lines):
         ending: str | None = None
         key = strip_ansi(content)
+        if output_indices is not None and output_index < len(output_indices):
+            source_index = output_indices[output_index]
+            if source_index is not None and source_index < len(source_lines):
+                ending = source_lines[source_index][1]
         preferred = preferred_positions.get(key, [])
         at = preferred_offsets.get(key, 0)
-        if len(preferred) == output_counts[key] and at < len(preferred):
+        if ending is None and len(preferred) == output_counts[key] and at < len(preferred):
             source_index = preferred[at]
             ending = source_lines[source_index][1]
             preferred_offsets[key] = at + 1
@@ -4584,7 +4625,8 @@ def _eq_assignment_line(ln: str) -> bool:
 def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int | None,
                       scored=None, kept_ids=None, min_savings_ratio=None,
                       original_text=None, adapter_info=None,
-                      non_evictable_lines: set[str] | None = None) -> str:
+                      non_evictable_lines: set[str] | None = None,
+                      restored_indices: list[int] | None = None) -> str:
     """Floor in selection: protected fact lines the render left out are appended as whole original
     lines — at most ``_FACT_FLOOR_MAX_LINES`` lines and ``_FACT_FLOOR_RATIO`` of the extract's
     character budget (of the unprotected extract's length when there is no explicit budget).
@@ -4778,6 +4820,8 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             kept_fps.add(fp)
     if not chosen:
         return compressed
+    if restored_indices is not None:
+        restored_indices.extend(f[0] for f in sorted(chosen, key=lambda f: f[0]))
     # Each restored setting goes back inside its own section — mid-document
     # when the section survived, under a re-emitted header when it did not —
     # never bare at the end where it would read as the last section's value.
@@ -10864,6 +10908,8 @@ def _render(
                     end = j
                     break
                 j += 1
+        if end != b["end"]:
+            b["render_end"] = end
         # Verbatim regions are exempt from the oversized-line window: a pinned
         # block must come back byte-for-byte (the pin gate compares exact
         # source), and rewriting text inside an intact fence presents altered
@@ -15730,11 +15776,26 @@ def _compress_context_impl(
     # outside the S5 exemptions removed it — e.g. the env-dump reducer stripping a secret-keyed
     # assignment) is not restored: the floor fixes selection losses, never safety deletions.
     non_evictable_lines: set[str] | None = None
+    newline_source_lines: list[tuple[str, str]] | None = None
+    newline_preferred_indices: list[int] | None = None
+    newline_output_indices: list[int | None] | None = None
     if plain_source_output and _uses_mixed_newlines(caller_text):
-        source_endings = _source_endings_by_line(_lines_with_endings(caller_text))
+        newline_source_lines = _lines_with_endings(caller_text)
+        source_endings = _source_endings_by_line(newline_source_lines)
         non_evictable_lines = {
             line for line, ending in source_endings.items() if ending is None
         }
+        newline_preferred_indices = _kept_source_indices(
+            lines,
+            caller_text,
+            scored,
+            kept,
+            _render_block_order(
+                scored,
+                kept,
+                bool(reorder_best) and adapter_info is None and not structural_collapse_only,
+            ),
+        )
 
     # Never on a fail-open (the floor alone never decides the verdict): the cost gates below still
     # judge the result, so an extract plus the floor that misses min_savings_ratio fails open under
@@ -15763,12 +15824,25 @@ def _compress_context_impl(
         ]
         if floor_pool:
             budget_chars = int(budget_ratio * len(caller_text)) if budget_ratio else None
+            before_floor = compressed
+            restored_source_indices: list[int] = []
             compressed = _apply_fact_floor(
                 compressed=compressed, facts=floor_pool, query=query or "",
                 budget_chars=budget_chars, scored=scored, kept_ids=kept,
                 min_savings_ratio=min_savings_ratio, original_text=original_text,
                 adapter_info=adapter_info, non_evictable_lines=non_evictable_lines,
+                restored_indices=restored_source_indices,
             )
+            if (
+                compressed != before_floor
+                and newline_source_lines is not None
+            ):
+                newline_output_indices = _inserted_indices_after_edit(
+                    before_floor,
+                    compressed,
+                    newline_source_lines,
+                    restored_source_indices,
+                )
 
     # v1.4.0 (E3): for content routed as a log, report how many level-tagged
     # error fingerprints survive. The engine keeps one exemplar per
@@ -15791,6 +15865,8 @@ def _compress_context_impl(
     body_empty = not compressed.strip()
     if tool_meta_line and not fail_open:
         compressed = tool_meta_line + compressed
+        if newline_output_indices is not None:
+            newline_output_indices = [None] + newline_output_indices
 
     original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall = _apply_cost_gates(
         adapter_info=adapter_info, caller_text=caller_text, compressed=compressed,
@@ -15822,17 +15898,8 @@ def _compress_context_impl(
         compressed = _restore_source_line_endings(
             compressed,
             caller_text,
-            _kept_source_indices(
-                lines,
-                caller_text,
-                scored,
-                kept,
-                _render_block_order(
-                    scored,
-                    kept,
-                    bool(reorder_best) and adapter_info is None and not structural_collapse_only,
-                ),
-            ),
+            newline_preferred_indices,
+            newline_output_indices,
         )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
