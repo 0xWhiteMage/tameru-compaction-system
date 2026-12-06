@@ -16,11 +16,11 @@ _OUTCOME_ERR_ANY_RE = re.compile(
 )
 _OUTCOME_INERT_ERROR_COUNT_RE = re.compile(
     r"(?i)(?<![\w])(?P<kq>[\"'])?(?:\w+[_.-])?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
-    r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)|(?:false|null)(?(ivq)(?P=ivq))(?![\w]|\.\d))\s*,?"
+    r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)(?(ivq)(?P=ivq))|(?:false|null)(?(ivq)(?P=ivq))(?![\w]|\.\d))\s*,?"
 )
 _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE = re.compile(
     r"(?i)(?<![\w])(?P<kq>[\"'])?(?:\w+[_.-])?(?:errors?|warnings?|failures?|failed|exceptions?)[\"']?"
-    r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)|(?:false|null)(?(ivq)(?P=ivq))(?=\s*$|\s+#))\s*,?"
+    r"\s*[:=]\s*(?P<ivq>[\"'])?(?:[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?(?![\w]|\.\d)(?(ivq)(?P=ivq))|(?:false|null)(?(ivq)(?P=ivq))(?=\s*$|\s+#))\s*,?"
 )
 _OUTCOME_STRUCTURED_LINE_RE = re.compile(r"[{\[]|<[A-Za-z]")
 

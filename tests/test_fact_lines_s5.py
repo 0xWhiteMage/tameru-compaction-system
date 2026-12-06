@@ -557,6 +557,10 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('{"errors": null, "details": {"msg": "a \\"} b"}}')
     assert not cc._outcome_is_error_line('[x: 1, errors: null,]')
     assert not cc._outcome_is_error_line('<_check failed="false"/>')
+    assert not cc._outcome_is_error_line('<testcase failed="0"/>')
+    assert cc._outcome_is_error_line('<testcase failed="1"/>')
+    assert cc._outcome_strip_inert_counts('<testcase failed="0"/>') == '<testcase />'
+    assert cc._outcome_strip_inert_counts('<testcase errors="0" name="x"/>') == '<testcase name="x"/>'
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
