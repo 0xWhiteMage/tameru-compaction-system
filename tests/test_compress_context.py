@@ -1127,6 +1127,45 @@ class LineEndingPreservationTests(unittest.TestCase):
 
         self.assertEqual(restored, output)
 
+    def test_incomplete_duplicate_provenance_keeps_renderer_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "shared\r\nnoise\nshared\n"
+        output = "shared\n"
+
+        restored = _restore_source_line_endings(output, source, [0, 2])
+
+        self.assertEqual(restored, output)
+
+    def test_fact_floor_does_not_evict_conflicting_newline_duplicate(self):
+        from tameru.compress_context import _apply_fact_floor
+
+        original = "shared\nshared\nmissing = 1"
+        scored = [
+            {
+                "id": 0,
+                "score": 0.1,
+                "text": "shared\nshared",
+                "entity_hits": 0,
+                "term_hits": 0,
+            }
+        ]
+        facts = [(2, "missing", "1", "missing = 1")]
+
+        out = _apply_fact_floor(
+            compressed="shared\nshared",
+            facts=facts,
+            query="missing",
+            budget_chars=None,
+            scored=scored,
+            kept_ids={0},
+            min_savings_ratio=0.99,
+            original_text=original,
+            non_evictable_lines={"shared"},
+        )
+
+        self.assertEqual(out.count("shared"), 2)
+
     def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
         parts = [
             "shared\r\nneedle0 unique fact\r\n",

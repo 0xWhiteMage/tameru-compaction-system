@@ -1127,6 +1127,18 @@ def _kept_source_indices(
     return indices
 
 
+def _source_endings_by_line(source_lines: list[tuple[str, str]]) -> dict[str, str | None]:
+    """Line ending by ANSI-stripped text; ``None`` when repeats conflict."""
+    endings: dict[str, str | None] = {}
+    for content, ending in source_lines:
+        key = strip_ansi(content)
+        if key not in endings:
+            endings[key] = ending
+        elif endings[key] != ending:
+            endings[key] = None
+    return endings
+
+
 def _restore_source_line_endings(
     output: str, source: str, preferred_indices: list[int] | None = None
 ) -> str:
@@ -1134,23 +1146,18 @@ def _restore_source_line_endings(
 
     Engine-written lines have no source counterpart and keep the ending the
     renderer already gave them. Repeated source lines with conflicting endings
-    are ambiguous, so only occurrence-order matches or unambiguous endings are
-    restored."""
+    are ambiguous, so only complete emission-order provenance or unambiguous
+    endings are restored."""
     source_lines = _lines_with_endings(source)
     output_lines = _lines_with_endings(output)
     if not source_lines or not output_lines:
         return output
-    endings: dict[str, str | None] = {}
-    for index, (content, ending) in enumerate(source_lines):
-        key = strip_ansi(content)
-        if key not in endings:
-            endings[key] = ending
-        elif endings[key] != ending:
-            endings[key] = None
+    endings = _source_endings_by_line(source_lines)
     preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
     if preferred_indices is not None:
         for source_index in preferred_indices:
             preferred_positions[strip_ansi(source_lines[source_index][0])].append(source_index)
+    output_counts = collections.Counter(strip_ansi(content) for content, _ in output_lines)
     preferred_offsets: dict[str, int] = {}
     restored: list[str] = []
     for output_index, (content, current_ending) in enumerate(output_lines):
@@ -1158,7 +1165,7 @@ def _restore_source_line_endings(
         key = strip_ansi(content)
         preferred = preferred_positions.get(key, [])
         at = preferred_offsets.get(key, 0)
-        if at < len(preferred):
+        if len(preferred) == output_counts[key] and at < len(preferred):
             source_index = preferred[at]
             ending = source_lines[source_index][1]
             preferred_offsets[key] = at + 1
@@ -4576,7 +4583,8 @@ def _eq_assignment_line(ln: str) -> bool:
 
 def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int | None,
                       scored=None, kept_ids=None, min_savings_ratio=None,
-                      original_text=None, adapter_info=None) -> str:
+                      original_text=None, adapter_info=None,
+                      non_evictable_lines: set[str] | None = None) -> str:
     """Floor in selection: protected fact lines the render left out are appended as whole original
     lines — at most ``_FACT_FLOOR_MAX_LINES`` lines and ``_FACT_FLOOR_RATIO`` of the extract's
     character budget (of the unprotected extract's length when there is no explicit budget).
@@ -4589,7 +4597,9 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
     paid for by evicting the lowest-scored rendered lines first, so a borderline extract keeps its
     verdict instead of amplifying a small restore into a fail-open. Marker/adaptor lines (render
     output that never was an original line) are never eviction candidates; when nothing evictable
-    remains the append stands and the cost gate decides, exactly as before."""
+    remains the append stands and the cost gate decides, exactly as before.
+    ``non_evictable_lines`` names ANSI-stripped source rows whose exact byte
+    provenance must survive for later line-ending restoration."""
     kept = compressed.split("\n")
     orig_index = {ln: i for i, ln in enumerate(original_text.split("\n"))} if original_text else None
     orig_first_index = _first_line_index(original_text)
@@ -4869,6 +4879,10 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
             and ln not in span_texts
             and not _OUTCOME_ERR_NEAR_RE.search(ln)
             and not _is_trust_risk_line(ln)
+            and (
+                non_evictable_lines is None
+                or strip_ansi(ln) not in non_evictable_lines
+            )
         ),
         key=lambda i: (line_score[rendered[i]], i),
     )
@@ -15715,6 +15729,13 @@ def _compress_context_impl(
     # the selection go back as whole original lines. A fact line that never reached `lines` (a stage
     # outside the S5 exemptions removed it — e.g. the env-dump reducer stripping a secret-keyed
     # assignment) is not restored: the floor fixes selection losses, never safety deletions.
+    non_evictable_lines: set[str] | None = None
+    if plain_source_output and _uses_mixed_newlines(caller_text):
+        source_endings = _source_endings_by_line(_lines_with_endings(caller_text))
+        non_evictable_lines = {
+            line for line, ending in source_endings.items() if ending is None
+        }
+
     # Never on a fail-open (the floor alone never decides the verdict): the cost gates below still
     # judge the result, so an extract plus the floor that misses min_savings_ratio fails open under
     # the existing rule.
@@ -15746,7 +15767,7 @@ def _compress_context_impl(
                 compressed=compressed, facts=floor_pool, query=query or "",
                 budget_chars=budget_chars, scored=scored, kept_ids=kept,
                 min_savings_ratio=min_savings_ratio, original_text=original_text,
-                adapter_info=adapter_info,
+                adapter_info=adapter_info, non_evictable_lines=non_evictable_lines,
             )
 
     # v1.4.0 (E3): for content routed as a log, report how many level-tagged
