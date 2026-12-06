@@ -25,7 +25,6 @@ import time
 import unicodedata
 import warnings
 import dataclasses
-import difflib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -1141,36 +1140,27 @@ def _source_endings_by_line(source_lines: list[tuple[str, str]]) -> dict[str, st
     return endings
 
 
-def _inserted_indices_after_edit(
-    before: str,
-    after: str,
+def _inserted_indices_in_output(
+    output: str,
     source_lines: list[tuple[str, str]],
     added_indices: list[int],
 ) -> list[int | None]:
-    """Output-line source indexes for original rows inserted by the fact floor."""
-    before_lines = before.split("\n")
-    after_lines = after.split("\n")
-    if len(before_lines) * len(after_lines) > 4_000_000:
-        return [None] * len(after_lines)
+    """Output-line source indexes for original rows inserted by the fact floor.
+
+    A floor candidate is chosen only when its exact text is absent from the
+    pre-floor extract, so every matching output row is one of those inserts.
+    """
+    output_lines = output.split("\n")
     added_by_key: dict[str, list[int]] = collections.defaultdict(list)
     for source_index in added_indices:
         if source_index < len(source_lines):
             added_by_key[strip_ansi(source_lines[source_index][0])].append(source_index)
-    after_indices: list[int | None] = [None] * len(after_lines)
-    matcher = difflib.SequenceMatcher(
-        None,
-        [strip_ansi(line) for line in before_lines],
-        [strip_ansi(line) for line in after_lines],
-        autojunk=False,
-    )
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        for position in range(j1, j2):
-            key = strip_ansi(after_lines[position])
-            if added_by_key.get(key):
-                after_indices[position] = added_by_key[key].pop(0)
-    return after_indices
+    output_indices: list[int | None] = [None] * len(output_lines)
+    for position, content in enumerate(output_lines):
+        key = strip_ansi(content)
+        if added_by_key.get(key):
+            output_indices[position] = added_by_key[key].pop(0)
+    return output_indices
 
 
 def _restore_source_line_endings(
@@ -10657,6 +10647,8 @@ def _render(
 ) -> str:
     chronological_blocks: list[dict[str, Any]] | None = None
     block_starts: list[int] = []
+    for block in blocks:
+        block.pop("render_end", None)
     order = _render_block_order(blocks, kept, reorder_best)
     chronological = not (reorder_best and len(order) >= 3)
     # v1.4.0 (E8): a caller-supplied gap marker replaces EVERY gap marker
@@ -15837,8 +15829,7 @@ def _compress_context_impl(
                 compressed != before_floor
                 and newline_source_lines is not None
             ):
-                newline_output_indices = _inserted_indices_after_edit(
-                    before_floor,
+                newline_output_indices = _inserted_indices_in_output(
                     compressed,
                     newline_source_lines,
                     restored_source_indices,
