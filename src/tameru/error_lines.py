@@ -74,7 +74,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
         tag_at[i] = 1 if tag else 0
         quoted_at[i] = 1 if quote else 0
         if quote:
-            if ch == "\\" and not tag and i + 1 < n:
+            if ch == "\\" and quote == '"' and not tag and i + 1 < n:
                 depth_at[i + 1] = depth
                 kind_at[i + 1] = kind_at[i]
                 tag_at[i + 1] = tag_at[i]
@@ -154,7 +154,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
                 quoted_at[k] = quoted_at[i]
             i = jump
             continue
-        elif ch == "<" and i + 1 < n and (ln[i + 1].isalpha() or ln[i + 1] == "_"):
+        elif ch == "<" and depth == 0 and i + 1 < n and (ln[i + 1].isalpha() or ln[i + 1] == "_"):
             tag = True
         i += 1
     depth_at[n] = depth
@@ -176,7 +176,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
     return in_brace, in_tag, kind_at
 
 
-def _outcome_next_flow_field(ln: str, i: int) -> bool:
+def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
     """True when position ``i`` begins a recognisable flow member: a quoted or bare
     key, a separator, and a scalar value that ends at a member separator, the
     closing delimiter or the end of the line. Prose continuations fail because
@@ -188,7 +188,7 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         q = ln[i]
         i += 1
         while i < n and ln[i] != q:
-            if ln[i] == "\\":
+            if ln[i] == "\\" and q == '"':
                 i += 1
             i += 1
         if i >= n:
@@ -211,7 +211,7 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         q = ln[i]
         i += 1
         while i < n and ln[i] != q:
-            if ln[i] == "\\":
+            if ln[i] == "\\" and q == '"':
                 i += 1
             i += 1
         if i >= n:
@@ -224,7 +224,7 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         while i < n and stack2:
             c2 = ln[i]
             if q:
-                if c2 == "\\":
+                if c2 == "\\" and q == '"':
                     i += 1
                 elif c2 == q:
                     q = ""
@@ -247,7 +247,12 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
             return False
     while i < n and ln[i] in " \t":
         i += 1
-    return i >= n or ln[i] in ",}]"
+    if i >= n or ln[i] == ",":
+        return True
+    if ln[i] in "}]":
+        want = "}" if kind == "{" else "]"
+        return ln[i] == want if kind else True
+    return False
 
 
 def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearray", in_tag: "bytearray", kind_at: "bytearray") -> bool:
@@ -272,7 +277,7 @@ def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearra
             while after < len(ln) and ln[after] in " \t":
                 after += 1
             trailing = after < len(ln) and ln[after] in "}]"
-            if not trailing and not _outcome_next_flow_field(ln, nxt + 1):
+            if not trailing and not _outcome_next_flow_field(ln, nxt + 1, chr(kind_at[pos]) if kind_at[pos] else ""):
                 return False
         if nxt < len(ln) and ln[nxt] in "}]":
             want = "}" if kind_at[pos] == ord("{") else "]"
