@@ -6,6 +6,7 @@ These tests define the contract. They do not call SuperCompress.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 
@@ -1061,6 +1062,35 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertFalse(result.fail_open)
         self.assertIn("[omitted]", result.compressed_text)
         self.assertIn("needle payload\n\r\n```\n", result.compressed_text)
+
+    def test_colliding_gap_marker_does_not_inherit_source_row_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nshared\n"
+            + noise
+            + "\nshared\r\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.08,
+            gap_marker=lambda omitted, total: "shared",
+        )
+
+        self.assertFalse(result.fail_open)
+        endings = []
+        pos = 0
+        for match in re.finditer(r"\r\n|\r|\n", result.compressed_text):
+            row = result.compressed_text[pos:match.start()]
+            if row == "shared":
+                endings.append(match.group(0))
+            pos = match.end()
+        self.assertEqual(endings, ["\n", "\r\n"])
 
     def test_bare_cr_gap_marker_does_not_shift_following_row_provenance(self):
         noise = "\n".join(f"noise filler {i}" for i in range(140))

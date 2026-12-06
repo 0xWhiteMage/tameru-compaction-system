@@ -1269,14 +1269,17 @@ def _restore_source_line_endings(
             preferred_positions[strip_ansi(source_lines[source_index][0])].append(source_index)
     output_counts = collections.Counter(strip_ansi(content) for content, _ in output_lines)
     positional_counts: collections.Counter[str] = collections.Counter()
+    unpositioned_counts: collections.Counter[str] = collections.Counter()
     if output_indices is not None:
-        for position, source_index in enumerate(output_indices):
-            if (
-                position < len(output_lines)
-                and source_index is not None
-                and source_index < len(source_lines)
-            ):
-                positional_counts[strip_ansi(output_lines[position][0])] += 1
+        for position in range(len(output_lines)):
+            source_index = (
+                output_indices[position] if position < len(output_indices) else None
+            )
+            key = strip_ansi(output_lines[position][0])
+            if source_index is not None and source_index < len(source_lines):
+                positional_counts[key] += 1
+            else:
+                unpositioned_counts[key] += 1
     preferred_offsets: dict[str, int] = {}
     restored: list[str] = []
     for output_index, (content, current_ending) in enumerate(output_lines):
@@ -1290,6 +1293,7 @@ def _restore_source_line_endings(
         at = preferred_offsets.get(key, 0)
         if (
             ending is None
+            and not unpositioned_counts[key]
             and len(preferred) == output_counts[key] - positional_counts[key]
             and at < len(preferred)
         ):
