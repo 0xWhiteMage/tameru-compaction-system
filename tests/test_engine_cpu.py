@@ -21,6 +21,7 @@ import pytest
 from tameru import compress_context as cc
 from tameru import folding
 from tameru import format_adapters as fa
+from tameru import supersession as ss
 from tameru.compress_context import compress_context
 from tameru import content_cache as cc_content_cache
 from tameru.content_cache import content_key
@@ -449,6 +450,46 @@ def test_threads_sharing_the_memos_get_the_same_answers():
     for th in pool:
         th.join()
     assert not failures
+
+
+def test_supersession_document_scans_are_shared_within_one_compression(monkeypatch):
+    cc._clear_memos()
+    document_calls = Counter(monkeypatch, ss, "_document_scopes_uncached")
+    line_calls = Counter(monkeypatch, ss, "_line_scopes_uncached")
+    text = "\n".join(f"key_{i} = value_{i}" for i in range(80))
+    token = ss._begin_scan_cache()
+    try:
+        ss._document_scopes(text)
+        ss._document_scopes(text)
+        ss._line_scopes(text, {})
+        ss._line_scopes(text, {})
+    finally:
+        ss._end_scan_cache(token)
+    assert document_calls.calls == 1
+    assert line_calls.calls == 1
+
+
+
+def test_public_compression_opens_and_resets_supersession_scan_cache(monkeypatch):
+    document_calls = Counter(monkeypatch, ss, "_document_scopes_uncached")
+    line_calls = Counter(monkeypatch, ss, "_line_scopes_uncached")
+    text = "\n".join((
+        "[server]",
+        "server_port=8000",
+        "timeout_ms = 100",
+        "timeout_ms = 200",
+        *(f"ordinary filler row {i}" for i in range(200)),
+    ))
+    expected = "[server]\nserver_port=8000\ntimeout_ms = 200"
+
+    for round_ in range(2):
+        cc._clear_memos()
+        document_calls.calls = line_calls.calls = 0
+        result = compress_context(text, "timeout_ms", **KW)
+        assert result.compressed_text == expected
+        assert not result.fail_open
+        assert document_calls.calls == 1, f"round {round_}: both document users share one scan"
+        assert line_calls.calls == 1, f"round {round_}: both line-scope users share one scan"
 
 
 # --- 1.10.0: early exit and probe cap (work counts) ----------------------------
