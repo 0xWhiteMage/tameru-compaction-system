@@ -176,6 +176,54 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
     return in_brace, in_tag, kind_at
 
 
+def _outcome_next_flow_field(ln: str, i: int) -> bool:
+    """True when position ``i`` begins a recognisable flow member: a quoted or bare
+    key, a separator, and a scalar value that ends at a member separator, the
+    closing delimiter or the end of the line. Prose continuations fail because
+    their words run past the first scalar token."""
+    n = len(ln)
+    while i < n and ln[i] in " \t":
+        i += 1
+    if i < n and ln[i] in "\"'":
+        q = ln[i]
+        i += 1
+        while i < n and ln[i] != q:
+            i += 1
+        if i >= n:
+            return False
+        i += 1
+    else:
+        start = i
+        while i < n and (ln[i].isalnum() or ln[i] in "@$+.-_"):
+            i += 1
+        if i == start:
+            return False
+    while i < n and ln[i] in " \t":
+        i += 1
+    if i >= n or ln[i] not in ":=":
+        return False
+    i += 1
+    while i < n and ln[i] in " \t":
+        i += 1
+    if i < n and ln[i] in "\"'":
+        q = ln[i]
+        i += 1
+        while i < n and ln[i] != q:
+            i += 1
+        if i >= n:
+            return False
+        i += 1
+    else:
+        start = i
+        while i < n and ln[i] not in " \t,}]":
+            i += 1
+        if i == start:
+            return False
+    while i < n and ln[i] in " \t":
+        i += 1
+    return i >= n or ln[i] in ",}]"
+
+
 def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearray", in_tag: "bytearray", kind_at: "bytearray") -> bool:
     """True when the field at ``pos`` belongs to a recognisable JSON object, YAML
     flow mapping or XML tag, and its value is complete: in flow structure the value
@@ -192,6 +240,8 @@ def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearra
         return vend >= len(ln) or ln[vend] in " \t/>"
     if in_brace[pos]:
         if not (nxt >= len(ln) or ln[nxt] in ",}]"):
+            return False
+        if nxt < len(ln) and ln[nxt] == "," and not _outcome_next_flow_field(ln, nxt + 1):
             return False
         if nxt < len(ln) and ln[nxt] in "}]":
             want = "}" if kind_at[pos] == ord("{") else "]"

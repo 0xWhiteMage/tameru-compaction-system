@@ -550,6 +550,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert not cc._outcome_is_error_line('[error: null]')
     assert cc._outcome_is_error_line('[error: null} trailing ]')
     assert cc._outcome_is_error_line('{errors: null] trailing }')
+    assert cc._outcome_is_error_line('[WARNING: null, reason: value missing]')
+    assert cc._outcome_is_error_line('[WARNING: null, the value was missing]')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():

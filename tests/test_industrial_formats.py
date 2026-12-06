@@ -888,6 +888,12 @@ def test_warning_with_punctuation_led_continuation_survives_compaction():
     assert unfinished in result4.compressed_text
     assert quoted_diag in result4.compressed_text
     assert before3 in result4.compressed_text
+    bracketed_comma = '[WARNING: null, reason: value missing]'
+    before4 = "WORKER-DELTA scan context established"
+    text6 = before4 + "\n" + bracketed_comma + "\n" + logs
+    result6 = compress_context(text6, "order 79", ccr=False, citations=False)
+    assert bracketed_comma in result6.compressed_text
+    assert before4 in result6.compressed_text
     decl_diag = 'WARNING: null> check the type definition'
     decl_before = "LOADER-GAMMA boot context established"
     text5 = '<!DOCTYPE t [ <!ENTITY x "a>b"> ]>' + "\n" + decl_before + "\n" + decl_diag + "\n" + logs
