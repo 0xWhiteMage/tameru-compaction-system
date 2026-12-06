@@ -1248,6 +1248,50 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertEqual(result.compressed_text.count("setting = 1"), 1)
         self.assertIn("setting = 1\r\n", result.compressed_text)
 
+    def test_scope_repair_duplicate_header_uses_its_source_ending(self):
+        text = (
+            "[[x]]\nold = 1\n"
+            + "\n".join(f"noise filler {i}" for i in range(150))
+            + "\n[[x]]\r\nneedle_setting = 1\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle_setting",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.1,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[[x]]\r\nneedle_setting = 1", result.compressed_text)
+
+    def test_inlined_gap_rows_use_their_source_endings(self):
+        from tameru.compress_context import InliningGapMarker
+
+        noise = "\n".join(f"noise filler {i}" for i in range(120))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nkeep needleM1\nshared\nshared\r\nkeep needleM2\n"
+            + noise
+            + "\nend needleB\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needleM1 needleM2 needleB",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.2,
+            gap_marker=InliningGapMarker(
+                lambda omitted, total, kind="lines": "m" * 100
+            ),
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("shared\nshared\r\n", result.compressed_text)
+
     def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
         parts = [
             "shared\r\nneedle0 unique fact\r\n",
