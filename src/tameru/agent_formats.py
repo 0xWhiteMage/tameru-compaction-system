@@ -919,7 +919,10 @@ def adapt_grep_lines(
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
-    are kept; a file with none keeps its first ``per_file_cap``. One marker per
+    are kept; a file with none keeps its first ``per_file_cap`` in ordinary
+    grep rows. In input already grouped by path, a file with no hit is omitted
+    once another file hits: its orientation sample cannot justify hiding the
+    hit's source path. One marker per
     run of omitted matches. With no query the regroup is lossless whenever it
     is shorter than the input (otherwise the per-file cap applies).
 
@@ -1039,6 +1042,9 @@ def adapt_grep_lines(
                 saturated_keep[path] = selected
 
     any_hit = [False]
+    query_hit_anywhere = not matcher.empty and any(
+        r.kind == "m" and matcher.hit(r.text) for recs in per_file.values() for r in recs
+    )
 
     def render(keep_all: bool) -> tuple[str, int]:
         out: list[str] = []
@@ -1072,7 +1078,8 @@ def adapt_grep_lines(
                 else:
                     hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
-                    for i in hits or matches[:per_file_cap]:
+                    orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere else []
+                    for i in hits or orient:
                         keep[i] = True
                 for i, r in enumerate(recs):
                     if r.text in protected_bodies:
@@ -1099,6 +1106,8 @@ def adapt_grep_lines(
                         near = keep[i]
                     elif near:
                         keep[i] = True
+            if grouped is not None and query_hit_anywhere and not any(keep):
+                continue
             if gap_marker is not None and not any(keep):
                 out.append(f"{path}  ({_plural(len(matches), 'match')})")
                 cross.extend(recs)

@@ -297,6 +297,15 @@ class TestGrep:
         header = next(lines[i] for i in range(hit - 1, -1, -1) if not lines[i].startswith(" "))
         assert header.startswith("src/pkg/mod2.py  (")
 
+    def test_sparse_path_grouped_rows_keep_the_hit_file(self):
+        rows = []
+        for file_no in range(100):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = compress_context("\n".join(rows), "handler_42", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert result.compressed_text == "src/m42.py  (1 match)\n  L42: def handler_42(): pass"
+
     def test_query_matches_are_kept_grouped_with_counts(self):
         res = adapt_grep_lines(GREP, "where is handler_4 used?", gap_marker=None)
         lines = res.text.split("\n")
