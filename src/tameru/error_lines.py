@@ -255,6 +255,11 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
             i += 1
         if i == start:
             return False
+        if kind == "{":
+            while i + 1 < n and ln[i] == " " and ln[i + 1] not in " \t,}]":
+                i += 1
+                while i < n and ln[i] not in " \t,}]":
+                    i += 1
     while i < n and ln[i] in " \t":
         i += 1
     if i >= n or ln[i] == ",":
