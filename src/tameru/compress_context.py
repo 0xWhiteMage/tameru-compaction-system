@@ -1209,7 +1209,7 @@ def _inserted_indices_in_output(
     A floor candidate is chosen only when its exact text is absent from the
     pre-floor extract, so every matching output row is one of those inserts.
     """
-    output_lines = output.split("\n")
+    output_lines = _PIN_LINE_BREAK_RE.split(output)
     added_by_key: dict[str, list[int]] = collections.defaultdict(list)
     for source_index in added_indices:
         if source_index < len(source_lines):
@@ -16028,9 +16028,9 @@ def _compress_context_impl(
                 )
                 if newline_output_indices is not None:
                     aligned = _positions_after_ordered_insert(
-                        before_floor.split("\n"),
+                        _PIN_LINE_BREAK_RE.split(before_floor),
                         newline_output_indices,
-                        compressed.split("\n"),
+                        _PIN_LINE_BREAK_RE.split(compressed),
                     )
                     newline_output_indices = [
                         inserted if inserted is not None else inherited
