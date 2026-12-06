@@ -1104,3 +1104,15 @@ class LineEndingPreservationTests(unittest.TestCase):
         restored = _restore_source_line_endings(output, source, None)
 
         self.assertEqual(restored, output)
+
+    def test_mixed_newline_crlf_survives_before_recovery_pointer(self):
+        text = (
+            "\n".join(f"noise {i}" for i in range(90))
+            + "\nneedle fact\r\n"
+        )
+
+        result = compress_context(text, "needle fact", ccr=True, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("needle fact\r\n[CC-Retrieve: ", result.compressed_text)
+        self.assertNotIn("needle fact\n[CC-Retrieve: ", result.compressed_text)

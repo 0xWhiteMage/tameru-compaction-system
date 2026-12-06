@@ -13543,7 +13543,12 @@ def _finalize_result_text_and_ccr(
         # already present.
         real_pointer = f"[CC-Retrieve: {pending_ccr_hash}]"
         if real_pointer not in candidate_text:
-            candidate_text = candidate_text.rstrip() + f"\n{real_pointer}\n"
+            final_break = "\n"
+            if candidate_text.endswith("\r\n"):
+                final_break = "\r\n"
+            elif candidate_text.endswith(("\n", "\r")):
+                final_break = candidate_text[-1]
+            candidate_text = candidate_text.rstrip() + f"{final_break}{real_pointer}\n"
 
     if not fail_open and not trust_filtered and estimate_tokens(candidate_text) > original_tokens:
         result_text = caller_text
