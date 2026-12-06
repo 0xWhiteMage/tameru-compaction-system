@@ -1060,7 +1060,7 @@ def _lines_with_endings(text: str) -> list[tuple[str, str]]:
 
 def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] | None:
     """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
-    source_rows = _norm_newlines(source).split("\n")
+    source_rows = _norm_newlines(strip_ansi(source)).split("\n")
     # Paths that end in blank collapsing apply only row-preserving rewrites
     # first; replay those rewrites so the indexes stay aligned.
     compacted = _compact_progress_lines(source_rows)
@@ -1098,7 +1098,10 @@ def _kept_source_indices(
     trailing_empty = len(lines) == source_count + 1 and not lines[-1]
     row_map: list[int] | None = None
     if len(lines) == source_count or trailing_empty:
-        if all(lines[index] == source_lines[index][0] for index in range(source_count)):
+        if all(
+            lines[index] == strip_ansi(source_lines[index][0])
+            for index in range(source_count)
+        ):
             row_map = list(range(len(lines)))
     if row_map is None:
         row_map = _collapsed_blank_source_indices(lines, source)
@@ -1132,39 +1135,34 @@ def _restore_source_line_endings(
     output_lines = _lines_with_endings(output)
     if not source_lines or not output_lines:
         return output
-    positions: dict[str, list[int]] = collections.defaultdict(list)
     endings: dict[str, str | None] = {}
     for index, (content, ending) in enumerate(source_lines):
-        positions[content].append(index)
-        if content not in endings:
-            endings[content] = ending
-        elif endings[content] != ending:
-            endings[content] = None
+        key = strip_ansi(content)
+        if key not in endings:
+            endings[key] = ending
+        elif endings[key] != ending:
+            endings[key] = None
     preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
     if preferred_indices is not None:
         for source_index in preferred_indices:
-            preferred_positions[source_lines[source_index][0]].append(source_index)
-    cursor = 0
+            preferred_positions[strip_ansi(source_lines[source_index][0])].append(source_index)
     preferred_cursor = 0
     restored: list[str] = []
     for content, current_ending in output_lines:
         ending: str | None = None
-        preferred = preferred_positions.get(content, [])
+        key = strip_ansi(content)
+        preferred = preferred_positions.get(key, [])
         at = bisect.bisect_left(preferred, preferred_cursor)
         if at < len(preferred):
             source_index = preferred[at]
             ending = source_lines[source_index][1]
             preferred_cursor = source_index + 1
-            cursor = max(cursor, source_index + 1)
         if ending is None:
-            candidates = positions.get(content, [])
-            at = bisect.bisect_left(candidates, cursor)
-            if at < len(candidates):
-                source_index = candidates[at]
-                ending = source_lines[source_index][1]
-                cursor = source_index + 1
-        if ending is None:
-            ending = endings.get(content)
+            # Without kept-row provenance, a repeated line with conflicting
+            # endings is ambiguous. Guessing by occurrence order can copy a
+            # newline into the wrong physical record; keep the renderer's
+            # ending instead. Unambiguous repeats still resolve here.
+            ending = endings.get(key)
         if ending is None:
             ending = current_ending
         restored.append(content + ending)

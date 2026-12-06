@@ -1084,3 +1084,23 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertFalse(result.fail_open)
         self.assertIn("target fact device-77", result.compressed_text)
         self.assertNotIn("\r", result.compressed_text)
+
+    def test_colored_duplicate_uses_its_own_source_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "\x1b[31mduplicate\x1b[0m\r\nnoise\nduplicate"
+        output = "duplicate\nnoise\n"
+
+        restored = _restore_source_line_endings(output, source, [0, 1])
+
+        self.assertEqual(restored, "duplicate\r\nnoise\n")
+
+    def test_conflicting_duplicate_without_provenance_keeps_renderer_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "shared\r\nDROPPED\nfiller\nshared\nTARGET\n"
+        output = "shared\nTARGET\n"
+
+        restored = _restore_source_line_endings(output, source, None)
+
+        self.assertEqual(restored, output)
