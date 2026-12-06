@@ -17,7 +17,7 @@ The restrictions are checked three ways:
 | Where | How the engine is used | What that means for engine code |
 |---|---|---|
 | **Hermes Agent** | The [Hermes plugin](https://github.com/0xWhiteMage/hermes-tameru-plugin) vendors `src/tameru` byte for byte and imports it in the same process as Hermes. Hermes lists the plugin in its catalogue at one exact commit, after a human review. | The engine is imported next to Hermes' own code, so it must not touch anything outside its arguments, must be the standard library only, and must be identical to what was reviewed. |
-| **DeepSeek Harness** | The plugin starts the engine as a separate Python worker through the Harness's managed-subprocess service: `python -I -B -P`, a fixed list of request fields, `ccr=False`, no log directory, no network options, UTF-8 pipes. | Every module must import with no site-packages and no user site. The engine must work fully with the recovery cache off. |
+| **DeepSeek Harness** | The plugin starts the engine as a separate Python worker through the Harness's managed-subprocess service: `python -I -B -S`, a fixed list of request fields, `ccr=False`, no log directory, no network options, UTF-8 pipes. | Every module must import with no site-packages and no user site. The engine must work fully with the recovery cache off. |
 | **Anywhere else** | The Python function, the `tameru-compress` command or the transcript adapter. | The same rules: a harness can embed us at any time. |
 
 What follows from the three: the engine is **Python 3.10 or later, standard library only**, **deterministic**, **fails open**, takes
