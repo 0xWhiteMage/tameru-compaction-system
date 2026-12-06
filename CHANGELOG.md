@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: successful plain-text extraction preserves uniform CRLF output and restores each selected source line's own ending in mixed LF/CRLF input, while exact fail-open output remains unchanged.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance

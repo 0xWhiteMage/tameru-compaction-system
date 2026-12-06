@@ -1034,6 +1034,143 @@ def _norm_newlines(text: str) -> str:
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
+def _uses_uniform_crlf(text: str) -> bool:
+    """Whether every line ending in ``text`` is CRLF."""
+    crlf = text.count("\r\n")
+    return crlf > 0 and text.count("\n") == crlf and text.count("\r") == crlf
+
+
+def _uses_mixed_newlines(text: str) -> bool:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    return (crlf > 0) + (lf > 0) + (cr > 0) > 1
+
+
+def _lines_with_endings(text: str) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _PIN_LINE_BREAK_RE.finditer(text):
+        lines.append((text[start:match.start()], match.group(0)))
+        start = match.end()
+    if start < len(text):
+        lines.append((text[start:], ""))
+    return lines
+
+
+def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] | None:
+    """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
+    source_rows = _norm_newlines(source).split("\n")
+    # Paths that end in blank collapsing apply only row-preserving rewrites
+    # first; replay those rewrites so the indexes stay aligned.
+    compacted = _compact_progress_lines(source_rows)
+    row_variants = [compacted]
+    folded = _fold_repeated_sentences(compacted)
+    if folded != compacted:
+        row_variants.append(folded)
+
+    for rows in row_variants:
+        collapsed: list[str] = []
+        mapping: list[int] = []
+        blanks = 0
+        for source_index, line in enumerate(rows):
+            if not line.strip():
+                blanks += 1
+                if blanks > 1:
+                    continue
+            else:
+                blanks = 0
+            collapsed.append(line)
+            mapping.append(source_index)
+        if collapsed == lines:
+            return mapping
+    return None
+
+
+def _kept_source_indices(
+    lines: list[str], source: str, scored: list[dict[str, Any]] | None, kept: set[int]
+) -> list[int] | None:
+    """Original row indexes emitted from kept blocks when their source rows are traceable."""
+    if scored is None:
+        return None
+    source_lines = _lines_with_endings(source)
+    source_count = len(source_lines)
+    trailing_empty = len(lines) == source_count + 1 and not lines[-1]
+    row_map: list[int] | None = None
+    if len(lines) == source_count or trailing_empty:
+        if all(lines[index] == source_lines[index][0] for index in range(source_count)):
+            row_map = list(range(len(lines)))
+    if row_map is None:
+        row_map = _collapsed_blank_source_indices(lines, source)
+    if row_map is None:
+        return None
+    indices: list[int] = []
+    seen: set[int] = set()
+    for block in sorted(scored, key=lambda item: item["start"]):
+        if block["id"] not in kept:
+            continue
+        for index in range(block["start"], block["end"] + 1):
+            if index >= len(row_map):
+                continue
+            source_index = row_map[index]
+            if source_index < source_count and source_index not in seen:
+                seen.add(source_index)
+                indices.append(source_index)
+    return indices
+
+
+def _restore_source_line_endings(
+    output: str, source: str, preferred_indices: list[int] | None = None
+) -> str:
+    """Restore each recognizable output line's own source ending.
+
+    Engine-written lines have no source counterpart and keep the ending the
+    renderer already gave them. Repeated source lines with conflicting endings
+    are ambiguous, so only occurrence-order matches or unambiguous endings are
+    restored."""
+    source_lines = _lines_with_endings(source)
+    output_lines = _lines_with_endings(output)
+    if not source_lines or not output_lines:
+        return output
+    positions: dict[str, list[int]] = collections.defaultdict(list)
+    endings: dict[str, str | None] = {}
+    for index, (content, ending) in enumerate(source_lines):
+        positions[content].append(index)
+        if content not in endings:
+            endings[content] = ending
+        elif endings[content] != ending:
+            endings[content] = None
+    preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
+    if preferred_indices is not None:
+        for source_index in preferred_indices:
+            preferred_positions[source_lines[source_index][0]].append(source_index)
+    cursor = 0
+    preferred_cursor = 0
+    restored: list[str] = []
+    for content, current_ending in output_lines:
+        ending: str | None = None
+        preferred = preferred_positions.get(content, [])
+        at = bisect.bisect_left(preferred, preferred_cursor)
+        if at < len(preferred):
+            source_index = preferred[at]
+            ending = source_lines[source_index][1]
+            preferred_cursor = source_index + 1
+            cursor = max(cursor, source_index + 1)
+        if ending is None:
+            candidates = positions.get(content, [])
+            at = bisect.bisect_left(candidates, cursor)
+            if at < len(candidates):
+                source_index = candidates[at]
+                ending = source_lines[source_index][1]
+                cursor = source_index + 1
+        if ending is None:
+            ending = endings.get(content)
+        if ending is None:
+            ending = current_ending
+        restored.append(content + ending)
+    return "".join(restored)
+
+
 _CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
 _CL_FENCE_RE = re.compile(r"^(```|~~~)")
 _CL_TRACE_RE = re.compile(
@@ -15315,6 +15452,15 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
+    # lines are caller source text. Re-emit successful extracts with the
+    # caller's uniform newline convention instead of silently transliterating
+    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
+    # escapes can introduce semantic LF characters that were never CRLF line
+    # endings in the serialized caller text. Decide only after artifact
+    # cleanup has had a chance to recover an envelope hidden behind noise.
+    plain_source_output = not pin_payload.wrapped and not tool_payload.wrapped
+    preserve_crlf_output = plain_source_output and _uses_uniform_crlf(caller_text)
     # JSON-decoded control bytes are payload text too: the outer strip ran before
     # decoding, when they were still spelled ``\u001b``. Keep the working copy in
     # the same ANSI-free spelling plain tool output already uses.
@@ -15634,12 +15780,22 @@ def _compress_context_impl(
         scored=scored, secret_in_input=secret_in_input, source_pin_loss=source_pin_loss,
         structural_collapse_only=structural_collapse_only,
     )
+    if plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
+        compressed = _restore_source_line_endings(
+            compressed,
+            caller_text,
+            _kept_source_indices(lines, caller_text, scored, kept),
+        )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, compressed=compressed, fail_open=fail_open, kept=kept, line_keep=line_keep,
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
+    if preserve_crlf_output and not fail_open:
+        # Custom markers and cache framing can already carry CRLF. Convert
+        # only bare LF endings; blindly prefixing every LF doubles the CR.
+        result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

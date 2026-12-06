@@ -912,3 +912,175 @@ class WeakQueryFloorTests(unittest.TestCase):
         self.assertGreaterEqual(kept_middle, 5,
                                 f"Only {kept_middle}/10 middle facts kept; "
                                 f"floor cap may be too high")
+
+
+class LineEndingPreservationTests(unittest.TestCase):
+    def test_uniform_crlf_extract_keeps_crlf_endings(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(text, "important", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("alpha important fact\r\n", result.compressed_text)
+        self.assertIn("noise 0\r\n", result.compressed_text)
+        self.assertNotIn("\n", result.compressed_text.replace("\r\n", ""))
+
+    def test_mixed_newline_extract_restores_each_source_ending(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\nomega important fact\n"
+        )
+
+        result = compress_context(text, "important", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("alpha important fact\r\n", result.compressed_text)
+        self.assertIn("omega important fact\n", result.compressed_text)
+        self.assertIn("noise 0\n", result.compressed_text)
+
+    def test_mixed_newline_blank_collapse_keeps_later_duplicate_source_ending(self):
+        duplicate = "    # duplicate fact"
+        lines = ["def intro():", "    pass", "", duplicate, "", "", "." * 60]
+        for index in range(80):
+            lines.extend((f"def noise_{index}():", f"    return {index}", ""))
+        lines.extend(("def needle_function():", duplicate, "    return NeedleContext42", ""))
+        text = "\n".join(lines).replace(
+            duplicate + "\n\n", duplicate + "\r\n\n", 1
+        )
+
+        result = compress_context(text, "NeedleContext42", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn(duplicate + "\n", result.compressed_text)
+        self.assertNotIn(duplicate + "\r\n", result.compressed_text)
+
+    def test_mixed_newline_unterminated_duplicate_does_not_fuse_recovery_pointer(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact"
+        )
+
+        result = compress_context(text, "needle context", ccr=True, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("duplicate fact\n[CC-Retrieve: ", result.compressed_text)
+        self.assertNotIn("duplicate fact[CC-Retrieve: ", result.compressed_text)
+
+    def test_mixed_newline_cache_wrapper_boundaries_are_not_reused_as_source_lines(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact\n"
+        )
+
+        result = compress_context(
+            text, "needle context", ccr=False, citations=False, cache_prefix=True
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("low-value blocks removed. Use it to answer the user.\n\n--- context ---\n", result.compressed_text)
+        self.assertIn("\n--- end context ---\n</compressed_context>\n", result.compressed_text)
+        self.assertIn("duplicate fact\n", result.compressed_text)
+        self.assertNotIn("duplicate fact\r\n", result.compressed_text)
+
+    def test_mixed_newline_kept_duplicate_uses_later_source_ending(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact\n"
+        )
+
+        result = compress_context(text, "needle context", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("duplicate fact\n", result.compressed_text)
+        self.assertNotIn("duplicate fact\r\n", result.compressed_text)
+
+    def test_uniform_crlf_csv_extract_preserves_record_bytes(self):
+        text = (
+            'id,name,notes\r\n'
+            '1,alpha,"ordinary, record"\r\n'
+            '77,target,"first line\r\nsecond line device-77"\r\n'
+            '120,other,"device-120"\r\n'
+        )
+
+        result = compress_context(text, "device-77", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn('77,target,"first line\r\nsecond line device-77"', result.compressed_text)
+        self.assertTrue(result.compressed_text.startswith('id,name,notes\r\n'))
+        self.assertNotIn("device-120", result.compressed_text)
+
+    def test_uniform_crlf_output_does_not_double_existing_crlf_marker(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(
+            text,
+            "important",
+            ccr=False,
+            citations=False,
+            gap_marker=lambda omitted, total: "MARKER\r\nLINE",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("MARKER\r\nLINE", result.compressed_text)
+        self.assertNotIn("\r\r\n", result.compressed_text)
+
+    def test_uniform_crlf_output_does_not_double_crlf_in_cache_query(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(
+            text,
+            "important\r\nnow",
+            ccr=False,
+            citations=False,
+            cache_prefix=True,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("Answer the question: important\r\nnow", result.compressed_text)
+        self.assertNotIn("\r\r\n", result.compressed_text)
+
+    def test_recovered_crlf_envelope_keeps_decoded_payload_newline_style(self):
+        payload = (
+            "".join(
+                f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+                for i in range(120)
+            )
+            + "target fact device-77\n"
+            + "".join(
+                f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+                for i in range(120, 240)
+            )
+        )
+        envelope = json.dumps({"content": payload, "exit_code": 0}, indent=1).replace("\n", "\r\n")
+        text = "HOST-ARTIFACT\r\n" + envelope + "\r\n"
+
+        result = compress_context(
+            text,
+            "device-77",
+            ccr=False,
+            citations=False,
+            artifact_markers=("HOST-ARTIFACT",),
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("target fact device-77", result.compressed_text)
+        self.assertNotIn("\r", result.compressed_text)
