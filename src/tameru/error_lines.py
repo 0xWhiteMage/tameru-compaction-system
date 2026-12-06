@@ -267,8 +267,13 @@ def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearra
     if in_brace[pos]:
         if not (nxt >= len(ln) or ln[nxt] in ",}]"):
             return False
-        if nxt < len(ln) and ln[nxt] == "," and not _outcome_next_flow_field(ln, nxt + 1):
-            return False
+        if nxt < len(ln) and ln[nxt] == ",":
+            after = nxt + 1
+            while after < len(ln) and ln[after] in " \t":
+                after += 1
+            trailing = after < len(ln) and ln[after] in "}]"
+            if not trailing and not _outcome_next_flow_field(ln, nxt + 1):
+                return False
         if nxt < len(ln) and ln[nxt] in "}]":
             want = "}" if kind_at[pos] == ord("{") else "]"
             if ln[nxt] != want:
