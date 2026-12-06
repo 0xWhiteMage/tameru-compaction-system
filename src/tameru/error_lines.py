@@ -188,6 +188,8 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         q = ln[i]
         i += 1
         while i < n and ln[i] != q:
+            if ln[i] == "\\":
+                i += 1
             i += 1
         if i >= n:
             return False
@@ -209,6 +211,8 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         q = ln[i]
         i += 1
         while i < n and ln[i] != q:
+            if ln[i] == "\\":
+                i += 1
             i += 1
         if i >= n:
             return False
@@ -220,7 +224,9 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         while i < n and stack2:
             c2 = ln[i]
             if q:
-                if c2 == q:
+                if c2 == "\\":
+                    i += 1
+                elif c2 == q:
                     q = ""
             elif c2 in "\"'":
                 q = c2
