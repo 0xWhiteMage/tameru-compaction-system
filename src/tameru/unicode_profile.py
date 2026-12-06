@@ -350,9 +350,7 @@ def _token_units_gen(text: str):
                         yield unit
                 run.append(cluster)
                 run_script = run_script or "latin"
-            elif kind == 2:
-                run.append(cluster)
-            elif kind == 3 and run:
+            elif kind == 2 or kind == 3 and run:
                 run.append(cluster)
             elif kind == 3:
                 _hold_joiner(cluster)

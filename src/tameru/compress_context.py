@@ -52,6 +52,13 @@ from .contract_gates import (
     query_has_distinctive_selectors,
     query_profile,
 )
+from .error_lines import (
+    _OUTCOME_ANOMALY_RE,
+    _OUTCOME_ERR_NEAR_RE,
+    _outcome_is_error_line,
+    _outcome_is_doc_link_line,
+    _outcome_is_frame_line,
+)
 from .folding import fold_lossless, json_brief, mask_template
 from .format_adapters import FILLER_WORDS
 from .gap_kind import call_gap_marker, gap_accepts_kind
@@ -68,6 +75,8 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
+    _begin_scan_cache,
+    _end_scan_cache,
     _comment_only_value,
     _document_headers,
     _document_scopes,
@@ -2233,19 +2242,130 @@ def _fact_superseded_in(
         # not merely unknown positions: veto destructive supersession outright.
         return False
 
-    return any(
-        o != line
-        and _supersedes(
+    def _occurrence_section(entry) -> str | None:
+        """The occurrence's own config section, mirroring ``_line_scopes``: the INI/TOML
+        section name or the YAML parent path. Pairing the section with the resolved
+        occurrence keeps the section-mismatch gate honest — the text-keyed ``ls`` lookup
+        reads whichever occurrence collapsed last, which can be the example copy."""
+        if entry is None or len(entry) < 2:
+            return None
+        return entry[0] or "/".join(p for _i, p in entry[1])
+
+    def _replacement_scope(o: str, line: str | None = None):
+        """Scope of the surviving replacement line ``o``, occurrence-aware.
+
+        A literal line can appear both inside a YAML example and as a live setting;
+        the collapsed text-keyed classification then hides the live occurrence and the
+        replacement never counts. When the retained output provably includes the live
+        occurrence — more surviving copies than data-classified occurrences exist — use
+        that occurrence's own scope. Anything ambiguous keeps the collapsed fallback: a
+        text-only preference would mislabel the example copy when it alone survives."""
+        if scope_of is None:
+            return None, None
+        entry = scope_of.get(o)
+        if entry is None or len(entry) <= 7:
+            return entry, None
+        occurrences = entry[7]
+        if len(occurrences) <= 1:
+            return entry, None
+
+        def _is_data(e) -> bool:
+            # Fenced and other short scope entries are documentation, not settings:
+            # they carry no non-setting flag, but a fenced copy is as much data as a
+            # YAML scalar body — counting it as live would let pure-example survivors
+            # pass for the replacement.
+            return len(e) < 6 or (len(e) > 6 and e[6])
+
+        data_count = sum(1 for e in occurrences if _is_data(e))
+        if data_count == 0 or data_count == len(occurrences):
+            return entry, None
+        surviving = sum(1 for m in marked if m == o)
+        if surviving <= data_count:
+            return entry, None
+        live = [(i, e) for i, e in enumerate(occurrences) if not _is_data(e)]
+        # Surviving copies provably include a live occurrence, but not WHICH one when
+        # several live occurrences differ: identical assignments in different sections
+        # are interchangeable as text, so resolving to an omitted section's scope would
+        # drop that section's stale value on evidence that never reached the output.
+        first = live[0][1]
+        if any((e[0], e[1]) != (first[0], first[1]) for _i, e in live[1:]):
+            # Live occurrences span sections. Interchangeable copies cannot prove
+            # which section they came from — unless every copy survived: then each
+            # section's own replacement provably reached the output, so the occurrence
+            # matching the candidate's own section is proven evidence for it.
+            if line is None or surviving < len(occurrences):
+                return entry, None
+            candidate_section = _occurrence_section(scope_of.get(line))
+            matches = [
+                (i, e) for i, e in live if _occurrence_section(e) == candidate_section
+            ]
+            if len(matches) != 1:
+                return entry, None
+            return matches[0][1], matches[0][0]
+        return live[0][1], live[0][0]
+
+    def _check(o: str) -> bool:
+        resolved_scope = None
+        newer_section = ls.get(o)
+        newer_is_later = _later(o)
+        if scope_of is not None:
+            resolved_scope, ordinal = _replacement_scope(o, line)
+            if ordinal is not None:
+                section = _occurrence_section(resolved_scope)
+                if section is not None:
+                    newer_section = section
+                # Ordering must pair with the same occurrence too: the text-keyed
+                # bounds span every occurrence, so an early example copy can veto a
+                # live replacement that genuinely follows the stale line. Only the
+                # first and last positions of a repeated line are known exactly; a
+                # middle occurrence's order is unknown rather than wrong.
+                entry = scope_of.get(o)
+                occurrences = entry[7] if entry is not None and len(entry) > 7 else ()
+                bounds = _bounds(o)
+                candidate = _bounds(line)
+                if bounds is not None and candidate is not None and len(occurrences) > 1:
+                    o_first, o_last = bounds
+                    if ordinal == 0:
+                        pos = o_first
+                    elif ordinal == len(occurrences) - 1:
+                        pos = o_last
+                    else:
+                        pos = None
+                    c_first, c_last = candidate
+                    if c_first != c_last and not any(
+                        m in o.casefold() for m in _SUPERSESSION_MARKERS
+                    ):
+                        # The repeated-candidate veto stands ahead of any positional
+                        # refinement: proving the update comes later does not prove it
+                        # replaces every identical older line — one may belong to a
+                        # different section still in effect, and line-level deletion
+                        # cannot distinguish them.
+                        pass
+                    elif pos is None:
+                        # A middle copy's exact position is unknown, but the outer
+                        # bounds still prove the order when the candidate lies
+                        # entirely outside them: before every copy means before this
+                        # one too. Overlapping ranges stay unknown — guessing there
+                        # would invent evidence the source does not carry.
+                        if c_last < o_first:
+                            newer_is_later = True
+                        elif o_last < c_first:
+                            newer_is_later = False
+                        else:
+                            newer_is_later = None
+                    else:
+                        newer_is_later = True if c_last < pos else (False if pos < c_first else False)
+        return _supersedes(
             o,
             line,
-            newer_is_later=_later(o),
-            newer_scope=ls.get(o),
+            newer_is_later=newer_is_later,
+            newer_scope=newer_section,
             older_scope=old_scope,
-            scopes=(scope_of.get(o), scope_of.get(line)) if scope_of is not None else None,
+            scopes=(resolved_scope, scope_of.get(line)) if scope_of is not None else None,
             confirmed_scopes=confirmed_scopes,
         )
-        for o in marked
-    )
+
+    return any(o != line and _check(o) for o in marked)
 
 
 def _fact_variant_present(
@@ -2974,7 +3094,6 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                         str_start = -1
                 if not hb and (inside_basic or inside_literal) and str_start < 0:
                     str_start = k
-                    str_delim = '"""' if inside_basic else "'''"
             in_s = False
         out.append(ln)
         if scan_suppressed:
@@ -2994,56 +3113,12 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         if not was_in and (inside_basic or inside_literal):
             if str_start < 0:
                 str_start = i
-                str_delim = '"""' if inside_basic else "'''" 
     if inside_basic:
         out.append('"""')
     elif inside_literal:
         out.append("'''")
     return out
 
-
-
-def _scan_positions_from(line: str, delim: str, pos: int) -> list[int]:
-    return [p for p in _triple_close_positions(line, delim) if p >= pos]
-
-
-def _advance_replay_state(ln: str, inside_basic: bool, inside_literal: bool):
-    """Triple-quote state after one line, scanned in position order: the
-    FIRST delimiter run opens, and a run of the other kind inside it is
-    content — ``note = '''it\\\"\"\"`` opens a literal, not a basic
-    string. Same-line pairs are pre-blanked: self-contained in every
-    lexing state."""
-    ln, _ = _blank_same_line_triples(ln)
-    view_out = _quote_aware_code_part(ln)
-    pos = 0
-    n = len(ln)
-    while pos < n:
-        if inside_basic:
-            ps = _scan_positions_from(ln, '"""', pos)
-            if not ps:
-                break
-            inside_basic = False
-            pos = ps[0] + 3
-        elif inside_literal:
-            ps = _scan_positions_from(ln, "'''", pos)
-            if not ps:
-                break
-            inside_literal = False
-            pos = ps[0] + 3
-        else:
-            dq = _scan_positions_from(view_out, '"""', pos)
-            sq = _scan_positions_from(view_out, "'''", pos)
-            first_dq = dq[0] if dq else n + 1
-            first_sq = sq[0] if sq else n + 1
-            if first_dq == n + 1 and first_sq == n + 1:
-                break
-            if first_sq < first_dq:
-                inside_literal = True
-                pos = first_sq + 3
-            else:
-                inside_basic = True
-                pos = first_dq + 3
-    return inside_basic, inside_literal
 
 
 def _verbatim_boundaries(lines: list[str]) -> list[bool]:
@@ -3162,68 +3237,6 @@ def _restored_block(
 
                     cut = m_end + len(_toml_code_part(code[m_end:]))
             pos = m_end
-    # A restored ``k = "\"\" ..."`` opener without the value's body leaves an
-    # unterminated string that swallows every emitted line after it — the
-    # whole extract stops parsing. The opener restores its continuation
-    # lines verbatim (they are its own content), and a continuation line on
-    # its own can never be a valid TOML statement: it joins a surviving
-    # opener's body or is skipped. Replay triple-quote state over the
-    # original line list — ``oi`` keeps only a repeated line's LAST index,
-    # so two strings that share a closing line would collapse into one span.
-    openers: dict[int, int] = {}      # opener idx -> closer idx
-    body_of: dict[int, list[str]] = {}  # opener idx -> continuation lines
-    cont_of: dict[int, int] = {}      # continuation idx -> opener idx
-    enclosing: dict[int, str] = {}    # idx -> last UNQUOTED header
-    replay = (
-        enumerate(orig_lines)
-        if orig_lines is not None
-        else ((oidx, ol) for ol, oidx in sorted(oi.items(), key=lambda kv: kv[1]))
-    )
-    inside_basic = inside_literal = False
-    pending: tuple[int, str] | None = None
-    pending_body: list[str] = []
-    close_kind: dict[int, str] = {}   # opener idx -> its delimiter
-    cur_hdr = ""
-    for oidx, ol in replay:
-        enclosing[oidx] = cur_hdr
-        if pending is not None:
-            pending_body.append(ol)
-            pend_code = ol
-            if (
-                (inside_literal and _has_unescaped_triple(pend_code, "'''"))
-                or (inside_basic and _has_unescaped_triple(pend_code, '"""'))
-            ):
-                openers[pending[0]] = oidx
-                body_of[pending[0]] = pending_body
-                for cidx in range(pending[0] + 1, oidx + 1):
-                    cont_of[cidx] = pending[0]
-                pending = None
-                pending_body = []
-                inside_basic = inside_literal = False
-            continue
-        ins = inside_basic or inside_literal
-        if ins:
-            code = ol
-        else:
-            code = _quote_aware_code_part(ol)
-        if not ins:
-            if header_of.get(ol) == ol:
-                cur_hdr = ol
-                enclosing[oidx] = cur_hdr
-            nb, nl = _advance_replay_state(ol, False, False)
-            if nb or nl:
-                pending = (oidx, ol)
-                inside_basic, inside_literal = nb, nl
-                close_kind[oidx] = "'''" if inside_literal else '"""'
-                continue
-        if not inside_literal and _unescaped_triple_count(code, '"""') % 2:
-            inside_basic = not inside_basic
-        if not inside_basic and _unescaped_triple_count(code, "'''") % 2:
-            inside_literal = not inside_literal
-    insert_after: dict[int, list[str]] = {}
-    insert_before: dict[int, list[str]] = {}
-    appended: list[str] = []
-    opened: set[str] = set()
     insert_after: dict[int, list[str]] = {}
     insert_before: dict[int, list[str]] = {}
     appended: list[str] = []
@@ -3527,7 +3540,7 @@ def _restored_block(
             else:
                 insert_after.setdefault(cand[-1], []).extend(emit)
             continue
-        elif target0 in openers:
+        if target0 in openers:
             if target0 in claimed:
                 # A continuation already pulled the whole span.
                 continue
@@ -4304,8 +4317,8 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
     orig_index = {ln: i for i, ln in enumerate(before.split("\n"))} if before is not None else None
     orig_first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, orig_index)
-    scope_of = _document_scopes(before) if before is not None else None
     confirmed_scopes = _confirmed_settings_scopes([before]) if before is not None else None
+    scope_of = _document_scopes(before, confirmed_scopes) if before is not None else None
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers) if before is not None else None
     marked = _marked_lines(kept)
@@ -4368,8 +4381,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     index = {ln: i for i, ln in enumerate(before.split("\n"))}
     first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, index)
-    scope_of = _document_scopes(before)
     confirmed_scopes = _confirmed_settings_scopes([before])
+    scope_of = _document_scopes(before, confirmed_scopes)
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers)
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
@@ -4417,7 +4430,6 @@ def _triple_quoted_lines(text: str) -> set[str]:
         # start: a naive ``re.split`` at either char would cut before a real
         # ``"""`` that follows it in the value (``x = 'has # a """'``) and
         # leave the string opener uncounted.
-        blank = lambda m: " " * len(m.group(0))
         scrubbed, _ = _blank_same_line_triples(ln)
         tri_runs = [
             (m3.start(), m3.end()) for m3 in re.finditer(r'"""|\'\'\'', scrubbed)
@@ -4621,9 +4633,10 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
 
     raw_terms = tuple(t for t in _extract_terms(query or "") if len(t) >= 3)
     hit_terms = tuple(t.casefold() for t in raw_terms)
-    scope_of = _document_scopes(original_text) if original_text is not None else None
     confirmed_scopes = (_confirmed_settings_scopes([original_text])
                         if original_text is not None else None)
+    scope_of = (_document_scopes(original_text, confirmed_scopes)
+                if original_text is not None else None)
     marked = _marked_lines(kept)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``
@@ -5052,13 +5065,6 @@ _OUTCOME_SUMMARY_RE = re.compile(
 _OUTCOME_PROMPT_RE = re.compile(r"^\s*([A-Za-z_][\w.-]{1,24})[>$#]\s+\S")
 _OUTCOME_SECTION_RE = re.compile(r"^\s*(?:[\w.-]+\[\d+\]|(?:Event|Record|Entry|Item|Block|Frame|Packet)\s+#?\d+)\s*:\s*$")
 _OUTCOME_KV_RE = re.compile(r"^\s*[a-z][\w.-]{1,39}[:=]\S{1,80}\s*$")
-_OUTCOME_ERR_NEAR_RE = re.compile(
-    r"(?i)(?:\(error\)|\bERROR\b|\berror[ s:]|fail(?:ed|ure)?"
-    r"|\bwarn(?:ing)?[ s:]|\bnot[ _]found\b"
-    r"|\b(?:panic|fatal|bug|denied|refused|unreachable|flooding|lockup|corrupt|"
-    r"critical|overrun\w*|exceed\w*|dropp\w*|destroy\w*|reject\w*|stale)\b"
-    r"|(?-i:\bALARM\b))"
-)
 _OUTCOME_LONE_KV_RE = re.compile(r"^\s*\S[^:=>]{1,40}\s*(?::|=|->)\s*\S{1,80}\s*$")
 # Credential material only when a keyword binds a value ("password=hunter2",
 # "Authorization: Bearer x"); prose that merely names it ("Failed password
@@ -5142,54 +5148,6 @@ def _outcome_uri_credential_hit(text: str) -> bool:
                     return True
         pos = text.find("://", pos + 3)
     return False
-
-
-# "???" in a result row is an unresolved/failed record (an mtr hop that never
-# answered, a missing field) — failure evidence even without an error word.
-# "!<word>!" is the same unresolved-marker idiom ("!missing!").
-_OUTCOME_ANOMALY_RE = re.compile(r"\?\?\?|!\w[\w -]{1,30}!")
-# A decorated header ("=== warnings summary ===") or a docs pointer line
-# ("-- Docs: https://...") is furniture even when its text holds a warning
-# word — the failure vocabulary wants events, not framing. Frame edges are
-# checked directly because regex edge quantifiers on a raw hostile line are a
-# needless backtracking hazard.
-_OUTCOME_FRAME_EDGE_CHARS = frozenset("-=*_+#~")
-_OUTCOME_DOC_LINK_RE = re.compile(r"(?i)^\s*-{0,3}\s*(?:docs?|see also|ref(?:erence)?|link)\s*:")
-_OUTCOME_DOC_LINK_WORD_RE = re.compile(r"(?i)^(?:docs?|see also|ref(?:erence)?|link)\s*:")
-# Perf: the failure-vocabulary probes merge into one scan — ERR_NEAR's
-# pattern verbatim, ANOMALY's appended (its `\w`/`[\w -]` classes match
-# either case already, so ERR_NEAR's leading `(?i)` changes nothing for it).
-# Composed from the source patterns so a vocabulary edit lands in both places.
-_OUTCOME_ERR_ANY_RE = re.compile(
-    _OUTCOME_ERR_NEAR_RE.pattern + "|" + _OUTCOME_ANOMALY_RE.pattern
-)
-def _outcome_is_frame_line(ln: str) -> bool:
-    """True when the first and last three non-whitespace characters are frame
-    glyphs and the two edges do not overlap — the linear form of the former
-    frame regex, checked against the real ends of the original line."""
-    stripped = ln.strip()
-    return (
-        len(stripped) >= 6
-        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[:3])
-        and all(ch in _OUTCOME_FRAME_EDGE_CHARS for ch in stripped[-3:])
-    )
-
-
-def _outcome_is_doc_link_line(ln: str) -> bool:
-    """Direct form of the documentation-link guard; no backtracking whitespace
-    regex is needed for this anchored prefix test."""
-    text = ln.lstrip()
-    dashes = 0
-    while dashes < len(text) and text[dashes] == "-" and dashes < 3:
-        dashes += 1
-    text = text[dashes:].lstrip()
-    return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
-
-
-def _outcome_is_error_line(ln: str) -> bool:
-    if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
-        return False
-    return _OUTCOME_ERR_ANY_RE.search(ln) is not None
 
 
 # A run of 8+ box/block-drawing glyphs at line start is a download/progress
@@ -9393,7 +9351,7 @@ def select_adaptive(
     # no signal a tight set can be built on. Keep going and the keep-set
     # saturates into a fail-open; fall through to scored selection, which
     # picks within the same blocks under the savings bound.
-    needle_use = {bid for bid in (rare if rare else hits) if not blocks[bid].get("trust_risk")}
+    needle_use = {bid for bid in (rare or hits) if not blocks[bid].get("trust_risk")}
     if needle_only and hits and not needle_use:
         return _ret({b["id"] for b in blocks}, True, "high", "needle-all-trust")
     if needle_only and needle_use and len(needle_use) / len(blocks) <= 0.6:
@@ -10609,6 +10567,23 @@ def _render(
         best, second = ranked[0], ranked[1]
         rest = [b for b in order if b["id"] not in {best["id"], second["id"]}]
         order = [best, *rest, second]
+        group_members = {}
+        for block in order:
+            group = block.get("sequence_group")
+            if group is not None:
+                group_members.setdefault(group, []).append(block)
+        grouped_order = []
+        emitted_groups = set()
+        for block in order:
+            group = block.get("sequence_group")
+            if group is None:
+                grouped_order.append(block)
+            elif group not in emitted_groups:
+                grouped_order.extend(sorted(
+                    group_members[group], key=lambda member: member["start"]
+                ))
+                emitted_groups.add(group)
+        order = grouped_order
         chronological = False
     # v1.4.0 (E8): a caller-supplied gap marker replaces EVERY gap marker
     # (citations=False only): leading, internal and trailing. It is called as
@@ -10624,6 +10599,10 @@ def _render(
     # non-empty in `lines`, and would earn a bogus marker between two
     # adjacent kept blocks.
     probe_lines = content_lines if content_lines is not None else lines
+    rendered_line_positions = bytearray(len(lines))
+    for rendered_block in order:
+        for position in range(rendered_block["start"], rendered_block["end"] + 1):
+            rendered_line_positions[position] = 1
     inline_short = _inlines_short(marker_fn) if marker_fn is not None else False
     wants_kind = marker_fn is not None and gap_accepts_kind(getattr(marker_fn, "fn", marker_fn))
     unemitted_trust_spans = tuple(
@@ -10703,6 +10682,8 @@ def _render(
     # next kept block must not repeat them — a duplicated `[[array]]`
     # header would mint a second TOML entry.
     inlined_gap: list[str] = []
+    emitted_sequence_prefixes: dict[Any, dict] = {}
+    sequence_source_end = {b["id"]: b["end"] for b in blocks if b["id"] in kept}
 
     def _gap(lo: int, hi: int) -> list[str] | None:
         nonlocal inlined_gap
@@ -10738,6 +10719,7 @@ def _render(
         if seq is inlined_gap:
             _emit_scope(lo, upto)
             for i in range(lo, hi):
+                rendered_line_positions[i] = 1
                 if i in head_text and i not in orig_in_string:
                     emitted_heads.add(i)
         parts.extend(seq)
@@ -10861,7 +10843,29 @@ def _render(
         # it, since a mutation of this block's text never reaches output.
         # A short gap already inlined holds the same header line — emit it
         # once: a repeated `[[array]]` header mints a second TOML entry.
-        prefix_lines = b.get("emit_prefix") or ()
+        prefix_lines = list(b.get("emit_prefix") or ())
+        group = b.get("sequence_group")
+        if group is not None:
+            emitted = emitted_sequence_prefixes.setdefault(group, {})
+            for occurrence_key, prefix_line in b.get("sequence_prefix") or ():
+                evidence_end = emitted.get(occurrence_key)
+                if evidence_end is None and occurrence_key[0] in kept:
+                    evidence_end = sequence_source_end.get(occurrence_key[0])
+                context_is_contiguous = (
+                    evidence_end is not None
+                    and not any(
+                        ln.strip() and not rendered_line_positions[position]
+                        for position, ln in enumerate(
+                            probe_lines[evidence_end + 1:start], evidence_end + 1
+                        )
+                    )
+                )
+                if context_is_contiguous:
+                    emitted[occurrence_key] = end
+                    continue
+                if prefix_line not in prefix_lines:
+                    prefix_lines.append(prefix_line)
+                emitted[occurrence_key] = end
         if inlined_gap or prefix_lines:
             # The restored prefix (or an inlined gap) supplies the block's
             # scope — but only mark the positions whose header text was
@@ -11077,7 +11081,7 @@ def _apply_freeze(
 def _enforce_frozen_decisions(
     scored: list[dict[str, Any]], kept: set[int]
 ) -> set[int]:
-    """Apply cached decisions without allowing them to bypass trust or pins."""
+    """Apply cached decisions without allowing them to bypass trust, sequence provenance, or pins."""
     enforced = set(kept)
     for b in scored:
         bid = b["id"]
@@ -11087,7 +11091,7 @@ def _enforce_frozen_decisions(
         decision = b.get("freeze_decision")
         if decision == "drop":
             enforced.discard(bid)
-        elif decision == "keep" and not b.get("trust_risk"):
+        elif decision == "keep" and not b.get("trust_risk") and not b.get("sequence_unframed"):
             enforced.add(bid)
     return enforced
 
@@ -11339,8 +11343,7 @@ def _clear_tool_payloads(text: str) -> str:
                     ):
                         j += 1
                         continue
-                    else:
-                        break
+                    break
                 elif lines[j].startswith("  ") or lines[j].startswith("\t"):
                     total_chars += len(payload_line)
                     j += 1
@@ -13985,7 +13988,7 @@ def _render_and_check_recall(
         # One expansion pass: add any dropped block that still holds a query key.
         keys = _extract_entities(query or "") + _extract_terms(query or "")
         for b in scored:
-            if b["id"] in kept or b.get("trust_risk"):
+            if b["id"] in kept or b.get("trust_risk") or b.get("sequence_unframed"):
                 continue
             if any(_soft_has(b["text"], k) for k in keys):
                 kept.add(b["id"])
@@ -14097,7 +14100,17 @@ def _reconcile_selection(
         # comment in a LATER function would evict the very function asked
         # about — and the hint exists so function bodies survive.
         if not code_hint:
-            kept = apply_supersession(scored, kept)
+            recall_candidate_ids = set()
+            recall_keys = _extract_entities(query or "") + _extract_terms(query or "")
+            if recall_keys:
+                recall_candidate_ids = {
+                    b["id"]
+                    for b in scored
+                    if b["id"] not in kept
+                    and not b.get("trust_risk")
+                    and any(_soft_has(b["text"], key) for key in recall_keys)
+                }
+            kept = apply_supersession(scored, kept, provenance_ids=recall_candidate_ids)
         # v1.4.0 (E3) safety net: neither a frozen drop nor supersession may
         # evict the one exemplar block of a level-tagged log error.
         kept |= {
@@ -14462,6 +14475,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
+            protected_lines=tuple(_ERR_PROTECTED.get()),
         )
     return text, adapter_info
 
@@ -15098,22 +15112,6 @@ def _compress_context_impl(
         default: 1.4.0 output is unchanged byte for byte.
     """
     caller_text = str(context or "")
-    if not isinstance(query, str):
-        # PAACE-style plan awareness: a sequence of upcoming-task strings is
-        # scored as a union — a term from any planned step counts. A scalar
-        # (a lone int, a datetime, 0/False) is coerced rather than iterated:
-        # the generator form would exhaust on the second join downstream.
-        # The iter() probe separates non-iterables from a broken iterator —
-        # whose mid-iteration TypeError must reach the caller, not silently
-        # produce a compaction for the iterator's repr. Steps join with a
-        # space so a one-word step ('build') never starts a line and reads
-        # as a tool-call command downstream.
-        try:
-            _q_it = iter(query) if query is not None else iter(())
-        except TypeError:
-            query = str(query)
-        else:
-            query = " ".join(str(part) for part in _q_it if part)
     if limits is not None and not isinstance(limits, IndustrialLimits):
         raise TypeError(
             f"limits must be an IndustrialLimits instance, got {type(limits).__name__}"
@@ -15337,11 +15335,11 @@ def _compress_context_impl(
     # see fences still escaped inside the JSON string, so it would rewrite a
     # marker that the decode later reveals as fenced — and the floors would
     # then restore a fullwidth copy beside the working text's verbatim one.
-    pin_payload = unwrap_tool_payload(caller_text)
     # Normalize plain caller text only after control bytes are gone: a CR and
     # LF separated by ANSI are one caller-visible line ending, while early
     # normalization invents a blank row stripping cannot rejoin.
-    protected_payload = unwrap_tool_payload(caller_text)
+    pin_payload = unwrap_tool_payload(caller_text)
+    protected_payload = pin_payload
     if (
         not protected_payload.wrapped
         and artifact_contaminated
@@ -15492,7 +15490,7 @@ def _compress_context_impl(
     # not count as code (it made blank source lines non-blank and split
     # function bodies at the cut).
     route_hint = content_hint
-    if route_hint in (None, "code") and is_numbered_code(text):
+    if route_hint in (None, "code") and is_numbered_code(text) and not detect_grep_lines(text):
         route_hint = "numbered_code"
         code_hint = True
         no_table = True
@@ -16206,7 +16204,6 @@ def _huge_sample(text: str, max_blocks: int | None = None, max_lines: int | None
         0, resolved_max_lines - seam_reserve - _line_count(head) - _line_count(tail)
     )
     errs = _thin_lines_evenly(errs, error_line_budget)
-    mid = "\n".join(errs)
     # Join with "[...]" (three ASCII dots), never "[…]": the unicode-ellipsis shape
     # is what the forged-marker defense rewrites, so joining with it either emitted
     # fullwidth impostor elisions or — worse — required neutralizing the sampled
@@ -16324,6 +16321,26 @@ def _huge_sample(text: str, max_blocks: int | None = None, max_lines: int | None
     return sample
 
 
+def _huge_fail_open(
+    full_text: str,
+    mode: str,
+    query_specific: bool,
+    policy_name: str,
+    reasons: list[str],
+    *,
+    confidence: float = 0.0,
+    confidence_basis: str = "none",
+) -> CompressResult:
+    est = _estimate_tokens(full_text)
+    return CompressResult(
+        compressed_text=full_text, original_tokens=est, kept_tokens=est,
+        tokens_saved_pct=0.0, policy_name=policy_name, mode=mode,
+        keep_ratio=1.0, fail_open=True, reasons=reasons,
+        confidence=confidence, confidence_basis=confidence_basis,
+        query_specific=query_specific,
+    )
+
+
 def compress_context(
     context: str,
     query: str | Iterable[str],
@@ -16402,9 +16419,6 @@ def compress_context(
         raise TypeError(
             f"limits must be an IndustrialLimits instance or dict, got {type(limits).__name__}"
         )
-    if mode is not None and not isinstance(mode, str):
-        # A non-str mode fell through to ``.strip()`` with AttributeError.
-        raise TypeError(f"mode must be a str, got {type(mode).__name__}")
     if strategy is not None and not isinstance(strategy, str):
         # Same crash family: ``(strategy or "extract").strip()`` raised
         # AttributeError on a non-str; a falsy non-str silently became
@@ -16454,26 +16468,14 @@ def compress_context(
     q_specific = query_has_distinctive_selectors(caller_query)
     if len(full_text) > _HUGE_CHARS:
         if len(full_text) > _HUGE_MAX_CHARS:
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-too-large", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=["too_large"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
-            )
+            return _huge_fail_open(full_text, mode, q_specific, "huge-too-large", ["too_large"])
         if pin_patterns or pin_recent:
             # The streaming sample does not know the original's block boundaries,
             # so it cannot prove that a caller-pinned block reached the recursive
             # pass intact. Pins are a hard caller floor: preserve the original
             # rather than let the sampled pin-loss check approve a sample in
             # which the pinned block never appeared.
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-pinned", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=["huge_pinned_input"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
-            )
+            return _huge_fail_open(full_text, mode, q_specific, "huge-pinned", ["huge_pinned_input"])
         sample = _huge_sample(
             full_text, max_blocks=(limits or IndustrialLimits()).max_blocks,
             max_lines=(limits or IndustrialLimits()).max_lines)
@@ -16481,13 +16483,9 @@ def compress_context(
             row.strip() and row.strip() != "[...]"
             for row in strip_ansi(sample).splitlines()
         ):
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-sample-empty", mode=mode,
-                keep_ratio=1.0, fail_open=True,
-                reasons=["huge_sample_empty", "huge_sampled"],
-                confidence=0.0, confidence_basis="none", query_specific=q_specific,
+            return _huge_fail_open(
+                full_text, mode, q_specific, "huge-sample-empty",
+                ["huge_sample_empty", "huge_sampled"],
             )
         res = compress_context(
             sample, query, mode=mode, budget_ratio=budget_ratio, ccr=ccr,
@@ -16517,13 +16515,11 @@ def compress_context(
         if res.fail_open:
             # The sampled pass declined: a fail-open's contract is that the output IS
             # the caller's input, and the sample never is — return the whole original.
-            est = _estimate_tokens(full_text)
-            return CompressResult(
-                compressed_text=full_text, original_tokens=est, kept_tokens=est,
-                tokens_saved_pct=0.0, policy_name="huge-sample-declined", mode=mode,
-                keep_ratio=1.0, fail_open=True, reasons=[*res.reasons, "huge_sampled"],
+            return _huge_fail_open(
+                full_text, mode, q_specific, "huge-sample-declined",
+                [*res.reasons, "huge_sampled"],
                 confidence=min(0.5, res.confidence) if res.confidence is not None else 0.5,
-                confidence_basis="partial", query_specific=q_specific,
+                confidence_basis="partial",
             )
         return dataclasses.replace(
             res, original_tokens=_estimate_tokens(full_text),
@@ -16536,6 +16532,7 @@ def compress_context(
     _fact_off_token = _FACT_OFF.set(False)
     _err_token = _ERR_PROTECTED.set(())
     _out_token = _OUTCOME_PROTECTED.set(frozenset())
+    _scan_token = _begin_scan_cache()
     try:
         result = _compress_context_impl(
         context, query,
@@ -16561,6 +16558,7 @@ def compress_context(
         _FACT_OFF.reset(_fact_off_token)
         _ERR_PROTECTED.reset(_err_token)
         _OUTCOME_PROTECTED.reset(_out_token)
+        _end_scan_cache(_scan_token)
     if redact_secrets and (not result.fail_open or getattr(result, "screened", False)):
         redacted = redact_secrets_in(result.compressed_text)
         if redacted is not result.compressed_text and redacted != result.compressed_text:

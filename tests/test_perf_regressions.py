@@ -457,3 +457,18 @@ def test_unscoped_positional_restore_scales_linearly():
         lambda: run(large),
         "unscoped positional restore",
     )
+
+
+@pytest.mark.perf
+def test_failure_context_percentage_telemetry_scales_linearly():
+    from tameru.format_adapters import _include_error_context
+
+    def run(repetitions: int) -> None:
+        row = "telemetry " + ("alpha 99% " * repetitions)
+        _include_error_context([row, "failed xyz"], [False, True])
+
+    assert_scales_linearly(
+        lambda: run(450),
+        lambda: run(1800),
+        "failure-context percentage telemetry",
+    )

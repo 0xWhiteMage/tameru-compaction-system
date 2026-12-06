@@ -52,6 +52,22 @@ def test_each_reason():
     assert decide(fake(confidence=0.7), DSH_POLICY, original=orig).accept   # the gate itself is inclusive
 
 
+@pytest.mark.parametrize("missing", ["original_tokens", "kept_tokens"])
+def test_ratio_gate_declines_missing_counts(missing):
+    result = fake()
+    delattr(result, missing)
+    assert decide(result, Policy(min_saved_ratio=0.1)) == Decision(
+        False, "malformed", "token counts not numeric"
+    )
+
+
+def test_confidence_gate_declines_integer_overflow():
+    result = fake(confidence=10**400)
+    assert decide(result, Policy(min_confidence=0.5)) == Decision(
+        False, "low_confidence", "confidence not numeric"
+    )
+
+
 def test_basis_never_holds_text():
     d = decide(fake(text="ok"), HERMES_POLICY, original="ERROR secret-token-123")
     assert d.reason == "lost_fingerprint" and "secret" not in (d.basis or "")
