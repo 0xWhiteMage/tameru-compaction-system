@@ -576,6 +576,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('<row>note [x <inner failed="true"/></row>')
     assert not cc._outcome_is_error_line("{'key': 'it\\'s fine', failed: False}")
     assert cc._outcome_is_error_line("{'key': 'it\\'s fine', failed: True}")
+    assert not cc._outcome_is_error_line('{errors: null, job status: ok}')
+    assert cc._outcome_is_error_line('{errors: 3, job status: ok}')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():

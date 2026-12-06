@@ -221,6 +221,16 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
             i += 1
         if i == start:
             return False
+        if kind == "{":
+            while True:
+                j = i
+                while j < n and ln[j] in " \t":
+                    j += 1
+                if j == i or j >= n or not (ln[j].isalnum() or ln[j] in "@$+.-_"):
+                    break
+                i = j
+                while i < n and (ln[i].isalnum() or ln[i] in "@$+.-_"):
+                    i += 1
     while i < n and ln[i] in " \t":
         i += 1
     if i >= n or ln[i] not in ":=":
