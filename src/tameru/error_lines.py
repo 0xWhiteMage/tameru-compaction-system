@@ -154,7 +154,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
                 quoted_at[k] = quoted_at[i]
             i = jump
             continue
-        elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
+        elif ch == "<" and i + 1 < n and (ln[i + 1].isalpha() or ln[i + 1] == "_"):
             tag = True
         i += 1
     depth_at[n] = depth
