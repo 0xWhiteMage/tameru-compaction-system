@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
+
 ### Performance
 - Perf: huge-input block fitting reuses the already measured block list when no middle errors make the edge-only sample differ, chunked segmentation reuses pure per-row scans for repeated short rows, and forged-marker neutralization fast-paths rows without fence or bracket introducers, avoiding duplicate dense-log work on large multiline output.
 - Performance: merge same-answer per-line probes into single compiled alternations — the five "log" patterns and two "chat" patterns in `classify_line`, and the failure-context and furniture guards in `_outcome_lines_scan`, which now computes each line's error flag once. Output is byte-identical. (#14)
