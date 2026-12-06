@@ -1095,12 +1095,21 @@ def _verbatim_subsequence_row_map(lines: list[str], source: str) -> list[int | N
     positions: dict[str, list[int]] = collections.defaultdict(list)
     for index, row in enumerate(source_rows):
         positions[row].append(index)
+    source_counts = collections.Counter(source_rows)
+    working_counts = collections.Counter(lines)
+    conflicting = {
+        line
+        for line, ending in _source_endings_by_line(_lines_with_endings(source)).items()
+        if ending is None
+    }
     mapping: list[int | None] = []
     cursor = 0
     for line in lines:
         candidates = positions.get(line, [])
         at = bisect.bisect_left(candidates, cursor)
-        if at < len(candidates):
+        if at < len(candidates) and not (
+            line in conflicting and working_counts[line] != source_counts[line]
+        ):
             found = candidates[at]
             mapping.append(found)
             cursor = found + 1
