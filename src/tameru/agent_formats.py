@@ -1043,7 +1043,8 @@ def adapt_grep_lines(
 
     any_hit = [False]
     query_hit_anywhere = not matcher.empty and any(
-        r.kind == "m" and matcher.hit(r.text) for recs in per_file.values() for r in recs
+        matcher.hit(path) or any(r.kind == "m" and matcher.hit(r.text) for r in recs)
+        for path, recs in per_file.items()
     )
 
     def render(keep_all: bool) -> tuple[str, int]:
@@ -1054,17 +1055,20 @@ def adapt_grep_lines(
         # but share ONE marker per consecutive run of such files, instead of
         # one marker each. The default ``[… N matches omitted …]`` is unchanged.
         cross: list[_GrepRec] = []
+        cross_show_marker = False
 
         def line_of(r: _GrepRec) -> str:
             return f"  L{r.lineno}{':' if r.kind == 'm' else '-'} {r.text}"
 
         def flush_cross() -> None:
-            nonlocal cross
+            nonlocal cross, cross_show_marker
             n_match = sum(1 for r in cross if r.kind == "m")
             if n_match:
                 omitted = len("\n".join(r.raw for r in cross))
-                out.append("  " + _marker(gap_marker, omitted, len(text), "", "matches"))
+                default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
+                out.append("  " + _marker(gap_marker, omitted, len(text), default, "matches"))
             cross = []
+            cross_show_marker = False
 
         for path, recs in per_file.items():
             matches = [i for i, r in enumerate(recs) if r.kind == "m"]
@@ -1078,7 +1082,8 @@ def adapt_grep_lines(
                 else:
                     hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
-                    orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere else []
+                    path_hit = not matcher.empty and matcher.hit(path)
+                    orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
                 for i, r in enumerate(recs):
@@ -1106,7 +1111,12 @@ def adapt_grep_lines(
                         near = keep[i]
                     elif near:
                         keep[i] = True
-            if grouped is not None and query_hit_anywhere and not any(keep):
+            file_hit = not matcher.empty and any(
+                r.kind == "m" and matcher.hit(r.text) for r in recs
+            )
+            if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                cross.extend(recs)
+                cross_show_marker = True
                 continue
             if gap_marker is not None and not any(keep):
                 out.append(f"{path}  ({_plural(len(matches), 'match')})")
