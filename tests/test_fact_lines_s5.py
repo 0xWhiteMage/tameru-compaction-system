@@ -562,6 +562,9 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('<testcase failed="1"/>')
     assert _el._outcome_strip_inert_counts('<testcase failed="0"/>') == '<testcase />'
     assert _el._outcome_strip_inert_counts('<testcase errors="0" name="x"/>') == '<testcase name="x"/>'
+    assert cc._outcome_is_error_line('[WARNING: null, reason: missing} x]')
+    assert not cc._outcome_is_error_line('{warnings: null, state: <_pending}')
+    assert not cc._outcome_is_error_line("""[errors: null, path: 'C:\\']""")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
