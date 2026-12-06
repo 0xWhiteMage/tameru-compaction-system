@@ -11130,8 +11130,12 @@ def _render(
     parts = _toml_string_repair(parts, orig_header_texts, source_indices)
     if source_indices is not None:
         flattened: list[int | None] = []
-        for part, source_position in zip(parts, source_indices):
+        for part_index, (part, source_position) in enumerate(zip(parts, source_indices)):
             row_count = 1 + sum(1 for _ in _PIN_LINE_BREAK_RE.finditer(part))
+            if part_index + 1 < len(parts) and part.endswith("\r"):
+                # The joiner's LF completes a trailing bare CR into one CRLF
+                # break rather than starting another row.
+                row_count -= 1
             if source_position is None or row_count != 1:
                 flattened.extend([None] * row_count)
             else:

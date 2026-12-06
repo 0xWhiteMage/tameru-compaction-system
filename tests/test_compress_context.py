@@ -1119,6 +1119,29 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertIn("\x1b[31mset\x1b[0mting = 1\n", result.compressed_text)
         self.assertIn("setting = 1\r\n", result.compressed_text)
 
+    def test_trailing_cr_gap_marker_does_not_add_a_provenance_row(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nshared\n"
+            + noise
+            + "\nshared\r\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.08,
+            gap_marker=lambda omitted, total: "[omitted]\r",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[omitted]\r\n", result.compressed_text)
+        self.assertIn("shared\r\nneedle target\n", result.compressed_text)
+
     def test_bare_cr_gap_marker_does_not_shift_following_row_provenance(self):
         noise = "\n".join(f"noise filler {i}" for i in range(140))
         text = (
