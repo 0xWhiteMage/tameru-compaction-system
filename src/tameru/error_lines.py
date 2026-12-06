@@ -247,7 +247,7 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
         i += 1
     if i >= n or ln[i] not in ":=":
         return False
-    if ln[i] == ":" and i + 1 < n and ln[i + 1] not in " \t,}]" and not quoted_key:
+    if ln[i] == ":" and i + 1 < n and ln[i + 1] not in " \t,}][{" and not quoted_key:
         return False
     i += 1
     while i < n and ln[i] in " \t":

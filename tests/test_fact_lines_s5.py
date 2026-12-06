@@ -590,6 +590,8 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('{WARNING: null, see file:/var/log/app.log for details}')
     assert not cc._outcome_is_error_line('<result>{"failed":false}</result>')
     assert cc._outcome_is_error_line('<result>{"failed":true}</result>')
+    assert not cc._outcome_is_error_line('{errors: null, details:[ok]}')
+    assert cc._outcome_is_error_line('{errors: 3, details:[ok]}')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
