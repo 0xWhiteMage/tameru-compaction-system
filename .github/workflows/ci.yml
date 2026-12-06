@@ -54,3 +54,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: python scripts/check_attribution.py --base "origin/${{ github.base_ref }}" --head "${{ github.event.pull_request.head.sha }}"
+
+  all:
+    needs: [tests, host-restrictions, attribution]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all needed jobs to have succeeded
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: >
+          node -e 'const n=JSON.parse(process.env.NEEDS_JSON); const b=Object.entries(n).filter(([,v])=>v.result!=="success"&&v.result!=="skipped"); if(b.length){console.error("Failing or cancelled jobs:", b.map(([k,v])=>k+": "+v.result).join(", ")); process.exit(1);} console.log("All needed jobs succeeded or were skipped.");'
+
