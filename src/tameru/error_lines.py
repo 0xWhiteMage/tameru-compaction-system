@@ -148,7 +148,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
             continue
         elif ch == '"' or (ch == "'" and depth > 0):
             quote = ch
-        elif ch in "{[" and (not xmltext or (i > 0 and ln[i - 1] == ">")):
+        elif ch in "{[" and (not xmltext or (i > 0 and ln[i - 1] == ">" and not closes_tag[i - 1])):
             stack.append(ch)
             depth = len(stack)
         elif ch in "}]":
@@ -235,12 +235,12 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
         i += 1
     if i >= n or ln[i] not in ":=":
         return False
-    if ln[i] == ":" and i + 1 < n and ln[i + 1] == "/":
+    if ln[i] == ":" and i + 2 < n and ln[i + 1] == "/" and ln[i + 2] == "/":
         return False
     i += 1
     while i < n and ln[i] in " \t":
         i += 1
-    if i < n and ln[i] in ",}]":
+    if kind == "{" and i < n and ln[i] in ",}]":
         while i < n and ln[i] in " \t":
             i += 1
         if i >= n or ln[i] == ",":

@@ -584,6 +584,9 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line('{warning: null, note: retrying  # see } details')
     assert not cc._outcome_is_error_line('<row>data</row>{"failed": false}')
     assert cc._outcome_is_error_line('<row>data</row>{"failed": true}')
+    assert cc._outcome_is_error_line('<message>{ERROR: null} pointer at startup</message>')
+    assert cc._outcome_is_error_line('[WARNING: null, reason: ] connection timed out')
+    assert not cc._outcome_is_error_line('{warnings: null, "path":/var/log}')
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
