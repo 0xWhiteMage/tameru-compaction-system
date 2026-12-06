@@ -414,8 +414,12 @@ def detect_unified_diff(text: str) -> bool:
 _GREP_MATCH_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*):(\d+):(.*)$")
 _GREP_CTX_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*?)-(\d+)-(.*)$")
 _GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
+_GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
+_GROUPED_GREP_MIN_ROWS = 5
 
 
 def _pathish(path: str) -> bool:
@@ -466,19 +470,87 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
             if tried == _GREP_CTX_SPLITS:
                 break
             if m.start() in lengths and line[: m.start()] in known:
-                parsed[index] = ("c", line[: m.start()], int(m.group(1)), line[m.end() + 1 :])
+                tail = line[m.end() + 1 :]
+                # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
+                # of ``path``, not context line YYYY of ``path``. A real ISO
+                # date in context text is followed by whitespace, not ``:N:``.
+                if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
+                    break
+                parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
 
 
+def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
+    """The path and declared match count of a grouped-grep heading, when path-shaped."""
+    # Cap before the suffix regex: a long whitespace/count tail is not a path
+    # heading, and must not be scanned repeatedly or converted as a huge int.
+    if len(line) > _GREP_PATH_MAX + 32:
+        return None
+    counted = _GROUPED_GREP_COUNT_RE.search(line)
+    path = line[: counted.start()] if counted else line
+    windows_drive = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if len(path) > _GREP_PATH_MAX or ":" in (path[2:] if windows_drive else path) or not _pathish(path):
+        return None
+    return path, int(counted.group(1)) if counted else None
+
+
+def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
+    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+
+    Hosts and marker-free adapter output may group matches as a path heading followed by
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
+    shape: every line is a heading or row, every heading has rows, and there are enough
+    rows that ordinary indented prose is not mistaken for search output.
+    """
+    lines = text.splitlines()
+    if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
+        return None
+    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    current_rows: list[re.Match[str]] | None = None
+    row_style = None
+    for line in lines:
+        if not line.strip():
+            return None
+        row = _GROUPED_GREP_ROW_RE.match(line)
+        if row is not None and current_rows is not None:
+            style = row.group(0).lstrip().startswith("L")
+            if row_style is None:
+                row_style = style
+            elif row_style != style:
+                return None
+            current_rows.append(row)
+            continue
+        if line[:1].isspace() or line.endswith(":"):
+            return None
+        heading = _grouped_grep_heading(line)
+        if heading is None or (current_rows is not None and not current_rows):
+            return None
+        grouped.append((heading[0], heading[1], []))
+        current_rows = grouped[-1][2]
+    total_rows = sum(len(rows) for _, _, rows in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+        return None
+
+    out: list[tuple[str, str]] = []
+    for path, count, rows in grouped:
+        match_rows = sum(1 for row in rows if row.group(2) == ":")
+        if count is not None and count != match_rows:
+            return None
+        for row in rows:
+            sep = ":" if row.group(2) == ":" else "-"
+            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+    return out
+
+
 def detect_grep_lines(text: str) -> bool:
-    """≥70% of the non-blank lines are ``path:N:text`` matches or
-    ``path-N-text`` context lines (``--`` separators are neutral)."""
+    """≥70% of the non-blank lines are grep rows, or the whole text is path-grouped grep output."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not text:
         return False
-    rows = [raw for raw in text.split("\n") if raw.strip()]
+    grouped = _grouped_grep_rows(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
     for raw, parsed in zip(rows, _grep_parse_lines(rows)):
@@ -843,6 +915,7 @@ def adapt_grep_lines(
     *,
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
+    protected_lines: tuple[str, ...] = (),
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
@@ -854,6 +927,8 @@ def adapt_grep_lines(
     more than ``2 * per_file_cap`` matches), keep per file definition lines,
     lines hitting the remaining query words, and the first occurrence of each
     distinct match text (capped at ``per_file_cap`` new distinct lines).
+    ``protected_lines`` are caller-supplied rows whose match or context bodies
+    must survive selection (the engine uses them for protected error exemplars).
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
@@ -864,8 +939,20 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    rows = [raw for raw in text.split("\n") if raw.strip()]
-    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+    grouped = _grouped_grep_rows(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    grouped_path = None
+    grouped_lineno = 0
+    parsed_rows = _grep_parse_lines(rows)
+    bodies_by_original = {
+        original_rows[index]: parsed[3]
+        for index, parsed in enumerate(parsed_rows)
+        if parsed is not None
+    }
+    for index, parsed in enumerate(parsed_rows):
+        raw = rows[index]
+        original_raw = original_rows[index]
         if raw == "--":
             group += 1
             continue
@@ -873,12 +960,25 @@ def adapt_grep_lines(
             other.append(raw)
             continue
         kind, path, lineno, body = parsed
-        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, raw, group))
+        rec_group = group
+        if grouped is not None:
+            # Canonical grouped output has no `--` separators. Adjacent source
+            # lines are the only context-window evidence left; a gap (or a new
+            # heading) starts a new window so context cannot cross it.
+            if path != grouped_path or lineno <= grouped_lineno or lineno > grouped_lineno + 1:
+                group += 1
+            grouped_path = path
+            grouped_lineno = lineno
+            rec_group = group
+        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
     if not per_file:
         return None
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
+    protected_bodies = {
+        bodies_by_original[line] for line in protected_lines if line in bodies_by_original
+    }
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -973,6 +1073,9 @@ def adapt_grep_lines(
                     hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     for i in hits or matches[:per_file_cap]:
+                        keep[i] = True
+                for i, r in enumerate(recs):
+                    if r.text in protected_bodies:
                         keep[i] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
@@ -2597,9 +2700,7 @@ def _classify_openssl_sclient(lines: list[str]) -> tuple[list[bool], list[int], 
             in_certificate = False
             continue
 
-        if in_certificate:
-            keep[i] = False
-        elif _SCLIENT_PKEY_RE.match(line):
+        if in_certificate or _SCLIENT_PKEY_RE.match(line):
             keep[i] = False
 
     return keep, [0] * n, [0] * n
@@ -3088,85 +3189,7 @@ def detect_test_runner(text: str) -> str | None:
     line with many ``N passed`` fragments made the old whole-text regex cubic).
     """
     if _RUNNER_HINT_RE.search(text) is None:
-        if _detect_lint(text):
-            return "lint"
-        if _detect_slowlog(text):
-            return "slowlog"
-        if _detect_env_dump(text):
-            return "env_dump"
-        if _detect_terraform_plan(text):
-            return "terraform_plan"
-        if _detect_bundle_assets(text):
-            return "bundle_assets"
-        if _detect_ansible(text):
-            return "ansible"
-        if _detect_pip_install(text):
-            return "pip_install"
-        if _detect_rust_build(text):
-            return "rust_build"
-        if _detect_git_status(text):
-            return "git_status"
-        if _detect_package_install(text):
-            return "package_install"
-        if _detect_ps_aux(text):
-            return "ps_aux"
-        if _detect_docker_ps(text):
-            return "docker_ps"
-        if _detect_requirements(text):
-            return "requirements"
-        if _detect_npm_audit(text):
-            return "npm_audit"
-        if _detect_playwright(text):
-            return "playwright"
-        if _detect_top(text):
-            return "top"
-        if _detect_cmake(text):
-            return "cmake"
-        if _detect_npm_tree(text):
-            return "npm_tree"
-        if _detect_curl_verbose(text):
-            return "curl_verbose"
-        if _detect_rollout_wait(text):
-            return "rollout_wait"
-        if _detect_systemd_blame(text):
-            return "systemd_blame"
-        if _detect_zero_rows(text):
-            return "zero_rows"
-        if _detect_ping(text):
-            return "ping"
-        if _detect_progress(text):
-            return "progress"
-        if _detect_traceroute(text):
-            return "traceroute"
-        if _detect_openssl_sclient(text):
-            return "openssl_sclient"
-        if _detect_ps_table(text):
-            return "ps_table"
-        if _detect_ps_error(text):
-            return "ps_error"
-        if _detect_msi_log(text):
-            return "msi_log"
-        if _detect_netstat(text):
-            return "netstat"
-        if _detect_ipconfig(text):
-            return "ipconfig"
-        if _detect_indexed_list(text):
-            return "indexed_list"
-        if _detect_nmap(text):
-            return "nmap"
-        if _detect_pg_settings(text):
-            return "pg_settings"
-        if _detect_macos_log(text):
-            return "macos_log"
-        if _detect_vmstat(text):
-            return "vmstat"
-        if _detect_apt_upgradable(text):
-            return "apt_upgradable"
-        if _detect_git_log(text):
-            return "git_log"
-        if _detect_docker_build(text):
-            return "docker_build"
-        return "status_table" if _detect_status_table(text) else None
+        return _detect_non_runner_format(text)
     running = cargo_result = jest_suites = jest_tests = go = pytest_open = pytest_sum = False
     cargo_test = False
     gradle_task = gradle_end = rspec = phpunit = dotnet = pytest_q = pytest_prog = False
@@ -3274,87 +3297,7 @@ def detect_test_runner(text: str) -> str | None:
                     return "kubectl_pods"
             else:
                 break
-    if _detect_lint(text):
-        return "lint"
-    if _detect_slowlog(text):
-        return "slowlog"
-    if _detect_env_dump(text):
-        return "env_dump"
-    if _detect_terraform_plan(text):
-        return "terraform_plan"
-    if _detect_bundle_assets(text):
-        return "bundle_assets"
-    if _detect_ansible(text):
-        return "ansible"
-    if _detect_pip_install(text):
-        return "pip_install"
-    if _detect_rust_build(text):
-        return "rust_build"
-    if _detect_git_status(text):
-        return "git_status"
-    if _detect_package_install(text):
-        return "package_install"
-    if _detect_ps_aux(text):
-        return "ps_aux"
-    if _detect_docker_ps(text):
-        return "docker_ps"
-    if _detect_requirements(text):
-        return "requirements"
-    if _detect_npm_audit(text):
-        return "npm_audit"
-    if _detect_playwright(text):
-        return "playwright"
-    if _detect_top(text):
-        return "top"
-    if _detect_cmake(text):
-        return "cmake"
-    if _detect_npm_tree(text):
-        return "npm_tree"
-    if _detect_curl_verbose(text):
-        return "curl_verbose"
-    if _detect_rollout_wait(text):
-        return "rollout_wait"
-    if _detect_systemd_blame(text):
-        return "systemd_blame"
-    if _detect_zero_rows(text):
-        return "zero_rows"
-    if _detect_ping(text):
-        return "ping"
-    if _detect_progress(text):
-        return "progress"
-    if _detect_traceroute(text):
-        return "traceroute"
-    if _detect_openssl_sclient(text):
-        return "openssl_sclient"
-    if _detect_ps_table(text):
-        return "ps_table"
-    if _detect_ps_error(text):
-        return "ps_error"
-    if _detect_msi_log(text):
-        return "msi_log"
-    if _detect_netstat(text):
-        return "netstat"
-    if _detect_ipconfig(text):
-        return "ipconfig"
-    if _detect_indexed_list(text):
-        return "indexed_list"
-    if _detect_nmap(text):
-        return "nmap"
-    if _detect_pg_settings(text):
-        return "pg_settings"
-    if _detect_macos_log(text):
-        return "macos_log"
-    if _detect_vmstat(text):
-        return "vmstat"
-    if _detect_apt_upgradable(text):
-        return "apt_upgradable"
-    if _detect_git_log(text):
-        return "git_log"
-    if _detect_docker_build(text):
-        return "docker_build"
-    if _detect_status_table(text):
-        return "status_table"
-    return None
+    return _detect_non_runner_format(text)
 
 def _classify_kubectl_pods(lines):
     n = len(lines)
@@ -3621,9 +3564,7 @@ def _classify_jest(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
             keep[i] = True
         elif re.match(r"^\s*● Console\b", ln):
             in_block = False
-        elif re.match(r"^\s*› ", ln):
-            keep[i] = True
-        elif in_block:
+        elif re.match(r"^\s*› ", ln) or in_block:
             keep[i] = True
         elif _JEST_TICK_RE.match(ln):
             tests[i] = 1
@@ -4012,9 +3953,7 @@ def _classify_kubectl(lines):
             first = toks[0] if toks else ""
             status = toks[1] if len(toks) > 1 else ""
             if status in ("True", "False", "Unknown"):
-                if first == "Ready" or status != "False":
-                    keep[i] = True
-                elif is_diagnostic_line(lines[i]) and status != "False":
+                if first == "Ready" or status != "False" or is_diagnostic_line(lines[i]) and status != "False":
                     keep[i] = True
                 else:
                     keep[i] = False
@@ -4371,9 +4310,59 @@ def _classify_git_log(lines):
     return keep, [0] * n, [0] * n
 
 
+_NON_RUNNERS = (
+    ("lint", _detect_lint, _classify_lint),
+    ("slowlog", _detect_slowlog, _classify_slowlog),
+    ("env_dump", _detect_env_dump, _classify_env_dump),
+    ("terraform_plan", _detect_terraform_plan, _classify_terraform_plan),
+    ("bundle_assets", _detect_bundle_assets, _classify_bundle_assets),
+    ("ansible", _detect_ansible, _classify_ansible),
+    ("pip_install", _detect_pip_install, _classify_pip_install),
+    ("rust_build", _detect_rust_build, _classify_rust_build),
+    ("git_status", _detect_git_status, _classify_git_status),
+    ("package_install", _detect_package_install, _classify_package_install),
+    ("ps_aux", _detect_ps_aux, _classify_ps_aux),
+    ("docker_ps", _detect_docker_ps, _classify_docker_ps),
+    ("requirements", _detect_requirements, _classify_requirements),
+    ("npm_audit", _detect_npm_audit, _classify_npm_audit),
+    ("playwright", _detect_playwright, _classify_playwright),
+    ("top", _detect_top, _classify_top),
+    ("cmake", _detect_cmake, _classify_cmake),
+    ("npm_tree", _detect_npm_tree, _classify_npm_tree),
+    ("curl_verbose", _detect_curl_verbose, _classify_curl_verbose),
+    ("rollout_wait", _detect_rollout_wait, _classify_rollout_wait),
+    ("systemd_blame", _detect_systemd_blame, _classify_systemd_blame),
+    ("zero_rows", _detect_zero_rows, _classify_zero_rows),
+    ("ping", _detect_ping, _classify_ping),
+    ("progress", _detect_progress, _classify_progress),
+    ("traceroute", _detect_traceroute, _classify_traceroute),
+    ("openssl_sclient", _detect_openssl_sclient, _classify_openssl_sclient),
+    ("ps_table", _detect_ps_table, _classify_ps_table),
+    ("ps_error", _detect_ps_error, _classify_ps_error),
+    ("msi_log", _detect_msi_log, _classify_msi_log),
+    ("netstat", _detect_netstat, _classify_netstat),
+    ("ipconfig", _detect_ipconfig, _classify_ipconfig),
+    ("indexed_list", _detect_indexed_list, _classify_indexed_list),
+    ("nmap", _detect_nmap, _classify_nmap),
+    ("pg_settings", _detect_pg_settings, _classify_pg_settings),
+    ("macos_log", _detect_macos_log, _classify_macos_log),
+    ("vmstat", _detect_vmstat, _classify_vmstat),
+    ("apt_upgradable", _detect_apt_upgradable, _classify_apt_upgradable),
+    ("git_log", _detect_git_log, _classify_git_log),
+    ("docker_build", _detect_docker_build, _classify_docker_build),
+    ("status_table", _detect_status_table, _classify_status_table),
+)
+
+
+def _detect_non_runner_format(text: str) -> str | None:
+    for name, detect, _classify in _NON_RUNNERS:
+        if detect(text):
+            return name
+    return None
+
+
 _RUNNERS = {
     "pytest": _classify_pytest,
-    "git_log": _classify_git_log,
     "jest": _classify_jest,
     "go": _classify_go,
     "cargo": _classify_cargo,
@@ -4385,46 +4374,8 @@ _RUNNERS = {
     "kubectl": _classify_kubectl,
     "kubectl_events": _classify_kubectl_events,
     "kubectl_pods": _classify_kubectl_pods,
-    "status_table": _classify_status_table,
-    "docker_build": _classify_docker_build,
-    "lint": _classify_lint,
-    "slowlog": _classify_slowlog,
-    "env_dump": _classify_env_dump,
-    "terraform_plan": _classify_terraform_plan,
-    "bundle_assets": _classify_bundle_assets,
-    "ansible": _classify_ansible,
-    "pip_install": _classify_pip_install,
-    "rust_build": _classify_rust_build,
-    "git_status": _classify_git_status,
-    "package_install": _classify_package_install,
-    "ps_aux": _classify_ps_aux,
-    "docker_ps": _classify_docker_ps,
-    "requirements": _classify_requirements,
-    "npm_audit": _classify_npm_audit,
-    "playwright": _classify_playwright,
-    "top": _classify_top,
-    "cmake": _classify_cmake,
-    "npm_tree": _classify_npm_tree,
-    "curl_verbose": _classify_curl_verbose,
-    "rollout_wait": _classify_rollout_wait,
-    "systemd_blame": _classify_systemd_blame,
-    "zero_rows": _classify_zero_rows,
-    "ping": _classify_ping,
-    "progress": _classify_progress,
-    "traceroute": _classify_traceroute,
-    "openssl_sclient": _classify_openssl_sclient,
-    "ps_table": _classify_ps_table,
-    "ps_error": _classify_ps_error,
-    "msi_log": _classify_msi_log,
-    "netstat": _classify_netstat,
-    "ipconfig": _classify_ipconfig,
-    "indexed_list": _classify_indexed_list,
-    "nmap": _classify_nmap,
-    "pg_settings": _classify_pg_settings,
-    "macos_log": _classify_macos_log,
-    "vmstat": _classify_vmstat,
-    "apt_upgradable": _classify_apt_upgradable,
 }
+_RUNNERS.update({name: classify for name, _detect, classify in _NON_RUNNERS})
 
 
 def _strip_object_name_terms(query: str, lines: list[str]) -> str:
@@ -4541,7 +4492,7 @@ def preprocess_test_output(
         tests,
         suites,
         gap_marker,
-        total_chars if total_chars else len(text),
+        total_chars or len(text),
         captured=captured,
         other_label=(
             "unchanged diff lines"
@@ -4584,6 +4535,7 @@ def apply_agent_adapters(
     hint: str | None = None,
     gap_marker: GapMarker | None = None,
     weak_query: bool = False,
+    protected_lines: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, object] | None]:
     """Run the diff / grep adapter that ``hint`` names or detection finds.
 
@@ -4608,7 +4560,7 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker)
+        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
     if result is None or len(result.text) >= len(text):
         return text, None
     if result.kept_records < result.total_records:

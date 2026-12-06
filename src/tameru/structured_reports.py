@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from itertools import islice
+from typing import Any, Callable, Iterator
 
 from .gap_kind import call_gap_marker
 
 _WS = re.compile(r"[ \t\r\n]*")
+_JSON_RECORD_RE = re.compile(r"[^\r\n]+")
 _SARIF_VERSION = re.compile(r'"version"\s*:\s*"2\.1\.0"')
 
 
@@ -226,9 +228,16 @@ def _preserve_graphql_records(text, root, matches, *, max_records, max_record_ch
         return ReportSelection('graphql', text, 0, 0, 'unsupported GraphQL response; original preserved', False)
 
 
+def _iter_json_records(text: str) -> Iterator[str]:
+    """Yield nonblank records on CR/LF boundaries, not Unicode separators in JSON strings."""
+    for match in _JSON_RECORD_RE.finditer(text):
+        if (line := match.group()).strip():
+            yield line
+
+
 def _valid_json_lines(text: str, max_records: int, max_record_chars: int, max_fields: int) -> bool:
     """True when the whole text is a genuine JSONL document (validated, never rewritten here)."""
-    lines = [line for line in text.splitlines() if line.strip()]
+    lines = list(islice(_iter_json_records(text), min(max_records + 1, len(text))))
     if not 1 < len(lines) <= max_records:
         return False
     try:
@@ -724,7 +733,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         else:
             trailing = text[prefix_end:]
             if trailing.strip():
-                candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
+                candidate_lines = sum(1 for _ in islice(_iter_json_records(text), min(max_records + 1, len(text))))
                 if (candidate_lines <= max_records
                         and _valid_json_lines(text, max_records, max_record_chars, max_fields)):
                     return None  # retain the existing JSONL path before decoding records
@@ -773,7 +782,7 @@ def select_report(text, matches, *, max_records, max_record_chars, max_fields, g
         if _json_share(text) < _REPORT_JSON_SHARE:
             return None
         if exc.msg == 'Extra data':
-            candidate_lines = sum(bool(line.strip()) for line in text.splitlines())
+            candidate_lines = sum(1 for _ in islice(_iter_json_records(text), min(max_records + 1, len(text))))
             if candidate_lines > max_records:
                 return ReportSelection(hint, text, 0, 0,
                                        'JSONL validation record limit exceeded; original preserved', False)

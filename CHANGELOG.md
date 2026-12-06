@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
+
 ### Performance
 - Perf: huge-input block fitting reuses the already measured block list when no middle errors make the edge-only sample differ, chunked segmentation reuses pure per-row scans for repeated short rows, and forged-marker neutralization fast-paths rows without fence or bracket introducers, avoiding duplicate dense-log work on large multiline output.
 - Performance: merge same-answer per-line probes into single compiled alternations — the five "log" patterns and two "chat" patterns in `classify_line`, and the failure-context and furniture guards in `_outcome_lines_scan`, which now computes each line's error flag once. Output is byte-identical. (#14)
@@ -29,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security: artifact-marker screening stays harness-agnostic — the engine no longer names a host's banner; callers declare their own via the new `artifact_markers` option and get the same sparse-strip, dominant-no-op treatment. ANSI escapes inside a marker can no longer hide it from the scan gate, internal samples screen every marker except the sampler's own elision separators, and a record-boundary fact line is never restored without its record body.
 
 ### Fixed
+- Fix: path-grouped grep results (a file heading followed by indented numbered match rows) now keep their source path through the grep adapter instead of being read as ordinary numbered text. The adapter also keeps protected error rows, separates grouped context windows at source-line gaps, and no longer rewrites dated log-rotation matches as context for the unrotated log.
 - Fix: CSV/TSV, pipe-table, NDJSON, XML and line-oriented HTML extraction now keeps the data row or child element immediately preceding a selected failure record in source order, matching the outcome evidence contract; recompressing the resulting extract no longer drops that context on the second pass or restores it outside the structured wrapper. The same credential, injection, dominant-template and progress-noise screens that govern outcome context apply before those rows are retained.
 - Fix: semicolon-corrupted numeric JSONL records now count as bounded NDJSON candidates, so strict validation declines with the original text instead of missing the format and applying destructive text compaction.
 - Fix: retained YAML sequence items in positively confirmed settings scopes, including indentless sequences aligned with their mapping key, now count as dependent content when restoring a dropped mapping parent, preventing list entries before a sibling heading from rendering without their parent key.
@@ -65,6 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: NDJSON record validation now rejects duplicate object keys before selective extraction, so an ambiguous record cannot be cut apart or silently reinterpreted.
 - Fix: the planner declines repeated item IDs instead of sharing one decision between different items.
 - Fix: spaced key=value event rows such as `payment_gateway order=991 status=paid` no longer parse as settings, so order/status history cannot supersede itself; spaced definitions still require separating whitespace around `=`.
+- Fix: NDJSON validation and selection treat Unicode line-separator characters inside JSON strings as record data, not new rows. Misframed JSON records with nonphysical separators between values fail open.
 - Fix: malformed pretty-printed JSON reports are recognized by their key, scalar and bracket lines rather than only brace-leading lines, so truncated notebook/SARIF output preserves the original instead of being mistaken for JSON-leading prose.
 - Fix: review hardening for the 1.10.0 security round keeps a directive paragraph's short imperative tail condemned with its opening instruction, normalizes Unicode before mixed-trust splitting, keeps ordinary diagnostics ending in `  (N matches)` out of the grep-header artifact rule without admitting real path-shaped group headers, leaves Redis shell variable references unredacted while still screening literal credentials, recognizes numbered PHP frames as fold provenance, and computes fold provenance once per text instead of once per fold line.
 - Fix: reassignment supersession now parses keys with interior spaces (`gold_torus position: (1, 2, 3)`) — the assignment regex's key charset excluded spaces, so a common state-report shape never tracked as a definition and a later corrected restatement could never supersede the stale one even in pure-assignment blocks; the distinctive-key gate still excludes prose labels, so `the result is: x` never parses as a definition.
@@ -132,6 +137,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Documentation: clarify that the core imports the lightweight semantic resolver, model dependencies load only during tier construction, and unavailable dependencies raise `SemanticUnavailable` for direct construction.
 
 ### Refactored
+- Refactor: compression-scoped supersession scans share cached results, format detection uses one non-runner registry, and dead TOML replay helpers are removed; output is byte-identical on the golden corpus.
 - Cleanup: share one compiled WARN/WARNING token pattern across evidence, weak-failure and isolated-warning detection without changing matching behavior.
 - Cleanup: remove unused gutter and summary-count helpers, an unused host-prefix constant and a redundant import; public package exports are unchanged.
 - Refactor: table outlier selection reuses each column for categorical and numeric analysis, counts low-cardinality values once, and reuses static table, scoring, bridge-name and transcript-word regexes without changing output.
