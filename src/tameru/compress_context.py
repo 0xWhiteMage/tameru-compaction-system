@@ -554,14 +554,20 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     return out
 
 
-def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
+def _strip_artifact_noise(
+    text: str,
+    res: tuple = _ARTIFACT_NOISE_RES,
+    *,
+    preserve_rows: bool = False,
+) -> str:
     """Drop every line carrying an engine-artifact span. Whole-line removal —
     excising the span mid-line would emit text that is not an input prefix,
     which the extractive contract forbids. Lines inside a fenced block are
     quoted content, never structure — a marker-shaped line in a fenced
     example is literal text (the same fence rules the render uses: the
     closer is the opener's own marker char at its own length or longer,
-    bare)."""
+    bare). ``preserve_rows`` blanks noise instead, for scans whose row indexes
+    are source provenance."""
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
@@ -598,11 +604,15 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
             # a host-declared marker also matched.
-            if not matched or (
+            noise = matched and not (
                 all(rx is _FOREIGN_BANNER_RE for rx in matched)
                 and _is_error_line(clean)
-            ):
-                kept.append(ln)
+            )
+            if noise:
+                if preserve_rows:
+                    kept.append("")
+                continue
+            kept.append(ln)
     return "\n".join(kept)
 
 
@@ -15418,17 +15428,19 @@ def _compress_context_impl(
         and artifact_contaminated
         and analysis_text is not caller_text
     ):
-        # The same leading-marker case as the working text: the protected
-        # view is the envelope's decoded body, not the serialized wrapper —
-        # otherwise _restore_facts could splice raw JSON back into a log.
+        # The same leading-marker case as the working text: pin matching sees
+        # the envelope's decoded body, not the serialized wrapper. Protection
+        # stays on the original rows so artifact blanking preserves their
+        # source indexes.
         pin_payload = unwrap_tool_payload(analysis_text)
-        protected_payload = unwrap_tool_payload(analysis_text)
     protected_source = protected_payload.inner
     if artifact_contaminated:
         # Marker lines are noise: they must not be analysable as protected
         # facts, error exemplars or outcome lines, or the floors would restore
         # them right back into the extract.
-        protected_source = _strip_artifact_noise(protected_source, noise_res)
+        protected_source = _strip_artifact_noise(
+            protected_source, noise_res, preserve_rows=True
+        )
     # The decoded body (and the analysis_text fallback) can still carry a
     # marker-shaped span — the floors restore lines verbatim, so they must
     # come from the same marker-free copy the working text uses.

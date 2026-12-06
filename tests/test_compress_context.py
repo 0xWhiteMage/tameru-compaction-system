@@ -1222,6 +1222,32 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertEqual(result.compressed_text.count("setting = 1"), 1)
         self.assertIn("setting = 1\r\n", result.compressed_text)
 
+    def test_fact_floor_artifact_noise_does_not_shift_source_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            "[tameru: leaked]\n"
+            + noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertEqual(result.compressed_text.count("setting = 1"), 1)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
     def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
         parts = [
             "shared\r\nneedle0 unique fact\r\n",
