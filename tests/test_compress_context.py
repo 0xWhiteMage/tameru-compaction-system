@@ -1129,9 +1129,9 @@ class LineEndingPreservationTests(unittest.TestCase):
 
     def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
         parts = [
-            "shared\nneedle0 unique fact\n",
+            "shared\r\nneedle0 unique fact\r\n",
             "noise block 1\nneedle1 unique fact\n",
-            "shared\r\nalpha beta gamma needle2 unique fact\r\n",
+            "shared\nalpha beta gamma needle2 unique fact\n",
         ]
         parts.extend(
             f"noise filler {i}\nordinary value {i}\n" for i in range(30)
@@ -1147,5 +1147,5 @@ class LineEndingPreservationTests(unittest.TestCase):
         )
 
         self.assertFalse(result.fail_open)
-        self.assertIn("shared\r\nalpha beta gamma needle2", result.compressed_text)
-        self.assertIn("shared\nneedle0 unique fact", result.compressed_text)
+        self.assertIn("shared\nalpha beta gamma needle2", result.compressed_text)
+        self.assertIn("shared\r\nneedle0 unique fact", result.compressed_text)

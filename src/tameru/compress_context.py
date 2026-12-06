@@ -1151,17 +1151,17 @@ def _restore_source_line_endings(
     if preferred_indices is not None:
         for source_index in preferred_indices:
             preferred_positions[strip_ansi(source_lines[source_index][0])].append(source_index)
-    preferred_cursor = 0
+    preferred_offsets: dict[str, int] = {}
     restored: list[str] = []
     for output_index, (content, current_ending) in enumerate(output_lines):
         ending: str | None = None
         key = strip_ansi(content)
         preferred = preferred_positions.get(key, [])
-        at = bisect.bisect_left(preferred, preferred_cursor)
+        at = preferred_offsets.get(key, 0)
         if at < len(preferred):
             source_index = preferred[at]
             ending = source_lines[source_index][1]
-            preferred_cursor = source_index + 1
+            preferred_offsets[key] = at + 1
         if ending is None:
             # Without kept-row provenance, a repeated line with conflicting
             # endings is ambiguous. Guessing by occurrence order can copy a
