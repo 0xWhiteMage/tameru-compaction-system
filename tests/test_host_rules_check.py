@@ -89,6 +89,80 @@ def test_ordinary_code_is_not_flagged(code: str) -> None:
     assert rules(code) == set(), (code, rules(code))
 
 
+def _scratch_src(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str]) -> None:
+    src = tmp_path / "src" / "tameru"
+    for name, content in files.items():
+        target = src / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    monkeypatch.setattr(checker, "SRC", src)
+
+
+def test_a_nested_module_is_scanned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "sub/__init__.py": "",
+        "sub/evil.py": "import socket\n",
+    })
+    found = checker.scan_sources()
+    assert ("src/tameru/sub/evil.py", "network", "socket", 1) in found
+
+
+def test_a_same_basename_nested_file_cannot_hide_behind_the_flat_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "util.py": "import socket\n",
+        "sub/__init__.py": "",
+        "sub/util.py": "import socket\n",
+    })
+    counts = checker.count_findings(checker.scan_sources())
+    # Both files are keyed by repo-relative path — the nested one gets its own key.
+    assert counts["src/tameru/util.py::network::socket"] == 1
+    assert counts["src/tameru/sub/util.py::network::socket"] == 1
+    # A baseline that allows the flat file's finding must not absorb the nested one.
+    assert checker.unbaselined(counts, {"src/tameru/util.py::network::socket": 1}) == [
+        "src/tameru/sub/util.py::network::socket"
+    ]
+
+
+def test_a_doctored_baseline_still_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "sub/__init__.py": "",
+        "sub/evil.py": "import socket\nimport socket\n",
+    })
+    counts = checker.count_findings(checker.scan_sources())
+    # A doctored allowance lower than the observed count, and a wrong-path entry, both fail.
+    assert checker.unbaselined(counts, {"src/tameru/sub/evil.py::network::socket": 1})
+    assert checker.unbaselined(counts, {"src/tameru/evil.py::network::socket": 2})
+
+
+def test_a_nested_directory_without_init_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "pkg/mod.py": "x = 1\n",
+    })
+    assert checker.scan_packages() == [("src/tameru/pkg", "package-init", "missing __init__.py", 0)]
+    counts = checker.count_findings(checker.scan_packages())
+    assert checker.unbaselined(counts, {}) == ["src/tameru/pkg::package-init::missing __init__.py"]
+
+
+def test_module_names_cover_nested_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "sub/__init__.py": "",
+        "sub/inner/__init__.py": "",
+        "sub/inner/mod.py": "x = 1\n",
+    })
+    base = tmp_path / "src"
+    assert checker.module_name(base / "tameru" / "__init__.py") == "tameru"
+    assert checker.module_name(base / "tameru" / "sub" / "__init__.py") == "tameru.sub"
+    assert checker.module_name(base / "tameru" / "sub" / "inner" / "mod.py") == "tameru.sub.inner.mod"
+
+
 def test_binary_payloads_are_recognised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "ok.py").write_text("x = 1\n")

@@ -6,11 +6,13 @@
     python scripts/check_host_rules.py --write-baseline   # maintainers only: record the current findings
 
 The engine runs inside other people's agent harnesses, and those harnesses review what a plugin may do. This script reads
-``src/tameru/*.py`` with the ``ast`` module (no regular expressions over source text) and records, per file, the things a host
-reviewer asks about: network, child processes, dynamic code, file writes, home-directory paths, environment reads, imports that are
-not the standard library, and monkey-patching. Findings that already exist are listed with a reason in
-``scripts/host_rules_baseline.json``; **any finding not in that file fails the check.** Adding to the baseline needs a maintainer's
-sign-off (the file is covered by CODEOWNERS) and a reason that a host reviewer would accept.
+``src/tameru/**/*.py`` recursively with the ``ast`` module (no regular expressions over source text) and records, per file, the
+things a host reviewer asks about: network, child processes, dynamic code, file writes, home-directory paths, environment reads,
+imports that are not the standard library, and monkey-patching. Findings are keyed by repo-relative path, so a nested module can
+never hide behind a same-named flat file's baseline entry. Every directory under ``src/tameru`` that holds ``.py`` files must be a
+real package (an ``__init__.py``), so the recursive scan and the isolated-import check always reach it. Findings that already exist
+are listed with a reason in ``scripts/host_rules_baseline.json``; **any finding not in that file fails the check.** Adding to the
+baseline needs a maintainer's sign-off (the file is covered by CODEOWNERS) and a reason that a host reviewer would accept.
 
 It also checks that every module imports under ``python -I -S`` (no site-packages, no user site, no PYTHON* variables), which is how a
 host may start the engine, and that no compiled or unreviewable payload is tracked under ``src/``.
@@ -67,6 +69,7 @@ RULES = {
     "monkey-patch": "rebinds attributes or module tables of other code at runtime",
     "binary": "a compiled, archived or otherwise unreadable payload is tracked under src/",
     "isolated-import": "does not import under python -I -S",
+    "package-init": "a directory under src/tameru holds .py files but no __init__.py (nested code must be a real package so the scans reach it)",
 }
 
 
@@ -202,14 +205,29 @@ def optional_extras() -> set[str]:
     return {"sentence_transformers", "numpy", "torch"}
 
 
+def rel_key(path: Path) -> str:
+    """Repo-relative POSIX path: the finding/baseline key (a nested file can never share a flat file's entry)."""
+    return path.relative_to(ROOT).as_posix()
+
+
 def scan_sources() -> list[tuple[str, str, str, int]]:
     out: list[tuple[str, str, str, int]] = []
-    for path in sorted(SRC.glob("*.py")):
+    for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         scan = Scan(path, optional_extras())
         scan.visit(tree)
         for rule, detail, line in scan.found:
-            out.append((path.name, rule, detail, line))
+            out.append((rel_key(path), rule, detail, line))
+    return out
+
+
+def scan_packages() -> list[tuple[str, str, str, int]]:
+    """Every directory under ``src/tameru`` holding ``.py`` files must be a real package."""
+    out: list[tuple[str, str, str, int]] = []
+    dirs = {SRC} | {p for p in SRC.rglob("*") if p.is_dir()}
+    for d in sorted(dirs):
+        if any(d.glob("*.py")) and not (d / "__init__.py").is_file():
+            out.append((rel_key(d), "package-init", "missing __init__.py", 0))
     return out
 
 
@@ -233,22 +251,37 @@ def scan_binaries() -> list[tuple[str, str, str, int]]:
     return out
 
 
+def module_name(path: Path) -> str:
+    """Dotted module name for ``path`` under ``src/``; an ``__init__.py`` names its package."""
+    parts = list(path.relative_to(ROOT / "src").with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
 def scan_isolated_import() -> list[tuple[str, str, str, int]]:
     """Every module must import with no site-packages and no user site: `python -I -S`."""
     out: list[tuple[str, str, str, int]] = []
-    code = "import sys; sys.path.insert(0, sys.argv[1]); import importlib; importlib.import_module('tameru.' + sys.argv[2])"
-    for path in sorted(SRC.glob("*.py")):
-        if path.stem == "__init__":
-            continue
-        result = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(SRC.parent), path.stem], capture_output=True, text=True, timeout=120)
+    code = "import sys; sys.path.insert(0, sys.argv[1]); import importlib; importlib.import_module(sys.argv[2])"
+    for path in sorted(SRC.rglob("*.py")):
+        result = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(SRC.parent), module_name(path)], capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             last = (result.stderr.strip().splitlines() or ["failed"])[-1]
-            out.append((path.name, "isolated-import", last[:160], 0))
+            out.append((rel_key(path), "isolated-import", last[:160], 0))
     return out
 
 
 def key_of(file: str, rule: str, detail: str) -> str:
     return f"{file}::{rule}::{detail}"
+
+
+def count_findings(findings: list[tuple[str, str, str, int]]) -> Counter[str]:
+    return Counter(key_of(f, r, d) for f, r, d, _ in findings)
+
+
+def unbaselined(counts: Counter[str], allowed: dict[str, int]) -> list[str]:
+    """Baseline keys whose observed count exceeds the recorded allowance."""
+    return sorted(key for key, count in counts.items() if count > allowed.get(key, 0))
 
 
 def main() -> int:
@@ -258,8 +291,8 @@ def main() -> int:
     parser.add_argument("--no-isolated-import", action="store_true", help="skip the python -I -S import check (faster)")
     args = parser.parse_args()
 
-    findings = scan_sources() + scan_binaries() + ([] if args.no_isolated_import else scan_isolated_import())
-    counts: Counter[str] = Counter(key_of(f, r, d) for f, r, d, _ in findings)
+    findings = scan_sources() + scan_packages() + scan_binaries() + ([] if args.no_isolated_import else scan_isolated_import())
+    counts: Counter[str] = count_findings(findings)
 
     if args.write_baseline:
         previous = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else {"reasons": {}, "allowed": {}}
@@ -271,13 +304,13 @@ def main() -> int:
     baseline = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else {"reasons": {}, "allowed": {}}
     allowed: dict[str, int] = baseline.get("allowed", {})
     violations: list[str] = []
-    for key, count in sorted(counts.items()):
-        if count > allowed.get(key, 0):
-            file, rule, detail = key.split("::", 2)
-            lines = sorted({line for f, r, d, line in findings if key_of(f, r, d) == key and line})
-            where = f" (line {', '.join(map(str, lines[:4]))})" if lines else ""
-            extra = f" [baseline allows {allowed.get(key, 0)}, found {count}]" if key in allowed else ""
-            violations.append(f"  {file}{where}: {rule}: {detail}{extra}\n      {RULES[rule]}")
+    for key in unbaselined(counts, allowed):
+        count = counts[key]
+        file, rule, detail = key.split("::", 2)
+        lines = sorted({line for f, r, d, line in findings if key_of(f, r, d) == key and line})
+        where = f" (line {', '.join(map(str, lines[:4]))})" if lines else ""
+        extra = f" [baseline allows {allowed.get(key, 0)}, found {count}]" if key in allowed else ""
+        violations.append(f"  {file}{where}: {rule}: {detail}{extra}\n      {RULES[rule]}")
     stale = sorted(key for key in allowed if counts.get(key, 0) < allowed[key] and key.split('::')[1] != 'isolated-import')
 
     if args.list:
