@@ -49,7 +49,7 @@ def _outcome_is_doc_link_line(ln: str) -> bool:
     return _OUTCOME_DOC_LINK_WORD_RE.match(text) is not None
 
 
-def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
+def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
     """Per-position flags for confirmed JSON-object and XML-tag containment from
     one forward pass plus one backward pass, so each inert-count match is decided
     in constant time. Scanning is quote-aware inside structures: quoted ``>``,
@@ -58,6 +58,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
     boundary is uncertain the flags stay unset and the plain-log rules apply."""
     n = len(ln)
     depth_at = [0] * (n + 1)
+    kind_at = bytearray(n + 1)
     tag_at = bytearray(n + 1)
     quoted_at = bytearray(n + 1)
     closes_tag = bytearray(n + 1)
@@ -69,11 +70,13 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
     while i < n:
         ch = ln[i]
         depth_at[i] = depth
+        kind_at[i] = ord(stack[-1]) if stack else 0
         tag_at[i] = 1 if tag else 0
         quoted_at[i] = 1 if quote else 0
         if quote:
             if ch == "\\" and not tag and i + 1 < n:
                 depth_at[i + 1] = depth
+                kind_at[i + 1] = kind_at[i]
                 tag_at[i + 1] = tag_at[i]
                 quoted_at[i + 1] = 1
                 i += 2
@@ -127,6 +130,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
                     j += 1
             for k in range(i + 1, jump):
                 depth_at[k] = depth
+                kind_at[k] = kind_at[i]
                 tag_at[k] = tag_at[i]
                 quoted_at[k] = quoted_at[i]
             i = jump
@@ -145,6 +149,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
             jump = close + 2 if close != -1 else n
             for k in range(i + 1, jump):
                 depth_at[k] = depth
+                kind_at[k] = kind_at[i]
                 tag_at[k] = tag_at[i]
                 quoted_at[k] = quoted_at[i]
             i = jump
@@ -168,10 +173,10 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
             tag_close_later = True
         if depth_at[i] < min_future:
             min_future = depth_at[i]
-    return in_brace, in_tag
+    return in_brace, in_tag, kind_at
 
 
-def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearray", in_tag: "bytearray") -> bool:
+def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearray", in_tag: "bytearray", kind_at: "bytearray") -> bool:
     """True when the field at ``pos`` belongs to a recognisable JSON object, YAML
     flow mapping or XML tag, and its value is complete: in flow structure the value
     ends at a member separator or the closing delimiter, and in a tag it ends at
@@ -188,6 +193,10 @@ def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearra
     if in_brace[pos]:
         if not (nxt >= len(ln) or ln[nxt] in ",}]"):
             return False
+        if nxt < len(ln) and ln[nxt] in "}]":
+            want = "}" if kind_at[pos] == ord("{") else "]"
+            if ln[nxt] != want:
+                return False
         j = pos - 1
         while j >= 0 and ln[j] in " \t\"\'":
             j -= 1
@@ -203,8 +212,8 @@ def _outcome_strip_inert_counts(ln: str) -> str:
             return ""
         if structure[0] is None:
             structure[0] = _outcome_structure_map(ln)
-        in_brace, in_tag = structure[0]
-        if _outcome_field_in_structure(ln, m.start(), m.end(), in_brace, in_tag):
+        in_brace, in_tag, kind_at = structure[0]
+        if _outcome_field_in_structure(ln, m.start(), m.end(), in_brace, in_tag, kind_at):
             return ""
         return m.group(0)
 
