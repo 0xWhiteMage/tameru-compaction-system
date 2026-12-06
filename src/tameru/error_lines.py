@@ -66,6 +66,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
     stack: "list[str]" = []
     tag = False
     quote = ""
+    xmltext = False
     i = 0
     while i < n:
         ch = ln[i]
@@ -74,7 +75,15 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
         tag_at[i] = 1 if tag else 0
         quoted_at[i] = 1 if quote else 0
         if quote:
-            if ch == "\\" and quote == '"' and not tag and i + 1 < n:
+            if (
+                ch == "\\"
+                and not tag
+                and i + 1 < n
+                and (
+                    quote == '"'
+                    or (quote == "'" and ln[i + 1] == "'" and i + 2 < n and (ln[i + 2].isalnum() or ln[i + 2] == "_"))
+                )
+            ):
                 depth_at[i + 1] = depth
                 kind_at[i + 1] = kind_at[i]
                 tag_at[i + 1] = tag_at[i]
@@ -89,7 +98,9 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
             elif ch == ">":
                 tag = False
                 closes_tag[i] = 1
+                xmltext = True
         elif ch == "<" and i + 1 < n and ln[i + 1] == "!":
+            xmltext = False
             if ln.startswith("<!--", i):
                 close = ln.find("-->", i + 4)
                 jump = close + 3 if close != -1 else n
@@ -137,14 +148,15 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
             continue
         elif ch == '"' or (ch == "'" and depth > 0):
             quote = ch
-        elif ch in "{[":
+        elif ch in "{[" and not xmltext:
             stack.append(ch)
             depth = len(stack)
-        elif ch in "}]":
+        elif ch in "}]" and not xmltext:
             if stack and stack[-1] == ("{" if ch == "}" else "["):
                 stack.pop()
             depth = len(stack)
         elif ch == "<" and ln.startswith("<?", i):
+            xmltext = False
             close = ln.find("?>", i + 2)
             jump = close + 2 if close != -1 else n
             for k in range(i + 1, jump):
@@ -155,6 +167,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray, bytearray]":
             i = jump
             continue
         elif ch == "<" and depth == 0 and i + 1 < n and (ln[i + 1].isalpha() or ln[i + 1] == "_"):
+            xmltext = False
             tag = True
         i += 1
     depth_at[n] = depth
@@ -193,7 +206,10 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
                     i += 2
                     continue
                 break
-            if ln[i] == "\\" and q == '"':
+            if ln[i] == "\\" and i + 1 < n and (
+                q == '"'
+                or (ln[i + 1] == "'" and i + 2 < n and (ln[i + 2].isalnum() or ln[i + 2] == "_"))
+            ):
                 i += 1
             i += 1
         if i >= n:
@@ -221,7 +237,10 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
                     i += 2
                     continue
                 break
-            if ln[i] == "\\" and q == '"':
+            if ln[i] == "\\" and i + 1 < n and (
+                q == '"'
+                or (ln[i + 1] == "'" and i + 2 < n and (ln[i + 2].isalnum() or ln[i + 2] == "_"))
+            ):
                 i += 1
             i += 1
         if i >= n:
@@ -256,10 +275,17 @@ def _outcome_next_flow_field(ln: str, i: int, kind: str = "") -> bool:
         if i == start:
             return False
         if kind == "{":
-            while i + 1 < n and ln[i] == " " and ln[i + 1] not in " \t,}]":
-                i += 1
+            while True:
+                j = i
+                while j < n and ln[j] in " \t":
+                    j += 1
+                if j == i or j >= n or ln[j] in ",}]":
+                    break
+                i = j
                 while i < n and ln[i] not in " \t,}]":
                     i += 1
+            if any(ln[k] == ":" and k + 1 < i and ln[k + 1] in " \t" for k in range(start, i)):
+                return False
     while i < n and ln[i] in " \t":
         i += 1
     if i >= n or ln[i] == ",":

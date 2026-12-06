@@ -569,6 +569,13 @@ def test_inert_error_count_requires_a_complete_null_or_false_value():
     assert cc._outcome_is_error_line("""[errors: 3, msg: 'it''s fine']""")
     assert not cc._outcome_is_error_line('{errors: null, status: all clear}')
     assert cc._outcome_is_error_line('{errors: 3, status: all clear}')
+    assert not cc._outcome_is_error_line('{errors: null, status: all  clear}')
+    assert cc._outcome_is_error_line('{errors: 3, status: all  clear}')
+    assert cc._outcome_is_error_line('{warning: null, note: retried: connection reset}')
+    assert not cc._outcome_is_error_line('<row>note [x <inner failed="false"/></row>')
+    assert cc._outcome_is_error_line('<row>note [x <inner failed="true"/></row>')
+    assert not cc._outcome_is_error_line("{'key': 'it\\'s fine', failed: False}")
+    assert cc._outcome_is_error_line("{'key': 'it\\'s fine', failed: True}")
 
 
 def test_outcome_scan_lone_kv_only_in_non_kv_stream():
