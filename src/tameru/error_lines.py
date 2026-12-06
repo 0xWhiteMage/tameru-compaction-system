@@ -132,10 +132,19 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
             continue
         elif ch == '"' or (ch == "'" and depth > 0):
             quote = ch
-        elif ch == "{":
+        elif ch in "{[":
             depth += 1
-        elif ch == "}":
+        elif ch in "}]":
             depth = max(0, depth - 1)
+        elif ch == "<" and ln.startswith("<?", i):
+            close = ln.find("?>", i + 2)
+            jump = close + 2 if close != -1 else n
+            for k in range(i + 1, jump):
+                depth_at[k] = depth
+                tag_at[k] = tag_at[i]
+                quoted_at[k] = quoted_at[i]
+            i = jump
+            continue
         elif ch == "<" and i + 1 < n and ln[i + 1].isalpha():
             tag = True
         i += 1
@@ -166,7 +175,7 @@ def _outcome_field_in_structure(ln: str, pos: int, in_brace: "bytearray", in_tag
         j = pos - 1
         while j >= 0 and ln[j] in " \t\"\'":
             j -= 1
-        if j >= 0 and ln[j] in "{,":
+        if j >= 0 and ln[j] in "{[,":
             return True
     return bool(in_tag[pos])
 
