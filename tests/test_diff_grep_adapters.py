@@ -181,6 +181,122 @@ class TestGrep:
         ctx = "a/b.py-4-ctx\na/b.py:5:hit\na/b.py-6-ctx\n--\na/c.py:9:hit"
         assert detect_grep_lines(ctx)
 
+    def test_path_grouped_rows_keep_their_source_path(self):
+        text = "\n".join([
+            "src/core.py",
+            "  10: alpha",
+            "  11: needle here",
+            "  12: gamma",
+            "src/util.py",
+            "  20: delta",
+            "  21: epsilon",
+        ])
+        assert detect_grep_lines(text)
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None
+        core = res.text.split("src/util.py")[0]
+        assert core.startswith("src/core.py  (3 matches)")
+        assert "  L11: needle here" in core
+
+    def test_canonical_grouped_rows_are_accepted(self):
+        text = "\n".join([
+            "src/core.py  (3 matches)",
+            "  L10: alpha",
+            "  L11: needle here",
+            "  L12: gamma",
+            "src/util.py  (2 matches)",
+            "  L20: delta",
+            "  L21: epsilon",
+            "src/one.py  (1 match)",
+            "  L30: singular",
+        ])
+        assert detect_grep_lines(text)
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None and "src/core.py  (3 matches)" in res.text
+        assert "  L11: needle here" in res.text
+
+    def test_short_or_non_path_grouped_rows_are_not_grep(self):
+        short = "src/core.py\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta"
+        assert not detect_grep_lines(short)
+        assert not detect_grep_lines("Results\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon")
+        mixed = "src/core.py\n  1: alpha\n  L2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        blank = "src/core.py\n  1: alpha\n\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        empty_group = "src/core.py\nsrc/util.py\n  1: alpha\n  2: beta\n  3: gamma\n  4: delta\n  5: epsilon"
+        assert not detect_grep_lines(mixed)
+        assert not detect_grep_lines(blank)
+        assert not detect_grep_lines(empty_group)
+
+    def test_grouped_context_does_not_cross_a_source_line_gap(self):
+        text = "\n".join([
+            "src/core.py  (3 matches)",
+            "  L10: alpha",
+            "  L11- trailing alpha context",
+            "  L20: needle here",
+            "  L30: beta",
+            "  L31- trailing beta context",
+        ])
+        res = adapt_grep_lines(text, "needle", gap_marker=None)
+        assert res is not None
+        assert "  L20: needle here" in res.text
+        assert "trailing alpha context" not in res.text
+        assert "trailing beta context" not in res.text
+
+    def test_oversized_grouped_heading_is_not_grep(self):
+        count = "9" * 5000
+        huge_count = "src/core.py  (" + count + " matches)\n" + "\n".join(
+            f"  {n}: value" for n in range(1, 6)
+        )
+        long_space = "src/core.py" + " " * 100000 + "(5 matches)\n" + "\n".join(
+            f"  {n}: value" for n in range(1, 6)
+        )
+        assert not detect_grep_lines(huge_count)
+        assert not detect_grep_lines(long_space)
+
+    def test_grep_adapter_keeps_a_protected_error_row(self):
+        for grouped in (False, True):
+            rows = []
+            for line_no in range(1, 30):
+                body = (
+                    "needle target" if line_no == 20
+                    else "ERROR database exploded" if line_no == 10
+                    else f"ordinary value {line_no}"
+                )
+                row = f"{body} with enough text to make compression useful"
+                rows.append(f"  {line_no}: {row}" if grouped else f"src/core.py:{line_no}:{row}")
+            if grouped:
+                rows.insert(0, "src/core.py")
+            result = compress_context("\n".join(rows), "needle target", ccr=False, citations=False)
+            assert result.receipt["adapter"]["name"] == "grep"
+            assert "L10: ERROR database exploded" in result.compressed_text
+            assert "L20: needle target" in result.compressed_text
+
+    def test_grep_adapter_keeps_a_timestamped_protected_context_error(self):
+        rows = [
+            "src/core.py-9-2026-11-22 10:00:00 ERROR database exploded",
+            "src/core.py:10:ordinary omitted setup row",
+            "src/core.py-11-2026-11-22 10:00:01 INFO cleanup row",
+        ]
+        for line_no in range(12, 80):
+            body = "needle target" if line_no == 50 else f"ordinary value {line_no}"
+            rows.append(f"src/core.py:{line_no}:{body} with enough text to make compression useful")
+        result = compress_context("\n".join(rows), "needle target", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "ERROR database exploded" in result.compressed_text
+
+    def test_path_grouped_rows_through_compress_context_keep_the_path(self):
+        rows = []
+        for file_no in range(5):
+            rows.append(f"src/pkg/mod{file_no}.py")
+            for line_no in range(1, 41):
+                value = "needle_target" if (file_no, line_no) == (2, 20) else f"value_{file_no}_{line_no}"
+                rows.append(f"  {line_no}: result = {value} with surrounding context")
+        result = compress_context("\n".join(rows), "needle_target", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        lines = result.compressed_text.split("\n")
+        hit = next(i for i, line in enumerate(lines) if "needle_target" in line)
+        header = next(lines[i] for i in range(hit - 1, -1, -1) if not lines[i].startswith(" "))
+        assert header.startswith("src/pkg/mod2.py  (")
+
     def test_query_matches_are_kept_grouped_with_counts(self):
         res = adapt_grep_lines(GREP, "where is handler_4 used?", gap_marker=None)
         lines = res.text.split("\n")
@@ -275,6 +391,19 @@ def test_grep_context_lines_holding_a_clock_stay_with_their_file():
     assert "logs/api.log-226-2026-11-22 10" not in through.compressed_text
     assert "disk full on /var/data shard=227" in through.compressed_text
 
+
+def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
+    text = "\n".join([
+        "logs/api.log:10:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "  L5: needle rotation" in res.text
+    assert "L2026-" not in res.text
 
 def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     # `grep -rn -C1 ERROR dated/` where the file name itself holds `-digits-`.
