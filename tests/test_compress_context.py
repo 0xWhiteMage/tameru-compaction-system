@@ -1126,3 +1126,26 @@ class LineEndingPreservationTests(unittest.TestCase):
         restored = _restore_source_line_endings(output, source, [0])
 
         self.assertEqual(restored, output)
+
+    def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
+        parts = [
+            "shared\nneedle0 unique fact\n",
+            "noise block 1\nneedle1 unique fact\n",
+            "shared\r\nalpha beta gamma needle2 unique fact\r\n",
+        ]
+        parts.extend(
+            f"noise filler {i}\nordinary value {i}\n" for i in range(30)
+        )
+        text = "\n".join(parts)
+
+        result = compress_context(
+            text,
+            "needle0 needle1 alpha beta gamma",
+            ccr=False,
+            citations=False,
+            reorder_best=True,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("shared\r\nalpha beta gamma needle2", result.compressed_text)
+        self.assertIn("shared\nneedle0 unique fact", result.compressed_text)

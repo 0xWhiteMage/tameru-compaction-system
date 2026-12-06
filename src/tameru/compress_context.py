@@ -1088,7 +1088,11 @@ def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int] 
 
 
 def _kept_source_indices(
-    lines: list[str], source: str, scored: list[dict[str, Any]] | None, kept: set[int]
+    lines: list[str],
+    source: str,
+    scored: list[dict[str, Any]] | None,
+    kept: set[int],
+    emitted_blocks: list[dict[str, Any]] | None = None,
 ) -> list[int] | None:
     """Original row indexes emitted from kept blocks when their source rows are traceable."""
     if scored is None:
@@ -1109,7 +1113,8 @@ def _kept_source_indices(
         return None
     indices: list[int] = []
     seen: set[int] = set()
-    for block in sorted(scored, key=lambda item: item["start"]):
+    block_order = emitted_blocks if emitted_blocks is not None else sorted(scored, key=lambda item: item["start"])
+    for block in block_order:
         if block["id"] not in kept:
             continue
         for index in range(block["start"], block["end"] + 1):
@@ -10548,21 +10553,11 @@ def _window_oversized_line(
     return "".join(segs)
 
 
-def _render(
-    lines: list[str],
-    blocks: list[dict[str, Any]],
-    kept: set[int],
-    citations: bool = False,
-    reorder_best: bool = False,
-    gap_marker: Callable[[int, int], str] | None = None,
-    total_chars: int | None = None,
-    content_lines: list[str] | None = None,
-    query: str | None = None,
-) -> str:
-    chronological_blocks: list[dict[str, Any]] | None = None
-    block_starts: list[int] = []
+def _render_block_order(
+    blocks: list[dict[str, Any]], kept: set[int], reorder_best: bool
+) -> list[dict[str, Any]]:
+    """Kept blocks in the exact order ``_render`` emits them."""
     order = sorted((b for b in blocks if b["id"] in kept), key=lambda b: b["start"])
-    chronological = True
     if reorder_best and len(order) >= 3:
         # Lost-in-the-middle mitigation (LongLLMLingua / twotrim): models
         # attend hardest to window edges. Best-scoring block anchors the
@@ -10588,7 +10583,24 @@ def _render(
                 ))
                 emitted_groups.add(group)
         order = grouped_order
-        chronological = False
+    return order
+
+
+def _render(
+    lines: list[str],
+    blocks: list[dict[str, Any]],
+    kept: set[int],
+    citations: bool = False,
+    reorder_best: bool = False,
+    gap_marker: Callable[[int, int], str] | None = None,
+    total_chars: int | None = None,
+    content_lines: list[str] | None = None,
+    query: str | None = None,
+) -> str:
+    chronological_blocks: list[dict[str, Any]] | None = None
+    block_starts: list[int] = []
+    order = _render_block_order(blocks, kept, reorder_best)
+    chronological = not (reorder_best and len(order) >= 3)
     # v1.4.0 (E8): a caller-supplied gap marker replaces EVERY gap marker
     # (citations=False only): leading, internal and trailing. It is called as
     # gap_marker(omitted_chars, total_chars) with the length of the dropped
@@ -15789,7 +15801,17 @@ def _compress_context_impl(
         compressed = _restore_source_line_endings(
             compressed,
             caller_text,
-            _kept_source_indices(lines, caller_text, scored, kept),
+            _kept_source_indices(
+                lines,
+                caller_text,
+                scored,
+                kept,
+                _render_block_order(
+                    scored,
+                    kept,
+                    bool(reorder_best) and adapter_info is None and not structural_collapse_only,
+                ),
+            ),
         )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
