@@ -3480,3 +3480,13 @@ def test_reopened_mapping_path_does_not_keep_example_prose_context():
     ))
     result = compress_context(doc, "timeout_ms max_workers", budget_ratio=0.3, ccr=False, citations=False)
     assert "timeout_ms: 200" in result.compressed_text
+
+
+def test_prose_context_includes_a_scored_bullet_block_selection_omitted():
+    """An unkept bullet line still scopes its example rows: selection must not turn them into live reassignments."""
+    scored = [
+        {"id": 0, "text": "settings:\n  timeout_ms: 100"},
+        {"id": 1, "text": "- Example local"},
+        {"id": 2, "text": "  timeout_ms: 300"},
+    ]
+    assert apply_supersession(scored, {0, 2}) == {0, 2}
