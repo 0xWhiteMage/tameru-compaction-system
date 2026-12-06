@@ -62,6 +62,7 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
     quoted_at = bytearray(n + 1)
     closes_tag = bytearray(n + 1)
     depth = 0
+    stack: "list[str]" = []
     tag = False
     quote = ""
     i = 0
@@ -133,9 +134,12 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
         elif ch == '"' or (ch == "'" and depth > 0):
             quote = ch
         elif ch in "{[":
-            depth += 1
+            stack.append(ch)
+            depth = len(stack)
         elif ch in "}]":
-            depth = max(0, depth - 1)
+            if stack and stack[-1] == ("{" if ch == "}" else "["):
+                stack.pop()
+            depth = len(stack)
         elif ch == "<" and ln.startswith("<?", i):
             close = ln.find("?>", i + 2)
             jump = close + 2 if close != -1 else n
@@ -167,17 +171,28 @@ def _outcome_structure_map(ln: str) -> "tuple[bytearray, bytearray]":
     return in_brace, in_tag
 
 
-def _outcome_field_in_structure(ln: str, pos: int, in_brace: "bytearray", in_tag: "bytearray") -> bool:
-    """True when the field at ``pos`` belongs to a recognisable JSON object or XML
-    tag: a JSON key sits inside braces open at its position and directly follows
-    the object's own opening brace or comma, and an XML attribute sits inside a tag."""
+def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearray", in_tag: "bytearray") -> bool:
+    """True when the field at ``pos`` belongs to a recognisable JSON object, YAML
+    flow mapping or XML tag, and its value is complete: in flow structure the value
+    ends at a member separator or the closing delimiter, and in a tag it ends at
+    whitespace or the tag end. Bracketed prose with a continuing message fails the
+    completeness test even when the brackets themselves match."""
+    vend = end
+    while vend > pos and ln[vend - 1] in " \t,":
+        vend -= 1
+    nxt = vend
+    while nxt < len(ln) and ln[nxt] in " \t":
+        nxt += 1
+    if in_tag[pos]:
+        return vend >= len(ln) or ln[vend] in " \t/>"
     if in_brace[pos]:
+        if not (nxt >= len(ln) or ln[nxt] in ",}]"):
+            return False
         j = pos - 1
         while j >= 0 and ln[j] in " \t\"\'":
             j -= 1
-        if j >= 0 and ln[j] in "{[,":
-            return True
-    return bool(in_tag[pos])
+        return j >= 0 and ln[j] in "{[,"
+    return False
 
 
 def _outcome_strip_inert_counts(ln: str) -> str:
@@ -189,7 +204,7 @@ def _outcome_strip_inert_counts(ln: str) -> str:
         if structure[0] is None:
             structure[0] = _outcome_structure_map(ln)
         in_brace, in_tag = structure[0]
-        if _outcome_field_in_structure(ln, m.start(), in_brace, in_tag):
+        if _outcome_field_in_structure(ln, m.start(), m.end(), in_brace, in_tag):
             return ""
         return m.group(0)
 
