@@ -93,8 +93,8 @@ Where a host differs, the difference is in the host, not in the words:
 | Sizes | characters | the table keeps exact tokens, which Hermes reports itself |
 | Removed-text figure | none | one line under the table (`about N% of the context removed`), never on the bar |
 | Extra phrases | none | `Open a chat`, `Loading…` and `Compacting…` (Hermes reports compaction as an event); they are host states, not part of the shared list |
+| Off | sets `shorten` off | pauses the chat's tuner; choosing Less, Normal or More from Off turns Tameru on first |
 
 The DeepSeek Harness and Hermes **Customize** rows describe intended behavior while the companion implementation PRs remain open.
-| Off | sets `shorten` off | pauses the chat's tuner; choosing Less, Normal or More from Off turns Tameru on first |
 
 In Hermes, Less, Normal and More are the existing `/tameru bias` words `detail`, `balanced` and `save`, so commands and saved state did not change.
