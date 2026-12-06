@@ -862,6 +862,46 @@ def test_error_count_summaries_before_logs_stay_compressible():
     assert "order=79" in result.compressed_text
 
 
+def test_warning_with_punctuation_led_continuation_survives_compaction():
+    warning = "WARNING: null, retrying connection"
+    before = "INFO connecting to worker-alpha"
+    logs = "\n".join("INFO worker-alpha processed order=%d" % i for i in range(80))
+    text = before + "\n" + warning + "\n" + logs
+    result = compress_context(text, "order 79", ccr=False, citations=False)
+    assert warning in result.compressed_text
+    assert before in result.compressed_text
+    bracketed = '[worker-3] ERROR: "null"> retrying'
+    text2 = bracketed + "\n" + logs
+    result2 = compress_context(text2, "order 79", ccr=False, citations=False)
+    assert bracketed in result2.compressed_text
+    comma_plain = 'scan complete, "errors": null, "note": check'
+    before2 = "INFO scan worker-alpha starting"
+    text3 = before2 + "\n" + comma_plain + "\n" + logs
+    result3 = compress_context(text3, "order 79", ccr=False, citations=False)
+    assert comma_plain in result3.compressed_text
+    assert before2 in result3.compressed_text
+    unfinished = 'deploy log {"errors": null, "x": 1'
+    quoted_diag = '{"errors: null}'
+    before3 = "INFO deploy worker-beta starting"
+    text4 = before3 + "\n" + unfinished + "\n" + quoted_diag + "\n" + logs
+    result4 = compress_context(text4, "order 79", ccr=False, citations=False)
+    assert unfinished in result4.compressed_text
+    assert quoted_diag in result4.compressed_text
+    assert before3 in result4.compressed_text
+    bracketed_comma = '[WARNING: null, reason: value missing]'
+    before4 = "WORKER-DELTA scan context established"
+    text6 = before4 + "\n" + bracketed_comma + "\n" + logs
+    result6 = compress_context(text6, "order 79", ccr=False, citations=False)
+    assert bracketed_comma in result6.compressed_text
+    assert before4 in result6.compressed_text
+    decl_diag = 'WARNING: null> check the type definition'
+    decl_before = "LOADER-GAMMA boot context established"
+    text5 = '<!DOCTYPE t [ <!ENTITY x "a>b"> ]>' + "\n" + decl_before + "\n" + decl_diag + "\n" + logs
+    result5 = compress_context(text5, "order 79", ccr=False, citations=False)
+    assert decl_diag in result5.compressed_text
+    assert decl_before in result5.compressed_text
+
+
 
 def test_json_prefix_scan_budget_with_pending_report_preserves_original():
     from tameru.industrial import IndustrialLimits

@@ -3285,3 +3285,198 @@ def test_repeated_stale_assignment_in_two_sections_never_drops_on_one_update():
         "timeout_ms = 5000\n"
     )
     assert not _fact_check(before, "timeout_ms = 3000", ["timeout_ms = 5000"] * 4)
+
+
+def test_prose_bullet_after_populated_mapping_keeps_the_real_setting():
+    """A prose bullet aligned with a populated YAML mapping must not steal the mapping's real field.
+
+    `settings:` already holds a real `timeout_ms: 100`. An aligned `- example` bullet follows, with an
+    example `timeout_ms: 200` under it. A YAML key cannot hold both a mapping of named fields and an
+    indentless sequence, so the dash is prose, not a sequence of `settings`. The compacted output must
+    keep the real 100, not the example 200.
+    """
+    from tameru.compress_context import compress_context
+    doc = "settings:\n  timeout_ms: 100\n- example\n  timeout_ms: 200"
+    result = compress_context(doc, "timeout_ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+
+def test_sibling_indentless_lists_under_a_populated_mapping_stay_distinct():
+    """Two sibling indentless lists below a populated mapping must keep their own settings.
+
+    `settings:` holds a real `max_workers: 8`, so it is a mapping — but `primary:` and `backup:` each own an
+    indentless sequence, which is legal YAML. Rejecting a sequence candidate merely because an ANCESTOR holds a
+    field made both lists share the enclosing mapping's scope, so the backup timeout erased the primary one.
+    Only the aligned candidate key is rejected for being populated.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:",
+        "  max_workers: 8",
+        "  primary:",
+        "  - name: api",
+        "",
+        "    timeout_ms: 100",
+        "  backup:",
+        "  - name: api",
+        "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "max_workers timeout_ms primary backup", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+
+def test_prose_example_does_not_erase_an_unscoped_setting():
+    """An example value under a prose bullet must not evict an earlier bare setting through the exact-match path.
+
+    `  timeout_ms: 100` is unscoped. With two named sections also holding the key, the cross-basename fallback is
+    blocked — but the exact-match loop compares the bare row's key directly, so it marked the 100 stale before the
+    prose check ran. Prose blocks must be excluded from BOTH loops.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "  timeout_ms: 100",
+        "primary:",
+        "  timeout_ms: 700",
+        "settings:",
+        "  timeout_ms: 300",
+        "- example",
+        "  timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout_ms primary settings example", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
+
+def test_supersession_stays_linear_on_a_large_unique_key_configuration():
+    """Supersession must not rescan the document per assignment.
+
+    The prose-bullet check originally rebuilt a document prefix for every retained assignment, even unique keys with
+    no earlier match: 4,000 settings went from 0.09 s to 7.97 s. One forward pass now records prose context by line
+    index, so cost stays linear in the document.
+    """
+    import time
+    from tameru import supersession
+    blocks = [
+        {"id": i, "start": i, "end": i, "text": f"feature_{i:05d} = enabled", "tokens": 5, "score": 1}
+        for i in range(4000)
+    ]
+    started = time.perf_counter()
+    supersession.apply_supersession(blocks, set(range(4000)))
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0, f"supersession took {elapsed:.2f}s on 4000 unique settings"
+
+
+
+def test_nested_example_does_not_erase_a_live_setting_when_the_bullet_is_not_kept():
+    """A populated aligned candidate is a mapping whatever confirms it, so the example cannot become the live value.
+
+    `pool:` already holds `timeout_ms: 100`, then an aligned `- example` follows with its own `timeout_ms: 200`. The
+    bullet block itself may be omitted by selection while both assignments survive; the prose scan then cannot see the
+    bullet, so the populated-candidate rule has to reject the dash on its own.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:",
+        "  max_workers: 8",
+        "  pool:",
+        "",
+        "    timeout_ms: 100",
+        "  - example",
+        "",
+        "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+
+
+
+def test_live_reassignment_after_a_fenced_example_still_supersedes():
+    """A fenced example must not leave a prose context open for the live document after it.
+
+    The prose scan used a Boolean that stayed set until it saw a parent header, so a live `cache_limit = 200` after a
+    fenced example was treated as prose and could not replace the stale `cache_limit = 100`.
+    """
+    from tameru import supersession
+    fence = "`" * 3
+    doc = "\n".join(("cache_limit = 100", fence, "settings:", "  timeout_ms: 100", "- example",
+                     "  timeout_ms: 200", fence, "cache_limit = 200"))
+    lines = doc.split("\n")
+    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
+    assert 0 not in kept, "the stale 100 must be dropped"
+    assert len(lines) - 1 in kept, "the current 200 must be kept"
+
+
+
+def test_live_reassignment_after_a_dedented_example_still_supersedes():
+    """A dedent to or above the bullet ends the example, so the live line below it supersedes again."""
+    from tameru import supersession
+    doc = "\n".join(("cache_limit = 100", "settings:", "  timeout_ms: 100", "- example",
+                     "  timeout_ms: 200", "cache_limit = 200"))
+    lines = doc.split("\n")
+    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
+    assert 0 not in kept, "the stale 100 must be dropped"
+    assert len(lines) - 1 in kept, "the current 200 must be kept"
+
+
+
+def test_two_multi_item_sibling_lists_keep_their_own_settings():
+    """A field under a list ITEM is the item's field, not proof that the owning key holds a mapping.
+
+    `primary:` and `backup:` each own an indentless sequence; each first item carries `retries` and each second item a
+    `timeout_ms`. Recording the item field as a mapping field made the next dash pop the owning key, so the later item
+    fields fell under the enclosing mapping and the two lists merged — one timeout erased the other when selection
+    omitted the earlier items.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8",
+        "  primary:", "  - name: api", "    retries: 3", "", "  - name: api", "    timeout_ms: 100",
+        "  backup:", "  - name: api", "    retries: 3", "", "  - name: api", "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout ms", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+
+def test_two_list_items_keep_their_own_settings_when_the_dashes_are_omitted():
+    """The active sequence ITEM is part of the assignment scope.
+
+    `primary:` owns an indentless list; item alpha has `timeout_ms: 100` and item beta has `timeout_ms: 200`. Both
+    fields share the parent path and mapping occurrence, so without an item index they looked like one setting redefined,
+    and supersession deleted the first when selection kept the two fields but omitted their dash lines.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8",
+        "  primary:", "  - name: alpha", "", "    timeout_ms: 100",
+        "  - name: beta", "", "    timeout_ms: 200",
+    ))
+    result = compress_context(doc, "timeout_ms max_workers", ccr=False, citations=False)
+    assert "timeout_ms: 100" in result.compressed_text
+    assert "timeout_ms: 200" in result.compressed_text
+
+
+
+def test_reopened_mapping_path_does_not_keep_example_prose_context():
+    """Sequence ownership is bound to the heading OCCURRENCE, not just the path.
+
+    A path that first owned a list and later reopens as a mapping must be able to register the new occurrence as
+    populated; otherwise an example bullet under it stays accepted and its value replaces the live setting when
+    selection omits the bullet.
+    """
+    from tameru.compress_context import compress_context
+    doc = "\n".join((
+        "settings:", "  max_workers: 8", "  primary:", "  - name: alpha", "    retries: 3",
+        "", "# Later configuration",
+        "settings:", "  primary:", "  max_workers: 9", "    timeout_ms: 200",
+        "  - Example local", "    timeout_ms: 300",
+    ))
+    result = compress_context(doc, "timeout_ms max_workers", budget_ratio=0.3, ccr=False, citations=False)
+    assert "timeout_ms: 200" in result.compressed_text

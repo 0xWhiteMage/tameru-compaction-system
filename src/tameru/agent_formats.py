@@ -416,8 +416,12 @@ def detect_unified_diff(text: str) -> bool:
 _GREP_MATCH_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*):(\d+):(.*)$")
 _GREP_CTX_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*?)-(\d+)-(.*)$")
 _GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
+_GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
+_GROUPED_GREP_MIN_ROWS = 5
 
 
 def _pathish(path: str) -> bool:
@@ -468,19 +472,87 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
             if tried == _GREP_CTX_SPLITS:
                 break
             if m.start() in lengths and line[: m.start()] in known:
-                parsed[index] = ("c", line[: m.start()], int(m.group(1)), line[m.end() + 1 :])
+                tail = line[m.end() + 1 :]
+                # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
+                # of ``path``, not context line YYYY of ``path``. A real ISO
+                # date in context text is followed by whitespace, not ``:N:``.
+                if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
+                    break
+                parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
 
 
+def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
+    """The path and declared match count of a grouped-grep heading, when path-shaped."""
+    # Cap before the suffix regex: a long whitespace/count tail is not a path
+    # heading, and must not be scanned repeatedly or converted as a huge int.
+    if len(line) > _GREP_PATH_MAX + 32:
+        return None
+    counted = _GROUPED_GREP_COUNT_RE.search(line)
+    path = line[: counted.start()] if counted else line
+    windows_drive = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if len(path) > _GREP_PATH_MAX or ":" in (path[2:] if windows_drive else path) or not _pathish(path):
+        return None
+    return path, int(counted.group(1)) if counted else None
+
+
+def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
+    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+
+    Hosts and marker-free adapter output may group matches as a path heading followed by
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
+    shape: every line is a heading or row, every heading has rows, and there are enough
+    rows that ordinary indented prose is not mistaken for search output.
+    """
+    lines = text.splitlines()
+    if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
+        return None
+    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    current_rows: list[re.Match[str]] | None = None
+    row_style = None
+    for line in lines:
+        if not line.strip():
+            return None
+        row = _GROUPED_GREP_ROW_RE.match(line)
+        if row is not None and current_rows is not None:
+            style = row.group(0).lstrip().startswith("L")
+            if row_style is None:
+                row_style = style
+            elif row_style != style:
+                return None
+            current_rows.append(row)
+            continue
+        if line[:1].isspace() or line.endswith(":"):
+            return None
+        heading = _grouped_grep_heading(line)
+        if heading is None or (current_rows is not None and not current_rows):
+            return None
+        grouped.append((heading[0], heading[1], []))
+        current_rows = grouped[-1][2]
+    total_rows = sum(len(rows) for _, _, rows in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+        return None
+
+    out: list[tuple[str, str]] = []
+    for path, count, rows in grouped:
+        match_rows = sum(1 for row in rows if row.group(2) == ":")
+        if count is not None and count != match_rows:
+            return None
+        for row in rows:
+            sep = ":" if row.group(2) == ":" else "-"
+            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+    return out
+
+
 def detect_grep_lines(text: str) -> bool:
-    """≥70% of the non-blank lines are ``path:N:text`` matches or
-    ``path-N-text`` context lines (``--`` separators are neutral)."""
+    """≥70% of the non-blank lines are grep rows, or the whole text is path-grouped grep output."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not text:
         return False
-    rows = [raw for raw in text.split("\n") if raw.strip()]
+    grouped = _grouped_grep_rows(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
     for raw, parsed in zip(rows, _grep_parse_lines(rows)):
@@ -845,6 +917,7 @@ def adapt_grep_lines(
     *,
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
+    protected_lines: tuple[str, ...] = (),
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
@@ -856,6 +929,8 @@ def adapt_grep_lines(
     more than ``2 * per_file_cap`` matches), keep per file definition lines,
     lines hitting the remaining query words, and the first occurrence of each
     distinct match text (capped at ``per_file_cap`` new distinct lines).
+    ``protected_lines`` are caller-supplied rows whose match or context bodies
+    must survive selection (the engine uses them for protected error exemplars).
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
@@ -866,8 +941,20 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    rows = [raw for raw in text.split("\n") if raw.strip()]
-    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+    grouped = _grouped_grep_rows(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    grouped_path = None
+    grouped_lineno = 0
+    parsed_rows = _grep_parse_lines(rows)
+    bodies_by_original = {
+        original_rows[index]: parsed[3]
+        for index, parsed in enumerate(parsed_rows)
+        if parsed is not None
+    }
+    for index, parsed in enumerate(parsed_rows):
+        raw = rows[index]
+        original_raw = original_rows[index]
         if raw == "--":
             group += 1
             continue
@@ -875,12 +962,25 @@ def adapt_grep_lines(
             other.append(raw)
             continue
         kind, path, lineno, body = parsed
-        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, raw, group))
+        rec_group = group
+        if grouped is not None:
+            # Canonical grouped output has no `--` separators. Adjacent source
+            # lines are the only context-window evidence left; a gap (or a new
+            # heading) starts a new window so context cannot cross it.
+            if path != grouped_path or lineno <= grouped_lineno or lineno > grouped_lineno + 1:
+                group += 1
+            grouped_path = path
+            grouped_lineno = lineno
+            rec_group = group
+        per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
     if not per_file:
         return None
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
+    protected_bodies = {
+        bodies_by_original[line] for line in protected_lines if line in bodies_by_original
+    }
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -975,6 +1075,9 @@ def adapt_grep_lines(
                     hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     for i in hits or matches[:per_file_cap]:
+                        keep[i] = True
+                for i, r in enumerate(recs):
+                    if r.text in protected_bodies:
                         keep[i] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
@@ -4443,6 +4546,7 @@ def apply_agent_adapters(
     hint: str | None = None,
     gap_marker: GapMarker | None = None,
     weak_query: bool = False,
+    protected_lines: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, object] | None]:
     """Run the diff / grep adapter that ``hint`` names or detection finds.
 
@@ -4467,7 +4571,7 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker)
+        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
     if result is None or len(result.text) >= len(text):
         return text, None
     if result.kept_records < result.total_records:
