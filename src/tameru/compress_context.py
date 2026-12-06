@@ -1148,7 +1148,7 @@ def _restore_source_line_endings(
             preferred_positions[strip_ansi(source_lines[source_index][0])].append(source_index)
     preferred_cursor = 0
     restored: list[str] = []
-    for content, current_ending in output_lines:
+    for output_index, (content, current_ending) in enumerate(output_lines):
         ending: str | None = None
         key = strip_ansi(content)
         preferred = preferred_positions.get(key, [])
@@ -1163,7 +1163,9 @@ def _restore_source_line_endings(
             # newline into the wrong physical record; keep the renderer's
             # ending instead. Unambiguous repeats still resolve here.
             ending = endings.get(key)
-        if ending is None:
+        if ending is None or (not ending and output_index + 1 < len(output_lines)):
+            # Only the final output line may borrow an unterminated source
+            # ending; anywhere else it would fuse two output rows.
             ending = current_ending
         restored.append(content + ending)
     return "".join(restored)

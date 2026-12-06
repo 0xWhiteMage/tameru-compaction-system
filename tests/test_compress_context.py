@@ -1116,3 +1116,13 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertFalse(result.fail_open)
         self.assertIn("needle fact\r\n[CC-Retrieve: ", result.compressed_text)
         self.assertNotIn("needle fact\n[CC-Retrieve: ", result.compressed_text)
+
+    def test_unterminated_source_ending_never_fuses_nonfinal_output_lines(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "duplicate"
+        output = "duplicate\nnoise\n"
+
+        restored = _restore_source_line_endings(output, source, [0])
+
+        self.assertEqual(restored, output)
