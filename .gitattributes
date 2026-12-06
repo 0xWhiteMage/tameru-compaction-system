@@ -1,3 +1,8 @@
+# Exported engine source is vendored byte-for-byte into the plugin repos; it must
+# serialise identically on every host, so it always uses LF line endings.
+/src/tameru/**/*.py text eol=lf
+/src/tameru/**/*.json text eol=lf
+
 # Frozen validation captures include byte hashes; retain their original newlines.
 /benchmarks/redteam/reports/** -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 /benchmarks/release-1.7.0-gates.json -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
