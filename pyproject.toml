@@ -18,10 +18,49 @@ tameru-compress = "tameru.cli:main"
 
 [project.optional-dependencies]
 semantic = ["sentence-transformers>=2.2"]
-dev = ["pytest>=7", "tomli>=2; python_version < '3.11'"]
+dev = ["pytest>=7", "ruff==0.17.4", "tomli>=2; python_version < '3.11'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 tameru = ["presets.json", "prices.json", "loss_profiles.json", "calibration.json"]
+
+# Lint baseline: pyflakes plus the pycodestyle error subsets. The per-file
+# ignores below are the recorded existing debt — the list is shrink-only.
+# Remove a file's entry when its findings are fixed; do not add new files.
+# Widening `select` (e.g. import sorting, bugbear) is follow-up work and will
+# add its own recorded debt at the time.
+[tool.ruff]
+target-version = "py310"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/tameru/compress_context.py" = ["E402", "E702", "E731", "E741", "F401", "F841"]
+"src/tameru/plan.py" = ["F401"]
+"benchmarks/engine_bench/equivalence_r2.py" = ["F841"]
+"benchmarks/engine_bench/equivalence_r3.py" = ["F841"]
+"benchmarks/engine_bench/equivalence_r4.py" = ["F841"]
+"benchmarks/latency.py" = ["F401", "F541"]
+"benchmarks/redteam/run_redteam.py" = ["F401", "F541"]
+"tests/determinism_probe.py" = ["E402"]
+"tests/test_adaptiveness.py" = ["F401"]
+"tests/test_api_option_validation.py" = ["F841"]
+"tests/test_calibration.py" = ["F401"]
+"tests/test_content_cache.py" = ["F401"]
+"tests/test_engine_bench_r2.py" = ["E731"]
+"tests/test_engine_bench_r3.py" = ["E731"]
+"tests/test_engine_bench_r4.py" = ["E731"]
+"tests/test_fact_lines_s5.py" = ["E741", "F841"]
+"tests/test_forged_marker_contamination.py" = ["E741"]
+"tests/test_interface_decide.py" = ["E402"]
+"tests/test_interface_protocol.py" = ["E402"]
+"tests/test_marker_registry_consistency.py" = ["F401"]
+"tests/test_redteam_1_10_security.py" = ["F401"]
+"tests/test_s3_quality.py" = ["F401", "F821"]
+"tests/test_security_advisories.py" = ["F401", "F841"]
+"tests/test_supersession_reassignment.py" = ["E741", "F841"]
+"tests/test_yaml_adapter_equivalence.py" = ["F821"]
