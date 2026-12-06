@@ -1222,6 +1222,30 @@ def _inserted_indices_in_output(
     return output_indices
 
 
+def _positions_after_ordered_insert(
+    before_lines: list[str],
+    before_positions: list[int | None],
+    after_lines: list[str],
+) -> list[int | None]:
+    """Positions after line insertion when every prior line survives in order.
+
+    Any deletion or reorder makes the alignment uncertain, so all inherited
+    positions are dropped rather than guessed; inserted-row positions can
+    still be overlaid exactly by the fact-floor scan.
+    """
+    aligned: list[int | None] = [None] * len(after_lines)
+    if len(before_lines) != len(before_positions):
+        return aligned
+    cursor = 0
+    for position, line in enumerate(after_lines):
+        if cursor < len(before_lines) and line == before_lines[cursor]:
+            aligned[position] = before_positions[cursor]
+            cursor += 1
+    if cursor != len(before_lines):
+        return [None] * len(after_lines)
+    return aligned
+
+
 def _restore_source_line_endings(
     output: str,
     source: str,
@@ -3201,12 +3225,22 @@ def _advance_triple_state(ln: str, inside_basic: bool, inside_literal: bool):
 _CITATION_SHAPE_RE = re.compile(r"\[§[0-9a-f]{0,16}\]\s")
 
 
-def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
+def _toml_string_repair(
+    parts: list[str],
+    header_texts: set[str],
+    source_positions: list[int | None] | None = None,
+) -> list[str]:
     """Close a multiline TOML string whose closer was dropped with the
     lines around it. Emitted while still inside one, a section header or
     gap marker would be swallowed as string content — so the closer goes
     out first. A string still open at the end is closed there."""
     out: list[str] = []
+    out_positions: list[int | None] = []
+
+    def append_part(line: str, index: int | None = None) -> None:
+        out.append(line)
+        out_positions.append(source_positions[index] if source_positions is not None and index is not None else None)
+
     inside_basic = inside_literal = False
     in_fence = False
     in_s_fence = False
@@ -3264,7 +3298,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         sv = ln.strip()
         if not in_s and sv.startswith("```"):
             in_fence = not in_fence
-            out.append(ln)
+            append_part(ln, i)
             continue
         scan_suppressed = False
         if sv.startswith("[§"):
@@ -3272,7 +3306,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                 # Citation annotations embed quoted content verbatim —
                 # their quote runs are not TOML delimiters, so the line is
                 # emitted untouched and never scanned.
-                out.append(ln)
+                append_part(ln, i)
                 continue
             # Inside a multiline string the shape means something else
             # entirely: a source content line may genuinely start with
@@ -3286,7 +3320,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         if in_fence:
             # Fenced code is kept verbatim — a """/''' or a header-shaped
             # line inside it is code content, never TOML syntax.
-            out.append(ln)
+            append_part(ln, i)
             continue
         if in_s and sv.startswith("```"):
             # A Markdown fence *inside* a TOML string is content too:
@@ -3327,6 +3361,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
             # before the first such run so the extract still parses.
             at = out_pos[hazard_at] if hazard_at >= 0 else len(out)
             out.insert(at, delim)
+            out_positions.insert(at, None)
             # Re-sync the scan with the mutated reality: the minted closer
             # ends the string before the hazard line, so everything from
             # there on is fresh code — re-scan it or later delimiters of
@@ -3347,7 +3382,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                 if not hb and (inside_basic or inside_literal) and str_start < 0:
                     str_start = k
             in_s = False
-        out.append(ln)
+        append_part(ln, i)
         if scan_suppressed:
             # The annotation's quoted fragments are text — advancing the
             # delimiter scan over them would toggle phantom string state.
@@ -3366,9 +3401,11 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
             if str_start < 0:
                 str_start = i
     if inside_basic:
-        out.append('"""')
+        append_part('"""')
     elif inside_literal:
-        out.append("'''")
+        append_part("'''")
+    if source_positions is not None:
+        source_positions[:] = out_positions
     return out
 
 
@@ -10716,7 +10753,7 @@ def _render(
     total_chars: int | None = None,
     content_lines: list[str] | None = None,
     query: str | None = None,
-    source_indices: list[int] | None = None,
+    source_indices: list[int | None] | None = None,
 ) -> str:
     if source_indices is not None:
         source_indices.clear()
@@ -10816,9 +10853,7 @@ def _render(
         for pos in chain:
             if pos in emitted_heads or _will_emit(pos, upto):
                 continue
-            parts.append(head_text[pos])
-            if source_indices is not None:
-                source_indices.append(pos)
+            _append_part(head_text[pos], pos)
             emitted_heads.add(pos)
 
     # Lines the most recent _gap inlined verbatim: an emit_prefix on the
@@ -10859,17 +10894,28 @@ def _render(
         exactly as if the lines had flowed through the normal emit path."""
         if seq is None:
             return
+        positions: list[int | None] | None = None
         if seq is inlined_gap:
             _emit_scope(lo, upto)
+            positions = list(range(lo, hi))
             for i in range(lo, hi):
                 rendered_line_positions[i] = 1
-                if source_indices is not None:
-                    source_indices.append(i)
                 if i in head_text and i not in orig_in_string:
                     emitted_heads.add(i)
-        parts.extend(seq)
+        _extend_parts(seq, positions)
 
     parts: list[str] = []
+
+    def _append_part(text: str, source_position: int | None = None) -> None:
+        parts.append(text)
+        if source_indices is not None:
+            source_indices.append(source_position)
+
+    def _extend_parts(seq: list[str], positions: list[int | None] | None = None) -> None:
+        parts.extend(seq)
+        if source_indices is not None:
+            source_indices.extend(positions if positions is not None else [None] * len(seq))
+
     prev_end = -1
     for upto, b in enumerate(order):
         if chronological and b["end"] <= prev_end:
@@ -10918,7 +10964,7 @@ def _render(
                     if len(dropped) > 8:
                         first = dropped[0]
                         last = dropped[-1]
-                        parts.append(
+                        _append_part(
                             f"[§run:{len(dropped)} blocks #{first['start']}–{last['end']} elided]"
                         )
                     else:
@@ -10928,16 +10974,16 @@ def _render(
                             if d.get("trust_risk") and not d.get("pinned"):
                                 # A block dropped as a suspected injection is
                                 # not quoted back into its citation stub.
-                                parts.append(f"[§{digest}] (flagged block withheld)")
+                                _append_part(f"[§{digest}] (flagged block withheld)")
                                 continue
                             head = d_text.split("\n", 1)[0][:60]
                             tail = d_text.rsplit("\n", 1)[-1][:60]
-                            parts.append(f'[§{digest}] "{head}"…"{tail}"')
+                            _append_part(f'[§{digest}] "{head}"…"{tail}"')
                 else:
                     # Citations would add more tokens than they save — use bare gap
-                    parts.append("[…]")
+                    _append_part("[…]")
             else:
-                parts.append("[…]")
+                _append_part("[…]")
         start, end = b["start"], b["end"]
         if chronological:
             start = max(start, prev_end + 1)
@@ -11035,19 +11081,17 @@ def _render(
                         emitted_heads.add(pos)
         _emit_scope(start, upto)
         for prefix_line in prefix_lines:
-            parts.append(prefix_line)
-            if source_indices is not None:
-                for pos in range(start - 1, -1, -1):
-                    if lines[pos] == prefix_line:
-                        source_indices.append(pos)
-                        break
+            prefix_pos: int | None = None
+            for pos in range(start - 1, -1, -1):
+                if lines[pos] == prefix_line:
+                    prefix_pos = pos
+                    break
+            _append_part(prefix_line, prefix_pos)
         if b.get("pinned"):
             _emit_scope(start, upto)
             for i in range(start, end + 1):
                 ln = lines[i]
-                parts.append(ln)
-                if source_indices is not None:
-                    source_indices.append(i)
+                _append_part(ln, i)
                 if i not in orig_in_string and i in head_text:
                     emitted_heads.add(i)
         else:
@@ -11058,23 +11102,30 @@ def _render(
                 if in_fence is not None:
                     if _closes(in_fence, _fence_closer(ln)):
                         in_fence = None
-                    parts.append(ln)
+                    _append_part(ln, i)
                 elif m is not None:
                     in_fence = m
-                    parts.append(ln)
+                    _append_part(ln, i)
                 else:
                     if i not in orig_in_string:
                         _emit_scope(i, upto)
                         if i in head_text:
                             emitted_heads.add(i)
-                    parts.append(_bound(ln))
-                if source_indices is not None:
-                    source_indices.append(i)
+                    _append_part(_bound(ln), i)
         prev_end = end
     if marker_fn is not None and chronological and parts and prev_end < len(lines) - 1:
         trail = _gap(prev_end + 1, len(lines))
         _emit_gap(prev_end + 1, len(lines), trail, len(order))
-    parts = _toml_string_repair(parts, orig_header_texts)
+    parts = _toml_string_repair(parts, orig_header_texts, source_indices)
+    if source_indices is not None:
+        flattened: list[int | None] = []
+        for part, source_position in zip(parts, source_indices):
+            row_count = len(part.split("\n"))
+            if source_position is None or row_count != 1:
+                flattened.extend([None] * row_count)
+            else:
+                flattened.append(source_position)
+        source_indices[:] = flattened
     return "\n".join(parts)
 
 
@@ -15841,7 +15892,7 @@ def _compress_context_impl(
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,
             requested_mode=requested_mode, strategy=strategy,
         )
-    render_source_indices: list[int] | None = None
+    render_source_indices: list[int | None] | None = None
     if structural_exit:
         # 1.10.0 early exit: the objective is empty, filler or absent from the text and the structural fold
         # already clears min_savings_ratio, so scoring cannot add anything: the fold IS the result.
@@ -15883,16 +15934,26 @@ def _compress_context_impl(
         non_evictable_lines = {
             line for line, ending in source_endings.items() if ending is None
         }
-        if render_source_indices:
+        if render_source_indices is not None:
             mapped_rows = _line_source_row_map(lines, caller_text)
             if mapped_rows is not None:
                 row_map, source_count = mapped_rows
+                newline_output_indices = []
+                for row_index in render_source_indices:
+                    source_index = (
+                        row_map[row_index]
+                        if row_index is not None and row_index < len(row_map)
+                        else None
+                    )
+                    newline_output_indices.append(
+                        source_index
+                        if source_index is not None and source_index < source_count
+                        else None
+                    )
                 newline_preferred_indices = [
                     source_index
-                    for row_index in render_source_indices
-                    if row_index < len(row_map)
-                    for source_index in [row_map[row_index]]
-                    if source_index is not None and source_index < source_count
+                    for source_index in newline_output_indices
+                    if source_index is not None
                 ]
         if newline_preferred_indices is None:
             newline_preferred_indices = _kept_source_indices(
@@ -15956,11 +16017,23 @@ def _compress_context_impl(
                         if source_index is not None:
                             mapped_source_indices.append(source_index)
                     restored_source_indices = mapped_source_indices
-                newline_output_indices = _inserted_indices_in_output(
+                inserted_indices = _inserted_indices_in_output(
                     compressed,
                     newline_source_lines,
                     restored_source_indices,
                 )
+                if newline_output_indices is not None:
+                    aligned = _positions_after_ordered_insert(
+                        before_floor.split("\n"),
+                        newline_output_indices,
+                        compressed.split("\n"),
+                    )
+                    newline_output_indices = [
+                        inserted if inserted is not None else inherited
+                        for inherited, inserted in zip(aligned, inserted_indices)
+                    ]
+                else:
+                    newline_output_indices = inserted_indices
 
     # v1.4.0 (E3): for content routed as a log, report how many level-tagged
     # error fingerprints survive. The engine keeps one exemplar per

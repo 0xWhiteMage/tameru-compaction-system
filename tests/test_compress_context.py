@@ -1039,6 +1039,29 @@ class LineEndingPreservationTests(unittest.TestCase):
         self.assertIn("MARKER\r\nLINE", result.compressed_text)
         self.assertNotIn("\r\r\n", result.compressed_text)
 
+    def test_multiline_gap_marker_does_not_consume_blank_row_provenance(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "\n\n"
+            + noise
+            + "\n\n```\nneedle payload\n\r\n```\n"
+            + noise
+            + "\n\nend noise\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle payload",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.12,
+            gap_marker=lambda omitted, total: "\n[omitted]\n",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[omitted]", result.compressed_text)
+        self.assertIn("needle payload\n\r\n```\n", result.compressed_text)
+
     def test_uniform_crlf_output_does_not_double_crlf_in_cache_query(self):
         text = (
             "alpha important fact\r\n"
