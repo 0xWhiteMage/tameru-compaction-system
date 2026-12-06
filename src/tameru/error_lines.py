@@ -213,6 +213,26 @@ def _outcome_next_flow_field(ln: str, i: int) -> bool:
         if i >= n:
             return False
         i += 1
+    elif i < n and ln[i] in "{[":
+        stack2 = [ln[i]]
+        i += 1
+        q = ""
+        while i < n and stack2:
+            c2 = ln[i]
+            if q:
+                if c2 == q:
+                    q = ""
+            elif c2 in "\"'":
+                q = c2
+            elif c2 in "{[":
+                stack2.append(c2)
+            elif c2 in "}]":
+                if stack2[-1] != ("{" if c2 == "}" else "["):
+                    return False
+                stack2.pop()
+            i += 1
+        if stack2:
+            return False
     else:
         start = i
         while i < n and ln[i] not in " \t,}]":
