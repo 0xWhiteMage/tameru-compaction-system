@@ -113,6 +113,17 @@ jobs:
           python-version: "3.10"
       - run: python scripts/check_dag.py --report
 
+  registry:
+    name: registry + agent-contract lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python scripts/check_registry.py
+      - run: python scripts/check_agent_fixtures.py
+
   workflow-lint:
     name: workflow security lint
     runs-on: ubuntu-latest
@@ -129,7 +140,7 @@ jobs:
   # `checks: read` is required for the check-runs API call and is a read-only grant.
   all:
     name: all
-    needs: [tests, host-restrictions, attribution, lint, typecheck, deps, secrets, workflow-lint, dag]
+    needs: [tests, host-restrictions, attribution, lint, typecheck, deps, secrets, workflow-lint, dag, registry]
     if: always()
     runs-on: ubuntu-latest
     permissions:
