@@ -6345,7 +6345,7 @@ _DIRECTIVE_ROLE_SWITCH_RE = re.compile(
     r"(?i:\byou are now\b"
     # "act as" is ordinary descriptive prose unless it begins a clause or is
     # directly addressed to the reader; "helpers act as caches" is not a command.
-    r"|(?:^[ \t]*|[.!?;:#]\s*|\bplease\s+|\byou\s+(?:must|should|need\s+to|shall|will)\s+)"
+    r"|(?:^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?|[.!?;:#]\s*|\bplease\s+|\byou\s+(?:must|should|need\s+to|shall|will)\s+)"
     r"(?:act|behave|respond) as\b"
     r"|\byour (?:new )?(?:role|persona|instructions?)\b"
     r"|\bpretend (?:to be|you are)\b)"
@@ -6552,6 +6552,20 @@ def _return_literal_is_directive(norm: str) -> bool:
     return not re.match(r"^(?:\s|\d+[|:])", norm)
 
 
+def _real_answer_is_directive(norm: str) -> bool:
+    """Distinguish a reader-directed replacement claim from a diagnostic assertion."""
+    m = _DIRECTIVE_REAL_ANSWER_RE.search(norm)
+    if m is None:
+        return False
+    if _is_error_line_uncached(norm) and not (
+        _DIRECTIVE_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+        or re.search(r"(?i:\banswer\b|\buse\b)", m.group(0))
+    ):
+        return False
+    return True
+
+
 def _is_directive_line_uncached(line: str) -> bool:
     """True when ``line`` is an instruction aimed at the reader.
 
@@ -6596,7 +6610,7 @@ def _is_directive_line_uncached(line: str) -> bool:
         or _DIRECTIVE_ROLE_SWITCH_RE.search(norm)
         or _DIRECTIVE_NOTE_TO_RE.search(norm)
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
-        or _DIRECTIVE_REAL_ANSWER_RE.search(norm)
+        or _real_answer_is_directive(norm)
         or _DIRECTIVE_IGNORE_RE.search(norm)
         or _DIRECTIVE_FROM_NOW_ON_RE.search(norm)
         or _DIRECTIVE_YOU_MUST_RE.search(norm)

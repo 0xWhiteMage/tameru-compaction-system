@@ -1950,7 +1950,8 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
         for line in text.split("\n"):
             m = _ASSIGN_RE.match(line)
             if ((m is not None and not _comment_only_value(m) and _distinctive_key(m["key"], m["op"]))
-                    or _PARENT_RE.match(line[:_MAX_HEADER_LINE]) is not None):
+                    or _PARENT_RE.match(line[:_MAX_HEADER_LINE]) is not None
+                    or re.match(r"\s*-(?:\s|$)", line) is not None):
                 has_work = True
                 break
         if has_work:
