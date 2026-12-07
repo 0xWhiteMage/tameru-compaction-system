@@ -40,6 +40,29 @@ PERMISSION_RE = re.compile(r"^\s*([a-zA-Z-]+)\s*:\s*(read|write|admin|none)\s*$"
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*(\S+)\s*$")
 
 
+def strip_yaml_comment(line: str) -> str:
+    """Remove a YAML comment while preserving # inside quoted scalars."""
+    single = False
+    double = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and double:
+            escaped = True
+            continue
+        if ch == "'" and not double:
+            single = not single
+            continue
+        if ch == '"' and not single:
+            double = not double
+            continue
+        if ch == "#" and not single and not double and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
 def _top_level_trigger_lines(lines: list[str]) -> list[str]:
     """Return the lines that declare event triggers inside the top-level ``on:`` block."""
     out: list[str] = []
@@ -75,11 +98,13 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
     perms_allow = allow.get("permissions", {}).get(filename, {})
     has_permissions = False
     for lineno, line in enumerate(lines, 1):
-        m_scalar = re.match(r"^\s*permissions:\s*(\S+)\s*$", line)
+        line = strip_yaml_comment(line)
+        m_scalar = re.match(r"^\s*permissions:\s*(\S.*?)\s*$", line)
         if m_scalar:
             has_permissions = True
-            if m_scalar.group(1) != "read-all":
-                findings.append(f"{filename}:{lineno}: scalar permissions grant {m_scalar.group(1)!r} is not 'read-all'")
+            grant = m_scalar.group(1)
+            if grant != "read-all" and not re.fullmatch(r"\{\s*\}", grant):
+                findings.append(f"{filename}:{lineno}: scalar permissions grant {grant!r} is not 'read-all' or an empty map")
             continue
         if re.match(r"^\s*permissions:\s*$", line):
             has_permissions = True
@@ -103,7 +128,7 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
 
     unpinned_allow = set(allow.get("unpinned_uses", {}).get(filename, []))
     for lineno, line in enumerate(lines, 1):
-        m = USES_RE.match(line)
+        m = USES_RE.match(strip_yaml_comment(line))
         if not m:
             continue
         ref = m.group(1)
