@@ -191,6 +191,56 @@ jobs:
     assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
 
 
+def test_workflow_lint_allows_inline_read_permissions_map():
+    text = """on: pull_request
+permissions: { contents: read, actions: read }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_inline_write_permission():
+    text = """on: pull_request
+permissions: { contents: write }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("contents: write" in f for f in findings)
+
+
+def test_workflow_lint_allows_quoted_sha_pin_with_inline_comment():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pinned
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_quoted_mutable_tag():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: "actions/checkout@v4"
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
 def test_workflow_lint_preserves_hash_inside_quotes():
     line = '      - run: echo "a # b" # comment'
     assert check_workflows.strip_yaml_comment(line) == '      - run: echo "a # b"'

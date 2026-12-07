@@ -96,6 +96,7 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
                 findings.append(f"{filename}: forbidden trigger {forbidden!r} in on: block")
 
     perms_allow = allow.get("permissions", {}).get(filename, {})
+    allowed_scopes = [s for scopes in perms_allow.values() for s in scopes]
     has_permissions = False
     for lineno, line in enumerate(lines, 1):
         line = strip_yaml_comment(line)
@@ -103,8 +104,25 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
         if m_scalar:
             has_permissions = True
             grant = m_scalar.group(1)
-            if grant != "read-all" and not re.fullmatch(r"\{\s*\}", grant):
-                findings.append(f"{filename}:{lineno}: scalar permissions grant {grant!r} is not 'read-all' or an empty map")
+            if grant == "read-all" or re.fullmatch(r"\{\s*\}", grant):
+                continue
+            inline = re.fullmatch(r"\{(.*)\}", grant)
+            if inline:
+                for entry in (e.strip() for e in inline.group(1).split(",") if e.strip()):
+                    em = re.fullmatch(r"([a-zA-Z-]+)\s*:\s*(\S+)", entry)
+                    if not em:
+                        findings.append(f"{filename}:{lineno}: unrecognized inline permission entry {entry!r}")
+                        break
+                    scope, level = em.groups()
+                    if len(level) >= 2 and level[0] == level[-1] and level[0] in "'\"":
+                        level = level[1:-1]
+                    grant_text = f"{scope}: {level}"
+                    if level in ("read", "none") or grant_text in allowed_scopes:
+                        continue
+                    findings.append(f"{filename}:{lineno}: permission grant {grant_text!r} is not read-level (allow-list: {perms_allow or 'none'})")
+                    break
+                continue
+            findings.append(f"{filename}:{lineno}: scalar permissions grant {grant!r} is not 'read-all' or an inline map of read-level grants")
             continue
         if re.match(r"^\s*permissions:\s*$", line):
             has_permissions = True
@@ -119,7 +137,6 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
         if level in ("read", "none"):
             continue
         grant = f"{scope}: {level}"
-        allowed_scopes = [s for scopes in perms_allow.values() for s in scopes]
         if grant in allowed_scopes:
             continue
         findings.append(f"{filename}:{lineno}: permission grant {grant!r} is not read-level (allow-list: {perms_allow or 'none'})")
@@ -132,6 +149,8 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
         if not m:
             continue
         ref = m.group(1)
+        if len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in "'\"":
+            ref = ref[1:-1]
         if ref.startswith("./") or ref.startswith("docker://") or SHA_PIN_RE.match(ref) or ref in unpinned_allow:
             continue
         findings.append(f"{filename}:{lineno}: action {ref!r} is not pinned to a 40-hex commit SHA")
