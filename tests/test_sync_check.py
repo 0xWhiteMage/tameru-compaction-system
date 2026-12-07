@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import re
 import subprocess
 import sys
@@ -197,6 +198,108 @@ class SyncCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecursiveSyncTests(unittest.TestCase):
+    """Recursive, profile-aware sync plus the VENDORED.json provenance record."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.plugin = Path(self._tmp.name) / "plugin"
+        self.target = self.plugin / "tameru"
+        self.target.mkdir(parents=True)
+        (self.target / "__init__.py").write_text("# glue\n", encoding="utf-8")
+        code, _out, _err = _run(str(self.target))
+        self.assertEqual(code, 0)
+
+    def test_vendored_json_written_and_verifies(self):
+        sidecar = self.target / "VENDORED.json"
+        self.assertTrue(sidecar.is_file())
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], "tameru.vendor-manifest/1")
+        # The strict engine-side verifier accepts the synced tree byte for byte.
+        self.assertEqual(sync.vm.verify_tree(self.target, manifest), [])
+
+    def test_sync_is_deterministic(self):
+        first = (self.target / "VENDORED.json").read_bytes()
+        self.assertEqual(_run(str(self.target))[0], 0)
+        self.assertEqual((self.target / "VENDORED.json").read_bytes(), first)
+
+    def test_check_reports_missing_or_drifted_vendored_json(self):
+        (self.target / "VENDORED.json").unlink()
+        code, out = _run(str(self.target), "--check")[:2]
+        self.assertEqual(code, 1)
+        self.assertIn("vendored-json", out)
+        _run(str(self.target))
+        (self.target / "VENDORED.json").write_text("{}\n", encoding="utf-8")
+        code, out = _run(str(self.target), "--check")[:2]
+        self.assertEqual(code, 1)
+        self.assertIn("vendored-json", out)
+
+    def test_nested_files_sync_and_go_stale_recursively(self):
+        fake = Path(self._tmp.name) / "fake_src"
+        (fake / "sub" / "deep").mkdir(parents=True)
+        (fake / "__init__.py").write_text("ROOT = 1\n")
+        (fake / "mod.py").write_text("a = 1\n")
+        (fake / "sub" / "__init__.py").write_text("SUB = 1\n")
+        (fake / "sub" / "deep" / "leaf.py").write_text("b = 1\n")
+        (fake / "sub" / "deep" / "data.json").write_text("{}\n")
+        old_src = sync.SRC
+        sync.SRC = fake
+        try:
+            self.assertEqual(_run(str(self.target))[0], 0)
+        finally:
+            sync.SRC = old_src
+        for rel in ("mod.py", "sub/__init__.py", "sub/deep/leaf.py", "sub/deep/data.json"):
+            self.assertTrue((self.target / rel).is_file(), rel)
+        # The real export set is gone: nested files go stale recursively, but
+        # the harness-owned root __init__.py survives.
+        self.assertEqual(_run(str(self.target))[0], 0)
+        for rel in ("mod.py", "sub/__init__.py", "sub/deep/leaf.py", "sub/deep/data.json"):
+            self.assertFalse((self.target / rel).exists(), rel)
+        self.assertFalse((self.target / "sub").exists(), "empty stale dirs are removed")
+        self.assertTrue((self.target / "__init__.py").is_file())
+
+    def test_stale_previously_vendored_json_is_removed(self):
+        stale = self.target / "retired_data.json"
+        stale.write_text("{}\n")
+        manifest = json.loads((self.target / "VENDORED.json").read_text(encoding="utf-8"))
+        manifest["files"].append({"path": "retired_data.json", "owner": "engine",
+                                  "sha256": "0" * 64, "size": 3})
+        (self.target / "VENDORED.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, out = _run(str(self.target), "--check")[:2]
+        self.assertEqual(code, 1)
+        self.assertIn("stale:", out)
+        self.assertIn("retired_data.json", out)
+        self.assertEqual(_run(str(self.target))[0], 0)
+        self.assertFalse(stale.exists())
+
+    def test_never_vendored_json_is_harness_owned(self):
+        mine = self.target / "own_data.json"
+        mine.write_text("{}\n")
+        self.assertEqual(_run(str(self.target), "--check")[0], 0)
+        self.assertEqual(_run(str(self.target))[0], 0)
+        self.assertTrue(mine.is_file())
+
+    def test_host_embedded_profile_delists_semantic(self):
+        self.assertTrue((self.target / "semantic.py").is_file())
+        self.assertEqual(_run(str(self.target), "--profile", "host-embedded")[0], 0)
+        self.assertFalse((self.target / "semantic.py").exists())
+        manifest = json.loads((self.target / "VENDORED.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["engine"]["export_profile"], "host-embedded")
+        self.assertEqual(sync.vm.verify_tree(self.target, manifest), [])
+        self.assertEqual(_run(str(self.target), "--profile", "host-embedded", "--check")[0], 0)
+
+    def test_denylisted_engine_refuses_to_sync(self):
+        import unittest.mock as mock
+        deny = [{"kind": "version", "value": sync._upstream_version(), "reason": "recalled"}]
+        (self.target / "markers.py").write_text("# drift\n")
+        with mock.patch.object(sync.vm, "load_denylist", return_value=deny):
+            code, _out, err = _run(str(self.target))
+        self.assertEqual(code, 2)
+        self.assertIn("denylisted", err)
+        self.assertIn("# drift", (self.target / "markers.py").read_text(encoding="utf-8"))
 
 
 class DryRunTests(unittest.TestCase):

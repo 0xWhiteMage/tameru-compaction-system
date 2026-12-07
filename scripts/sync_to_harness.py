@@ -2,18 +2,37 @@
 """Sync vendored Tameru modules into a harness plugin directory.
 
 Vendored integrations (the Hermes plugin repo's `hermes_tameru_plugin/tameru/`,
-Pi/OpenCode extensions, etc.) track this repo by copying `src/tameru/*.py` (plus its package data, `presets.json` and `prices.json`) wholesale.
-This script makes that a single command:
+Pi/OpenCode extensions, etc.) track this repo by copying the export set of
+`src/tameru` wholesale. This script makes that a single command:
 
     python scripts/sync_to_harness.py <target_plugin_dir> [--manifest plugin.yaml]
 
 Ownership contract:
-  * Upstream (this repo) owns every `src/tameru/*.py` EXCEPT `__init__.py`.
-  * The harness owns its registration glue (`__init__.py`, engine class,
-    hook entry point) and its manifest (`plugin.yaml`, package.json, ...).
-    This script never touches those — except for stamping the `Tameru X.Y.Z`
-    engine reference in `description` when --manifest is given. The harness
-    owns its own `version:`; it is bumped by the harness's release process.
+  * Upstream (this repo) owns every exported file: all `*.py` except the root
+    `__init__.py`/`__main__.py`, all `*.json` package data (nested included),
+    plus the repository `LICENSE` and `NOTICE`. The export set is defined by
+    `scripts/vendor_manifest.py`; `--profile host-embedded|full` selects which
+    approved export profile is synced (default `full`).
+  * The harness owns its registration glue (the vendored dir's `__init__.py`,
+    engine class, hook entry point) and its manifest (`plugin.yaml`,
+    package.json, ...). This script never touches those — except for stamping
+    the `Tameru X.Y.Z` engine reference in `description` when --manifest is
+    given. The harness owns its own `version:`; it is bumped by the harness's
+    release process.
+  * `VENDORED.json` is written by this script: a `tameru.vendor-manifest/1`
+    record of the exact commit, version, protocol, profile, provenance label
+    and per-file digests that were synced. `scripts/vendor_manifest.py verify`
+    checks a vendored tree against it strictly.
+
+Stale files: a `.py` file in the target that is not in the export set is
+removed (any depth), and so is any file the previous `VENDORED.json` recorded
+that is no longer exported — that is how removed `.json` data and notices go
+away. A `.json`/other file that was never vendored is left alone: the harness
+may own data files in the same directory.
+
+Denylist: if the engine version, provenance label or commit being synced is on
+`scripts/vendor_denylist.json`, the sync refuses outright — a recalled engine
+is never vendored.
 
 It refuses to run if the target dir does not already exist (create the
 harness-owned files first), copies all upstream modules, then verifies the
@@ -28,14 +47,16 @@ vendored subpackage, e.g. `hermes_tameru_plugin/plugin.yaml` for the target
 
 --check is a read-only drift check for CI. It reports what a sync would change
 (modules whose content differs, upstream modules missing from the target, stale
-vendored modules a sync would remove, manifest description stamps that
-would change, manifest files that cannot be found) and exits 1 with that list
-if anything differs, 0 if the target is in sync. It never writes anything.
+vendored modules a sync would remove, a missing or stale `VENDORED.json`,
+manifest description stamps that would change, manifest files that cannot be
+found) and exits 1 with that list if anything differs, 0 if the target is in
+sync. It never writes anything.
 """
 from __future__ import annotations
 
 import argparse
-import py_compile
+import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -43,20 +64,23 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "src" / "tameru"
 
-# Files upstream deliberately does NOT ship into vendored dirs.
-_SKIP = {"__init__.py", "__main__.py"}
-# Non-.py package data upstream ships next to the modules (presets.json and prices.json are read at run time).
-_DATA = {".json"}
+# Files the harness owns inside the vendored directory itself.
+_HOST_OWNED = {"__init__.py", "VENDORED.json"}
 
 
-def _is_module_or_data(path: Path) -> bool:
-    return path.suffix == ".py" or path.suffix in _DATA
+def _load_vendor_manifest():
+    spec = importlib.util.spec_from_file_location(
+        "vendor_manifest", Path(__file__).with_name("vendor_manifest.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+vm = _load_vendor_manifest()
 
 
 def _upstream_version() -> str:
-    init = (SRC / "__init__.py").read_text(encoding="utf-8")
-    m = re.search(r'__version__\s*=\s*"([^"]+)"', init)
-    return m.group(1) if m else "0.0.0"
+    return vm.engine_version(REPO_ROOT) or "0.0.0"
 
 
 def _stamped(text: str, version: str) -> str:
@@ -86,25 +110,71 @@ def _read_lf(path: Path) -> bytes:
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 
-def _sources(stamp_only: bool) -> list[Path]:
+def _wanted(profile: str, stamp_only: bool) -> dict[str, Path]:
+    """Relative POSIX path -> upstream source for the export set."""
     if stamp_only:
-        return []
-    return sorted(
-        f
-        for f in SRC.iterdir()
-        if f.is_file() and _is_module_or_data(f) and f.name not in _SKIP and not f.name.startswith(".")
+        return {}
+    return vm.upstream_files(SRC, REPO_ROOT, profile)
+
+
+def _prev_vendored(target: Path) -> set[str]:
+    """Paths the last sync recorded in VENDORED.json (engine-owned entries)."""
+    sidecar = target / "VENDORED.json"
+    if not sidecar.is_file():
+        return set()
+    try:
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return set()
+    return {
+        e["path"] for e in manifest.get("files", [])
+        if isinstance(e, dict) and e.get("owner", "engine") == "engine"
+        and isinstance(e.get("path"), str)
+    }
+
+
+def _stale(target: Path, wanted: dict[str, Path], prev: set[str]) -> list[str]:
+    """Vendored files in the target that are no longer upstream-owned.
+
+    Any `.py` not in the export set is stale at any depth; other suffixes
+    (`.json`, notices) go stale only when the previous VENDORED.json recorded
+    them — a never-vendored data file may belong to the harness.
+    """
+    out: list[str] = []
+    for p in sorted(target.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(target).as_posix()
+        if rel in wanted or rel in _HOST_OWNED:
+            continue
+        if p.suffix == ".py" or rel in prev:
+            out.append(rel)
+    return out
+
+
+def _expected_vendored_json(profile: str) -> str:
+    """The VENDORED.json this sync would write (deterministic for the commit)."""
+    commit = vm.head_commit(REPO_ROOT) or ""
+    manifest = vm.build_manifest(
+        SRC, REPO_ROOT, profile=profile,
+        commit=commit,
+        version=_upstream_version(),
+        protocol_version=vm.protocol_version(REPO_ROOT) or "",
+        provenance_label=vm.describe_provenance(REPO_ROOT) or "",
+        denylist=vm.load_denylist(vm.DENYLIST_PATH),
     )
+    return vm.manifest_text(manifest)
 
 
-def _stale(target: Path, stamp_only: bool) -> list[str]:
-    """Vendored modules in the target that no longer exist upstream."""
-    if stamp_only:
-        return []
-    return [
-        f.name
-        for f in target.glob("*.py")  # data files are never removed: the harness may own its own json
-        if f.name not in _SKIP and not (SRC / f.name).exists()
-    ]
+def _denylisted_engine() -> str | None:
+    engine = {
+        "version": _upstream_version(),
+        "provenance_label": vm.describe_provenance(REPO_ROOT) or "",
+        "commit": vm.head_commit(REPO_ROOT) or "",
+    }
+    return vm.denylist_hit(engine, vm.load_denylist(vm.DENYLIST_PATH))
 
 
 def _manifest_paths(target: Path, entries: list[str] | None) -> list[Path]:
@@ -114,18 +184,30 @@ def _manifest_paths(target: Path, entries: list[str] | None) -> list[Path]:
     return manifests
 
 
-def _check(target: Path, entries: list[str] | None, stamp_only: bool) -> int:
+def _check(target: Path, entries: list[str] | None, stamp_only: bool,
+           profile: str) -> int:
     """Read-only drift check. Prints a list of differences, returns 0 or 1."""
     version = _upstream_version()
     problems: list[str] = []
-    for src in _sources(stamp_only):
-        dst = target / src.name
+    wanted = _wanted(profile, stamp_only)
+    prev = _prev_vendored(target)
+    for rel, src in wanted.items():
+        dst = target / rel
         if not dst.is_file():
-            problems.append(f"missing:  {src.name} (upstream file absent from target)")
+            problems.append(f"missing:  {rel} (upstream file absent from target)")
         elif _read_lf(dst) != _read_lf(src):
-            problems.append(f"differs:  {src.name} (content differs from upstream)")
-    for name in _stale(target, stamp_only):
-        problems.append(f"stale:    {name} (no longer upstream; a sync would remove it)")
+            problems.append(f"differs:  {rel} (content differs from upstream)")
+    for rel in _stale(target, wanted, prev):
+        problems.append(f"stale:    {rel} (no longer upstream; a sync would remove it)")
+    if not stamp_only:
+        sidecar = target / "VENDORED.json"
+        expected = _expected_vendored_json(profile)
+        if not sidecar.is_file():
+            problems.append("vendored-json: VENDORED.json missing "
+                            "(a sync would record the vendored provenance)")
+        elif sidecar.read_text(encoding="utf-8") != expected:
+            problems.append("vendored-json: VENDORED.json differs from what this "
+                            "engine's sync would write")
     for manifest in _manifest_paths(target, entries):
         if not manifest.is_file():
             problems.append(
@@ -159,6 +241,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
         action="append",
     )
+    p.add_argument(
+        "--profile",
+        choices=vm.PROFILES,
+        default="full",
+        help="approved export profile to sync (default: full)",
+    )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument(
         "--stamp-only",
@@ -170,8 +258,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "read-only drift check: list what a sync would change (differing, "
-            "missing and stale modules, manifest stamps) and exit 1 if anything "
-            "differs, else 0. Never writes"
+            "missing and stale modules, VENDORED.json, manifest stamps) and "
+            "exit 1 if anything differs, else 0. Never writes"
         ),
     )
     args = p.parse_args(argv)
@@ -183,25 +271,39 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.check:
-        return _check(target, args.manifest, args.stamp_only)
+        return _check(target, args.manifest, args.stamp_only, args.profile)
+
+    if not args.stamp_only:
+        hit = _denylisted_engine()
+        if hit:
+            print(f"error: refusing to sync a denylisted engine: {hit}", file=sys.stderr)
+            return 2
 
     version = _upstream_version()
-    sources = _sources(args.stamp_only)
+    wanted = _wanted(args.profile, args.stamp_only)
+    prev = _prev_vendored(target)
     changed = []
-    for src in sources:
-        dst = target / src.name
+    for rel, src in wanted.items():
+        dst = target / rel
         payload = _read_lf(src)
         if dst.is_file() and _read_lf(dst) == payload:
             continue
-        changed.append(src.name)
+        changed.append(rel)
         if not args.dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(payload)
 
-    # Remove stale vendored modules that no longer exist upstream.
-    stale = _stale(target, args.stamp_only)
-    for name in stale:
+    # Remove stale vendored files that no longer exist upstream.
+    stale = _stale(target, wanted, prev)
+    for rel in stale:
         if not args.dry_run:
-            (target / name).unlink()
+            (target / rel).unlink()
+    if not args.dry_run and stale:
+        # Drop directories left empty by stale removal, deepest first.
+        for d in sorted((d for d in target.rglob("*") if d.is_dir()),
+                        key=lambda d: len(d.parts), reverse=True):
+            if not any(d.iterdir()):
+                d.rmdir()
 
     manifests = _manifest_paths(target, args.manifest)
     for m in manifests:
@@ -218,12 +320,17 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     if not args.dry_run:
-        for src in sources:
-            if src.suffix == ".py":
-                py_compile.compile(str(target / src.name), doraise=True)
+        # Byte-compile check: catches a truncated or corrupt copy. The built-in
+        # compile() leaves no __pycache__ behind in the vendored tree.
+        for rel in wanted:
+            if rel.endswith(".py"):
+                compile(_read_lf(target / rel), str(target / rel), "exec")
+        if not args.stamp_only:
+            (target / "VENDORED.json").write_text(
+                _expected_vendored_json(args.profile), encoding="utf-8", newline="\n")
 
     prefix = "[dry-run] " if args.dry_run else ""
-    print(f"{prefix}tameru {version} -> {target}")
+    print(f"{prefix}tameru {version} -> {target} (profile {args.profile})")
     print(f"  updated: {changed or 'none'}")
     print(f"  removed: {stale or 'none'}")
     if manifests:
