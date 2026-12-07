@@ -222,11 +222,18 @@ def scan_sources() -> list[tuple[str, str, str, int]]:
 
 
 def scan_packages() -> list[tuple[str, str, str, int]]:
-    """Every directory under ``src/tameru`` holding ``.py`` files must be a real package."""
+    """Every directory under ``src/tameru`` holding ``.py`` files (including ancestors) must be a real package."""
     out: list[tuple[str, str, str, int]] = []
-    dirs = {SRC} | {p for p in SRC.rglob("*") if p.is_dir()}
-    for d in sorted(dirs):
-        if any(d.glob("*.py")) and not (d / "__init__.py").is_file():
+    pkg_dirs: set[Path] = set()
+    for py_file in SRC.rglob("*.py"):
+        cur = py_file.parent
+        while True:
+            pkg_dirs.add(cur)
+            if cur == SRC or cur.parent == cur:
+                break
+            cur = cur.parent
+    for d in sorted(pkg_dirs):
+        if not (d / "__init__.py").is_file():
             out.append((rel_key(d), "package-init", "missing __init__.py", 0))
     return out
 
@@ -262,9 +269,21 @@ def module_name(path: Path) -> str:
 def scan_isolated_import() -> list[tuple[str, str, str, int]]:
     """Every module must import with no site-packages and no user site: `python -I -S`."""
     out: list[tuple[str, str, str, int]] = []
-    code = "import sys; sys.path.insert(0, sys.argv[1]); import importlib; importlib.import_module(sys.argv[2])"
+    code = (
+        "import importlib, os, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "mod = importlib.import_module(sys.argv[2]); "
+        "got = os.path.realpath(getattr(mod, '__file__', '') or ''); "
+        "want = os.path.realpath(sys.argv[3]); "
+        "sys.exit(0 if got == want else f'shadowed: resolved {got!r} != {want!r}')"
+    )
     for path in sorted(SRC.rglob("*.py")):
-        result = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(SRC.parent), module_name(path)], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", code, str(SRC.parent), module_name(path), str(path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
         if result.returncode != 0:
             last = (result.stderr.strip().splitlines() or ["failed"])[-1]
             out.append((rel_key(path), "isolated-import", last[:160], 0))

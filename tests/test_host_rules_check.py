@@ -150,6 +150,33 @@ def test_a_nested_directory_without_init_is_rejected(tmp_path: Path, monkeypatch
     assert checker.unbaselined(counts, {}) == ["src/tameru/pkg::package-init::missing __init__.py"]
 
 
+def test_an_intermediate_namespace_directory_without_init_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "formats/json/__init__.py": "",
+        "formats/json/reader.py": "x = 1\n",
+    })
+    assert checker.scan_packages() == [("src/tameru/formats", "package-init", "missing __init__.py", 0)]
+
+
+def test_a_shadowed_sibling_module_fails_isolated_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scratch_src(tmp_path, monkeypatch, {
+        "__init__.py": "",
+        "formats/__init__.py": "",
+        "formats/json.py": "raise RuntimeError('should not be hidden')\n",
+        "formats/json/__init__.py": "x = 1\n",
+    })
+    found = checker.scan_isolated_import()
+    assert any(
+        file == "src/tameru/formats/json.py" and rule == "isolated-import" and "shadowed" in detail
+        for file, rule, detail, _ in found
+    ), found
+
+
 def test_module_names_cover_nested_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _scratch_src(tmp_path, monkeypatch, {
         "__init__.py": "",
