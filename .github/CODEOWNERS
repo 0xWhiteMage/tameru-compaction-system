@@ -5,6 +5,7 @@
 /scripts/check_host_rules.py          @0xWhiteMage
 /scripts/host_rules_baseline.json     @0xWhiteMage
 /scripts/check_attribution.py         @0xWhiteMage
+/tests/contract/                      @0xWhiteMage
 /.github/                             @0xWhiteMage
 /CONTRIBUTING.md                      @0xWhiteMage
 /SECURITY.md                          @0xWhiteMage
