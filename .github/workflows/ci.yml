@@ -137,6 +137,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "$NEEDS_JSON" > needs.json
-          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" > check-runs.json
+          # Job check runs attach to the PR head SHA on pull_request events; on push, to github.sha.
+          CHECK_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          gh api "repos/${{ github.repository }}/commits/${CHECK_SHA}/check-runs?per_page=100" > check-runs.json
           python scripts/check_required_checks.py \
             --needs needs.json --checks check-runs.json --event "${{ github.event_name }}"
