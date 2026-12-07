@@ -59,3 +59,20 @@ def test_allows_deleting_a_remote_backup_branch():
     # the one backup/* operation we want to permit.
     result = run_hook(f"(delete) {ZERO} refs/heads/backup/x {SHA}\n")
     assert result.returncode == 0
+
+
+def test_pre_push_hook_enforces_lf_endings_under_autocrlf():
+    repo_root = HOOK.parents[2]
+    attr = subprocess.run(
+        ["git", "check-attr", "eol", "scripts/git-hooks/pre-push"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert attr.stdout.strip().endswith(": lf"), attr.stdout
+    raw = HOOK.read_bytes()
+    assert b"\r\n" not in raw
+    syntax = subprocess.run(["sh", "-n", str(HOOK)], capture_output=True, text=True, timeout=30)
+    assert syntax.returncode == 0, syntax.stderr
