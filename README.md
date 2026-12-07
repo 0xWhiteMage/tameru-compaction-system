@@ -161,7 +161,7 @@ Writing your own: [harness plugin guide](docs/INTEGRATION.md#4-writing-a-harness
 
 ```bash
 python -m pip install -e '.[dev]'
-python -m pytest -q          # 3,032 tests
+python -m pytest -q          # 4,074 tests
 python scripts/check_host_rules.py
 python benchmarks/run_battery.py
 python benchmarks/compare.py # re-run the comparison table (see COMPARISON.md for third-party pins)

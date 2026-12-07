@@ -1,0 +1,52 @@
+name: Proposal or scoped work item
+description: A change that needs scope agreed first — architecture, defaults, dependencies, permissions or interfaces.
+labels: ["proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For bugs use **Bug report**; for new formats or capabilities use **Feature or format request**.
+        Agreeing scope here first saves rework later. Keep credentials, private context and unredacted
+        user data out of everything you paste.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or opportunity
+      description: Observed and expected behaviour; a safe reproduction if there is one.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and alignment
+      description: Project objective, the proposed change and alternatives you considered, and the non-goals.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: Compatibility and security risks
+      description: What could break for existing callers or hosts; anything touching files, network, processes, environment variables or credentials.
+      render: text
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: The observable outcomes and tests that show it is done, and any required measurements.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: rollback
+    attributes:
+      label: Rollback / recovery
+      description: How to undo the change if it goes wrong, or N/A.
+      render: text
+  - type: textarea
+    id: unknowns
+    attributes:
+      label: Unknowns and outstanding decisions
+      description: What still needs a maintainer decision or further evidence.
+      render: text
