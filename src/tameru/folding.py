@@ -1,486 +1,57 @@
-"""Lossless folding, log-template masking and JSON briefs (v1.4.0).
+"""Lossless folding, log-template masking and JSON briefs — compatibility shim.
 
-Three small, stdlib-only, deterministic helpers that ``compress_context`` wires
-in:
-
-* :func:`fold_lossless` (E9) - a transformation that loses no information a
-  reader could see: terminal redraws, ANSI colour, trailing blanks, runs of
-  identical lines and pretty-printed JSON.
-* :func:`mask_template` (E10) - the ONE masking function behind both the log
-  template fingerprint and the error fingerprint, so the two never disagree.
-* :func:`json_brief` (E11) - a valid-JSON structural brief of a big array of
-  objects.
-
-Every regex here is linear: bounded character classes, no nested quantifiers.
+Pure re-export preserving the pre-v2 flat import surface byte-for-byte.
 """
 from __future__ import annotations
 
-import json
-import math
-import re
-from collections import Counter
-from itertools import islice
-from typing import Any, NoReturn
-
-from .structured_reports import loads_for_rewrite
-from .analysis.mask import (
-    _DIGITS_RE as _M_DIGITS,  # noqa: F401 — surface re-export
+from .core.folding import (
+    Any as Any,
+    Counter as Counter,
+    NoReturn as NoReturn,
+    _ANSI_PASSES as _ANSI_PASSES,
+    _ANSI_RE as _ANSI_RE,
+    _BARE_CR_RE as _BARE_CR_RE,
     _FIND_DIGIT as _FIND_DIGIT,
-    _HEXRUN_RE as _M_HEX,  # noqa: F401 — surface re-export
+    _JSON_STRING_OR_WS_RE as _JSON_STRING_OR_WS_RE,
+    _LOWCARD_MAX as _LOWCARD_MAX,
+    _MAX_KEYS as _MAX_KEYS,
+    _MAX_NOTABLE as _MAX_NOTABLE,
+    _M_DIGITS as _M_DIGITS,
     _M_DQ as _M_DQ,
     _M_DUR as _M_DUR,
+    _M_HEX as _M_HEX,
     _M_IP4 as _M_IP4,
     _M_IP6 as _M_IP6,
     _M_PATH as _M_PATH,
     _M_SQ as _M_SQ,
     _M_TS as _M_TS,
-    _UUID_RE as _M_UUID,
+    _M_UUID as _M_UUID,
+    _RUN_MARKER_RE as _RUN_MARKER_RE,
+    _RUN_MIN as _RUN_MIN,
+    _UNSAFE_RAW_RE as _UNSAFE_RAW_RE,
+    _dumps as _dumps,
+    _escape_char as _escape_char,
+    _find_rows as _find_rows,
+    _finite_float as _finite_float,
+    _fold_runs as _fold_runs,
+    _fold_text_steps as _fold_text_steps,
+    _json_brief as _json_brief,
+    _json_brief_body as _json_brief_body,
+    _json_minified as _json_minified,
+    _notable_order as _notable_order,
+    _query_terms as _query_terms,
+    _reject_nonfinite as _reject_nonfinite,
+    _scan_cached as _scan_cached,
+    _strip_ansi_line as _strip_ansi_line,
     _volatile as _volatile,
+    annotations as annotations,
+    fold_lossless as fold_lossless,
+    islice as islice,
+    json as json,
+    json_brief as json_brief,
+    loads_for_rewrite as loads_for_rewrite,
     mask_template as mask_template,
     mask_template_uncached as mask_template_uncached,
+    math as math,
+    re as re,
 )
-from .supersession import _scan_cached as _scan_cached  # surface-compat (S1b)
-
-__all__ = ["fold_lossless", "json_brief", "mask_template"]
-
-# --------------------------------------------------------------------------
-# E9: fold_lossless
-# --------------------------------------------------------------------------
-
-_ANSI_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI (colours, cursor moves, erase)
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC (titles, hyperlinks)
-    r"|\x1b[@-Z\\^_]"  # two-byte escapes, excluding the OSC introducer
-)
-_RUN_MIN = 3
-_ANSI_PASSES = 4
-# The marker this module writes. A literal marker-looking line is never run-
-# collapsed: otherwise ``a a a a`` (-> ``a`` + marker) followed by two literal
-# marker lines would fold again on the next pass (not idempotent).
-_RUN_MARKER_RE = re.compile(r"\[×\d+ identical lines\]")
-
-
-def _strip_ansi_line(ln: str) -> tuple[str, int] | None:
-    """Strip ANSI sequences to a fixed point (idempotence).
-
-    Removing one escape can splice the halves of another into a new one
-    (``ESC[3 ESC[0m 1m`` -> ``ESC[31m``), so a single pass is not idempotent.
-    Passes are capped (nested escapes could make work quadratic). Return None
-    if there are still sequences we have not classified.
-    """
-    total = 0
-    for _ in range(_ANSI_PASSES):
-        ln, k = _ANSI_RE.subn("", ln)
-        total += k
-        if not k:
-            break
-    if "\x1b]" in ln or _ANSI_RE.search(ln):
-        return None
-    return ln, total
-
-
-def _fold_text_steps(text: str, stats: dict) -> list[str] | None:
-    """CR redraws, ANSI, trailing whitespace -> list of lines."""
-    lines = text.split("\n")
-    cr = ansi = ws = 0
-    for i, ln in enumerate(lines):
-        if "\r" in ln:
-            # Trailing \r's belong to the line ending (\r\n, or a bare \r
-            # that redraws nothing): they must not erase the line's text
-            # ("abc\r\r\n" shows "abc").
-            ln = ln.rstrip("\r")
-            if "\r" in ln:
-                ln = ln.rsplit("\r", 1)[1]
-                cr += 1
-        if "\x1b" in ln:
-            stripped_ansi = _strip_ansi_line(ln)
-            if stripped_ansi is None:
-                return None
-            ln, k = stripped_ansi
-            ansi += k
-        stripped = ln.rstrip()
-        lines[i] = stripped
-        if stripped != ln:
-            ws += 1
-    stats.update(cr_redraws=cr, ansi=ansi, trailing_ws=ws)
-    return lines
-
-
-def _fold_runs(lines: list[str], stats: dict) -> list[str]:
-    """Collapse >=3 identical consecutive lines when that is strictly shorter."""
-    out: list[str] | None = None
-    n = len(lines)
-    i = 0
-    collapsed = 0
-    while i < n:
-        j = i + 1
-        while j < n and lines[j] == lines[i]:
-            j += 1
-        run = j - i
-        if run >= _RUN_MIN and not _RUN_MARKER_RE.fullmatch(lines[i]):
-            marker = f"[×{run - 1} identical lines]"
-            if len(lines[i]) + 1 + len(marker) < run * len(lines[i]) + run - 1:
-                if out is None:
-                    out = lines[:i]
-                out.append(lines[i])
-                out.append(marker)
-                collapsed += 1
-                i = j
-                continue
-        if out is not None:
-            out.extend(lines[i:j])
-        i = j
-    stats["runs_collapsed"] = collapsed
-    return lines if out is None else out
-
-
-_JSON_STRING_OR_WS_RE = re.compile(r'("[^"\\]*(?:\\.[^"\\]*)*")|[ \t\r\n]+')
-_BARE_CR_RE = re.compile(r"\r(?=[^\r\n])")
-
-
-def _json_minified(text: str) -> str | None:
-    """``text`` with the insignificant whitespace removed, when it is JSON and
-    that is strictly shorter.
-
-    Only whitespace outside string literals is removed, so every number
-    literal, string escape, key order and duplicate key stays byte for byte
-    (re-serialising would turn ``"\\ud800"`` into a lone surrogate, ``"\\u202e"``
-    into a raw bidi override, ``1.10`` into ``1.1`` and ``-0`` into ``0``).
-    """
-    head = text.lstrip()[:1]
-    if head not in ("{", "["):
-        return None
-    try:
-        # a number that overflows to inf (1e400) is not minified, as before
-        json.loads(text, parse_float=_finite_float, parse_constant=_reject_nonfinite)
-    except (ValueError, RecursionError):
-        return None
-    mini = _JSON_STRING_OR_WS_RE.sub(lambda m: m.group(1) or "", text)
-    return mini if len(mini) < len(text) else None
-
-
-def _finite_float(literal: str) -> float:
-    value = float(literal)
-    if not math.isfinite(value):
-        _reject_nonfinite(literal)
-    return value
-
-
-def _reject_nonfinite(_literal: str) -> NoReturn:
-    raise ValueError("non-finite number")
-
-
-def fold_lossless(text: str) -> tuple[str, dict]:
-    """Fold ``text`` without losing information; return ``(folded, stats)``.
-
-    1. per line, keep only what follows the last ``\\r`` that is not part of a
-       ``\\r\\n`` (a terminal shows nothing else);
-    2. strip ANSI escape sequences;
-    3. strip trailing whitespace of each line;
-    4. a run of >=3 identical consecutive lines becomes the first line plus
-       ``[×{n-1} identical lines]`` (only when that is shorter);
-    5. JSON that parses and re-serialises shorter is minified, accepted only
-       if the parsed values are equal to the original's.
-
-    Idempotent, deterministic and never longer than the input. ``stats`` has
-    ``cr_redraws``, ``ansi``, ``trailing_ws``, ``runs_collapsed``,
-    ``json_minified`` and ``saved_chars``.
-    """
-    text = text if isinstance(text, str) else str(text or "")
-    stats = {
-        "cr_redraws": 0,
-        "ansi": 0,
-        "trailing_ws": 0,
-        "runs_collapsed": 0,
-        "json_minified": False,
-        "saved_chars": 0,
-    }
-    if not text:
-        return text, stats
-    if _BARE_CR_RE.search(text):
-        mini = _json_minified(text)
-        if mini is not None:
-            stats["json_minified"] = True
-            stats["saved_chars"] = len(text) - len(mini)
-            return mini, stats
-    lines = _fold_text_steps(text, stats)
-    if lines is None:
-        return text, stats
-    folded = "\n".join(lines)
-    mini = _json_minified(folded)
-    if mini is not None:
-        stats["json_minified"] = True
-        folded = mini
-    else:
-        collapsed = _fold_runs(lines, stats)
-        if collapsed is not lines:
-            folded = "\n".join(collapsed)
-    if len(folded) > len(text):  # cannot happen; keep the invariant explicit
-        return text, {**stats, "saved_chars": 0}
-    stats["saved_chars"] = len(text) - len(folded)
-    return folded, stats
-
-
-# --------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-# --------------------------------------------------------------------------
-# E11: json_brief
-# --------------------------------------------------------------------------
-
-_MAX_KEYS = 20
-_MAX_NOTABLE = 5
-_LOWCARD_MAX = 10
-
-
-# ensure_ascii=False writes these raw: lone surrogates (a str that cannot be
-# encoded as UTF-8), bidi/format controls (a brief must not turn the escaped
-# "\\u202e" of its input into a live override) and line separators. They are
-# escaped back, which is always valid inside a JSON string.
-_UNSAFE_RAW_RE = re.compile(
-    "[\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f"
-    "\ufeff\ufff9-\ufffb\ud800-\udfff\U000e0000-\U000e007f]"
-)
-
-
-def _dumps(obj: Any) -> str:
-    # allow_nan=False: NaN/Infinity are not valid JSON, and the brief must be.
-    out = json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    if out.isascii() and "\x7f" not in out:
-        return out
-    return _UNSAFE_RAW_RE.sub(_escape_char, out)
-
-
-def _json_brief_body(
-    count: int, keys: str, head: str, tail: str, notable: str, omitted: int
-) -> str:
-    """The JSON brief object; ``keys`` is already-dumped JSON, the row lists are joined dumps."""
-    return (
-        f'{{"_count":{count:d},"_keys":{keys},"_head":[{head}],"_tail":[{tail}],'
-        f'"_notable":[{notable}],"_omitted":{omitted:d}}}'
-    )
-
-
-def _escape_char(match: re.Match[str]) -> str:
-    code = ord(match.group())
-    if code > 0xFFFF:  # JSON escapes astral characters as a surrogate pair
-        code -= 0x10000
-        return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
-    return f"\\u{code:04x}"
-
-
-def _find_rows(obj: Any) -> tuple[list[dict], str | None, dict] | None:
-    """(rows, wrapper_key, scalar_siblings) for an applicable JSON value."""
-    if isinstance(obj, list):
-        if obj and all(isinstance(x, dict) for x in obj):
-            return obj, None, {}
-        return None
-    if isinstance(obj, dict):
-        best_key = None
-        best_len = -1
-        for k, v in obj.items():
-            if isinstance(v, (list, dict)):
-                ln = len(_dumps(v))
-                if ln > best_len:
-                    best_key, best_len = k, ln
-        if best_key is None:
-            return None
-        v = obj[best_key]
-        if (
-            isinstance(v, list)
-            and len(v) >= 10
-            and all(isinstance(x, dict) for x in v)
-        ):
-            scalars = {
-                k: x
-                for k, x in obj.items()
-                if k != best_key and (x is None or isinstance(x, (str, int, float, bool)))
-            }
-            return v, best_key, scalars
-    return None
-
-
-def _query_terms(query: str) -> list[str]:
-    if not query:
-        return []
-    from .compress_context import _query_hit_terms  # lazy: avoids an import cycle
-
-    return _query_hit_terms(query)
-
-
-def _notable_order(rows: list[dict], dumped: list[str], terms: list[str]) -> list[int]:
-    """Indices of notable rows, best first: query hits, then rare field values."""
-    n = len(rows)
-    ranked: list[tuple[int, int, int]] = []  # (class, rarity, index)
-    seen: set[int] = set()
-    if terms:
-        from .compress_context import _term_in_text  # lazy, see above
-
-        term_rows: list[tuple[int, list[str]]] = []
-        freq: Counter[str] = Counter()
-        for i, d in enumerate(dumped):
-            low = d[:4000].casefold()
-            hit_terms = [t for t in terms if _term_in_text(t, low)]
-            if hit_terms:
-                term_rows.append((i, hit_terms))
-                freq.update(hit_terms)
-        for i, ht in term_rows:
-            # a term present in over half the rows (a key name such as
-            # "status") says nothing about which row matters
-            hits = sum(1 for t in ht if freq[t] * 2 <= n)
-            if hits:
-                ranked.append((0, -hits, i))
-                seen.add(i)
-    # Low-cardinality scalar fields: rows whose value is not the field's mode.
-    counts: dict[str, Counter] = {}
-    for row in rows:
-        for k, v in row.items():
-            if v is None or isinstance(v, (str, int, float, bool)):
-                c = counts.get(k)
-                if c is None:
-                    c = counts[k] = Counter()
-                if len(c) <= _LOWCARD_MAX:
-                    c[(type(v).__name__, v)] += 1
-    lowcard = {
-        k: c
-        for k, c in counts.items()
-        if 2 <= len(c) <= _LOWCARD_MAX and sum(c.values()) >= n * 0.9
-    }
-    modes = {k: c.most_common(1)[0][0] for k, c in lowcard.items()}
-    for i, row in enumerate(rows):
-        if i in seen:
-            continue
-        rarest = None
-        for k, v in row.items():
-            c = lowcard.get(k)
-            if c is None or not (v is None or isinstance(v, (str, int, float, bool))):
-                continue
-            key = (type(v).__name__, v)
-            if key != modes[k]:
-                frequency = c[key]
-                rarest = frequency if rarest is None else min(rarest, frequency)
-        if rarest is not None:
-            ranked.append((1, rarest, i))
-    ranked.sort()
-    return [i for _, _, i in ranked]
-
-
-def json_brief(text: str, *, budget_chars: int, query: str = "") -> str | None:
-    """See :func:`_json_brief`; returns None for non-finite numbers too."""
-    try:
-        return _json_brief(text, budget_chars=budget_chars, query=query)
-    except ValueError:  # NaN/Infinity cannot be written as valid JSON
-        return None
-
-
-def _json_brief(text: str, *, budget_chars: int, query: str = "") -> str | None:
-    """Valid-JSON structural brief of a JSON array of objects (v1.4.0).
-
-    Applies to a JSON array of objects, and to an object whose largest value
-    is an array of >=10 objects. Output::
-
-        {"_count": N, "_keys": [first 20 keys], "_head": [first K items],
-         "_tail": [last K items], "_notable": [<=5 items], "_omitted": M}
-
-    ``_notable`` holds items (not already in head/tail) that contain a query
-    term or whose low-cardinality field (e.g. ``status``) differs from that
-    field's mode, rarest first. ``_omitted`` counts the items shown nowhere.
-    For the object case the brief sits under the array's key beside the
-    object's other scalar keys. K is the largest value (>=1) that fits
-    ``budget_chars``. Returns ``None`` when the text is not applicable or even
-    K=1 does not fit.
-    """
-    if not isinstance(text, str) or text.lstrip()[:1] not in ("{", "["):
-        return None
-    try:
-        budget = int(budget_chars)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if budget <= 0:
-        return None
-    try:
-        obj = loads_for_rewrite(text)
-    except (ValueError, RecursionError):
-        return None
-    found = _find_rows(obj)
-    if found is None:
-        return None
-    rows, wrap_key, scalars = found
-    n = len(rows)
-
-    prefix = suffix = ""
-    if wrap_key is not None:
-        prefix = "{" + _dumps(wrap_key) + ":"
-        suffix = "".join("," + _dumps(k) + ":" + _dumps(v) for k, v in scalars.items()) + "}"
-    inner_budget = budget - len(prefix) - len(suffix)
-    if inner_budget <= 0:
-        return None
-
-    keys: list[str] = []
-    seen_keys: set[str] = set()
-    for row in rows:
-        for k in row:
-            if k not in seen_keys:
-                seen_keys.add(k)
-                keys.append(k)
-                if len(keys) == _MAX_KEYS:
-                    break
-        if len(keys) == _MAX_KEYS:
-            break
-    dumped = [_dumps(r) for r in rows]
-    dumped_keys = _dumps(keys)
-    head_overhead = len(_json_brief_body(n, dumped_keys, "", "", "", n))
-
-    def parts(k: int) -> tuple[list[int], list[int]]:
-        head = list(range(min(k, n)))
-        tail = list(range(max(len(head), n - k), n))
-        return head, tail
-
-    def size(head: list[int], tail: list[int], notable: list[int]) -> int:
-        tot = head_overhead
-        for grp in (head, tail, notable):
-            tot += sum(len(dumped[i]) + 1 for i in grp)
-        return tot
-
-    notable_all = _notable_order(rows, dumped, _query_terms(query))
-
-    def build(k: int, notable_cap: int) -> tuple[str, int] | None:
-        head, tail = parts(k)
-        shown = set(head) | set(tail)
-        notable = list(islice((i for i in notable_all if i not in shown), notable_cap))
-        if size(head, tail, notable) > inner_budget + 3 * len(notable) + 4:
-            return None
-        omitted = n - len(shown) - len(notable)
-        body = _json_brief_body(
-            n,
-            dumped_keys,
-            ",".join(dumped[i] for i in head),
-            ",".join(dumped[i] for i in tail),
-            ",".join(dumped[i] for i in sorted(notable)),
-            omitted,
-        )
-        return (body, len(body)) if len(body) <= inner_budget else None
-
-    for cap in (_MAX_NOTABLE, 2, 0):
-        # Largest K that fits (size grows with K): binary search, K in [1, n].
-        lo, hi, best = 1, max(1, n // 2 + 1), None
-        minimum = build(1, cap)
-        if minimum is None:
-            continue
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            r = minimum if mid == 1 else build(mid, cap)
-            if r is not None:
-                best, lo = r, mid + 1
-            else:
-                hi = mid - 1
-        if best is not None:
-            return prefix + best[0] + suffix
-    return None
