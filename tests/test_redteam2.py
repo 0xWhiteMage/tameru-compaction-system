@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from tameru import compress_context as cc
+import tameru.core.legacy_ccr as ccr
 
 
 def _write_record(path: Path, *, stored_at: float, ttl: int) -> None:
@@ -14,7 +15,7 @@ def _write_record(path: Path, *, stored_at: float, ttl: int) -> None:
 
 
 def test_sweep_cursor_is_per_directory(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "_CCR_SWEEP_CURSOR", {})
+    monkeypatch.setattr(ccr, "_CCR_SWEEP_CURSOR", {})  # owner module
 
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"
@@ -39,7 +40,7 @@ def test_sweep_cursor_is_per_directory(tmp_path, monkeypatch):
 
 
 def test_sweep_cursor_accepts_legacy_int_reset(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "_CCR_SWEEP_CURSOR", 0)
+    monkeypatch.setattr(ccr, "_CCR_SWEEP_CURSOR", 0)  # owner module
 
     root = tmp_path / "root"
     root.mkdir()
@@ -49,11 +50,11 @@ def test_sweep_cursor_accepts_legacy_int_reset(tmp_path, monkeypatch):
 
     removed = cc.sweep_ccr_cache(root, now=now, max_records=2)
     assert removed == 2
-    assert isinstance(cc._CCR_SWEEP_CURSOR, dict)
+    assert isinstance(ccr._CCR_SWEEP_CURSOR, dict)
 
 
 def test_sweep_zero_limit_noop(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "_CCR_SWEEP_CURSOR", {})
+    monkeypatch.setattr(ccr, "_CCR_SWEEP_CURSOR", {})  # owner module
 
     root = tmp_path / "root"
     root.mkdir()
@@ -67,7 +68,7 @@ def test_sweep_zero_limit_noop(tmp_path, monkeypatch):
 
 
 def test_sweep_concurrent_same_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "_CCR_SWEEP_CURSOR", {})
+    monkeypatch.setattr(ccr, "_CCR_SWEEP_CURSOR", {})  # owner module
 
     root = tmp_path / "root"
     root.mkdir()
@@ -95,7 +96,7 @@ def test_sweep_concurrent_same_dir(tmp_path, monkeypatch):
 
 
 def test_sweep_cursor_key_resolves_path(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "_CCR_SWEEP_CURSOR", {})
+    monkeypatch.setattr(ccr, "_CCR_SWEEP_CURSOR", {})  # owner module
 
     directory = tmp_path / "d"
     directory.mkdir()
@@ -106,4 +107,4 @@ def test_sweep_cursor_key_resolves_path(tmp_path, monkeypatch):
     (tmp_path / "x").mkdir()
     cc.sweep_ccr_cache(tmp_path / "d", now=now, max_records=2)
     cc.sweep_ccr_cache(tmp_path / "x" / ".." / "d", now=now, max_records=2)
-    assert len(cc._CCR_SWEEP_CURSOR) == 1
+    assert len(ccr._CCR_SWEEP_CURSOR) == 1
