@@ -1,0 +1,20 @@
+#!/bin/sh
+# Refuse any push that creates or updates a backup/* branch. Local backup refs
+# hold pre-rewrite history that must never reach the remote; the remote ruleset
+# also blocks them, this hook just catches the mistake before it leaves the
+# machine. Deleting a remote backup/* branch (all-zero local sha) is allowed.
+#
+# Install once per clone:
+#   git config core.hooksPath scripts/git-hooks
+zero='0000000000000000000000000000000000000000'
+while read local_ref local_sha remote_ref remote_sha; do
+  case "$local_ref $remote_ref" in
+    refs/heads/backup/*\ * | *\ refs/heads/backup/*)
+      if [ "$local_sha" != "$zero" ]; then
+        echo "pre-push: backup/* branches are never pushed ($remote_ref)" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+exit 0
