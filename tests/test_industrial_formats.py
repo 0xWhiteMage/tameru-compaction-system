@@ -1689,6 +1689,28 @@ def test_ndjson_zero_valued_error_fields_do_not_pull_context():
         assert result.compressed_text == target
 
 
+def test_json_text_sequence_records_are_selectable():
+    # `jq --seq` frames each JSON text with an ASCII record separator (RFC 7464);
+    # the framing must not cost the stream its NDJSON detection and exact-record
+    # selection.
+    recs = []
+    for index in range(1, 21):
+        body = '{"id": %d, "event": "routine"}' % index
+        if index == 5:
+            body = '{"id": 5, "event": "uniqueneedle"}'
+        recs.append("\x1e" + body)
+    text = "\n".join(recs) + "\n"
+    result = compress_context(text, "uniqueneedle", ccr=False, citations=False)
+    industrial = result.receipt.get("industrial") or {}
+    format_result = industrial.get("format_result") or {}
+    assert format_result.get("format") == "ndjson"
+    assert format_result.get("applied") is True
+    assert "uniqueneedle" in result.compressed_text
+    assert result.compressed_text.count('"event"') == 1
+    # framing is preserved verbatim in the emitted record
+    assert '\x1e{"id": 5, "event": "uniqueneedle"}' in result.compressed_text
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))

@@ -322,6 +322,12 @@ _NONPHYSICAL_JSON_SEPARATOR_RE = re.compile(f"[{_NONPHYSICAL_JSON_SEPARATORS}]")
 
 
 def _ndjson_record_evidence(line: str) -> bool:
+    # JSON text sequences (RFC 7464, `jq --seq`) frame each value with a leading
+    # ASCII record separator. The separator is framing, not content — control
+    # characters can never appear unescaped inside JSON — so validate the value
+    # behind it rather than rejecting the stream.
+    if line.startswith("\x1e"):
+        line = line[1:]
     try:
         return json.loads(line) is not None
     except json.JSONDecodeError as exc:
@@ -572,7 +578,9 @@ def _adapt_ndjson(
         try:
             if len(line) > limits.max_record_chars:
                 raise ValueError("record size limit exceeded")
-            if json.loads(line, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
+            # A leading record separator is RFC 7464 framing, not content.
+            parseable = line[1:] if line.startswith("\x1e") else line
+            if json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
                 raise ValueError("null record is not selectable")
         except (ValueError, RecursionError):
             return _decline(

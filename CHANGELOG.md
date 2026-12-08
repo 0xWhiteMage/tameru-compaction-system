@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: JSON text sequences (`jq --seq`, RFC 7464) keep their NDJSON detection and exact-record selection: the leading ASCII record separator is framing, not content, and no longer rejects every record — the stream no longer falls back to generic text selection that retains unrelated records.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance
