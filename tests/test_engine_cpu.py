@@ -19,6 +19,7 @@ import re
 import pytest
 
 from tameru import agent_formats as af
+from tameru.formats import families_meta as fmt_meta
 from tameru import compress_context as cc
 import tameru.trust.secrets as tsec
 from tameru.analysis import fingerprints as afp
@@ -560,7 +561,7 @@ def test_recognised_runner_detection_is_memoised(monkeypatch):
         calls += 1
         return real(text)
 
-    monkeypatch.setattr(af, "detect_test_runner_uncached", counted)
+    monkeypatch.setattr(fmt_meta, "detect_test_runner_uncached", counted)
     text = "============================= test session starts ==============================\n3 passed in 0.01s\n"
     assert af.detect_test_runner(text) == "pytest"
     assert af.detect_test_runner(text) == "pytest"
