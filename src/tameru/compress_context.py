@@ -86,7 +86,7 @@ from .supersession import (
     _supersedes,
     _SUPERSESSION_MARKERS,
 )
-from .unicode_profile import (
+from .foundation.unicode_profile import (
     count_token_units,
     script_of,
     search_units,
@@ -7786,7 +7786,8 @@ def _score_blocks_memo(
 def _clear_memos() -> None:
     """Forget every remembered analysis (tests and benchmarks use this to
     measure a cold call; the engine never needs it)."""
-    from . import contract_gates, industrial, unicode_profile
+    from . import contract_gates, industrial
+    from .foundation import unicode_profile
 
     for fn in (
         _contains_secret_cached, _error_fingerprints_cached, _extract_critical_lines_cached,

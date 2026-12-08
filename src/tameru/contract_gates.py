@@ -10,7 +10,7 @@ from .foundation.content_cache import _engine_version, content_memo
 import re
 from dataclasses import dataclass, field
 
-from .unicode_profile import matching_shadow, script_of, search_units
+from .foundation.unicode_profile import matching_shadow, script_of, search_units
 
 GENERIC_WORDS = frozenset(
     {
