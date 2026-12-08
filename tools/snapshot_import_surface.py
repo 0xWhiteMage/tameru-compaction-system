@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         # test is the PRE-V2 FLAT surface: no name added or removed in any module
         # the baseline records outside the layered packages, and no owner change
         # whose destination is not a layered package.
-        layered = ("tameru.foundation", "tameru.core", "tameru.formats")
+        layered = ("tameru.foundation", "tameru.core", "tameru.formats", "tameru.analysis")
 
         def is_layered(dotted: str) -> bool:
             return any(dotted == pkg or dotted.startswith(pkg + ".") for pkg in layered)

@@ -78,3 +78,6 @@ def _prose_key(text: str) -> str:
     """Repeat key: NFKC-normalised, digit runs -> '#', lowercased, whitespace collapsed, first 2000 chars."""
     return " ".join(_DIGITS_RE.sub("#", unicodedata.normalize("NFKC", text[:2000]).lower()).split())
 
+
+def _norm_newlines(text: str) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")

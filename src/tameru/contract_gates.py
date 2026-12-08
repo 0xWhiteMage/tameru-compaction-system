@@ -5,249 +5,102 @@ Stdlib only. No I/O. Do not import compress_context.
 
 from __future__ import annotations
 
-import functools
-from .foundation.content_cache import _engine_version, content_memo
+import functools as functools
+from .foundation.content_cache import _QUERY_MEMO_CHARS as _QUERY_MEMO_CHARS, _engine_version, content_memo
+from .analysis.terms import (
+    GENERIC_WORDS as GENERIC_WORDS,
+    HAN_STOP as HAN_STOP,
+    HAN_STOP_CHARS as HAN_STOP_CHARS,
+    LATIN_IDENT_RE as LATIN_IDENT_RE,
+    _HAN_UNIT_CAP as _HAN_UNIT_CAP,
+    _HYPHEN_RE as _HYPHEN_RE,
+    _UNICODE_PATTERNS as _UNICODE_PATTERNS,
+    _distinctive_query_terms as _distinctive_query_terms,
+    _distinctive_query_terms_cached as _distinctive_query_terms_cached,
+    _unicode_pattern as _unicode_pattern,
+)
 import re
 from dataclasses import dataclass, field
 
 from .foundation.unicode_profile import matching_shadow, script_of, search_units
 
-GENERIC_WORDS = frozenset(
-    {
-        "what",
-        "how",
-        "does",
-        "do",
-        "the",
-        "is",
-        "are",
-        "was",
-        "were",
-        "why",
-        "when",
-        "where",
-        "which",
-        "who",
-        "whom",
-        "whose",
-        "this",
-        "that",
-        "with",
-        "into",
-        "about",
-        "for",
-        "and",
-        "or",
-        "of",
-        "to",
-        "a",
-        "an",
-        "in",
-        "on",
-        "it",
-        "be",
-        "as",
-        "by",
-        "from",
-        "at",
-        "if",
-        "not",
-        "can",
-        "you",
-        "we",
-        "they",
-        "them",
-        "their",
-        "our",
-        "your",
-        "please",
-        "tell",
-        "give",
-        "show",
-        "explain",
-        "summarize",
-        "summary",
-        "function",
-        "return",
-        "class",
-        "def",
-        "import",
-        "hmm",
-        "cert",
-        "code",
-        "codes",
-        "part",
-        "parts",
-        "item",
-        "items",
-        "list",
-        "every",
-        "catalog",
-        "name",
-        "names",
-        "value",
-        "values",
-        "data",
-        "info",
-        "keep",
-        "track",
-        "detail",
-        "details",
-        "weather",
-        "paris",
-        "capital",
-        "special",
-    }
-)
 
-# The lookbehinds only skip start positions inside a run the same alternative
-# already failed on from the run's first character (a 20 KB single-word query
-# was rescanned from every position: quadratic, ~30 s); the matches are the same.
-LATIN_IDENT_RE = re.compile(
-    r"(?<![A-Za-z])[A-Za-z]*\d[A-Za-z0-9_-]*"
-    r"|(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)+"
-    r"|[A-Z]{2,24}"
-    r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
-)
-
-NON_LATIN_RE: re.Pattern[str]
-HAN_RUN_RE: re.Pattern[str]
-_UNICODE_PATTERNS = {
-    "NON_LATIN_RE": (
-        r"[\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF\u0900-\u097F"
-        r"\u0E00-\u0E7F\u3400-\u9FFF\uAC00-\uD7A3]"
-    ),
-    # Han: the unified block, Extension A, compatibility ideographs and the supplementary planes (Extension B and later).
-    "HAN_RUN_RE": "[㐀-䶿一-鿿豈-﫿\U00020000-\U0002fa1f]+",
-}
+def han_units(text: str) -> list[str]:
+    from .analysis import terms as _t
+    result = _t.han_units(text)
+    tvars = vars(_t)
+    g = globals()
+    for _n in ("NON_LATIN_RE", "HAN_RUN_RE"):
+        if _n in tvars and _n not in g:
+            g[_n] = tvars[_n]
+    return result
 
 
-def _unicode_pattern(name: str) -> re.Pattern[str]:
-    if name in globals():
-        return globals()[name]
-    return globals().setdefault(name, re.compile(_UNICODE_PATTERNS[name]))
+def distinctive_query_terms(query: str) -> list[str]:
+    from .analysis import terms as _t
+    result = _t.distinctive_query_terms(query)
+    tvars = vars(_t)
+    g = globals()
+    for _n in ("NON_LATIN_RE", "HAN_RUN_RE"):
+        if _n in tvars and _n not in g:
+            g[_n] = tvars[_n]
+    return result
 
+
+def query_has_distinctive_selectors(query: str) -> bool:
+    from .analysis import terms as _t
+    result = _t.query_has_distinctive_selectors(query)
+    tvars = vars(_t)
+    g = globals()
+    for _n in ("NON_LATIN_RE", "HAN_RUN_RE"):
+        if _n in tvars and _n not in g:
+            g[_n] = tvars[_n]
+    return result
 
 def __getattr__(name: str):
-    if name in _UNICODE_PATTERNS:
-        return _unicode_pattern(name)
+    if name in ("NON_LATIN_RE", "HAN_RUN_RE"):
+        from .analysis.terms import _unicode_pattern
+        # memoize into this module's globals: the laziness contract is that
+        # the compiled pattern appears in vars(contract_gates) only after
+        # non-ASCII input actually forces compilation (test_package_exports).
+        pattern = _unicode_pattern(name)
+        globals()[name] = pattern
+        return pattern
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _UNICODE_PATTERNS.keys())
+    return sorted(set(globals()) | {"NON_LATIN_RE", "HAN_RUN_RE"})
 
-_HYPHEN_RE = re.compile(r"\b\w+(?:-\w+)+\b")
+
+# The lookbehinds only skip start positions inside a run the same alternative
+# already failed on from the run's first character (a 20 KB single-word query
+# was rescanned from every position: quadratic, ~30 s); the matches are the same.
+
+
+
+
+
+
+
+
 
 # Function words that match nearly every line of a Chinese text. A Han unit holding one of these characters, or equal
 # to one of the words below (instruction filler: "tell me", "the output", "what"), is never a key.
-HAN_STOP_CHARS = frozenset("的是了在有和与或吗呢吧啊嘛哦我你他她它们这那个把被让请帮先再就也都还又很会能要可以为么什怎哪如何否给看")
-HAN_STOP = frozenset(
-    {
-        "什么", "为什么", "怎么", "如何", "哪里", "哪个", "是否", "可以", "能否", "告诉", "一下", "一些", "一个",
-        "这个", "那个", "这些", "那些", "请问", "麻烦", "帮忙", "看看", "查看", "检查", "指出", "找出", "显示",
-        "输出", "继续", "顺便", "上面", "下面", "命令", "到底", "出来",
-    }
-)
-_HAN_UNIT_CAP = 96
 
 
-def han_units(text: str) -> list[str]:
-    """Bigrams and trigrams of every Han run of ``text`` (NFKC, in order, deduplicated, at most 96). A single
-    character is never a unit, and a unit holding a function character (``HAN_STOP_CHARS``) or equal to a ``HAN_STOP``
-    word is dropped, so 的/是/了 never count as a query key."""
-    shadow = matching_shadow(text or "")
-    if shadow.isascii():
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for run in _unicode_pattern("HAN_RUN_RE").findall(shadow):
-        n = len(run)
-        for i in range(n - 1):
-            for width in (2, 3):
-                if i + width > n:
-                    continue
-                unit = run[i : i + width]
-                if unit in seen or unit in HAN_STOP or any(c in HAN_STOP_CHARS for c in unit):
-                    continue
-                seen.add(unit)
-                out.append(unit)
-                if len(out) >= _HAN_UNIT_CAP:
-                    return out
-    return out
 
 
-def distinctive_query_terms(query: str) -> list[str]:
-    """Return first-seen distinctive selectors; empty if the query is generic."""
-    # Perf (v1.5.0): memoized for the short, repeatedly asked query string; a
-    # fresh list is returned each time.
-    if type(query) is str and len(query) <= _QUERY_MEMO_CHARS:
-        return list(_distinctive_query_terms_cached(query))
-    return _distinctive_query_terms(query)
 
 
-_QUERY_MEMO_CHARS = 8192  # was 2048: a tool call plus a 2000-character user message is longer than that
 
 
-@functools.lru_cache(maxsize=256)
-def _distinctive_query_terms_cached(query: str) -> tuple[str, ...]:
-    return tuple(_distinctive_query_terms(query))
 
 
-def _register_contract_gates_state() -> None:
-    from .foundation.state_registry import register as _register_state
-
-    _register_state(
-        "contract_gates.distinctive_query_terms", __name__, "lru_cache",
-        _distinctive_query_terms_cached.cache_clear,
-    )
 
 
-_register_contract_gates_state()
-del _register_contract_gates_state
 
 
-def _distinctive_query_terms(query: str) -> list[str]:
-    if not query or not str(query).strip():
-        return []
-    raw_text = str(query)
-    text = matching_shadow(raw_text)
-    seen: set[str] = set()
-    out: list[str] = []
-
-    def _add(raw: str) -> None:
-        key = raw.casefold()
-        if key in GENERIC_WORDS or len(key) < 2 or key in seen:
-            return
-        seen.add(key)
-        out.append(key)
-
-    for m in LATIN_IDENT_RE.findall(raw_text):
-        _add(m)
-    for m in _HYPHEN_RE.findall(text):
-        if len(m) >= 3:
-            _add(m)
-    for unit in search_units(text)[:128]:
-        representative = next((char for char in unit if char.isalnum()), unit[0])
-        script = script_of(representative)
-        if (
-            script not in {"han", "kana", "hangul", "arabic", "thai", "latin"}
-            and any(ord(char) > 127 for char in unit)
-            and len(unit) >= 2
-        ):
-            _add(unit)
-    nl = None if text.isascii() else _unicode_pattern("NON_LATIN_RE").search(text)
-    if nl:
-        sentinel = f"script:{nl.group(0)}"
-        if sentinel not in seen:
-            seen.add(sentinel)
-            out.append(sentinel)
-    return out
-
-
-def query_has_distinctive_selectors(query: str) -> bool:
-    """True when the query names something specific enough to crush on."""
-    return bool(distinctive_query_terms(query))
 
 
 QUERY_BASES = ("lexical", "cross_lingual", "tool_call", "structural", "derived", "anchored", "none", "partial")

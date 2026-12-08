@@ -28,6 +28,15 @@ from dataclasses import asdict, dataclass
 from typing import Callable, Iterator
 
 from ._fingerprint_patterns import _DIGITS_RE
+from .analysis.fingerprints import (
+    _DIAGNOSTIC_HINT_RE as _DIAGNOSTIC_HINT_RE,
+    _DIAGNOSTIC_LOCALE_RE as _DIAGNOSTIC_LOCALE_RE,
+    DIAGNOSTIC_CODE_LINE_RE as DIAGNOSTIC_CODE_LINE_RE,
+    DIAGNOSTIC_LINE_RE as DIAGNOSTIC_LINE_RE,
+    KUBECTL_STATUS_LINE_RE as KUBECTL_STATUS_LINE_RE,
+    is_diagnostic_line as is_diagnostic_line,
+    is_kubectl_status_line as is_kubectl_status_line,
+)
 from .foundation.content_cache import _engine_version, content_memo
 from .contract_gates import query_has_distinctive_selectors
 from .foundation.gap_kind import call_gap_marker
@@ -226,86 +235,12 @@ def looks_like_code(text: str) -> bool:
 
 
 # Compiler/test/runtime diagnostics of many languages (file:line errors, error codes, frames, signals).
-DIAGNOSTIC_CODE_LINE_RE = re.compile(
-    # The ``[\w./\\-]+`` alternatives open with a lookbehind so a match can
-    # only start at the head of a run — without it every offset inside a long
-    # dotted run rescans the run (quadratic on crafted input).
-    r"(?<![\w./\\-])[\w./\\-]+\.\w{1,8}:\d+(?::\d+)?:\s*(?:fatal\s+)?(?:error|warning)\b"
-    r"|(?<![\w./\\-])[\w./\\-]+\.\w{1,8}\(\d+(?:,\d+)?\):\s*(?:error|warning)\b"
-    r"|\berror\[E\d{4}\]"
-    r"|\b(?:error|warning)\s+(?:TS|CS|MSB|NU)\d{3,5}\b"
-    r"|^\s*[ew]:\s+(?:file://)?\S+:\d+:\d+\s"
-    r"|^E: (?:Unable to|Could not|Couldn't|Failed|Package|Version|Sub-process|Unmet|Broken|The repository|Some index files|dpkg|Conflicting|Release file)"
-    r"|\bthread '[^'\n]*' panicked at\b"
-    r"|\b(?:PHP\s+)?(?:Fatal error|Parse error):"
-    r"|^\s*(?:\w+::)*\w*(?:Error|Exception)\s+\("
-    r"|\b(?:SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|Segmentation fault)\b"
-    r"|^\s*Failure/Error:"
-    r"|^\s*\S+\s+>\s+\S.*\bFAILED$"
-    r"|\bFailed asserting that\b"
-    r"|\bexpected:\s*<[^>\n]*>\s*but was:\s*<"
-    r"|^\s+(?:expected|got|actual|Expected|Received|Actual|but was):\s+\S"
-    r"|^\s+at\s+[\w$.<>/\[\] ]+\([^()\n]*:\d+(?::\d+)?\)"
-    r"|^#\d+\s+(?:0x[0-9a-f]+\s+in\s+)?\S+.*\bat\s+\S+:\d+"
-    r"|^#\d+\s+\S+\.php\(\d+\):"
-    r"|(?<![\w./\\-])[\w./\\-]+\.\w{1,8}:\d+:in\s+[`'(]"
-    r"|\bmake(?:\[\d+\])?: \*\*\* .*\bError \d+"
-    r"|: command not found$"
-    r"|\bPermission denied\b"
-    # eslint/stylelint stylish: "  42:7  error  msg  rule"
-    r"|^\s+\d+:\d+\s+error\s+\S"
-    # Elixir Logger / lowercase bracketed level
-    r"|\[error\]"
-    # Elixir exception head: "** (KeyError) ..."
-    r"|^\*\* \([\w.]+\)"
-    # npm (v6-v9 "ERR!", v10+ "error")
-    r"|^npm (?:ERR!|error) "
-    # kubectl get pods: a status row "<name>  0/1  CrashLoopBackOff  ..."
-    r"|^\S+\s+\d+/\d+\s+(?:CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|CreateContainerConfigError|Error)\s"
-    # kubectl events: "Warning  BackOff  2m  kubelet  ..."
-    r"|^\s*Warning\s+(?:Failed\w*|BackOff|Unhealthy|Evicted)\s"
-    # terraform diagnostics box: "│ Error: Invalid count argument"
-    r"|^[│|]\s*Error:\s"
-    # jest/vitest failing file head: " FAIL  src/x.test.ts"
-    r"|^\s*FAIL\s+\S+\.(?:test|spec)\.[cm]?[jt]sx?\b"
-    # jest failing test title: "  ● suite › test"
-    r"|^\s*● \S.*›"
-    # dotnet test failed case
-    r"|^\s+Failed\s+[\w.`<>,+]+\s+\[[\d.]+\s*m?s\]"
-    # dotnet test summary
-    r"|^Failed!\s+-\s+Failed:"
-)
-_DIAGNOSTIC_LOCALE_RE = re.compile(
-    r"(?:エラー|错误|錯誤|异常|異常|오류|에러|致命的)"
-    r"|\b(?:FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD)\b"
-)
-DIAGNOSTIC_LINE_RE = re.compile(DIAGNOSTIC_CODE_LINE_RE.pattern + "|" + _DIAGNOSTIC_LOCALE_RE.pattern)
 # Every DIAGNOSTIC_LINE_RE match contains one of these literals (perf prefilter; keep in sync).
-_DIAGNOSTIC_HINT_RE = re.compile(
-    r"error|warning|e:|w:|panicked|Fatal|Parse|Error|Exception|SIG|Segmentation|Failure/|FAILED|make|command not found|Permission denied|ERR!|npm error|\*\* \(|Failed|BackOff|ErrImage|OOMKilled|CreateContainer|Unhealthy|Evicted|FAIL|●|E: "
-    r"|Failed asserting|but was|xpected:|got:|ctual:|Received:|at |#|:in "
-    r"|エラー|错误|錯誤|异常|異常|오류|에러|致命的|FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD"
-)
 
 
-def is_diagnostic_line(line: str, *, code_only: bool = False) -> bool:
-    """``DIAGNOSTIC_LINE_RE`` (or ``DIAGNOSTIC_CODE_LINE_RE`` when ``code_only``) matches ``line[:4096]``."""
-    head = line[:4096]
-    if _DIAGNOSTIC_HINT_RE.search(head) is None:
-        return False
-    rx = DIAGNOSTIC_CODE_LINE_RE if code_only else DIAGNOSTIC_LINE_RE
-    return rx.search(head) is not None
-
-KUBECTL_STATUS_LINE_RE = re.compile(
-    r"^\S+\s+\d+/\d+\s+(?:CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|CreateContainerConfigError|Error)\s"
-    r"|^\s*Warning\s+(?:Failed\w*|BackOff|Unhealthy|Evicted)\s"
-)
 
 
-def is_kubectl_status_line(line: str) -> bool:
-    """A kubectl pod status row ("<name>  0/1  CrashLoopBackOff ...") or Warning event row: diagnostics that steer
-    compression, but per-pod state rather than a distinct failure a summary must carry (see ``error_fingerprints``)."""
-    return KUBECTL_STATUS_LINE_RE.search(line[:4096]) is not None
+
 
 
 def _head_lines(text: str, limit: int) -> Iterator[str]:
@@ -3491,7 +3426,7 @@ def _classify_pytest(lines: list[str]) -> tuple[list[bool], list[int], list[int]
                 while body_end > body_start and not lines[body_end - 1].strip():
                     body_end -= 1  # trailing blank lines separate the next block
                 if body_end - body_start > 6:
-                    from .compress_context import error_fingerprints
+                    from .analysis.fingerprints import error_fingerprints
 
                     keep_idx = set()
                     for k in (body_start, body_end - 1):  # first and last line

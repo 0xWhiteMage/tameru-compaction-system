@@ -20,6 +20,7 @@ import pytest
 
 from tameru import agent_formats as af
 from tameru import compress_context as cc
+from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
 from tameru import supersession as ss
@@ -127,7 +128,7 @@ def test_retries_reuse_the_analysis_of_the_same_text(monkeypatch):
 
 
 def test_error_templates_of_one_text_are_scanned_once(monkeypatch):
-    counter = Counter(monkeypatch, cc, "_is_error_line")
+    counter = Counter(monkeypatch, afp, "_is_error_line")
     cc.error_fingerprints(LOG)
     once = counter.calls
     assert once >= len(LOG.split("\n"))
@@ -137,7 +138,7 @@ def test_error_templates_of_one_text_are_scanned_once(monkeypatch):
 
 
 def test_brief_at_growing_budgets_scans_the_text_once(monkeypatch):
-    counter = Counter(monkeypatch, cc, "_is_error_line")
+    counter = Counter(monkeypatch, afp, "_is_error_line")
     cc.brief_context(LOG, budget_chars=1200, query=QUERY)
     once = counter.calls
     for budget in (1800, 2700):
@@ -148,7 +149,7 @@ def test_brief_at_growing_budgets_scans_the_text_once(monkeypatch):
 def test_log_line_with_no_error_literal_skips_the_error_regexes(monkeypatch):
     # An error line always holds ERROR/FATAL/CRITICAL/PANIC/FAIL/Error:/Exception:/
     # Traceback/panic:; the other ~99% of log lines are ruled out by one scan.
-    count = SearchCounter(monkeypatch, cc, "_ERR_LEVEL_RE")
+    count = SearchCounter(monkeypatch, afp, "_ERR_LEVEL_RE")
     for i in range(500):
         assert not cc._is_error_line(f"2026-03-14 INFO GET /api/v1/users/{i} 200 {i}ms")
     assert count.calls == 0
@@ -416,15 +417,15 @@ def test_texts_above_the_memo_cap_are_not_remembered(monkeypatch):
     # A long-lived server must not pin six copies of an 8 MB output in a dozen
     # caches: texts above ``_MEMO_MAX_CHARS`` are analysed on every call.
     text = LOG
-    monkeypatch.setattr(cc, "_MEMO_MAX_CHARS", len(text) - 1)
-    counter = Counter(monkeypatch, cc, "_is_error_line")
+    monkeypatch.setattr(afp, "_MEMO_MAX_CHARS", len(text) - 1)
+    counter = Counter(monkeypatch, afp, "_is_error_line")
     cc.error_fingerprints(text)
     once = counter.calls
     cc.error_fingerprints(text)
     assert counter.calls == 2 * once
     key = content_key(cc.ENGINE_VERSION, "error_fingerprints", text)
     assert cc_content_cache.CACHE.get(key) is cc_content_cache._MISS
-    monkeypatch.setattr(cc, "_MEMO_MAX_CHARS", len(text))
+    monkeypatch.setattr(afp, "_MEMO_MAX_CHARS", len(text))
     cc.error_fingerprints(text)
     assert cc_content_cache.CACHE.get(key) is not cc_content_cache._MISS
 

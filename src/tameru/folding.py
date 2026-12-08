@@ -22,9 +22,24 @@ from collections import Counter
 from itertools import islice
 from typing import Any, NoReturn
 
-from ._fingerprint_patterns import _DIGITS_RE as _M_DIGITS, _HEXRUN_RE as _M_HEX, _UUID_RE as _M_UUID
 from .structured_reports import loads_for_rewrite
-from .supersession import _scan_cached
+from .analysis.mask import (
+    _DIGITS_RE as _M_DIGITS,
+    _FIND_DIGIT as _FIND_DIGIT,
+    _HEXRUN_RE as _M_HEX,
+    _M_DQ as _M_DQ,
+    _M_DUR as _M_DUR,
+    _M_IP4 as _M_IP4,
+    _M_IP6 as _M_IP6,
+    _M_PATH as _M_PATH,
+    _M_SQ as _M_SQ,
+    _M_TS as _M_TS,
+    _UUID_RE as _M_UUID,
+    _volatile as _volatile,
+    mask_template as mask_template,
+    mask_template_uncached as mask_template_uncached,
+)
+from .supersession import _scan_cached as _scan_cached  # surface-compat (S1b)
 
 __all__ = ["fold_lossless", "json_brief", "mask_template"]
 
@@ -207,87 +222,13 @@ def fold_lossless(text: str) -> tuple[str, dict]:
 
 
 # --------------------------------------------------------------------------
-# E10: template masking (shared by _log_fingerprint and _error_fp)
-# --------------------------------------------------------------------------
-
-_M_DQ = re.compile(r'"[^"\n]{0,200}"')
-_M_SQ = re.compile(r"(?<![\w'])'[^'\n]{0,200}'(?![\w'])")
-_M_TS = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:z|[+-]\d{2}:?\d{2})?)?"
-    r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,9})?"
-)
-_M_IP4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b")
-_M_IP6 = re.compile(r"(?<![\w:])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?![\w:])")
-_M_PATH = re.compile(r"(?<![\w<>/.:=-])(?:/[\w.@+~%,=-]{1,128}){3,}/?")
-_M_DUR = re.compile(r"\b\d+(?:\.\d+)?(?:ms|us|µs|s|m|h)\b")
 
 
-def _volatile(placeholder: str):
-    """A substitution that masks a quoted value or path only when it holds a digit (an id, a temp dir,
-    a port): ``table "orders"`` and ``table "payments"``, or ``/srv/data/a.db`` and ``/srv/data/b.db``,
-    are different messages, not one template."""
-    def sub(m: re.Match) -> str:
-        return placeholder if any(ch.isdigit() for ch in m.group(0)) else m.group(0)
-    return sub
 
 
-_FIND_DIGIT = re.compile(r"\d").search
 
 
-def mask_template_uncached(s: str) -> str:
-    """Mask the volatile fields of one (already lowercased) log line.
 
-    Quoted strings holding a digit -> ``"<str>"``, ISO-8601 timestamps and ``HH:MM:SS(.fff)``
-    -> ``<ts>``, UUIDs -> ``<uuid>``, IPv4/IPv6 -> ``<ip>``, paths of three or
-    more segments holding a digit -> ``<path>``, durations -> ``<dur>``, hex runs of 6+ ->
-    ``<hex>``, then digits -> ``#`` and whitespace collapsed. Callers apply
-    their own length cap.
-    """
-    if s.isascii():
-        # Perf (v1.5.0): on ASCII text every substitution needs characters it
-        # can be ruled out by (a digit, a quote, ``-``, ``:``, ``/``, ``.``), so
-        # most of the ten regexes are skipped for a typical line. The result is
-        # the same as running them all.
-        digit = _FIND_DIGIT(s) is not None
-        if digit:
-            if '"' in s:
-                s = _M_DQ.sub(_volatile('"<str>"'), s)
-            if "'" in s:
-                s = _M_SQ.sub(_volatile('"<str>"'), s)
-            if s.count("-") >= 2 or s.count(":") >= 2:  # a date needs two "-", a clock two ":"
-                s = _M_TS.sub("<ts>", s)
-        if s.count("-") >= 4:  # a UUID has four
-            s = _M_UUID.sub("<uuid>", s)
-        if digit and s.count(".") >= 3:  # an IPv4 address has three dots
-            s = _M_IP4.sub("<ip>", s)
-        if s.count(":") >= 2:  # an IPv6 address has at least two colons
-            s = _M_IP6.sub("<ip>", s)
-        if digit:
-            if s.count("/") >= 3:  # a path of three segments has three slashes
-                s = _M_PATH.sub(_volatile("<path>"), s)
-            s = _M_DUR.sub("<dur>", s)
-        if len(s) >= 6:
-            s = _M_HEX.sub("<hex>", s)
-        if digit:
-            s = _M_DIGITS.sub("#", s)
-        return " ".join(s.split())
-    s = _M_DQ.sub(_volatile('"<str>"'), s)
-    s = _M_SQ.sub(_volatile('"<str>"'), s)
-    s = _M_TS.sub("<ts>", s)
-    s = _M_UUID.sub("<uuid>", s)
-    s = _M_IP4.sub("<ip>", s)
-    s = _M_IP6.sub("<ip>", s)
-    s = _M_PATH.sub(_volatile("<path>"), s)
-    s = _M_DUR.sub("<dur>", s)
-    s = _M_HEX.sub("<hex>", s)
-    s = _M_DIGITS.sub("#", s)
-    return " ".join(s.split())
-
-
-def mask_template(s: str) -> str:
-    if len(s) <= 512:
-        return _scan_cached("mask-template", s, lambda: mask_template_uncached(s))
-    return mask_template_uncached(s)
 
 
 # --------------------------------------------------------------------------

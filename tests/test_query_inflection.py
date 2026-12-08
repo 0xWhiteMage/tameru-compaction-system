@@ -1,4 +1,5 @@
-from tameru.compress_context import _term_test, _term_in_text, _inflection_stem, compress_context
+from tameru.analysis.terms import _inflection_stem, _term_in_text, _term_test
+from tameru.compress_context import compress_context
 
 
 POSITIVE = [

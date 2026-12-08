@@ -14,6 +14,7 @@ import pytest
 
 import frozen_vectors as fv
 from tameru import compress_context as cc
+from tameru.analysis import fingerprints as afp
 from tameru import supersession
 
 SECRET_TEXT = "DB_PASSWORD=correct_horse_battery_staple\n"
@@ -73,7 +74,7 @@ def test_a_removed_ccr_secret_screen_is_detected(tmp_path, monkeypatch: pytest.M
 def test_a_weakened_error_line_detector_is_detected(
     stored: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cc, "_is_error_line", lambda line: False)
+    monkeypatch.setattr(afp, "_is_error_line", lambda line: False)
     mismatches = fv.check_verification_vectors(stored)
     assert any(m.startswith("error_fingerprints[") for m in mismatches), mismatches
 
