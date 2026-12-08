@@ -82,20 +82,20 @@ class SyncCheckTests(unittest.TestCase):
         self.assertRegex(out, rf"missing:\s+{re.escape(victim.name)}")
 
     def test_package_data_is_copied_and_checked(self):
-        data = self.target / "presets.json"
+        data = self.target / "context_planner" / "v1" / "presets.json"
         self.assertTrue(data.is_file(), "presets.json must be vendored with the modules")
-        self.assertEqual(data.read_bytes(), (SRC / "presets.json").read_bytes().replace(b"\r\n", b"\n"))
-        prices = self.target / "prices.json"
+        self.assertEqual(data.read_bytes(), (SRC / "context_planner" / "v1" / "presets.json").read_bytes().replace(b"\r\n", b"\n"))
+        prices = self.target / "context_planner" / "v1" / "prices.json"
         self.assertTrue(prices.is_file(), "prices.json must be vendored with the modules")
-        self.assertEqual(prices.read_bytes(), (SRC / "prices.json").read_bytes().replace(b"\r\n", b"\n"))
+        self.assertEqual(prices.read_bytes(), (SRC / "context_planner" / "v1" / "prices.json").read_bytes().replace(b"\r\n", b"\n"))
         data.write_text("{}\n", encoding="utf-8")
         code, out = self._check()
         self.assertEqual(code, 1)
-        self.assertRegex(out, r"differs:\s+presets\.json")
+        self.assertRegex(out, r"differs:\s+context_planner/v1/presets\.json")
         data.unlink()
         code, out = self._check()
         self.assertEqual(code, 1)
-        self.assertRegex(out, r"missing:\s+presets\.json")
+        self.assertRegex(out, r"missing:\s+context_planner/v1/presets\.json")
         self.assertEqual(_run(str(self.target), "--manifest", "../plugin.yaml")[0], 0)
         self.assertEqual(self._check()[0], 0)
 

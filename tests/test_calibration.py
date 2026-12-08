@@ -9,7 +9,7 @@ import json
 import unittest
 from pathlib import Path
 
-from tameru import calibration
+from tameru.context_planner.v1 import calibration
 from tameru.calibration import Calibration, Stratum, beta_cdf, beta_ppf, p_hat
 from tameru.contract_gates import QUERY_BASES
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tameru import loss
+from tameru.context_planner.v1 import loss
 
 LOSS_SHA256 = "beb5f80b6e91aea257240fc5a03501756e15788b6f5c94c234664398fbc2f10d"
 DATA = Path(loss.__file__).with_name("loss_profiles.json")
