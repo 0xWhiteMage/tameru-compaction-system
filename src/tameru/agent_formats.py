@@ -28,9 +28,11 @@ from dataclasses import asdict, dataclass
 from typing import Callable, Iterator
 
 from ._fingerprint_patterns import _DIGITS_RE
+from .content_cache import _engine_version, content_memo
 from .contract_gates import query_has_distinctive_selectors
 from .gap_kind import call_gap_marker
 from .regex_cache import cached_compile
+from .supersession import _scan_cached
 from .unicode_profile import matching_shadow
 
 GapMarker = Callable[[int, int], str]
@@ -3179,7 +3181,7 @@ def _classify_apt_upgradable(lines: list[str]) -> tuple[list[bool], list[int], l
 
 
 
-def detect_test_runner(text: str) -> str | None:
+def detect_test_runner_uncached(text: str) -> str | None:
     """``"cargo"``, ``"go"``, ``"jest"``, ``"pytest"``, ``"gradle"``, ``"rspec"``,
     ``"phpunit"``, ``"dotnet"``, ``"lint"``, ``"slowlog"``, ``"env_dump"``,
     ``"terraform_plan"``, ``"bundle_assets"``, ``"ansible"``, ``"pip_install"``, ``"rust_build"``, ``"git_status"``, ``"package_install"``, ``"ps_aux"``, ``"docker_ps"``, ``"requirements"``, ``"npm_audit"``, ``"playwright"``, ``"top"``, ``"cmake"``, ``"npm_tree"``, ``"curl_verbose"``, ``"rollout_wait"``, ``"systemd_blame"``, ``"zero_rows"``, ``"ping"``, ``"progress"``, ``"traceroute"``, ``"openssl_sclient"``, ``"ps_table"``, ``"ps_error"``, ``"msi_log"``, ``"netstat"``, ``"ipconfig"``, ``"indexed_list"``, ``"nmap"``, ``"pg_settings"``, ``"macos_log"``, ``"vmstat"``, ``"apt_upgradable"`` or ``"kubectl"`` for recognised output.
@@ -4415,6 +4417,15 @@ def _shorten_pytest_banner(line: str) -> str:
     if m:
         return m.group(1) * 3
     return line
+
+
+@content_memo("detect-test-runner", version=lambda: _engine_version(), cache_strings=True)
+def _detect_test_runner_memo(text: str) -> str | None:
+    return detect_test_runner_uncached(text)
+
+
+def detect_test_runner(text: str) -> str | None:
+    return _scan_cached("test-runner", text, lambda: _detect_test_runner_memo(text))
 
 
 def preprocess_test_output(
