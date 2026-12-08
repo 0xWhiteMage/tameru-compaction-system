@@ -392,6 +392,38 @@ def test_grep_context_lines_holding_a_clock_stay_with_their_file():
     assert "disk full on /var/data shard=227" in through.compressed_text
 
 
+def test_timestamped_context_row_is_not_a_rotated_file_match():
+    # `var/log/service.log-1200-04-15:12:00:00 Started` is context line 1200 of
+    # `var/log/service.log` whose body opens with a timestamp, not a match at
+    # line 12 of a file grep never searched — the adjacent match at 1201 is
+    # the independent evidence.
+    rows = [
+        "var/log/service.log-1200-04-15:12:00:00 Started",
+        "var/log/service.log:1201:ERROR connection refused",
+    ]
+    rows += [f"var/log/service.log:{n}:ordinary value {n}" for n in range(1300, 1330)]
+    result = compress_context("\n".join(rows), "connection refused", ccr=False, citations=False)
+    assert result.receipt["adapter"]["name"] == "grep"
+    assert "var/log/service.log-1200-04-15" not in result.compressed_text
+    assert "L1200- 04-15:12:00:00 Started" in result.compressed_text
+
+
+def test_rotation_match_without_evidence_either_way_stays_verbatim():
+    # A lone `path-YYYY-MM-DD:N:` row with no adjacent base-file window and no
+    # sibling rows of the rotated path is ambiguous; the adapter declines
+    # rather than invent a source location.
+    rows = [
+        "logs/api.log:10:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+    ]
+    rows += [f"logs/api.log:{n}:ordinary value {n}" for n in range(100, 120)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert res.reason == "unparsed lines; unchanged"
+    assert res.text == text
+
+
 def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
     text = "\n".join([
         "logs/api.log:10:needle original",

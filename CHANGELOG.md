@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: a grep context row whose body opens with a timestamp (such as `var/log/service.log-1200-04-15:12:00:00 Started`) no longer renders as a match at a bogus line of a dated file grep never searched. The rotation-shaped ambiguity is now resolved by independent evidence — an adjacent base-file match inside the same `--` group means a real context window, sibling rows of the rotated path mean the file was really searched — and a row with neither is left unparsed so the input is preserved verbatim rather than given a source location it may not have.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance
