@@ -8,3 +8,5 @@ scripts/check_ruff_baseline.py
 scripts/run_mypy_strict.py
 scripts/run_pip_audit.py
 scripts/check_dag.py
+scripts/check_registry.py
+scripts/check_agent_fixtures.py
