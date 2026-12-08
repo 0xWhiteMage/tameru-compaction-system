@@ -6,7 +6,7 @@ shadow, while callers retain and return original substrings.
 from __future__ import annotations
 
 import functools
-from .content_cache import _engine_version, content_memo
+from .foundation.content_cache import _engine_version, content_memo
 import re
 import unicodedata
 from dataclasses import asdict, dataclass

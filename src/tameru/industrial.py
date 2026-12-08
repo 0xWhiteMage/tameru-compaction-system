@@ -1,7 +1,7 @@
 """Industrial preflight, limits, profiling, and format orchestration."""
 from __future__ import annotations
 
-from .content_cache import _engine_version, content_memo
+from .foundation.content_cache import _engine_version, content_memo
 import hashlib
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Mapping

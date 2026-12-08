@@ -113,7 +113,7 @@ except Exception:
 # here keeps the module surface unchanged.
 from .foundation.version import ENGINE_VERSION
 
-from .content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
+from .foundation.content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
 
 # S7: the scored-blocks memo is byte-capped too, under its own budget.
 _SCORED = ContentCache(max_bytes=16 << 20, stable_weight=True)

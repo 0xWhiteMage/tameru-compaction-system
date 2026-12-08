@@ -32,9 +32,16 @@ def register(name: str, owner_module: str, kind: str, clear: Callable[[], None])
     """Register one piece of state. Duplicate names are a programming error."""
     if kind not in KINDS:
         raise ValueError(f"unknown state kind {kind!r}: expected one of {KINDS}")
-    if name in _REGISTRY:
-        raise ValueError(f"duplicate state registration {name!r}")
     entry = StateEntry(name=name, owner_module=owner_module, kind=kind, clear=clear)
+    existing = _REGISTRY.get(name)
+    if existing is not None:
+        # Re-applying one decorator (a parametrized test, a re-import) registers
+        # the same state again: identical entries are idempotent. A conflicting
+        # duplicate — same name, different owner or kind — is a programming
+        # error because the cache keys would collide.
+        if existing.owner_module == owner_module and existing.kind == kind:
+            return existing
+        raise ValueError(f"conflicting state registration {name!r}")
     _REGISTRY[name] = entry
     return entry
 

@@ -6,7 +6,7 @@ Stdlib only. No I/O. Do not import compress_context.
 from __future__ import annotations
 
 import functools
-from .content_cache import _engine_version, content_memo
+from .foundation.content_cache import _engine_version, content_memo
 import re
 from dataclasses import dataclass, field
 

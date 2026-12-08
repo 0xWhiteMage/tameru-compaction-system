@@ -43,11 +43,17 @@ def test_state_registry_register_clear_cycle():
     assert cleared == [1]
 
 
-def test_duplicate_registration_rejected():
-    import pytest
+def test_identical_duplicate_registration_is_idempotent():
     register("dup-entry", "test.owner", "plain", clear=lambda: None)
+    again = register("dup-entry", "test.owner", "plain", clear=lambda: None)
+    assert again.name == "dup-entry"
+
+
+def test_conflicting_duplicate_registration_rejected():
+    import pytest
+    register("conflict-entry", "test.owner", "plain", clear=lambda: None)
     with pytest.raises(ValueError):
-        register("dup-entry", "test.owner", "plain", clear=lambda: None)
+        register("conflict-entry", "other.owner", "plain", clear=lambda: None)
 
 
 def test_unknown_kind_rejected():
