@@ -1,0 +1,33 @@
+"""Import-surface identity contract for the strangler decomposition.
+
+Every S-series move PR must be behaviour-neutral: the same names stay
+importable from the same dotted paths. The frozen baseline in
+import_surface.json was generated before the first move; the assertion
+compares public/private name sets exactly. Owner-module changes are the
+expected signal of a relocation and are reported by the tool as diagnostics,
+but with correct shims in place the *surface* itself cannot change.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BASELINE = ROOT / "tests" / "contract" / "import_surface.json"
+TOOL = ROOT / "tools" / "snapshot_import_surface.py"
+
+
+def test_import_surface_matches_baseline():
+    assert BASELINE.is_file(), "run tools/snapshot_import_surface.py --out tests/contract/import_surface.json"
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--assert-identical", str(BASELINE)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert proc.returncode == 0, f"import surface drifted:\n{proc.stderr[-3000:]}"
+
+
+def test_baseline_is_sorted_deterministic_json():
+    text = BASELINE.read_text(encoding="utf-8")
+    assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
