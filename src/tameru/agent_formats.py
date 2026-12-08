@@ -497,8 +497,12 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     return path, int(counted.group(1)) if counted else None
 
 
-def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
-    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
+    """Canonical ``path:N:text`` lines, original rows, and direct parses for path-grouped
+    grep output. The heading already names each row's file, so the parse is exact — the
+    flat-input heuristic in ``_grep_parse_lines`` must not re-read it: a ``-digits-``
+    inside the file name (rotations, backups) would be mistaken for a context delimiter
+    and the row would be filed under a different file.
 
     Hosts and marker-free adapter output may group matches as a path heading followed by
     indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
@@ -534,15 +538,24 @@ def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
     if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
         return None
 
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, tuple[str, str, int, str]]] = []
     for path, count, rows in grouped:
         match_rows = sum(1 for row in rows if row.group(2) == ":")
         if count is not None and count != match_rows:
             return None
         for row in rows:
             sep = ":" if row.group(2) == ":" else "-"
-            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+            kind = "m" if sep == ":" else "c"
+            lineno = int(row.group(1))
+            body = row.group(3)
+            out.append((f"{path}{sep}{row.group(1)}{sep}{body}", row.group(0), (kind, path, lineno, body)))
     return out
+
+
+def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
+    """Canonical rows and original rows for path-grouped grep output, without parses."""
+    parsed = _grouped_grep_parsed(text)
+    return [(line, raw) for line, raw, _ in parsed] if parsed is not None else None
 
 
 def detect_grep_lines(text: str) -> bool:
@@ -551,11 +564,15 @@ def detect_grep_lines(text: str) -> bool:
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not text:
         return False
-    grouped = _grouped_grep_rows(text)
-    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    grouped_parsed = _grouped_grep_parsed(text)
+    rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
-    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+    if grouped_parsed is not None:
+        parsed_input = [parse for _, _, parse in grouped_parsed]
+    else:
+        parsed_input = _grep_parse_lines(rows)
+    for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
             ok += 1
         elif parsed is not None:
@@ -941,12 +958,16 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    grouped = _grouped_grep_rows(text)
-    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
-    original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    grouped_parsed = _grouped_grep_parsed(text)
+    grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
+    rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
+    original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
     grouped_path = None
     grouped_lineno = 0
-    parsed_rows = _grep_parse_lines(rows)
+    if grouped_parsed is not None:
+        parsed_rows = [parse for _, _, parse in grouped_parsed]
+    else:
+        parsed_rows = _grep_parse_lines(rows)
     bodies_by_original = {
         original_rows[index]: parsed[3]
         for index, parsed in enumerate(parsed_rows)

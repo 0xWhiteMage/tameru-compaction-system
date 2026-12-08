@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: path-grouped grep rows keep their heading's file identity instead of being re-parsed by the flat-input heuristic, which mistook `-digits-` inside a file name (rotations, backups such as `logs/app.log-2-backup`) for a context delimiter and filed the rows under a different file — filtering could drop every hit of the backup file.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance
