@@ -70,10 +70,12 @@ def _relative_target(parts: list[str], level: int, module: str | None) -> str | 
     base = ".".join(anchor)
     if module:
         return f"{base}.{module}" if base else module
-    return base or None
+    # "" is a valid resolution: the tameru root package itself. Only an
+    # import reaching beyond the root is unresolvable (None above).
+    return base
 
 
-def collect_edges(path: Path, rel_parts: list[str]) -> list[Edge]:
+def collect_edges(path: Path, rel_parts: list[str], modules: dict[str, Path] | None = None) -> list[Edge]:
     """Import edges declared anywhere in one module (top-level or inside functions)."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     src = ".".join(rel_parts)
@@ -81,7 +83,10 @@ def collect_edges(path: Path, rel_parts: list[str]) -> list[Edge]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                tgt = _module_of(alias.name)
+                if alias.name == PACKAGE_ROOT:
+                    tgt = "__init__"  # bare `import tameru` binds the facade itself
+                else:
+                    tgt = _module_of(alias.name)
                 if tgt is not None and tgt != src:
                     edges.append(Edge(src, tgt, node.lineno, "import"))
         elif isinstance(node, ast.ImportFrom):
@@ -102,7 +107,14 @@ def collect_edges(path: Path, rel_parts: list[str]) -> list[Edge]:
             elif node.module and node.module.split(".")[0] == PACKAGE_ROOT:
                 rest = node.module.split(".", 1)[1] if "." in node.module else ""
                 for alias in node.names:
-                    tgt = f"{rest}.{alias.name}" if rest else alias.name
+                    if rest:
+                        tgt = f"{rest}.{alias.name}"
+                    elif modules is not None and (
+                        alias.name in modules or f"{alias.name}.__init__" in modules
+                    ):
+                        tgt = alias.name  # `from tameru import <submodule or subpackage>`
+                    else:
+                        tgt = "__init__"  # a facade symbol: the facade is the dependency
                     if tgt != src:
                         edges.append(Edge(src, tgt, node.lineno, "from"))
         elif isinstance(node, ast.Call):
@@ -206,7 +218,7 @@ def edge_allowed(src: str, dst_raw: str, dst_mod: str, spec: dict[str, Any]) -> 
         if from_only and src != from_only and f"{PACKAGE_ROOT}.{src}" != from_only:
             continue
         to_only = rule.get("only_to_submodule")
-        if to_only and dst_raw.split(".")[-1] != to_only:
+        if to_only and dst_mod.split(".")[-1] != to_only:
             continue
         return True
     return False
@@ -261,7 +273,7 @@ def check(src: Path, spec: dict[str, Any], baseline: dict[str, Any]) -> tuple[li
     init_whitelist: dict[str, Any] = spec.get("init_import_whitelist", {})
     observed: dict[tuple[str, str], list[Edge]] = {}
     for name, path in sorted(modules.items()):
-        for edge in collect_edges(path, name.split(".")):
+        for edge in collect_edges(path, name.split("."), modules):
             if component_of(edge.src, spec) is None:
                 failures.append(f"{edge.src}: line {edge.line}: module is not assigned to a component")
                 continue

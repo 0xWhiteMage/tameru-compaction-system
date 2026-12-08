@@ -191,3 +191,102 @@ def test_real_tree_matches_baseline():
 def test_module_map_assignments(name, comp):
     spec = json.loads((ROOT / "scripts" / "dag_module_map.json").read_text(encoding="utf-8"))
     assert check_dag.component_of(name, spec) == comp
+
+
+FLAT_SPEC = {
+    "universal_imports": ["LOW"],
+    "allowed_edges": [],
+    "package_prefixes": {"low": "LOW"},
+    "modules": {"engine": "HIGH", "helper": "MID", "__init__": "facade"},
+    "compat_shims": [],
+    "init_import_whitelist": {},
+}
+
+FLAT_FILES = {
+    "__init__.py": "",
+    "low/__init__.py": "",
+    "low/util.py": "X = 1\n",
+    "engine.py": "",
+    "helper.py": "",
+}
+
+
+def test_root_relative_import_edge_is_recorded(tmp_path):
+    """`from . import helper` in a flat module resolves against the tameru root."""
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "from . import helper\n"
+    failures = run_check(tmp_path, files, spec=FLAT_SPEC)
+    assert any("engine -> helper" in f for f in failures)
+
+
+def test_root_relative_from_module_import_edge_is_recorded(tmp_path):
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "from .helper import thing\n"
+    failures = run_check(tmp_path, files, spec=FLAT_SPEC)
+    assert any("engine -> helper" in f for f in failures)
+
+
+def test_root_relative_import_of_universal_component_passes(tmp_path):
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "from .low import util\n"
+    assert run_check(tmp_path, files, spec=FLAT_SPEC) == []
+
+
+def test_bare_import_tameru_is_a_facade_violation(tmp_path):
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "import tameru\n"
+    failures = run_check(tmp_path, files, spec=FLAT_SPEC)
+    assert any("engine -> __init__" in f for f in failures)
+
+
+def test_from_tameru_import_symbol_is_a_facade_violation(tmp_path):
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "from tameru import ENGINE_VERSION\n"
+    failures = run_check(tmp_path, files, spec=FLAT_SPEC)
+    assert any("engine -> __init__" in f for f in failures)
+
+
+def test_from_tameru_import_submodule_resolves_to_submodule(tmp_path):
+    files = dict(FLAT_FILES)
+    files["engine.py"] = "from tameru import low\n"
+    assert run_check(tmp_path, files, spec=FLAT_SPEC) == []
+
+
+COST_SPEC = {
+    "universal_imports": ["LOW"],
+    "allowed_edges": [{"from": "HIGH", "to": "MID", "only_to_submodule": "cost"}],
+    "package_prefixes": {"low": "LOW", "mid": "MID", "high": "HIGH"},
+    "modules": {},
+    "compat_shims": [],
+    "init_import_whitelist": {},
+}
+
+COST_FILES = {
+    "__init__.py": "",
+    "low/__init__.py": "",
+    "low/util.py": "X = 1\n",
+    "mid/__init__.py": "",
+    "mid/cost.py": "def estimate():\n    return 1\n",
+    "mid/other.py": "cost = 1\n",
+    "high/__init__.py": "",
+    "high/engine.py": "",
+}
+
+
+def test_only_to_submodule_matches_module_not_symbol(tmp_path):
+    files = dict(COST_FILES)
+    files["high/engine.py"] = "from tameru.mid.cost import estimate\n"
+    assert run_check(tmp_path, files, spec=COST_SPEC) == []
+
+
+def test_only_to_submodule_rejects_symbol_named_after_submodule(tmp_path):
+    files = dict(COST_FILES)
+    files["high/engine.py"] = "from tameru.mid.other import cost\n"
+    failures = run_check(tmp_path, files, spec=COST_SPEC)
+    assert any("high.engine -> mid.other" in f for f in failures)
+
+
+def test_projection_codecs_prefix_is_dotted():
+    spec = json.loads((ROOT / "scripts" / "dag_module_map.json").read_text(encoding="utf-8"))
+    assert check_dag.component_of("projection.codecs.jpeg", spec) == "C18a"
+    assert check_dag.component_of("projection.renderer", spec) == "C11"
