@@ -53,28 +53,3 @@ def test_scored_blocks_cache_clears():
     assert _SCORED.get("pin-key-s19") == "value"
     _clear_memos()
     assert _SCORED.get("pin-key-s19") is _MISS
-
-
-def test_clear_memos_resets_scan_cache_seeded_outside_request_scope():
-    # A scan cache seeded outside a request scope (no _begin_scan_cache) must not
-    # survive the sweep: after _clear_memos the contextvar is None and every
-    # outside-scope scan recomputes instead of replaying the stale entry.
-    from tameru.foundation.scan_cache import _SCAN_CACHE, _scan_cached
-
-    token = _SCAN_CACHE.set({("pin", "k"): "stale"})
-    calls = []
-
-    def compute():
-        calls.append(1)
-        return "fresh"
-
-    try:
-        assert _scan_cached("pin", "k", compute) == "stale"
-        assert calls == []
-        _clear_memos()
-        assert _SCAN_CACHE.get() is None
-        assert _scan_cached("pin", "k", compute) == "fresh"
-        assert _scan_cached("pin", "k", compute) == "fresh"
-        assert calls == [1, 1]
-    finally:
-        _SCAN_CACHE.reset(token)

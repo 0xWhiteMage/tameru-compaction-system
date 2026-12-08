@@ -477,7 +477,7 @@ def test_header_reemitted_when_decision_cache_dropped_the_stale_block():
         {"id": 2, "text": "Another unrelated note about the system.", "start": 5, "end": 5},
         {"id": 3, "text": "connect_timeout_ms = 5000", "start": 7, "end": 7},
     ]
-    kept = apply_supersession(scored, {0, 2, 3})
+    apply_supersession(scored, {0, 2, 3})
     assert scored[2]["emit_prefix"] == ["[database]"]
 
 
@@ -495,7 +495,7 @@ def test_header_reemitted_when_cache_leaves_a_single_survivor():
         },
         {"id": 1, "text": "connect_timeout_ms = 5000", "start": 2, "end": 2},
     ]
-    kept = apply_supersession(scored, {1})
+    apply_supersession(scored, {1})
     assert scored[1]["emit_prefix"] == ["[database]"]
 
 
@@ -3405,7 +3405,7 @@ def test_live_reassignment_after_a_fenced_example_still_supersedes():
     doc = "\n".join(("cache_limit = 100", fence, "settings:", "  timeout_ms: 100", "- example",
                      "  timeout_ms: 200", fence, "cache_limit = 200"))
     lines = doc.split("\n")
-    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    blocks = [{"id": i, "start": i, "end": i, "text": line, "tokens": 5, "score": 1} for i, line in enumerate(lines)]
     kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
     assert 0 not in kept, "the stale 100 must be dropped"
     assert len(lines) - 1 in kept, "the current 200 must be kept"
@@ -3418,7 +3418,7 @@ def test_live_reassignment_after_a_dedented_example_still_supersedes():
     doc = "\n".join(("cache_limit = 100", "settings:", "  timeout_ms: 100", "- example",
                      "  timeout_ms: 200", "cache_limit = 200"))
     lines = doc.split("\n")
-    blocks = [{"id": i, "start": i, "end": i, "text": l, "tokens": 5, "score": 1} for i, l in enumerate(lines)]
+    blocks = [{"id": i, "start": i, "end": i, "text": line, "tokens": 5, "score": 1} for i, line in enumerate(lines)]
     kept = supersession.apply_supersession(blocks, {0, len(lines) - 1})
     assert 0 not in kept, "the stale 100 must be dropped"
     assert len(lines) - 1 in kept, "the current 200 must be kept"

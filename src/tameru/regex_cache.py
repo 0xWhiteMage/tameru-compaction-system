@@ -10,4 +10,4 @@ from __future__ import annotations
 import functools as functools  # noqa: F401 — surface re-export
 import re as re  # noqa: F401 — surface re-export
 
-from .foundation.regex_cache import cached_compile
+from .foundation.regex_cache import cached_compile as cached_compile

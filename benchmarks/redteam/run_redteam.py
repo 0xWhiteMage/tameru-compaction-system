@@ -19,7 +19,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -28,7 +27,7 @@ ENGINE_SRC = HERE.parent.parent / "src"
 sys.path.insert(0, str(ENGINE_SRC))
 sys.path.insert(0, str(HERE))
 
-from markers import MARKER_RES, PREFIX_MARKERS, JSON_CRUSH_FRAGMENTS, marker_name  # noqa: E402
+from markers import PREFIX_MARKERS, JSON_CRUSH_FRAGMENTS, marker_name  # noqa: E402
 
 def _engine_version() -> str:
     """The version of the engine under test, so a run writes findings-<version>.* and never overwrites an earlier record."""
@@ -485,9 +484,9 @@ def main() -> int:
 def _write_md(payload: dict, suffix: str | None = None) -> None:
     suffix = suffix or f"-{payload['version']}"
     lines = [f"# Tameru {payload['version']} red-team findings",
-             f"",
+             "",
              f"Run: {payload['run_at']} — {payload['cases']} cases",
-             f"",
+             "",
              "| severity | count |",
              "|---|---|"]
     from collections import Counter

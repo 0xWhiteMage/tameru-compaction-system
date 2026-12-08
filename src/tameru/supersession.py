@@ -5,11 +5,18 @@ compress_context (which consumes this module), so no import cycles.
 from __future__ import annotations
 
 import bisect
-import contextvars
+import contextvars as contextvars
 import copy
 import re
 from typing import Any
-from .foundation.scan_cache import _SCAN_CACHE, _begin_scan_cache, _end_scan_cache, _scan_cached
+from .foundation.scan_cache import (
+    _BOOL_SCAN_BITS as _BOOL_SCAN_BITS,
+    _SCAN_CACHE as _SCAN_CACHE,
+    _begin_scan_cache as _begin_scan_cache,
+    _end_scan_cache as _end_scan_cache,
+    _scan_bool_cached as _scan_bool_cached,
+    _scan_cached,
+)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_/-]+")
 _MIN_CONTENT_TERM_LENGTH = 4
@@ -985,6 +992,8 @@ def _comment_only_value(m) -> bool:
 
 
 
+
+
 def _confirmed_settings_scopes_uncached(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     texts = list(texts)
@@ -1167,13 +1176,18 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
     return out
 
 
-def _assignments(text: str) -> dict[str, str]:
+def _assignments_uncached(text: str) -> dict[str, str]:
     """``key|indent → value`` for each distinctive assignment line in
     ``text`` (the last assignment within the text wins). Indent is part of
     the key so a nested YAML/INI setting never collides with a same-named
     one at another level (``email.on_failure`` vs ``irc.on_failure``)."""
     return _assignments_tracked(text, ["", [], {}])
 
+
+def _assignments(text: str) -> dict[str, str]:
+    if len(text) <= 512:
+        return dict(_scan_cached("assignments", text, lambda: _assignments_uncached(text)))
+    return _assignments_uncached(text)
 
 def _scope_state(scope) -> list:
     """A fresh ``[section, parents, arrays, fence, opener]`` walk from a
@@ -1895,6 +1909,29 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
         if isinstance(i, int) and 0 <= i < len(scored) and i not in kept_set
     }
     if not kept_set and not extra_provenance_ids:
+        return kept
+    # Plain code/prose cannot supersede or orphan a config section. Avoid the
+    # document-wide reassignment walk unless some line can actually participate
+    # in those semantics.
+    has_work = False
+    for block in scored:
+        text = block.get("text", "")
+        if not isinstance(text, str):
+            continue
+        lowered = text.casefold()
+        if any(marker in lowered for marker in _SUPERSESSION_MARKERS):
+            has_work = True
+            break
+        for line in text.split("\n"):
+            m = _ASSIGN_RE.match(line)
+            if ((m is not None and not _comment_only_value(m) and _distinctive_key(m["key"], m["op"]))
+                    or _PARENT_RE.match(line[:_MAX_HEADER_LINE]) is not None
+                    or re.match(r"\s*-(?:\s|$)", line) is not None):
+                has_work = True
+                break
+        if has_work:
+            break
+    if not has_work:
         return kept
     analysis_ids = sorted(kept_set | frozen_dropped)
     dependency_ids = sorted(kept_set | extra_provenance_ids)

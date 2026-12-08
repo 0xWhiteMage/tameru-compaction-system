@@ -10,9 +10,10 @@ from .content_cache import _engine_version, content_memo
 from .state_registry import register
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from itertools import islice
-from typing import Callable, Iterator
+from typing import Callable
 
 _BIDI_CONTROLS = frozenset(
     {
@@ -305,7 +306,7 @@ _ASCII_TOKEN_CLASS = tuple(
 )
 
 
-def _token_units_gen(text: str):
+def _token_units_gen(text: str) -> Iterator[str]:
     """Yield the units ``token_units`` returns, without materializing the list (S7)."""
     run: list[str] = []
     run_script: str | None = None
@@ -326,7 +327,7 @@ def _token_units_gen(text: str):
         run_script = None
         return unit
 
-    def drain_joiners():
+    def drain_joiners() -> Iterator[str]:
         for group in pending_joiners:
             yield "".join(group)
         pending_joiners.clear()
