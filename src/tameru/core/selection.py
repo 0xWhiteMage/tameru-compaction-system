@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Callable, AbstractSet, Any, Iterable, Optional
+from typing import Callable, AbstractSet, Any
 
 from ..analysis.terms import (
     _STOP,
