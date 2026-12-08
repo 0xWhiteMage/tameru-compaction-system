@@ -26,6 +26,7 @@ from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
 from tameru.core import supersession as ss
+from tameru.core import segment as cseg
 from tameru.compress_context import compress_context
 from tameru import content_cache as cc_content_cache
 from tameru.content_cache import content_key
@@ -114,7 +115,7 @@ def test_preprocess_logs_fingerprints_each_line_once(monkeypatch):
 def test_retries_reuse_the_analysis_of_the_same_text(monkeypatch):
     logs = Counter(monkeypatch, cc, "preprocess_logs")
     scored = Counter(monkeypatch, cc, "score_blocks")
-    segmented = Counter(monkeypatch, cc, "segment_blocks")
+    segmented = Counter(monkeypatch, cseg, "segment_blocks")  # owner module: memo resolves internally
     secrets = SearchCounter(monkeypatch, tsec, "_SECRETS_RE")  # owner module
     # a credential keyword, so the screen has to run its regex (the literal
     # prefilter rules out a text without any)
