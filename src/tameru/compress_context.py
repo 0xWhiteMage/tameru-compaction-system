@@ -61,6 +61,7 @@ from .error_lines import (
 )
 from .folding import fold_lossless, json_brief, mask_template
 from .format_adapters import FILLER_WORDS
+from .foundation.scan_cache import _begin_scan_cache, _end_scan_cache
 from .foundation.gap_kind import call_gap_marker, gap_accepts_kind
 from .foundation.text import (
     _ANSI_RE,
@@ -88,8 +89,6 @@ from .supersession import (
     _append_scoped,
     _assignments,
     _ASSIGN_RE,
-    _begin_scan_cache,
-    _end_scan_cache,
     _comment_only_value,
     _document_headers,
     _document_scopes,

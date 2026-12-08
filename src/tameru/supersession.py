@@ -9,6 +9,7 @@ import contextvars
 import copy
 import re
 from typing import Any
+from .foundation.scan_cache import _SCAN_CACHE, _begin_scan_cache, _end_scan_cache, _scan_cached
 
 _TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_/-]+")
 _MIN_CONTENT_TERM_LENGTH = 4
@@ -976,25 +977,12 @@ def _comment_only_value(m) -> bool:
     return val.startswith("#") or (val.startswith(";") and m["op"] == "=")
 
 
-_SCAN_CACHE = contextvars.ContextVar("tameru_supersession_scan_cache", default=None)
 
 
-def _begin_scan_cache():
-    return _SCAN_CACHE.set({})
 
 
-def _end_scan_cache(token) -> None:
-    _SCAN_CACHE.reset(token)
 
 
-def _scan_cached(kind: str, key, compute):
-    cache = _SCAN_CACHE.get()
-    if cache is None:
-        return compute()
-    cache_key = (kind, key)
-    if cache_key not in cache:
-        cache[cache_key] = compute()
-    return cache[cache_key]
 
 
 def _confirmed_settings_scopes_uncached(texts) -> set[tuple]:
