@@ -1704,6 +1704,17 @@ def test_csv_error_context_stays_in_source_order_when_recompressed():
     assert second.compressed_text == first.compressed_text
 
 
+def test_csv_inert_false_flag_does_not_pull_error_context():
+    # `failures=false` inside a CSV column is a complete inert field — the
+    # comma that follows it is a field boundary, not prose — so the row is not
+    # a failure and the preceding row must not be kept as error context.
+    rows = ["request,details,status", "alpha,completed,200", "beta,failures=false,200"]
+    rows += [f"gamma{index},routine,200" for index in range(30)]
+    result = compress_context("\n".join(rows), "beta", ccr=False, citations=False)
+    assert "beta,failures=false,200" in result.compressed_text
+    assert "alpha,completed,200" not in result.compressed_text
+
+
 def test_csv_error_context_screen_drops_credential_shaped_row():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))

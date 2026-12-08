@@ -41,7 +41,11 @@ from .structured_reports import (
 from .unicode_profile import graphemes, matching_shadow, search_units
 
 
-def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:
+def _include_error_context(
+    lines: list[str],
+    selected: list[bool],
+    error_flags: "list[bool] | None" = None,
+) -> list[bool]:
     """Add the worthy row immediately preceding each selected failure line."""
     # compress_context owns the shared injection/secret/noise screen; the lazy
     # import avoids a module cycle because it already imports these adapters.
@@ -83,8 +87,13 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
         fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
         exact_counts[line] = exact_counts.get(line, 0) + 1
     flags = list(selected)
+    errors = (
+        error_flags
+        if error_flags is not None
+        else [_outcome_is_error_line(line) for line in lines]
+    )
     for index, (hit, line) in enumerate(zip(selected, lines)):
-        if index and hit and _outcome_is_error_line(line):
+        if index and hit and errors[index]:
             previous = lines[index - 1]
             fingerprint = _log_fingerprint(previous) or previous
             # Template frequency is meaningful only on a large enough sample;
@@ -620,7 +629,14 @@ def _adapt_delimited(
     flags = [
         _contains_selector("\t".join(row or []), selectors) for row in parsed[1:]
     ]
-    flags = _include_error_context(records[1:], flags)
+    # Field boundaries are the value terminators: a CSV column `failures=false`
+    # is a complete inert field even though a comma follows it in the raw row,
+    # so error classification runs per parsed field, not on the raw line.
+    error_flags = [
+        any(_outcome_is_error_line(field) for field in (row or ()))
+        for row in parsed[1:]
+    ]
+    flags = _include_error_context(records[1:], flags, error_flags=error_flags)
     kept = [record for record, hit in zip(records[1:], flags) if hit]
     total = max(0, len(records) - 1)
     if not kept or len(kept) == total:
