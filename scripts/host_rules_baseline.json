@@ -5,16 +5,16 @@
     "network": "The optional LLM-summary strategy (strategy='summarise') posts to a caller-supplied endpoint, loopback by default, remote only with an explicit opt-in. The default strategy never reaches it, and no host enables it."
   },
   "allowed": {
-    "compress_context.py::file-write::.mkdir()": 3,
-    "compress_context.py::file-write::.unlink()": 4,
-    "compress_context.py::file-write::open(mode='a')": 1,
-    "compress_context.py::file-write::open(mode='w')": 1,
-    "compress_context.py::file-write::open(mode='wb')": 1,
-    "compress_context.py::file-write::os.replace()": 1,
-    "compress_context.py::file-write::tempfile.mkstemp()": 1,
-    "compress_context.py::home-path::Path.home()": 1,
-    "compress_context.py::home-path::tempfile.gettempdir()": 1,
-    "compress_context.py::network::urllib.error": 1,
-    "compress_context.py::network::urllib.request": 1
+    "src/tameru/compress_context.py::file-write::.mkdir()": 3,
+    "src/tameru/compress_context.py::file-write::.unlink()": 4,
+    "src/tameru/compress_context.py::file-write::open(mode='a')": 1,
+    "src/tameru/compress_context.py::file-write::open(mode='w')": 1,
+    "src/tameru/compress_context.py::file-write::open(mode='wb')": 1,
+    "src/tameru/compress_context.py::file-write::os.replace()": 1,
+    "src/tameru/compress_context.py::file-write::tempfile.mkstemp()": 1,
+    "src/tameru/compress_context.py::home-path::Path.home()": 1,
+    "src/tameru/compress_context.py::home-path::tempfile.gettempdir()": 1,
+    "src/tameru/compress_context.py::network::urllib.error": 1,
+    "src/tameru/compress_context.py::network::urllib.request": 1
   }
 }
