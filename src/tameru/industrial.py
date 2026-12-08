@@ -3,9 +3,11 @@
 Strangler shim: the implementation split in S1.8 — pure-data records live in
 ``tameru.foundation.limits`` and the profiling/orchestration machinery in
 ``tameru.formats.profiles``. This module re-exports the exact historical
-surface; new code should import from the layered homes. The
-``IndustrialLimits.format_limits`` method did not survive the split (spec
-conflict C-4): use ``tameru.formats.profiles.format_limits(limits)``.
+surface; new code should import from the layered homes.
+``IndustrialLimits.format_limits`` is restored as a compatibility bridge in
+``tameru.formats.profiles`` (spec conflict C-4): the foundation record itself
+stays format-free, and ``tameru.formats.profiles.format_limits(limits)``
+remains the canonical free function.
 """
 from __future__ import annotations as annotations
 
