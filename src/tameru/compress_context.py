@@ -77,12 +77,8 @@ from .foundation.text import (
     strip_ansi,
 )
 from .markers import REDACTED_MARKER, marker_name as _marker_name
-from .industrial import (
-    IndustrialLimits,
-    IndustrialResult,
-    industrial_preprocess,
-    profile_input,
-)
+from .foundation.limits import IndustrialLimits, IndustrialResult
+from .formats.profiles import industrial_preprocess, profile_input
 from .structured_reports import REPORT_FORMATS, loads_for_rewrite, report_format
 from .supersession import (
     apply_supersession,
@@ -7742,15 +7738,16 @@ def _score_blocks_memo(
 def _clear_memos() -> None:
     """Forget every remembered analysis (tests and benchmarks use this to
     measure a cold call; the engine never needs it)."""
-    from . import contract_gates, industrial
+    from . import contract_gates
     from .foundation import unicode_profile
+    from .formats import profiles as industrial_profiles
 
     for fn in (
         _contains_secret_cached, _error_fingerprints_cached, _extract_critical_lines_cached,
         _preprocess_cached, _brief_scan_cached,
         _block_link_terms_cached, _extract_entities_cached, _extract_terms_cached,
         _estimate_tokens_cached, _evidence_blob,
-        industrial._profile_input_cached, unicode_profile._search_units_cached,
+        industrial_profiles._profile_input_cached, unicode_profile._search_units_cached,
         contract_gates._distinctive_query_terms_cached, contract_gates._source_blob,
     ):
         fn.cache_clear()

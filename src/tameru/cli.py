@@ -105,7 +105,7 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         if path.is_dir() or not os.access(path, os.R_OK):
             p.error(f"argument context_file: cannot read '{args.context_file}'")
 
-    from .industrial import IndustrialLimits
+    from .foundation.limits import IndustrialLimits
 
     values = vars(args)
     for name, default in IndustrialLimits().to_dict().items():

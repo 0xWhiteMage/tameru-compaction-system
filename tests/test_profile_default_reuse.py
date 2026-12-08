@@ -1,13 +1,14 @@
 import pytest
 
 from tameru import industrial
+from tameru.formats import profiles as formats_profiles
 
 
 def test_default_profiles_reuse_limits_even_on_cache_hits(monkeypatch):
     def unexpected():
         raise AssertionError("default limits were reconstructed")
 
-    monkeypatch.setattr(industrial, "IndustrialLimits", unexpected)
+    monkeypatch.setattr(formats_profiles, "IndustrialLimits", unexpected)
     for text in ("", "plain text", "profile-cache-default\n" * 1000):
         first = industrial.profile_input(text)
         assert industrial.profile_input(text) == first
