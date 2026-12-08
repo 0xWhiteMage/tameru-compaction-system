@@ -61,7 +61,7 @@ from .error_lines import (
 )
 from .folding import fold_lossless, json_brief, mask_template
 from .format_adapters import FILLER_WORDS
-from .gap_kind import call_gap_marker, gap_accepts_kind
+from .foundation.gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER, marker_name as _marker_name
 from .industrial import (
     IndustrialLimits,

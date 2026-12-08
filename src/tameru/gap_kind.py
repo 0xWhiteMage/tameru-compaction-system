@@ -1,39 +1,14 @@
-"""Call a caller's gap marker, passing ``kind`` only when it declares a parameter of that name (1.10.0)."""
-import functools
-import inspect
+"""Compatibility shim: gap-marker helpers moved to tameru.foundation.gap_kind.
 
-@functools.lru_cache(maxsize=64)
-def _accepts_kind_cached(fn) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    param = params.get("kind")
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
-    )
+Incidental module attributes are part of the importable surface the strangler
+contract freezes; the shim keeps them until the compat layer is retired at S1.9.
+"""
 
+import functools as functools  # noqa: F401 — surface re-export
+import inspect as inspect  # noqa: F401 — surface re-export
 
-def gap_accepts_kind(fn) -> bool:
-    """True when ``fn`` declares a ``kind`` parameter; plain functions use a bounded cache."""
-    if fn is None:
-        return False
-    if not (inspect.isfunction(fn) or inspect.isbuiltin(fn)):
-        return _accepts_kind_cached.__wrapped__(fn)
-    try:
-        return _accepts_kind_cached(fn)
-    except TypeError:  # unhashable callable: decide without the cache
-        return _accepts_kind_cached.__wrapped__(fn)
-
-
-def call_gap_marker(fn, omitted: int, total: int, kind: str = "lines"):
-    """Call a caller's gap marker, passing ``kind`` only when it declares one.
-
-    A buggy callback must not crash compaction: any exception falls back to
-    the engine's default marker so the gap is still marked honestly."""
-    try:
-        if gap_accepts_kind(fn):
-            return fn(omitted, total, kind=kind)
-        return fn(omitted, total)
-    except Exception:
-        return f"[\u2026 {omitted} chars omitted \u2026]"
+from .foundation.gap_kind import (
+    _accepts_kind_cached,
+    call_gap_marker,
+    gap_accepts_kind,
+)

@@ -6,7 +6,7 @@ record are kept as raw text. Counters stay strings, so no numeric literal is rew
 """
 from __future__ import annotations
 
-from .gap_kind import call_gap_marker
+from .foundation.gap_kind import call_gap_marker
 
 from .structured_reports import ReportSelection
 

@@ -29,7 +29,7 @@ from typing import Callable, Iterator
 
 from ._fingerprint_patterns import _DIGITS_RE
 from .contract_gates import query_has_distinctive_selectors
-from .gap_kind import call_gap_marker
+from .foundation.gap_kind import call_gap_marker
 from .foundation.regex_cache import cached_compile
 from .foundation.unicode_profile import matching_shadow
 

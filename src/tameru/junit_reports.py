@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .structured_reports import ReportSelection
-from .gap_kind import call_gap_marker
+from .foundation.gap_kind import call_gap_marker
 
 _HINT = re.compile(r'<(?:[^\s<>/:]+:)?testsuites?(?=[\s>/])')
 _QUIET_ATTRS = frozenset({'name', 'classname', 'time', 'file', 'line', 'assertions'})
