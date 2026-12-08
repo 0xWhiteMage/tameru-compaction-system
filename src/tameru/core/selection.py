@@ -26,12 +26,6 @@ from .preprocess.records import _looks_like_line_records
 from .scoring import _HEX_ID_RE
 from .segment import _TOKEN_RE, estimate_tokens
 
-try:  # optional semantic tier — never required
-    from ..semantic import resolve_tier
-except ImportError:  # direct-script use without package context
-    def resolve_tier(tier: Any = None) -> Any:
-        return tier
-
 
 _FRAME_TAIL_RE = re.compile(r"^\s*(?:\.\.\.\s+\d+\s+(?:more|common frames omitted)\b|---\s*End of inner exception)")
 _FRAMES_FOLDED_RE = re.compile(r"^\s*\.\.\. \d+ frames omitted$")
@@ -863,6 +857,15 @@ def _gap_marker_reserve(
     # call in fixed mode, none in adaptive mode.
     sample = str(call_gap_marker(gap_marker, total_chars, total_chars, "lines") or "")
     return gaps * estimate_tokens(sample)
+
+def _resolve_tier_lazy(tier: Any = None) -> Any:
+    # C03->C03 lazy edge: compress_context owns the optional C17 semantic
+    # wiring (try/except with passthrough fallback); importing it here keeps
+    # core/selection inside the sanctioned DAG while preserving behavior.
+    from ..compress_context import resolve_tier
+    return resolve_tier(tier)
+
+
 def _select_blocks(
     *,
     budget_ratio: Any,
@@ -910,7 +913,7 @@ def _select_blocks(
                 scored,
                 needle_only=query_has_distinctive_selectors(query or ""),
                 query=query or "",
-                semantic_tier=resolve_tier(semantic_tier) if semantic_tier is not None else None,
+                semantic_tier=_resolve_tier_lazy(semantic_tier) if semantic_tier is not None else None,
                 out=selection,
             )
         ratio = budget_ratio if budget_ratio is not None else 0.0
