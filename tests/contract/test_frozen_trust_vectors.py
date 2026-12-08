@@ -13,6 +13,8 @@ import pytest
 
 import frozen_vectors as fv
 from tameru import compress_context as cc
+import tameru.trust.trust_lines as tl
+import tameru.trust.secrets as ts
 from tameru import markers
 
 
@@ -32,8 +34,8 @@ def test_trust_vectors_hold(stored: dict) -> None:
 
 
 def test_a_weakened_secret_pattern_is_detected(stored: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cc, "_SECRETS_RE", re.compile(r"a^"))
-    monkeypatch.setattr(cc, "_SECRETS_EXTRA_RE", re.compile(r"a^"))
+    monkeypatch.setattr(ts, "_SECRETS_RE", re.compile(r"a^"))  # owner module
+    monkeypatch.setattr(ts, "_SECRETS_EXTRA_RE", re.compile(r"a^"))  # owner module
     cc._contains_secret_cached.cache_clear()
     mismatches = fv.check_trust_vectors(stored)
     assert any(m.startswith("secrets[") for m in mismatches), mismatches
@@ -48,13 +50,13 @@ def test_a_removed_marker_entry_is_detected(stored: dict, monkeypatch: pytest.Mo
 def test_disabled_forged_marker_neutralisation_is_detected(
     stored: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cc, "_neutralize_forged_markers", lambda text: text)
+    monkeypatch.setattr(cc, "_neutralize_forged_markers", lambda text: text)  # harness looks up cc.<name> at call time
     mismatches = fv.check_trust_vectors(stored)
     assert any(m.startswith("forged_markers[") for m in mismatches), mismatches
 
 
 def test_a_weakened_trust_risk_pattern_is_detected(stored: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cc, "_TRUST_RISK_RE", re.compile(r"a^"))
+    monkeypatch.setattr(tl, "_TRUST_RISK_RE", re.compile(r"a^"))  # owner module, not the shim
     mismatches = fv.check_trust_vectors(stored)
     assert any(m.startswith("trust_lines[") for m in mismatches), mismatches
 
