@@ -281,7 +281,7 @@ class VersionAuthorityTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def test_generate_stdout_and_verify(self):
         import tempfile
-        code, out, _ = _run("generate", "--commit", COMMIT, "--provenance", "1.10.0+1.g0")
+        code, out, _ = _run("generate", "--commit", COMMIT, "--provenance", "1.10.0+1.g0", "--src", str(ROOT / "src" / "tameru"))
         self.assertEqual(code, 0)
         manifest = json.loads(out)
         self.assertEqual(manifest["schema"], "tameru.vendor-manifest/1")
@@ -310,3 +310,153 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _git_repo(root: Path) -> str:
+    """A minimal committed checkout with an exportable tree; returns HEAD sha."""
+    import subprocess
+    (root / "src" / "tameru").mkdir(parents=True)
+    (root / "src" / "tameru" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text('[project]\nversion = "1.10.0"\n', encoding="utf-8")
+    env = dict(os.environ)
+    for args in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "-qm", "init"], check=True, capture_output=True, env=env)
+    out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                         check=True, capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+class GenerateAttributionTests(unittest.TestCase):
+    def test_dirty_tree_refuses_generation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / "src" / "tameru" / "mod.py").write_text("X = 2\n", encoding="utf-8")
+            code, _, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 2)
+            self.assertIn("uncommitted or untracked", err)
+
+    def test_untracked_exportable_file_refuses_generation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / "src" / "tameru" / "new.py").write_text("Y = 1\n", encoding="utf-8")
+            code, _, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 2)
+            self.assertIn("uncommitted or untracked", err)
+
+    def test_head_mismatch_refuses_generation(self):
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            first = _git_repo(repo)
+            (repo / "src" / "tameru" / "mod.py").write_text("X = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "second"], check=True, capture_output=True)
+            code, _, err = _run("generate", "--repo-root", str(repo), "--commit", first)
+            self.assertEqual(code, 2)
+            self.assertIn("HEAD", err)
+
+    def test_clean_tree_generates(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            head = _git_repo(repo)
+            # version metadata files are absent here; pass the fields explicitly
+            # through --provenance and accept the version-read error path instead
+            (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
+            (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
+            import subprocess
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "meta"], check=True, capture_output=True)
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            code, out, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["engine"]["commit"], head)
+
+    def test_short_sha_resolves_to_full(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            head = _git_repo(repo)
+            (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
+            (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
+            import subprocess
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "meta"], check=True, capture_output=True)
+            full = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            code, out, err = _run("generate", "--repo-root", str(repo), "--commit", full[:8])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["engine"]["commit"], full)
+
+    def test_bad_commit_shape_rejected(self):
+        code, _, err = _run("generate", "--src", str(SRC), "--commit", "not-a-sha")
+        self.assertEqual(code, 2)
+        self.assertIn("40-char", err)
+
+
+class MalformedManifestTests(unittest.TestCase):
+    def test_missing_sha256_reports_not_crashes(self):
+        import tempfile
+        manifest = _manifest()
+        for entry in manifest["files"]:
+            if entry.get("owner", "engine") == "engine":
+                del entry["sha256"]
+                break
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td)
+            problems = vm.verify_tree(target, manifest)
+            self.assertTrue(problems)
+            self.assertTrue(any("sha256" in p for p in problems))
+
+    def test_exceptions_container_must_be_list(self):
+        manifest = _manifest()
+        manifest["exceptions"] = {"path": "x.py"}
+        problems = vm.validate_manifest(manifest)
+        self.assertTrue(any("not an array" in p for p in problems))
+
+    def test_exception_entries_need_reason_and_approver(self):
+        manifest = _manifest()
+        manifest["exceptions"] = [{"path": "extra.py"}]
+        problems = vm.validate_manifest(manifest)
+        self.assertTrue(any("reason" in p for p in problems))
+        self.assertTrue(any("approved_by" in p for p in problems))
+
+    def test_exception_entries_with_reason_and_approver_pass(self):
+        manifest = _manifest()
+        manifest["exceptions"] = [{"path": "extra.py", "reason": "host glue", "approved_by": "WP-X"}]
+        problems = vm.validate_manifest(manifest)
+        self.assertFalse(any("exceptions" in p for p in problems))
+
+
+class PyprojectVersionTests(unittest.TestCase):
+    def _version(self, text: str) -> str | None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "pyproject.toml").write_text(text, encoding="utf-8")
+            return vm._pyproject_version(Path(td))
+
+    def test_single_quoted_version(self):
+        self.assertEqual(self._version("[project]\nversion = '1.10.0'\n"), "1.10.0")
+
+    def test_double_quoted_version(self):
+        self.assertEqual(self._version('[project]\nversion = "1.10.0"\n'), "1.10.0")
+
+    def test_later_table_version_not_misread(self):
+        text = '[project]\nname = "x"\n\n[tool.other]\nversion = "9.9.9"\n'
+        self.assertIsNone(self._version(text))
+
+    def test_own_version_wins_over_later_table(self):
+        text = '[project]\nversion = "1.10.0"\n\n[tool.other]\nversion = "9.9.9"\n'
+        self.assertEqual(self._version(text), "1.10.0")
