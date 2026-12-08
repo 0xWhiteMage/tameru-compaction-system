@@ -95,7 +95,6 @@ def structure_row(case: dict) -> dict:
     lines = case["text"].splitlines()
     nl = max(1, len(lines))
     gold_pos = []
-    idx = {ln: i for i, ln in enumerate(lines)}
     for g in case["gold"]:
         hits = [i for i, ln in enumerate(lines) if ln == g]
         if hits:
