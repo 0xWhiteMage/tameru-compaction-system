@@ -87,24 +87,38 @@ def _read_lf(path: Path) -> bytes:
 
 
 def _sources(stamp_only: bool) -> list[Path]:
+    """Upstream files to vendor, as absolute paths; subpackage layout mirrors the tree.
+
+    The root ``__init__.py``/``__main__.py`` stay harness-owned and are never
+    shipped, but nested package inits are engine modules like any other.
+    """
     if stamp_only:
         return []
-    return sorted(
-        f
-        for f in SRC.iterdir()
-        if f.is_file() and _is_module_or_data(f) and f.name not in _SKIP and not f.name.startswith(".")
-    )
+    out: list[Path] = []
+    for f in SRC.rglob("*"):
+        if not f.is_file() or not _is_module_or_data(f) or f.name.startswith("."):
+            continue
+        rel = f.relative_to(SRC)
+        if len(rel.parts) == 1 and f.name in _SKIP:
+            continue
+        if "__pycache__" in rel.parts:
+            continue
+        out.append(f)
+    return sorted(out)
 
 
 def _stale(target: Path, stamp_only: bool) -> list[str]:
-    """Vendored modules in the target that no longer exist upstream."""
+    """Vendored modules in the target that no longer exist upstream (relative POSIX paths)."""
     if stamp_only:
         return []
-    return [
-        f.name
-        for f in target.glob("*.py")  # data files are never removed: the harness may own its own json
-        if f.name not in _SKIP and not (SRC / f.name).exists()
-    ]
+    out: list[str] = []
+    for f in sorted(target.rglob("*.py")):  # data files are never removed: the harness may own its own json
+        rel = f.relative_to(target).as_posix()
+        if rel in _SKIP or "__pycache__" in rel:
+            continue
+        if not (SRC / rel).exists():
+            out.append(rel)
+    return out
 
 
 def _manifest_paths(target: Path, entries: list[str] | None) -> list[Path]:
@@ -119,11 +133,12 @@ def _check(target: Path, entries: list[str] | None, stamp_only: bool) -> int:
     version = _upstream_version()
     problems: list[str] = []
     for src in _sources(stamp_only):
-        dst = target / src.name
+        rel = src.relative_to(SRC).as_posix()
+        dst = target / rel
         if not dst.is_file():
-            problems.append(f"missing:  {src.name} (upstream file absent from target)")
+            problems.append(f"missing:  {rel} (upstream file absent from target)")
         elif _read_lf(dst) != _read_lf(src):
-            problems.append(f"differs:  {src.name} (content differs from upstream)")
+            problems.append(f"differs:  {rel} (content differs from upstream)")
     for name in _stale(target, stamp_only):
         problems.append(f"stale:    {name} (no longer upstream; a sync would remove it)")
     for manifest in _manifest_paths(target, entries):
@@ -189,12 +204,14 @@ def main(argv: list[str] | None = None) -> int:
     sources = _sources(args.stamp_only)
     changed = []
     for src in sources:
-        dst = target / src.name
+        rel = src.relative_to(SRC).as_posix()
+        dst = target / rel
         payload = _read_lf(src)
         if dst.is_file() and _read_lf(dst) == payload:
             continue
-        changed.append(src.name)
+        changed.append(rel)
         if not args.dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(payload)
 
     # Remove stale vendored modules that no longer exist upstream.
@@ -220,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         for src in sources:
             if src.suffix == ".py":
-                py_compile.compile(str(target / src.name), doraise=True)
+                py_compile.compile(str(target / src.relative_to(SRC).as_posix()), doraise=True)
 
     prefix = "[dry-run] " if args.dry_run else ""
     print(f"{prefix}tameru {version} -> {target}")

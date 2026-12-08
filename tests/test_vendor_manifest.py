@@ -63,8 +63,10 @@ class GenerationTests(unittest.TestCase):
         engine_files = {f["path"]: f for f in m["files"] if f["owner"] == "engine"}
         # Every engine-owned file under src/tameru except the root init, plus repo notices.
         upstream = {p.name for p in SRC.glob("*.py")} - {"__init__.py"}
-        for name in upstream | {"calibration.json", "loss_profiles.json",
-                                "presets.json", "prices.json", "LICENSE", "NOTICE"}:
+        for name in upstream | {"context_planner/v1/calibration.json",
+                                "context_planner/v1/loss_profiles.json",
+                                "context_planner/v1/presets.json",
+                                "context_planner/v1/prices.json", "LICENSE", "NOTICE"}:
             self.assertIn(name, engine_files, name)
         sources = vm.upstream_files(SRC, ROOT, "full")
         for rel, entry in engine_files.items():
@@ -165,7 +167,7 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(vm.verify_tree(self.target, self.manifest), [])
 
     def test_missing_file(self):
-        (self.target / "presets.json").unlink()
+        (self.target / "context_planner" / "v1" / "presets.json").unlink()
         problems = vm.verify_tree(self.target, self.manifest)
         self.assertTrue(any("missing:" in p and "presets.json" in p for p in problems), problems)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from golden_compress import corpus
-from tameru import presets
+from tameru.context_planner.v1 import presets
 from tameru.compress_context import compress_context
 
 PRESETS_SHA256 = "f67f239cc4e4e7bfc1378faded952cb99a2073ea037c80334bbd9a9406efd7a6"
