@@ -270,6 +270,14 @@ class TestGrep:
             assert "L10: ERROR database exploded" in result.compressed_text
             assert "L20: needle target" in result.compressed_text
 
+    def test_grep_adapter_keeps_only_the_exemplar_row_of_a_repeated_error(self):
+        rows = [f"app.log:{1000 + i}:ERROR connection refused upstream" for i in range(159)]
+        result = compress_context("\n".join(rows), "connection refused", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        kept = result.compressed_text.count("ERROR connection refused upstream")
+        assert kept <= 2, f"expected bounded duplicates, kept {kept}/159"
+        assert "L1000: ERROR connection refused upstream" in result.compressed_text
+
     def test_grep_adapter_keeps_a_timestamped_protected_context_error(self):
         rows = [
             "src/core.py-9-2026-11-22 10:00:00 ERROR database exploded",

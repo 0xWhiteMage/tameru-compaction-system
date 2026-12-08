@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: a repeated error message at distinct source locations no longer survives grep compaction in every copy. The protected error exemplar was matched by message body, so all duplicates of a protected body were restored; protection is now keyed on the exact input row, keeping only the exemplar.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance

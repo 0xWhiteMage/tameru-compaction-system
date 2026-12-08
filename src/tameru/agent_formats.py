@@ -947,11 +947,6 @@ def adapt_grep_lines(
     grouped_path = None
     grouped_lineno = 0
     parsed_rows = _grep_parse_lines(rows)
-    bodies_by_original = {
-        original_rows[index]: parsed[3]
-        for index, parsed in enumerate(parsed_rows)
-        if parsed is not None
-    }
     for index, parsed in enumerate(parsed_rows):
         raw = rows[index]
         original_raw = original_rows[index]
@@ -978,9 +973,10 @@ def adapt_grep_lines(
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
-    protected_bodies = {
-        bodies_by_original[line] for line in protected_lines if line in bodies_by_original
-    }
+    # v1.x: protection is row-exact — the engine supplies whole input rows, so membership
+    # is keyed on the original row, not the body. Body-keyed protection kept every duplicate
+    # of a repeated error message instead of the single exemplar.
+    protected_originals = frozenset(protected_lines)
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -1077,7 +1073,7 @@ def adapt_grep_lines(
                     for i in hits or matches[:per_file_cap]:
                         keep[i] = True
                 for i, r in enumerate(recs):
-                    if r.text in protected_bodies:
+                    if r.raw in protected_originals:
                         keep[i] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
