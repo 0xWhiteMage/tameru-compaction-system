@@ -1,17 +1,13 @@
-"""Private compiled-regex cache for patterns built from queries or input text.
+"""Compatibility shim: the compiled-regex cache moved to tameru.foundation.regex_cache.
 
-Python's ``re`` module cache is small; dynamic patterns routed through it evict each
-other (and tameru's literal patterns) on large workloads. ``cached_compile`` keeps
-them in a dedicated LRU cache instead.
+The incidental module attributes (``functools``, ``re``, ``annotations``) are
+part of the importable surface the strangler contract freezes; the shim keeps
+them until the compat layer is retired at S1.9.
 """
 
 from __future__ import annotations
 
-import functools
-import re
+import functools as functools  # noqa: F401 — surface re-export
+import re as re  # noqa: F401 — surface re-export
 
-
-@functools.lru_cache(maxsize=4096)
-def cached_compile(pattern: str, flags: int = 0) -> re.Pattern[str]:
-    """``re.compile(pattern, flags)``, memoised independently of the ``re`` cache."""
-    return re.compile(pattern, flags)
+from .foundation.regex_cache import cached_compile

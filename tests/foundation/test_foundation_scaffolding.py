@@ -54,3 +54,34 @@ def test_unknown_kind_rejected():
     import pytest
     with pytest.raises(ValueError):
         register("bad-kind", "test.owner", "mystery", clear=lambda: None)
+
+
+def test_clear_memos_does_not_sweep_regex_cache():
+    """Pin: cached_compile joined the state registry as a census entry in S1.2,
+    but it was never part of the engine's memo sweep — registration must not
+    change what _clear_memos clears."""
+    from tameru import compress_context as cc
+    from tameru.foundation import regex_cache as pkg
+
+    pkg.cached_compile("pin-test-pattern-s12")
+    assert pkg.cached_compile.cache_info().currsize >= 1
+    cc._clear_memos()
+    assert pkg.cached_compile.cache_info().currsize >= 1
+
+
+def test_regex_cache_shim_identity():
+    """The flat module is a pure shim: same object, same cache."""
+    import tameru.regex_cache as shim
+    from tameru.foundation import regex_cache as pkg
+
+    assert shim.cached_compile is pkg.cached_compile
+    assert shim.cached_compile("shim-pin-x") is pkg.cached_compile("shim-pin-x")
+
+
+def test_regex_cache_registered_as_lru():
+    from tameru.foundation.state_registry import entries
+
+    entry = next((e for e in entries() if e.name == "regex_cache.compiled_patterns"), None)
+    assert entry is not None
+    assert entry.kind == "lru_cache"
+    assert entry.owner_module == "tameru.foundation.regex_cache"
