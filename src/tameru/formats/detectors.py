@@ -1,0 +1,175 @@
+"""Unified-diff and grep/rg output detectors — strangler S4a relocation from agent_formats.
+
+Byte-identical move.
+"""
+from __future__ import annotations
+
+import re
+
+_HUNK_ANY_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+_DIFF_FILE_RE = re.compile(r"(?m)^diff --git |^--- \S[^\n]*\n\+\+\+ ")
+
+def detect_unified_diff(text: str) -> bool:
+    """A unified diff: at least one ``@@ -a,b +c,d @@`` hunk header and file
+    headers (``diff --git`` or a ``---``/``+++`` pair)."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, got {type(text).__name__}")
+    if not text or "@@ -" not in text:
+        return False
+    if not _HUNK_ANY_RE.search(text):
+        return False
+    return _DIFF_FILE_RE.search(text) is not None
+
+_GREP_MATCH_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*):(\d+):(.*)$")
+
+_GREP_CTX_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:][^:]*?)-(\d+)-(.*)$")
+
+_GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
+
+_GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
+
+_GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
+
+_GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+
+_GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
+
+_GROUPED_GREP_MIN_ROWS = 5
+
+def _pathish(path: str) -> bool:
+    """A file path, not a clock ("12:00:00") or a date ("2026-03-14 12")."""
+    if not ("." in path or "/" in path or "\\" in path):
+        return False
+    if re.fullmatch(r"[\d.\-/]+", path):
+        return False
+    if " " in path and "/" not in path:
+        return False
+    return any(ch.isalpha() for ch in path)
+
+def _grep_parse_line(line: str) -> tuple[str, str, int, str] | None:
+    m = _GREP_MATCH_RE.match(line)
+    if m and len(m.group(2)) <= 18 and _pathish(m.group(1)):
+        return "m", m.group(1), int(m.group(2)), m.group(3)
+    m = _GREP_CTX_RE.match(line)
+    if m and len(m.group(2)) <= 18 and _pathish(m.group(1)):
+        return "c", m.group(1), int(m.group(2)), m.group(3)
+    return None
+
+def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None]:
+    """Parse grep output line by line, then give each context line back to
+    the file it belongs to.
+
+    ``path-N-text`` is ambiguous on its own. When the text holds a clock
+    (``logs/api.log-6-2026-11-22 10:00:06 INFO``) the match pattern reads
+    ``logs/api.log-6-2026-11-22 10`` as a path and ``00`` as its line, and a
+    file name that holds ``-digits-`` defeats the shortest-path context
+    pattern. A context line always belongs to a file that has a match, so the
+    paths of the matches settle both: the shortest of them that the line
+    starts with, followed by ``-N-``, is its file.
+    """
+    parsed = [_grep_parse_line(line) for line in lines]
+    known = {p[1] for p in parsed if p is not None and p[0] == "m"}
+    if not known:
+        return parsed
+    lengths = {len(path) for path in known if len(path) <= _GREP_PATH_MAX}
+    if not lengths:
+        return parsed
+    longest = max(lengths)
+    for index, line in enumerate(lines):
+        if "-" not in line[: longest + 1]:
+            continue
+        for tried, m in enumerate(_GREP_CTX_SPLIT_RE.finditer(line, 0, longest + 12)):
+            if tried == _GREP_CTX_SPLITS:
+                break
+            if m.start() in lengths and line[: m.start()] in known:
+                tail = line[m.end() + 1 :]
+                # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
+                # of ``path``, not context line YYYY of ``path``. A real ISO
+                # date in context text is followed by whitespace, not ``:N:``.
+                if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
+                    break
+                parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
+                break
+    return parsed
+
+def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
+    """The path and declared match count of a grouped-grep heading, when path-shaped."""
+    # Cap before the suffix regex: a long whitespace/count tail is not a path
+    # heading, and must not be scanned repeatedly or converted as a huge int.
+    if len(line) > _GREP_PATH_MAX + 32:
+        return None
+    counted = _GROUPED_GREP_COUNT_RE.search(line)
+    path = line[: counted.start()] if counted else line
+    windows_drive = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if len(path) > _GREP_PATH_MAX or ":" in (path[2:] if windows_drive else path) or not _pathish(path):
+        return None
+    return path, int(counted.group(1)) if counted else None
+
+def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
+    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+
+    Hosts and marker-free adapter output may group matches as a path heading followed by
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
+    shape: every line is a heading or row, every heading has rows, and there are enough
+    rows that ordinary indented prose is not mistaken for search output.
+    """
+    lines = text.splitlines()
+    if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
+        return None
+    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    current_rows: list[re.Match[str]] | None = None
+    row_style = None
+    for line in lines:
+        if not line.strip():
+            return None
+        row = _GROUPED_GREP_ROW_RE.match(line)
+        if row is not None and current_rows is not None:
+            style = row.group(0).lstrip().startswith("L")
+            if row_style is None:
+                row_style = style
+            elif row_style != style:
+                return None
+            current_rows.append(row)
+            continue
+        if line[:1].isspace() or line.endswith(":"):
+            return None
+        heading = _grouped_grep_heading(line)
+        if heading is None or (current_rows is not None and not current_rows):
+            return None
+        grouped.append((heading[0], heading[1], []))
+        current_rows = grouped[-1][2]
+    total_rows = sum(len(rows) for _, _, rows in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+        return None
+
+    out: list[tuple[str, str]] = []
+    for path, count, rows in grouped:
+        match_rows = sum(1 for row in rows if row.group(2) == ":")
+        if count is not None and count != match_rows:
+            return None
+        for row in rows:
+            sep = ":" if row.group(2) == ":" else "-"
+            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+    return out
+
+def detect_grep_lines(text: str) -> bool:
+    """≥70% of the non-blank lines are grep rows, or the whole text is path-grouped grep output."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, got {type(text).__name__}")
+    if not text:
+        return False
+    grouped = _grouped_grep_rows(text)
+    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    total = len(rows)
+    ok = real = 0
+    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+        if raw == "--":
+            ok += 1
+        elif parsed is not None:
+            ok += 1
+            if parsed[0] == "m":
+                real += 1
+    return total >= 2 and real >= 1 and ok / total >= 0.70
