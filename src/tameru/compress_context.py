@@ -417,6 +417,25 @@ from .core.render import (
     _span_kind as _span_kind,
     _window_oversized_line as _window_oversized_line,
 )
+from .core.lexical_verify import (
+    _CRITICAL_ERROR_RE as _CRITICAL_ERROR_RE,
+    _KEY_LINE_MAX as _KEY_LINE_MAX,
+    _critical_kept as _critical_kept,
+    _evidence_blob as _evidence_blob,
+    _match_fold as _match_fold,
+    _source_keys as _source_keys,
+    _verification_critical_lines as _verification_critical_lines,
+    _verify_and_adjust_risk as _verify_and_adjust_risk,
+    verify_compression as verify_compression,
+)
+from .core.accounting import (
+    _bounded_id_manifest as _bounded_id_manifest,
+    _build_receipt as _build_receipt,
+    _log_error_retention as _log_error_retention,
+    _receipt_hashes as _receipt_hashes,
+    _sha256_text as _sha256_text,
+    _write_audit_log as _write_audit_log,
+)
 from .analysis.fingerprints import (
     _BRACKET_DENORM as _BRACKET_DENORM,
     _COUNT_PREFIX_RE as _COUNT_PREFIX_RE,
@@ -976,51 +995,10 @@ class CompressResult:
         return asdict(self)
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(str(text).encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-def _bounded_id_manifest(ids: Iterable[int], limit: int) -> list[int] | dict[str, Any]:
-    ordered = sorted(int(item) for item in ids)
-    resolved = max(0, int(limit))
-    if len(ordered) <= resolved:
-        return ordered
-    head_count = (resolved + 1) // 2
-    tail_count = resolved - head_count
-    encoded = json.dumps(ordered, separators=(",", ":")).encode("ascii")
-    return {
-        "count": len(ordered),
-        "head": ordered[:head_count],
-        "tail": ordered[-tail_count:] if tail_count else [],
-        "sha256": hashlib.sha256(encoded).hexdigest(),
-    }
 
 
-def _receipt_hashes(
-    source: str,
-    output: str,
-    industrial: IndustrialResult,
-    *,
-    mode: str,
-    strategy: str,
-    budget_ratio: Optional[float],
-    citations: bool,
-) -> dict[str, str]:
-    config = {
-        "budget_ratio": budget_ratio,
-        "citations": bool(citations),
-        "limits": asdict(industrial.limits),
-        "mode": mode,
-        "strategy": strategy,
-    }
-    config_bytes = json.dumps(
-        config, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return {
-        "source_sha256": _sha256_text(source),
-        "output_sha256": _sha256_text(output),
-        "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
-    }
 
 
 
@@ -5611,31 +5589,10 @@ def _derive_query_terms(text: str, *, max_terms: int = _DERIVE_MAX_TERMS) -> lis
 
 
 
-def _match_fold(text: str) -> str:
-    """The lower-cased NFKC view keys are looked up in (ASCII: plain ``lower``)."""
-    return text.lower() if text.isascii() else unicodedata.normalize("NFKC", text).lower()
 
 
-@content_memo("evidence_blob", max_chars=_MEMO_MAX_CHARS, version=lambda: ENGINE_VERSION)
-def _evidence_blob(text: str) -> str:
-    """``_match_fold(text)`` without its trust-risk lines. Injection-shaped text is never evidence: a key that only
-    an instruction-override line holds is not present, and such a line never counts as kept."""
-    folded = _match_fold(text)
-    if _TRUST_RISK_RE.search(_normalise_instruction_text(folded)) is None:
-        return folded
-    return "\n".join(ln for ln in folded.split("\n") if not _is_trust_risk_line(ln))
 
 
-def _source_keys(query: str, blob: str) -> list[str]:
-    """The entities and terms of ``query`` that occur in ``blob`` (a folded source). Only these can count for or
-    against recall: a query word the text never contains says nothing about what was kept."""
-    keys: list[str] = []
-    seen: set[str] = set()
-    for item in _extract_entities(query) + _extract_terms(query):
-        if item not in seen and item.lower() in blob:
-            keys.append(item)
-            seen.add(item)
-    return keys
 
 
 _QUERY_TERM_CAP = 24
@@ -5731,9 +5688,6 @@ def _entity_recall(original: str, compressed: str, query: str) -> float:
     return hit / len(keys)
 
 
-_CRITICAL_ERROR_RE = re.compile(
-    r"\b(?:error|exception|traceback|fail|fatal|timeout|denied|invalid)\b", re.IGNORECASE
-)
 # v1.4.0 (E2): the key is bounded ({1,64}) — `[\w]+[=:]` rescanned a 20k-char
 # word run from every start position (quadratic). A longer key still matches
 # through its last 64 characters, so the boolean result is unchanged.
@@ -5790,32 +5744,6 @@ def _extract_critical_lines_scan(text: str) -> list[str]:
     return critical
 
 
-def _critical_kept(critical: list[str], compressed: str) -> int:
-    """How many of the ``critical`` lines (stripped, original case) the compressed text still holds."""
-    kept = 0
-    # Perf (v1.4.0, E2): lowercase the compressed text ONCE. Lowering it inside
-    # the per-line loop was O(lines x output) — 30 s of a 35 s run on a 650 KB
-    # log (and ~10x worse again when the output holds a non-ASCII "[…]").
-    compressed_lower = compressed.lower()
-    # Collapse prefixes do not change a line's facts. Neither does forged-marker
-    # neutralization: a kept line whose span was bracket-translated still counts
-    # as kept — but only through its own neutralized form, so a genuinely
-    # fullwidth lookalike cannot stand in for a different dropped line.
-    out_lines: set[str] = set()
-    for out_line in compressed_lower.split("\n"):
-        out_line = out_line.strip()
-        out_lines.add(out_line)
-        bare = _COUNT_PREFIX_RE.sub("", out_line, count=1)
-        if bare is not out_line:
-            out_lines.add(bare)
-    for line in critical:
-        core = line.strip()
-        # Neutralize BEFORE lowering: the marker patterns are case-sensitive
-        # (e.g. CC-Retrieve), and Unicode lowering can push a marker body past
-        # its length bound — either way a retained line would read as dropped.
-        if core.lower() in out_lines or _neutralize_forged_markers(core).lower() in out_lines:
-            kept += 1
-    return kept
 
 
 def _critical_line_recall(original: str, compressed: str) -> tuple[int, int]:
@@ -5827,129 +5755,10 @@ def _critical_line_recall(original: str, compressed: str) -> tuple[int, int]:
     return _critical_kept(critical, compressed), len(critical)
 
 
-_KEY_LINE_MAX = 12  # a key found on more lines than this names a topic, not a line that must survive
 
 
-def _verification_critical_lines(original: str, keys: list[str]) -> list[str]:
-    """The lines whose loss the verifier counts (1.10.0): error lines, and the lines that hold a query key the
-    source contains and that are rare (at most ``_KEY_LINE_MAX`` lines). A line with only a number or a
-    ``key: value`` in it is not critical. Trust-risk lines never count; identical stripped lines count once."""
-    lines = original.split("\n")
-    flines = [ln.lower() for ln in lines] if original.isascii() else [_match_fold(ln) for ln in lines]
-    key_hits: set[int] = set()
-    wanted = [k.lower() for k in keys if len(k) >= 2]
-    if wanted:
-        # one pass per key over the folded text (C speed), then each hit position -> its line
-        blob = "\n".join(flines)
-        starts: list[int] = []
-        pos = 0
-        for fl in flines:
-            starts.append(pos)
-            pos += len(fl) + 1
-        for key in wanted:
-            found: set[int] = set()
-            at = blob.find(key)
-            while at >= 0 and len(found) <= _KEY_LINE_MAX:
-                found.add(bisect.bisect_right(starts, at) - 1)
-                at = blob.find(key, at + 1)
-            if len(found) <= _KEY_LINE_MAX:
-                key_hits |= found
-    critical: list[str] = []
-    seen: set[str] = set()
-    for i, raw in enumerate(lines):
-        t = raw.strip()
-        if not t:
-            continue
-        scan = t[:_RX_LINE_CAP]
-        if i not in key_hits and _CRITICAL_ERROR_RE.search(scan) is None:
-            continue
-        if _is_trust_risk_line(scan):
-            continue
-        shape = flines[i].strip()
-        if shape in seen:
-            continue
-        seen.add(shape)
-        critical.append(t)
-    return critical
 
 
-def verify_compression(
-    original: str,
-    compressed: str,
-    query: str,
-) -> dict[str, Any]:
-    """Post-compression self-check, mirroring Baseline RAG's verifier object.
-
-    Returns a dict with:
-      entity_recall     — fraction of the query's entities/terms THE ORIGINAL CONTAINS that are in compressed
-      keyword_recall    — the same over the query's terms alone (same source-present denominator)
-      important_kept_pct — fraction of critical lines retained
-      critical_lines_total / kept / dropped
-      keys_total        — how many query keys the original contains (0: recall says nothing)
-      risk              — "low" / "medium" / "high" based on recall thresholds
-      score             — overall 0-1 quality score (weighted blend)
-
-    1.10.0: a query word the text never contains no longer counts against recall (with a long tool-call
-    query, confidence used to fall as savings rose for that reason alone); critical lines are error lines
-    and the rare lines holding a query key, not every line with a number; trust-risk lines count for
-    nothing. With no key in the text, recall is not evidence: the score is the critical-line retention.
-
-    This is a diagnostic pass: it does NOT modify the compressed output.
-    Callers can use the result to decide whether to re-compress with a
-    different strategy, expand dropped blocks, or fail open.
-    """
-    source = _evidence_blob(original)
-    kept_text = _evidence_blob(compressed)
-    keys = _source_keys(query, source)
-    if keys:
-        entity_recall = sum(1 for k in keys if k.lower() in kept_text) / len(keys)
-        query_terms = set(_extract_terms(query))
-        term_keys = [k for k in keys if k in query_terms]
-        keyword_recall = (
-            sum(1 for k in term_keys if k.lower() in kept_text) / len(term_keys) if term_keys else entity_recall
-        )
-    else:
-        entity_recall = keyword_recall = 1.0
-
-    critical = _verification_critical_lines(original, keys)
-    cl_total = len(critical)
-    cl_kept = _critical_kept(critical, compressed) if critical else 0
-    important_kept_pct = (cl_kept / cl_total) if cl_total > 0 else 1.0
-    critical_lines_dropped = cl_total - cl_kept
-
-    # Risk assessment: combine all three signals
-    risk = "low"
-    if keys:
-        if entity_recall < 0.5:
-            risk = "high"
-        elif entity_recall < 0.8:
-            risk = "medium"
-        if keyword_recall < 0.5 and risk == "low":
-            risk = "medium"
-        elif keyword_recall < 0.3:
-            risk = "high"
-    if important_kept_pct < 0.5 and risk != "high":
-        risk = "high" if important_kept_pct < 0.3 else "medium"
-
-    # Overall score: weighted blend (entity recall matters most for
-    # answer quality, keyword recall next, critical lines last). With no key
-    # in the text there is no recall to blend.
-    if keys:
-        score = round(0.5 * entity_recall + 0.3 * keyword_recall + 0.2 * important_kept_pct, 3)
-    else:
-        score = round(important_kept_pct, 3)
-
-    return {
-        "entity_recall": round(entity_recall, 3),
-        "keyword_recall": round(keyword_recall, 3),
-        "important_kept_pct": round(important_kept_pct, 3),
-        "critical_lines_total": cl_total,
-        "critical_lines_kept": cl_kept,
-        "critical_lines_dropped": critical_lines_dropped,
-        "keys_total": len(keys),
-        "risk": risk,
-        "score": score,
-    }
 
 
 def _query_basis(
@@ -8231,168 +8040,8 @@ def _normalise_options(
     return requested_mode, mode_norm, pin_recent, min_savings_ratio
 
 
-def _build_receipt(
-    *,
-    adapter_info,
-    anchor_lines,
-    budget_ratio,
-    caller_text,
-    citations,
-    content_hint,
-    degraded,
-    derived_terms,
-    fact_dense,
-    fact_lines_dropped,
-    fail_open,
-    industrial,
-    kept,
-    log_error_retention,
-    policy,
-    query_as_given,
-    requested_mode,
-    result_text,
-    risk,
-    savings,
-    scored,
-    selection,
-    strategy,
-    structural_collapse_only,
-    verifier,
-):
-    """The receipt that travels with a result: what ran, on what, and how the result was judged. Returns ``(receipt, query_hash)``."""
-    # v0.10.0 (G5 memorix receipt): machine-readable provenance.
-    query_hash = hashlib.sha256((query_as_given or "").encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
-    receipt = {
-        "schema_version": "1",
-        "engine": "tameru",
-        "policy": policy,
-        "kept_ids": _bounded_id_manifest(
-            (i for i in kept if i < len(scored)),
-            industrial.limits.max_receipt_ids,
-        ),
-        "dropped_ids": _bounded_id_manifest(
-            (b["id"] for b in scored if b["id"] not in kept),
-            industrial.limits.max_receipt_ids,
-        ),
-        "query_hash": query_hash,
-        "savings_pct": savings,
-        "risk": risk,
-        "verifier": verifier,
-        "degraded_view": degraded,
-        # dsh-jev-prune lesson: never degrade silently — report which
-        # selector path decided the keep-set.
-        "selection": selection.get("path"),
-        # lcc sufficiency lesson: blocks restored because a kept block's
-        # rare terms were qualified or defined there.
-        "sufficiency_restored": selection.get("sufficiency_restored") or [],
-        # TPC lesson: callers must see when the objective was inferred,
-        # not supplied — a derived query is advisory context, not intent.
-        "query_source": "derived" if derived_terms else (
-            "error-anchored" if anchor_lines else (
-                "prose-brief" if selection.get("path") == "prose-brief" else "caller"
-            )
-        ),
-        "derived_terms": derived_terms,
-        "anchor_lines": anchor_lines,
-        # v1.4.0: E7 — the keep-set came from structural collapse alone.
-        "structural_collapse_only": bool(structural_collapse_only and not fail_open),
-        # v1.4.0: E8 — the caller's routing hint, always recorded.
-        "content_hint": content_hint,
-        # v1.4.0: E5 — which diff/grep adapter shaped the text (None: none did).
-        "adapter": adapter_info,
-        # v1.4.0: E3 — level-tagged error fingerprints kept/total (logs only).
-        "log_error_fingerprints": log_error_retention,
-        # 1.10.0 (S5): protected fact lines absent from the output.
-        "fact_lines_dropped": fact_lines_dropped,
-        # 1.10.0 (S5, E4): fact-dense text — the S5 machinery stayed off.
-        "fact_dense": fact_dense,
-        "industrial": industrial.to_dict(),
-    }
-    receipt.update(
-        _receipt_hashes(
-            caller_text,
-            result_text,
-            industrial,
-            mode=requested_mode,
-            strategy=strategy,
-            budget_ratio=budget_ratio,
-            citations=citations,
-        )
-    )
-    return receipt, query_hash
 
 
-def _write_audit_log(
-    *,
-    fail_open,
-    industrial,
-    kept,
-    log_dir,
-    policy,
-    query_hash,
-    risk,
-    savings,
-    scored,
-):
-    """Append one line about this call to the audit log when a log directory was given. A file error is ignored."""
-    # v0.10.0 (G1 memorix checkpoints): append-only audit log, opt-in.
-    if log_dir:
-        try:
-            log_path = Path(log_dir)
-            log_path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                log_path.chmod(0o700)
-            except OSError:
-                pass
-            top_dropped = sorted(
-                (
-                    {"id": b["id"], "score": round(float(b.get("score", 0.0)), 2)}
-                    for b in scored
-                    if b["id"] not in kept
-                ),
-                key=lambda d: -d["score"],
-            )[:5]
-            entry = {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "query_hash": query_hash,
-                "policy": policy,
-                "kept": len(kept),
-                "total": len(scored),
-                "savings_pct": savings,
-                "risk": risk,
-                "fail_open": fail_open,
-                "top_dropped": top_dropped,
-                "industrial_format": industrial.profile.format,
-                "industrial_applied": industrial.applied,
-                "direction": industrial.profile.direction,
-                "scripts": industrial.profile.scripts,
-                "input_chars": industrial.profile.characters,
-                "input_lines": industrial.profile.lines,
-                "profile_truncated": industrial.profile.profile_truncated,
-            }
-            if log_path.is_symlink():
-                raise OSError("log directory must be a real directory")
-            log_file = log_path / "compactions.jsonl"
-            if log_file.is_symlink():
-                raise OSError("audit log must not be a symlink")
-            open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-            if hasattr(os, "O_NOFOLLOW"):
-                open_flags |= os.O_NOFOLLOW
-            fd = os.open(log_file, open_flags, 0o600)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError("audit log must be a regular file")
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fd = None
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(fh.fileno(), 0o600)
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            finally:
-                if fd is not None:
-                    os.close(fd)
-        except OSError:
-            pass  # logging must never break compression
-    return 
 
 
 def _finalize_result_text_and_ccr(
@@ -9694,68 +9343,8 @@ def _industrial_preflight(
     return industrial, degraded, payload_industrial
 
 
-def _verify_and_adjust_risk(
-    *,
-    anchor_lines,
-    compressed,
-    derived_terms,
-    fail_open,
-    original_tokens,
-    query,
-    recall,
-    risk,
-    route_hint,
-    structural_exit=False,
-    text,
-):
-    """Run the post-compression verifier (diagnostic only) and fold its risk and score in; a derived or error-anchored objective never rates 'low'. Returns (verifier, risk, recall).
-
-    ``structural_exit`` (1.10.0): the result is the structural fold, which counts repeats instead of dropping them; the verifier's
-    critical-line tally cannot read ``[×N]`` and would rate every folded log "high", so its risk does not raise the fold's own."""
-    verifier = None
-    if not fail_open and compressed and original_tokens > 50:
-        if route_hint == "numbered_code":
-            # the gutter ("12: ") is not content: it must not read as key: value
-            verifier = verify_compression(
-                "\n".join(_GUTTER_RE.sub("", ln, count=1) for ln in text.split("\n")),
-                "\n".join(_GUTTER_RE.sub("", ln, count=1) for ln in compressed.split("\n")),
-                query or "",
-            )
-        else:
-            verifier = verify_compression(text, compressed, query or "")
-        risk_order = {"low": 0, "medium": 1, "high": 2}
-        verifier_risk = str(verifier.get("risk", "high"))
-        if risk_order.get(verifier_risk, 2) > risk_order.get(risk, 2) and not structural_exit:
-            risk = verifier_risk
-        recall = min(recall, float(verifier.get("score", 0.0)))
-    # An inferred objective is advisory context, not caller intent — a
-    # derived query never earns a "low" compression-risk rating.
-    if (derived_terms or anchor_lines) and risk == "low":
-        risk = "medium"
-    return verifier, risk, recall
 
 
-def _log_error_retention(
-    *,
-    compressed,
-    content_type,
-    fail_open,
-    risk,
-    text,
-):
-    """For content routed as a log, count the level-tagged error fingerprints that survive and raise the risk when any are lost. Returns (log_error_retention, risk)."""
-    log_error_retention: dict[str, int] | None = None
-    if content_type == "log" and not fail_open and compressed:
-        want = {
-            fp for fp, ex in error_fingerprints(text).items() if _is_level_error_line(ex)
-        }
-        if want:
-            have = set(error_fingerprints(compressed))
-            log_error_retention = {"total": len(want), "kept": len(want & have)}
-            if log_error_retention["kept"] < log_error_retention["total"]:
-                lost_all = log_error_retention["kept"] == 0
-                risk = "high" if lost_all else (risk if risk == "high" else "medium")
-    return log_error_retention, risk
 
 
 def _kept_line_ratio(
