@@ -2,9 +2,11 @@
 
 Sits above the foundation records in ``tameru.foundation.limits`` and drives
 the format adapters. ``format_limits`` is a free function here — the
-``IndustrialLimits.format_limits`` method was removed in the split because a
-foundation record may not construct a format-layer type (spec conflict C-4,
-resolution (a)); the two internal call sites were its only users.
+``IndustrialLimits.format_limits`` method could not live on the foundation
+record because it constructs a format-layer type (spec conflict C-4,
+resolution (a)); the two internal call sites were its only users. The method
+is re-attached to the record below as a compatibility bridge for the flat
+import surface.
 """
 from __future__ import annotations
 
@@ -30,6 +32,17 @@ def format_limits(limits: IndustrialLimits) -> FormatLimits:
         max_record_chars=limits.max_record_chars,
         max_fields=limits.max_fields,
     )
+
+
+def _limits_format_limits(self: IndustrialLimits) -> FormatLimits:
+    return format_limits(self)
+
+
+# Compat bridge: ``IndustrialLimits.format_limits`` was public engine surface
+# before S1.8. The foundation record may not import the format layer, and the
+# flat ``tameru.industrial`` shim may not grow attributes, so the method is
+# restored here — the one module that already sees both sides.
+IndustrialLimits.format_limits = _limits_format_limits
 
 
 def _profile_sample(text: str, max_profile_chars: int) -> tuple[str, bool]:
