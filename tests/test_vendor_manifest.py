@@ -145,7 +145,6 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(m["schema"], schema["properties"]["schema"]["const"])
         for key in schema["properties"]["engine"]["required"]:
             self.assertIn(key, m["engine"])
-        import re
         self.assertRegex(m["engine"]["commit"], schema["properties"]["engine"]["properties"]["commit"]["pattern"])
         for f in m["files"]:
             if f["owner"] == "engine":
@@ -274,7 +273,6 @@ class VersionAuthorityTests(unittest.TestCase):
         label = vm.describe_provenance(ROOT)
         if label is None:
             self.skipTest("no git describe available in this clone")
-        import re
         self.assertRegex(label, r"^\d+\.\d+\.\d+([a-z]+\d*)?\+\d+\.g[0-9a-f]{7,}$")
 
 
@@ -368,7 +366,7 @@ class GenerateAttributionTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
-            head = _git_repo(repo)
+            _git_repo(repo)
             # version metadata files are absent here; pass the fields explicitly
             # through --provenance and accept the version-read error path instead
             (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
@@ -387,7 +385,7 @@ class GenerateAttributionTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
-            head = _git_repo(repo)
+            _git_repo(repo)
             (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
             (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
             import subprocess

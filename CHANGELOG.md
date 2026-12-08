@@ -144,6 +144,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Refactored
 - Refactor: compression-scoped supersession scans share cached results, format detection uses one non-runner registry, and dead TOML replay helpers are removed; output is byte-identical on the golden corpus.
+- Perf: repeated pure line analyses are shared within each compression, runner and template scans are memoised, restore/floor document analyses are deferred until needed, and lowercase blocks skip entity extraction; golden-corpus output remains byte-identical.
+- Fix: directive screening recognises role-switch and authority vocabulary embedded after source returns, and recognised test runner detection is memoised across compressions.
 - Cleanup: share one compiled WARN/WARNING token pattern across evidence, weak-failure and isolated-warning detection without changing matching behavior.
 - Cleanup: remove unused gutter and summary-count helpers, an unused host-prefix constant and a redundant import; public package exports are unchanged.
 - Refactor: table outlier selection reuses each column for categorical and numeric analysis, counts low-cardinality values once, and reuses static table, scoring, bridge-name and transcript-word regexes without changing output.
