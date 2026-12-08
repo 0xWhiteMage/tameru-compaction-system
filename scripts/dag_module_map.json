@@ -1,0 +1,302 @@
+{
+  "version": 1,
+  "comment": "Module-to-component map and allowed-edge list for the dependency-DAG checker (scripts/check_dag.py). Components are the architecture units; every in-package module is assigned to exactly one component by longest-prefix match on 'package_prefixes' then 'modules'. 'allowed_edges' is the complete rule: every component may also import the 'universal_imports', a component may always import itself, 'facade' and 'compat' may import any in-engine component, and no package module may import facade or compat code. 'only_from_module' / 'only_to_submodule' qualify an edge to specific module paths.",
+  "components": {
+    "facade": {
+      "name": "package facade (tameru/__init__.py PEP 562 surface)"
+    },
+    "compat": {
+      "name": "compatibility shims (v1 flat modules re-exporting moved code)"
+    },
+    "C01": {
+      "name": "text foundations"
+    },
+    "C01b": {
+      "name": "text analysis kernel"
+    },
+    "C02": {
+      "name": "format adapters & reducers"
+    },
+    "C03": {
+      "name": "deterministic compaction pipeline"
+    },
+    "C04": {
+      "name": "trust screen"
+    },
+    "C05": {
+      "name": "transcript envelope"
+    },
+    "C06": {
+      "name": "domain model"
+    },
+    "C07": {
+      "name": "evidence graph"
+    },
+    "C08": {
+      "name": "intent ledger & reducer"
+    },
+    "C09": {
+      "name": "verifier & transaction kernel"
+    },
+    "C10": {
+      "name": "context planner"
+    },
+    "C11": {
+      "name": "projection renderer"
+    },
+    "C12": {
+      "name": "storage port"
+    },
+    "C13": {
+      "name": "session runtime"
+    },
+    "C14": {
+      "name": "protocol & public API"
+    },
+    "C17": {
+      "name": "optional intent engine (transitional flat module; moves to its own package)"
+    },
+    "C18a": {
+      "name": "structured codecs"
+    }
+  },
+  "universal_imports": [
+    "C01",
+    "C06"
+  ],
+  "allowed_edges": [
+    {
+      "from": "C02",
+      "to": "C01b"
+    },
+    {
+      "from": "C03",
+      "to": "C01b"
+    },
+    {
+      "from": "C03",
+      "to": "C02"
+    },
+    {
+      "from": "C03",
+      "to": "C04"
+    },
+    {
+      "from": "C05",
+      "to": "C01b"
+    },
+    {
+      "from": "C05",
+      "to": "C03"
+    },
+    {
+      "from": "C05",
+      "to": "C04"
+    },
+    {
+      "from": "C07",
+      "to": "C01b"
+    },
+    {
+      "from": "C07",
+      "to": "C02"
+    },
+    {
+      "from": "C07",
+      "to": "C03"
+    },
+    {
+      "from": "C08",
+      "to": "C07"
+    },
+    {
+      "from": "C09",
+      "to": "C04"
+    },
+    {
+      "from": "C09",
+      "to": "C07"
+    },
+    {
+      "from": "C09",
+      "to": "C08"
+    },
+    {
+      "from": "C09",
+      "to": "C10",
+      "only_to_submodule": "cost"
+    },
+    {
+      "from": "C09",
+      "to": "C03",
+      "only_to_submodule": "lexical_verify"
+    },
+    {
+      "from": "C10",
+      "to": "C07"
+    },
+    {
+      "from": "C10",
+      "to": "C01b"
+    },
+    {
+      "from": "C10",
+      "to": "C04"
+    },
+    {
+      "from": "C11",
+      "to": "C05"
+    },
+    {
+      "from": "C11",
+      "to": "C07"
+    },
+    {
+      "from": "C12",
+      "to": "C04",
+      "only_from_module": "tameru.storage.legacy_ccr"
+    },
+    {
+      "from": "C13",
+      "to": "C03"
+    },
+    {
+      "from": "C13",
+      "to": "C04"
+    },
+    {
+      "from": "C13",
+      "to": "C05"
+    },
+    {
+      "from": "C13",
+      "to": "C07"
+    },
+    {
+      "from": "C13",
+      "to": "C08"
+    },
+    {
+      "from": "C13",
+      "to": "C09"
+    },
+    {
+      "from": "C13",
+      "to": "C10"
+    },
+    {
+      "from": "C13",
+      "to": "C11"
+    },
+    {
+      "from": "C13",
+      "to": "C12"
+    },
+    {
+      "from": "C14",
+      "to": "C03"
+    },
+    {
+      "from": "C14",
+      "to": "C04"
+    },
+    {
+      "from": "C14",
+      "to": "C05"
+    },
+    {
+      "from": "C14",
+      "to": "C07"
+    },
+    {
+      "from": "C14",
+      "to": "C08"
+    },
+    {
+      "from": "C14",
+      "to": "C09"
+    },
+    {
+      "from": "C14",
+      "to": "C10"
+    },
+    {
+      "from": "C14",
+      "to": "C11"
+    },
+    {
+      "from": "C14",
+      "to": "C12"
+    },
+    {
+      "from": "C14",
+      "to": "C13"
+    },
+    {
+      "from": "C18a",
+      "to": "C05"
+    },
+    {
+      "from": "C18a",
+      "to": "C07"
+    },
+    {
+      "from": "C18a",
+      "to": "C11"
+    }
+  ],
+  "package_prefixes": {
+    "foundation": "C01",
+    "analysis": "C01b",
+    "formats": "C02",
+    "core": "C03",
+    "trust": "C04",
+    "transcript": "C05",
+    "model": "C06",
+    "evidence": "C07",
+    "intent": "C08",
+    "verification": "C09",
+    "context_planner": "C10",
+    "projection": "C11",
+    "storage": "C12",
+    "runtime": "C13",
+    "protocol": "C14",
+    "projection.codecs": "C18a"
+  },
+  "modules": {
+    "__init__": "facade",
+    "unicode_profile": "C01",
+    "regex_cache": "C01",
+    "content_cache": "C01",
+    "industrial": "C01",
+    "gap_kind": "C01",
+    "_fingerprint_patterns": "C01b",
+    "error_lines": "C01b",
+    "format_adapters": "C02",
+    "agent_formats": "C02",
+    "structured_reports": "C02",
+    "junit_reports": "C02",
+    "coverage_reports": "C02",
+    "compress_context": "C03",
+    "folding": "C03",
+    "_protect_patterns": "C03",
+    "markers": "C04",
+    "transcript": "C05",
+    "agent_extractive_engine": "C05",
+    "hermes_extractive_engine": "C05",
+    "supersession": "C07",
+    "contract_gates": "C07",
+    "plan": "C10",
+    "decide": "C10",
+    "calibration": "C10",
+    "loss": "C10",
+    "prices": "C10",
+    "presets": "C10",
+    "protocol": "C14",
+    "cli": "C14",
+    "api": "C14",
+    "semantic": "C17"
+  },
+  "compat_shims": [],
+  "init_import_whitelist": {}
+}

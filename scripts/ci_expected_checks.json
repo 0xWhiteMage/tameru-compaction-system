@@ -37,6 +37,14 @@
       "events": ["pull_request", "push"],
       "check_runs": ["secret scan (tree + history)"]
     },
+    "dag": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["dependency DAG (scripts/check_dag.py)"]
+    },
+    "registry": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["registry + agent-contract lint"]
+    },
     "workflow-lint": {
       "events": ["pull_request", "push"],
       "check_runs": ["workflow security lint"]
