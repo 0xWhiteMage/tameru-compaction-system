@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Callable, Iterator
 
-from .gap_kind import call_gap_marker
+from .foundation.gap_kind import call_gap_marker
 
 _WS = re.compile(r"[ \t\r\n]*")
 _JSON_RECORD_RE = re.compile(r"[^\r\n]+")

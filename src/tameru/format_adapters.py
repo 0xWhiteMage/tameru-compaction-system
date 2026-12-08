@@ -25,7 +25,7 @@ from .agent_formats import (
 )
 from .contract_gates import GENERIC_WORDS, distinctive_query_terms
 from .error_lines import _outcome_is_error_line
-from .gap_kind import call_gap_marker
+from .foundation.gap_kind import call_gap_marker
 from .foundation.regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
