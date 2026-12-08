@@ -194,6 +194,19 @@ def _distinctive_query_terms_cached(query: str) -> tuple[str, ...]:
     return tuple(_distinctive_query_terms(query))
 
 
+def _register_contract_gates_state() -> None:
+    from .foundation.state_registry import register as _register_state
+
+    _register_state(
+        "contract_gates.distinctive_query_terms", __name__, "lru_cache",
+        _distinctive_query_terms_cached.cache_clear,
+    )
+
+
+_register_contract_gates_state()
+del _register_contract_gates_state
+
+
 def _distinctive_query_terms(query: str) -> list[str]:
     if not query or not str(query).strip():
         return []

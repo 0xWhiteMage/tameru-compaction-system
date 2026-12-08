@@ -24,4 +24,8 @@ register(
     __name__,
     "lru_cache",
     cached_compile.cache_clear,
+    # census only: the sweep must not drop compiled patterns — they are
+    # behaviour-neutral memoisation of immutable regexps and clearing them
+    # measurably slows the very tests that sweep.
+    sweep=False,
 )
