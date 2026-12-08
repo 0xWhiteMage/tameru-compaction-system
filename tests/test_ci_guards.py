@@ -1,0 +1,284 @@
+"""Tests for the protected CI evaluator scripts.
+
+These are the controls that keep the evaluator honest: a skipped or missing required leg must
+fail, a seeded secret must be caught, and a forbidden workflow trigger or unpinned action must
+be caught. Each test feeds the scripts synthetic JSON/text so no GitHub API call is needed.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check_no_secrets  # noqa: E402
+import check_required_checks  # noqa: E402
+import check_ruff_baseline  # noqa: E402
+import check_workflows  # noqa: E402
+
+EXPECTED = json.loads(
+    (ROOT / "scripts" / "ci_expected_checks.json").read_text(encoding="utf-8")
+)
+
+
+def _needs(result: str = "success") -> dict:
+    return {job_id: {"result": result} for job_id in EXPECTED["jobs"]}
+
+
+def _checks(conclusion: str = "success") -> dict:
+    runs = [
+        {"name": name, "status": "completed", "conclusion": conclusion}
+        for spec in EXPECTED["jobs"].values()
+        for name in spec["check_runs"]
+    ]
+    return {"total_count": len(runs), "check_runs": runs}
+
+
+def test_evaluator_accepts_green_pr_run():
+    failures = check_required_checks.evaluate(EXPECTED, _needs(), _checks(), "pull_request")
+    assert failures == []
+
+
+def test_evaluator_accepts_green_push_run():
+    # attribution is pull_request-only; it legitimately skips on push.
+    needs = _needs()
+    needs["attribution"]["result"] = "skipped"
+    checks = {
+        "total_count": 0,
+        "check_runs": [r for r in _checks()["check_runs"] if r["name"] != "contributor attribution"],
+    }
+    checks["total_count"] = len(checks["check_runs"])
+    failures = check_required_checks.evaluate(EXPECTED, needs, checks, "push")
+    assert failures == []
+
+
+def test_evaluator_rejects_missing_job():
+    needs = _needs()
+    needs["lint"]["result"] = "skipped"
+    checks = {
+        "total_count": 0,
+        "check_runs": [r for r in _checks()["check_runs"] if r["name"] != "lint (ruff debt baseline)"],
+    }
+    failures = check_required_checks.evaluate(EXPECTED, needs, checks, "pull_request")
+    assert any("lint" in f for f in failures)
+
+
+def test_evaluator_rejects_silently_not_run_leg():
+    # The seeded "silently not run" fixture: the tests job reports success at job level but one
+    # matrix leg has no check run at all. needs-based aggregation cannot see this — the
+    # enumeration layer must.
+    checks = {
+        "total_count": 0,
+        "check_runs": [
+            r for r in _checks()["check_runs"] if r["name"] != "tests (windows-latest, Python 3.13)"
+        ],
+    }
+    failures = check_required_checks.evaluate(EXPECTED, _needs(), checks, "pull_request")
+    assert any("tests (windows-latest, Python 3.13)" in f for f in failures)
+
+
+def test_evaluator_rejects_skipped_matrix_leg():
+    runs = _checks()["check_runs"]
+    for r in runs:
+        if r["name"] == "tests (windows-latest, Python 3.10)":
+            r["conclusion"] = "skipped"
+    checks = {"total_count": len(runs), "check_runs": runs}
+    failures = check_required_checks.evaluate(EXPECTED, _needs(), checks, "pull_request")
+    assert any("tests (windows-latest, Python 3.10)" in f for f in failures)
+
+
+def test_evaluator_rejects_failed_leg():
+    runs = _checks()["check_runs"]
+    runs[0]["conclusion"] = "failure"
+    checks = {"total_count": len(runs), "check_runs": runs}
+    failures = check_required_checks.evaluate(EXPECTED, _needs(), checks, "pull_request")
+    assert failures
+
+
+def test_evaluator_rejects_truncated_checkruns_page():
+    checks = _checks()
+    checks["total_count"] = len(checks["check_runs"]) + 5
+    failures = check_required_checks.evaluate(EXPECTED, _needs(), checks, "pull_request")
+    assert any("truncated" in f for f in failures)
+
+
+def test_evaluator_rejects_attribution_skip_on_pr():
+    needs = _needs()
+    needs["attribution"]["result"] = "skipped"
+    checks = {
+        "total_count": 0,
+        "check_runs": [r for r in _checks()["check_runs"] if r["name"] != "contributor attribution"],
+    }
+    failures = check_required_checks.evaluate(EXPECTED, needs, checks, "pull_request")
+    assert any("attribution" in f for f in failures)
+
+
+def test_workflow_lint_rejects_pull_request_target():
+    text = "on:\n  pull_request_target:\n\npermissions:\n  contents: read\njobs:\n  x:\n    runs-on: ubuntu-latest\n"
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("pull_request_target" in f for f in findings)
+
+
+def test_workflow_lint_rejects_workflow_run():
+    text = "on:\n  workflow_run:\n    workflows: [CI]\n\npermissions:\n  contents: read\njobs:\n  x:\n    runs-on: ubuntu-latest\n"
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("workflow_run" in f for f in findings)
+
+
+def test_workflow_lint_rejects_write_permission():
+    text = "on: pull_request\npermissions:\n  contents: write\njobs:\n  x:\n    runs-on: ubuntu-latest\n"
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("contents: write" in f for f in findings)
+
+
+def test_workflow_lint_rejects_unpinned_action():
+    text = (
+        "on: pull_request\npermissions:\n  contents: read\njobs:\n  x:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - uses: actions/checkout@v4\n"
+    )
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
+def test_workflow_lint_accepts_current_workflows():
+    findings = check_workflows.lint_tree(ROOT / ".github" / "workflows", {})
+    assert findings == []
+
+
+def test_secret_scan_flags_seeded_literal():
+    hits = check_no_secrets.scan_line("token = 'AKIAZZZZZZZZZZZZZZZZ'  # fake-looking")
+    assert hits and hits[0][0] == "aws-access-key"
+
+
+def test_secret_scan_clean_line():
+    assert check_no_secrets.scan_line("totally ordinary log line") == []
+
+
+def test_ci_all_job_enumerates_pr_head_check_runs():
+    # pull_request check runs attach to the head commit, not the synthetic merge SHA.
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pull_request.head.sha" in workflow
+    assert "commits/${{ github.sha }}/check-runs" not in workflow
+
+
+def test_workflow_lint_rejects_unpinned_action_with_inline_comment():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4 # comment
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
+def test_workflow_lint_allows_empty_permissions_map():
+    text = """on: pull_request
+permissions: {}
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_allows_inline_read_permissions_map():
+    text = """on: pull_request
+permissions: { contents: read, actions: read }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_inline_write_permission():
+    text = """on: pull_request
+permissions: { contents: write }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("contents: write" in f for f in findings)
+
+
+def test_workflow_lint_allows_quoted_sha_pin_with_inline_comment():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pinned
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_quoted_mutable_tag():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: "actions/checkout@v4"
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
+def test_workflow_lint_preserves_hash_inside_quotes():
+    line = '      - run: echo "a # b" # comment'
+    assert check_workflows.strip_yaml_comment(line) == '      - run: echo "a # b"'
+
+
+def test_secret_scan_pem_digest_depends_on_complete_key_body():
+    key1 = """-----BEGIN RSA PRIVATE KEY-----
+AAAA1111
+-----END RSA PRIVATE KEY-----"""
+    key2 = """-----BEGIN RSA PRIVATE KEY-----
+BBBB2222
+-----END RSA PRIVATE KEY-----"""
+    hits1 = check_no_secrets.scan_text(key1)
+    hits2 = check_no_secrets.scan_text(key2)
+    assert [h[1] for h in hits1] == ["pem-private-key"]
+    assert [h[1] for h in hits2] == ["pem-private-key"]
+    assert check_no_secrets.literal_digest(hits1[0][2]) != check_no_secrets.literal_digest(hits2[0][2])
+    assert check_no_secrets.scan_text("-----BEGIN RSA PRIVATE KEY-----") == []
+
+
+def test_ruff_baseline_rejects_new_rule():
+    failures = check_ruff_baseline.compare([{"code": "F999"}], {"F401": 21})
+    assert any("F999" in f for f in failures)
+
+
+def test_ruff_baseline_rejects_growth_accepts_shrink():
+    assert check_ruff_baseline.compare([{"code": "F401"}] * 22, {"F401": 21})
+    assert check_ruff_baseline.compare([{"code": "F401"}] * 20, {"F401": 21}) == []
+
+
+@pytest.mark.parametrize("script", [
+    "check_required_checks.py",
+    "check_workflows.py",
+    "check_no_secrets.py",
+    "check_ruff_baseline.py",
+    "run_mypy_strict.py",
+    "run_pip_audit.py",
+])
+def test_scripts_are_strict_mypy_targets(script):
+    listed = (ROOT / "scripts" / "mypy_strict_paths.txt").read_text(encoding="utf-8")
+    assert f"scripts/{script}" in listed
