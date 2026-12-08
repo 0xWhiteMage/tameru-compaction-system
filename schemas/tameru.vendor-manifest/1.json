@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tameru.dev/schemas/tameru.vendor-manifest/1",
+  "title": "tameru.vendor-manifest/1",
+  "description": "Engine-to-adapter vendor manifest. Records the exact engine source, the exported file inventory (LF-normalised SHA-256 per relative path), the recall denylist and, once a harness fills it in, plugin compatibility evidence. Generated deterministically by scripts/vendor_manifest.py.",
+  "type": "object",
+  "properties": {
+    "schema": { "const": "tameru.vendor-manifest/1" },
+    "engine": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "version": { "type": "string" },
+        "protocol_version": { "type": "string" },
+        "export_profile": { "type": "string", "enum": ["host-embedded", "full"] },
+        "provenance_label": { "type": "string" },
+        "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["repository", "commit", "version", "protocol_version", "export_profile", "provenance_label", "manifest_digest"],
+      "additionalProperties": false
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$" },
+          "owner": { "type": "string", "enum": ["engine", "host"] },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string" }
+        },
+        "required": ["path"],
+        "if": {
+          "properties": { "owner": { "const": "engine" } }
+        },
+        "then": { "required": ["sha256", "size", "owner"] },
+        "else": { "required": ["owner"] }
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "reason": { "type": "string" },
+          "approved_by": { "type": "string" }
+        },
+        "required": ["path", "reason", "approved_by"]
+      }
+    },
+    "denylisted": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "enum": ["version", "provenance_label", "commit"] },
+          "value": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["kind", "value"]
+      }
+    },
+    "module_map": {
+      "type": "object",
+      "description": "Versioned module->component map, embedded when present in the engine repo."
+    },
+    "plugin": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "string" },
+        "host": { "type": "string" },
+        "host_revision": { "type": "string" },
+        "compatibility_evidence": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": ["version", "host", "host_revision"]
+    }
+  },
+  "required": ["schema", "engine", "files"]
+}
