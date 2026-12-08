@@ -4,7 +4,7 @@ import io
 import json
 import random
 
-from tameru import folding
+from tameru.core import folding
 from tameru.format_adapters import FormatLimits, _adapt_delimited_outliers
 
 
