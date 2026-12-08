@@ -158,6 +158,109 @@ def test_secret_scan_clean_line():
     assert check_no_secrets.scan_line("totally ordinary log line") == []
 
 
+def test_ci_all_job_enumerates_pr_head_check_runs():
+    # pull_request check runs attach to the head commit, not the synthetic merge SHA.
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pull_request.head.sha" in workflow
+    assert "commits/${{ github.sha }}/check-runs" not in workflow
+
+
+def test_workflow_lint_rejects_unpinned_action_with_inline_comment():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4 # comment
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
+def test_workflow_lint_allows_empty_permissions_map():
+    text = """on: pull_request
+permissions: {}
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_allows_inline_read_permissions_map():
+    text = """on: pull_request
+permissions: { contents: read, actions: read }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_inline_write_permission():
+    text = """on: pull_request
+permissions: { contents: write }
+jobs:
+  x:
+    runs-on: ubuntu-latest
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("contents: write" in f for f in findings)
+
+
+def test_workflow_lint_allows_quoted_sha_pin_with_inline_comment():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pinned
+"""
+    assert check_workflows.lint_workflow(text, {}, "ok.yml") == []
+
+
+def test_workflow_lint_rejects_quoted_mutable_tag():
+    text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: "actions/checkout@v4"
+"""
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("not pinned" in f for f in findings)
+
+
+def test_workflow_lint_preserves_hash_inside_quotes():
+    line = '      - run: echo "a # b" # comment'
+    assert check_workflows.strip_yaml_comment(line) == '      - run: echo "a # b"'
+
+
+def test_secret_scan_pem_digest_depends_on_complete_key_body():
+    key1 = """-----BEGIN RSA PRIVATE KEY-----
+AAAA1111
+-----END RSA PRIVATE KEY-----"""
+    key2 = """-----BEGIN RSA PRIVATE KEY-----
+BBBB2222
+-----END RSA PRIVATE KEY-----"""
+    hits1 = check_no_secrets.scan_text(key1)
+    hits2 = check_no_secrets.scan_text(key2)
+    assert [h[1] for h in hits1] == ["pem-private-key"]
+    assert [h[1] for h in hits2] == ["pem-private-key"]
+    assert check_no_secrets.literal_digest(hits1[0][2]) != check_no_secrets.literal_digest(hits2[0][2])
+    assert check_no_secrets.scan_text("-----BEGIN RSA PRIVATE KEY-----") == []
+
+
 def test_ruff_baseline_rejects_new_rule():
     failures = check_ruff_baseline.compare([{"code": "F999"}], {"F401": 21})
     assert any("F999" in f for f in failures)

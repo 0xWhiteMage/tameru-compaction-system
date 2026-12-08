@@ -40,6 +40,29 @@ PERMISSION_RE = re.compile(r"^\s*([a-zA-Z-]+)\s*:\s*(read|write|admin|none)\s*$"
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*(\S+)\s*$")
 
 
+def strip_yaml_comment(line: str) -> str:
+    """Remove a YAML comment while preserving # inside quoted scalars."""
+    single = False
+    double = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and double:
+            escaped = True
+            continue
+        if ch == "'" and not double:
+            single = not single
+            continue
+        if ch == '"' and not single:
+            double = not double
+            continue
+        if ch == "#" and not single and not double and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
 def _top_level_trigger_lines(lines: list[str]) -> list[str]:
     """Return the lines that declare event triggers inside the top-level ``on:`` block."""
     out: list[str] = []
@@ -73,13 +96,33 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
                 findings.append(f"{filename}: forbidden trigger {forbidden!r} in on: block")
 
     perms_allow = allow.get("permissions", {}).get(filename, {})
+    allowed_scopes = [s for scopes in perms_allow.values() for s in scopes]
     has_permissions = False
     for lineno, line in enumerate(lines, 1):
-        m_scalar = re.match(r"^\s*permissions:\s*(\S+)\s*$", line)
+        line = strip_yaml_comment(line)
+        m_scalar = re.match(r"^\s*permissions:\s*(\S.*?)\s*$", line)
         if m_scalar:
             has_permissions = True
-            if m_scalar.group(1) != "read-all":
-                findings.append(f"{filename}:{lineno}: scalar permissions grant {m_scalar.group(1)!r} is not 'read-all'")
+            grant = m_scalar.group(1)
+            if grant == "read-all" or re.fullmatch(r"\{\s*\}", grant):
+                continue
+            inline = re.fullmatch(r"\{(.*)\}", grant)
+            if inline:
+                for entry in (e.strip() for e in inline.group(1).split(",") if e.strip()):
+                    em = re.fullmatch(r"([a-zA-Z-]+)\s*:\s*(\S+)", entry)
+                    if not em:
+                        findings.append(f"{filename}:{lineno}: unrecognized inline permission entry {entry!r}")
+                        break
+                    scope, level = em.groups()
+                    if len(level) >= 2 and level[0] == level[-1] and level[0] in "'\"":
+                        level = level[1:-1]
+                    grant_text = f"{scope}: {level}"
+                    if level in ("read", "none") or grant_text in allowed_scopes:
+                        continue
+                    findings.append(f"{filename}:{lineno}: permission grant {grant_text!r} is not read-level (allow-list: {perms_allow or 'none'})")
+                    break
+                continue
+            findings.append(f"{filename}:{lineno}: scalar permissions grant {grant!r} is not 'read-all' or an inline map of read-level grants")
             continue
         if re.match(r"^\s*permissions:\s*$", line):
             has_permissions = True
@@ -94,7 +137,6 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
         if level in ("read", "none"):
             continue
         grant = f"{scope}: {level}"
-        allowed_scopes = [s for scopes in perms_allow.values() for s in scopes]
         if grant in allowed_scopes:
             continue
         findings.append(f"{filename}:{lineno}: permission grant {grant!r} is not read-level (allow-list: {perms_allow or 'none'})")
@@ -103,10 +145,12 @@ def lint_workflow(text: str, allow: dict[str, Any], filename: str = "<file>") ->
 
     unpinned_allow = set(allow.get("unpinned_uses", {}).get(filename, []))
     for lineno, line in enumerate(lines, 1):
-        m = USES_RE.match(line)
+        m = USES_RE.match(strip_yaml_comment(line))
         if not m:
             continue
         ref = m.group(1)
+        if len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in "'\"":
+            ref = ref[1:-1]
         if ref.startswith("./") or ref.startswith("docker://") or SHA_PIN_RE.match(ref) or ref in unpinned_allow:
             continue
         findings.append(f"{filename}:{lineno}: action {ref!r} is not pinned to a 40-hex commit SHA")
