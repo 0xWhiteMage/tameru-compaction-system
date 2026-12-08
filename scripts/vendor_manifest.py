@@ -251,7 +251,7 @@ def validate_manifest(manifest) -> list[str]:
         problems.append("manifest: missing engine object")
     else:
         for key in ("repository", "commit", "version", "protocol_version",
-                    "export_profile", "manifest_digest"):
+                    "export_profile", "provenance_label", "manifest_digest"):
             if not isinstance(engine.get(key), str):
                 problems.append(f"manifest: engine.{key} missing or not a string")
         commit = engine.get("commit")
@@ -292,10 +292,22 @@ def validate_manifest(manifest) -> list[str]:
                 problems.append(f"manifest: {rel}: missing/invalid sha256")
             if not (isinstance(entry.get("size"), int) and entry["size"] >= 0):
                 problems.append(f"manifest: {rel}: missing/invalid size")
-    for i, exc in enumerate(manifest.get("exceptions") or []):
+    exceptions = manifest.get("exceptions")
+    if exceptions is not None and not isinstance(exceptions, list):
+        problems.append("manifest: exceptions is not an array")
+        exceptions = []
+    for i, exc in enumerate(exceptions or []):
         if not isinstance(exc, dict) or not _path_ok(exc.get("path")):
             problems.append(f"manifest: exceptions[{i}] has an unsafe or missing path")
-    for i, ent in enumerate(manifest.get("denylisted") or []):
+            continue
+        for field in ("reason", "approved_by"):
+            if not (isinstance(exc.get(field), str) and exc[field].strip()):
+                problems.append(f"manifest: exceptions[{i}] missing non-empty {field!r}")
+    denylisted = manifest.get("denylisted")
+    if denylisted is not None and not isinstance(denylisted, list):
+        problems.append("manifest: denylisted is not an array")
+        denylisted = []
+    for i, ent in enumerate(denylisted or []):
         kinds = ("version", "provenance_label", "commit")
         if not isinstance(ent, dict) or ent.get("kind") not in kinds \
                 or not isinstance(ent.get("value"), str):
@@ -325,6 +337,11 @@ def verify_tree(target: Path, manifest, *,
     """
     target = Path(target)
     problems = validate_manifest(manifest)
+    if problems:
+        # Structural validation gates everything else: canonical_digest indexes
+        # entry fields directly, so a malformed manifest must report its
+        # validation problems rather than crash the verifier.
+        return problems
     engine = manifest.get("engine") if isinstance(manifest, dict) else {}
     if isinstance(engine, dict) and isinstance(engine.get("manifest_digest"), str):
         listed = [e for e in (manifest.get("files") or []) if isinstance(e, dict)]
@@ -387,14 +404,42 @@ def _regex_field(path: Path, name: str) -> str | None:
     return m.group(1) if m.group(1) is not None else m.group(2)
 
 
+def _pyproject_version(repo_root: Path) -> str | None:
+    """The ``[project]`` table's own ``version`` key — never a later table's.
+
+    TOML strings may be single- or double-quoted; a regex that scans past the
+    table boundary or only accepts one quote style misreads the document, so
+    parse properly when a TOML parser is importable and otherwise fall back to
+    a table-scoped scan that stops at the next table header.
+    """
+    text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        try:
+            import tomllib  # Python 3.11+
+        except ImportError:
+            import tomli as tomllib  # type: ignore[no-redef]
+        data = tomllib.loads(text)
+        version = data.get("project", {}).get("version")
+        return version if isinstance(version, str) else None
+    except ImportError:
+        pass
+    except Exception:
+        return None  # a TOML parse error means the version cannot be read
+    scope = re.search(r"(?ms)^\[project\][ \t]*$(.*?)(?=^\[|\Z)", text)
+    if not scope:
+        return None
+    m = re.search(r"""(?m)^version\s*=\s*("[^"]+"|'[^']+')""", scope.group(1))
+    if not m:
+        return None
+    return m.group(1)[1:-1]
+
+
 def version_sources(repo_root: Path = REPO_ROOT) -> dict[str, str | None]:
     """The three places the engine version is stated. They must all agree."""
-    pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    m = re.search(r'^\[project\].*?^version\s*=\s*"([^"]+)"', pyproject, re.M | re.S)
     return {
         "__init__.py __version__": _regex_field(repo_root / "src/tameru/__init__.py", "__version__"),
         "compress_context ENGINE_VERSION": _regex_field(repo_root / "src/tameru/compress_context.py", "ENGINE_VERSION"),
-        "pyproject [project] version": m.group(1) if m else None,
+        "pyproject [project] version": _pyproject_version(repo_root),
     }
 
 
@@ -470,6 +515,40 @@ def head_commit(repo_root: Path = REPO_ROOT) -> str | None:
     return _git(repo_root, "rev-parse", "HEAD")
 
 
+def resolve_commit(repo_root: Path, value: str) -> str | None:
+    """Full 40-hex commit id for any revision expression, or None if unknown."""
+    return _git(repo_root, "rev-parse", "--verify", f"{value}^{{commit}}")
+
+
+def _git_lines(repo_root: Path, *args: str) -> list[str] | None:
+    """stdout lines of a git call; [] for empty output, None on failure.
+
+    Unlike :func:`_git` this distinguishes 'ran clean with no output' from
+    'could not run', which the dirty-tree invariant depends on.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
+# Paths whose state decides whether working-tree bytes can be attributed to a
+# commit: the export tree itself, the travelling repository files and the
+# version metadata that lands in the manifest header.
+_EXPORT_DIRTY_SCOPES = ("src/tameru", "LICENSE", "NOTICE", "pyproject.toml")
+
+
+def export_dirty_lines(repo_root: Path) -> list[str] | None:
+    """git status lines inside the export scopes; None when git cannot answer."""
+    return _git_lines(repo_root, "status", "--porcelain", "--", *_EXPORT_DIRTY_SCOPES)
+
+
 def describe_provenance(repo_root: Path = REPO_ROOT) -> str | None:
     """``v1.10.0-763-g79addb9`` -> ``1.10.0+763.g79addb9``; None without git/tags."""
     desc = _git(repo_root, "describe", "--tags", "--long")
@@ -504,6 +583,42 @@ def _cmd_generate(args) -> int:
         print("error: no --commit given and git rev-parse HEAD failed "
               "(not a checkout?); pass --commit explicitly", file=sys.stderr)
         return 2
+    if args.commit and args.src is None and (repo_root / ".git").exists():
+        # An abbreviated sha in the manifest would fail downstream validation;
+        # pin the exact commit the revision names. With --src the input is
+        # declared non-git and the commit is a label, not an attribution.
+        resolved = resolve_commit(repo_root, args.commit)
+        if resolved is None:
+            print(f"error: --commit {args.commit!r} does not resolve to a commit in this repository",
+                  file=sys.stderr)
+            return 2
+        commit = resolved
+    if not _COMMIT_RE.match(commit):
+        print(f"error: commit {commit!r} is not a full 40-char lowercase hex sha; "
+              "pass a revision that resolves inside a checkout", file=sys.stderr)
+        return 2
+    if args.src is None and (repo_root / ".git").exists():
+        # Working-tree bytes are hashed, so they must be exactly what the
+        # recorded commit contains: same commit, no uncommitted or untracked
+        # exportable state.
+        head = head_commit(repo_root)
+        if head and head != commit:
+            print(f"error: the manifest would attribute working-tree content to {commit[:12]} "
+                  f"but HEAD is {head[:12]}; check out the target commit first "
+                  "or pass --src for non-git input", file=sys.stderr)
+            return 2
+        dirty = export_dirty_lines(repo_root)
+        if dirty is None:
+            print("error: git status failed inside the checkout; cannot verify the "
+                  "export tree is clean", file=sys.stderr)
+            return 2
+        if dirty:
+            print("error: export-relevant paths have uncommitted or untracked state; "
+                  "commit or remove them before generating a manifest:",
+                  file=sys.stderr)
+            for line in dirty[:10]:
+                print(f"  {line}", file=sys.stderr)
+            return 2
     provenance = args.provenance
     if provenance is None:
         provenance = describe_provenance(repo_root) or ""
@@ -534,6 +649,13 @@ def _cmd_generate(args) -> int:
     if hit:
         print(f"error: refusing to generate a manifest for a denylisted engine: {hit}",
               file=sys.stderr)
+        return 2
+    invalid = validate_manifest(manifest)
+    if invalid:
+        print("error: generated manifest fails its own validation; refusing to write it:",
+              file=sys.stderr)
+        for line in invalid:
+            print(f"  {line}", file=sys.stderr)
         return 2
     text = manifest_text(manifest)
     if args.output:
