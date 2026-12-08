@@ -38,7 +38,7 @@ from .structured_reports import (
     _unique_object,
     select_report,
 )
-from .unicode_profile import graphemes, matching_shadow, search_units
+from .foundation.unicode_profile import graphemes, matching_shadow, search_units
 
 
 def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:

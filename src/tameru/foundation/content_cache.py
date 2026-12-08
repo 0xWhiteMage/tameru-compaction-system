@@ -20,7 +20,7 @@ import os
 import sys
 import threading
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from .state_registry import register
 
@@ -216,7 +216,7 @@ class ContentCache:
             }
 
 
-def content_key(version: str, name: str, text: str, extra: tuple = ()) -> str:
+def content_key(version: str, name: str, text: str, extra: tuple[Any, ...] = ()) -> str:
     """``sha256(engine version, analysis name, text, options)`` — the key leaks nothing."""
     for arg_name, arg in (("version", version), ("name", name), ("text", text)):
         if not isinstance(arg, str):
@@ -237,19 +237,26 @@ CACHE = ContentCache(stable_weight=True)
 register("content_cache.shared", __name__, "content_cache", CACHE.clear)
 
 
-def content_memo(name: str, *, max_chars: int | None = None, version: Any = ""):
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+def content_memo(
+    name: str, *, max_chars: int | None = None, version: Any = "", cache_strings: bool = False
+) -> Callable[[F], F]:
     """Decorator: cache ``fn(text, *extra)`` in ``CACHE`` under a ``content_key`` digest.
 
     Texts longer than ``max_chars`` bypass the cache (same bound the old memos had).
+    String results are not cached by default because some analyses return large text;
+    ``cache_strings`` is for small immutable results such as classifier names.
     ``version`` may be a string or a zero-arg callable (for lazy ``ENGINE_VERSION`` lookups
     in modules ``compress_context`` itself imports). The wrapper's ``cache_clear``
     clears the whole shared ``CACHE``, not just this analysis."""
 
-    def deco(fn):
+    def deco(fn: F) -> F:
         register("content_memo." + name, __name__, "content_cache", CACHE.clear)
 
         @functools.wraps(fn)
-        def wrapper(text, *extra):
+        def wrapper(text: Any, *extra: Any) -> Any:
             if type(text) is not str or (max_chars is not None and len(text) > max_chars):
                 return fn(text, *extra)
             v = version() if callable(version) else version
@@ -257,12 +264,12 @@ def content_memo(name: str, *, max_chars: int | None = None, version: Any = ""):
             hit = CACHE.get(key)
             if hit is _MISS:
                 hit = fn(text, *extra)
-                if not isinstance(hit, str):
+                if cache_strings or not isinstance(hit, str):
                     CACHE.set(key, hit)
             return hit
 
-        wrapper.cache_clear = CACHE.clear
-        return wrapper
+        wrapper.cache_clear = CACHE.clear  # type: ignore[attr-defined]
+        return wrapper  # type: ignore[return-value]
 
     return deco
 

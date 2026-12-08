@@ -47,7 +47,7 @@ def _profile_input_cached(value: str, resolved: IndustrialLimits) -> InputProfil
     return _profile_input(value, resolved)
 
 
-def _coerce_limits(limits: "IndustrialLimits | Mapping | None") -> "IndustrialLimits | None":
+def _coerce_limits(limits: "IndustrialLimits | Mapping[str, int] | None") -> "IndustrialLimits | None":
     """A kwargs dict spells the same limits object; any other type is a caller bug."""
     if isinstance(limits, Mapping):
         return IndustrialLimits(**limits)

@@ -9,10 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ..format_adapters import FormatResult
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -68,7 +65,7 @@ class IndustrialResult:
     hard_fail_open: bool
     profile: InputProfile
     limits: IndustrialLimits
-    format_result: FormatResult | None = None
+    format_result: Any = None  # FormatResult — annotated loosely: C01 may not edge C02 even statically
     reason: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -82,7 +79,7 @@ class IndustrialResult:
         }
 
 
-def _format_result_summary(result: FormatResult | None) -> dict[str, object] | None:
+def _format_result_summary(result: Any) -> dict[str, object] | None:
     """``FormatResult.to_dict()`` without the text itself.
 
     The receipt is audit metadata that hosts log and store. The adapter's text
@@ -95,7 +92,7 @@ def _format_result_summary(result: FormatResult | None) -> dict[str, object] | N
     """
     if result is None:
         return None
-    summary = result.to_dict()
+    summary: dict[str, object] = dict(result.to_dict())
     text = str(summary.pop("text", "") or "")
     summary["text_chars"] = len(text)
     summary["text_sha256"] = hashlib.sha256(

@@ -230,6 +230,7 @@
         "_detect_status_table": "tameru.agent_formats",
         "_detect_systemd_blame": "tameru.agent_formats",
         "_detect_terraform_plan": "tameru.agent_formats",
+        "_detect_test_runner_memo": "tameru.agent_formats",
         "_detect_top": "tameru.agent_formats",
         "_detect_traceroute": "tameru.agent_formats",
         "_detect_vmstat": "tameru.agent_formats",
@@ -237,6 +238,7 @@
         "_diff_path": "tameru.agent_formats",
         "_docker_is_diagnostic": "tameru.agent_formats",
         "_docker_line_fails": "tameru.agent_formats",
+        "_engine_version": "tameru.content_cache",
         "_env_is_sensitive": "tameru.agent_formats",
         "_env_match": "tameru.agent_formats",
         "_git_subject_template": "tameru.agent_formats",
@@ -265,6 +267,7 @@
         "_ps_row_signature": "tameru.agent_formats",
         "_read_hunk": "tameru.agent_formats",
         "_render_kept": "tameru.agent_formats",
+        "_scan_cached": "tameru.supersession",
         "_shorten_pytest_banner": "tameru.agent_formats",
         "_slowlog_median": "tameru.agent_formats",
         "_status_table_median": "tameru.agent_formats",
@@ -279,9 +282,11 @@
         "call_gap_marker": "tameru.gap_kind",
         "code_scores": "tameru.agent_formats",
         "code_vetoes_yaml": "tameru.agent_formats",
+        "content_memo": "tameru.content_cache",
         "delimited_columns_stable": "tameru.agent_formats",
         "detect_grep_lines": "tameru.agent_formats",
         "detect_test_runner": "tameru.agent_formats",
+        "detect_test_runner_uncached": "tameru.agent_formats",
         "detect_unified_diff": "tameru.agent_formats",
         "is_diagnostic_line": "tameru.agent_formats",
         "is_kubectl_status_line": "tameru.agent_formats",
@@ -560,6 +565,7 @@
         "_detect_status_table",
         "_detect_systemd_blame",
         "_detect_terraform_plan",
+        "_detect_test_runner_memo",
         "_detect_top",
         "_detect_traceroute",
         "_detect_vmstat",
@@ -567,6 +573,7 @@
         "_diff_path",
         "_docker_is_diagnostic",
         "_docker_line_fails",
+        "_engine_version",
         "_env_is_sensitive",
         "_env_match",
         "_git_subject_template",
@@ -595,6 +602,7 @@
         "_ps_row_signature",
         "_read_hunk",
         "_render_kept",
+        "_scan_cached",
         "_shorten_pytest_banner",
         "_slowlog_median",
         "_status_table_median",
@@ -622,11 +630,13 @@
         "call_gap_marker",
         "code_scores",
         "code_vetoes_yaml",
+        "content_memo",
         "csv",
         "dataclass",
         "delimited_columns_stable",
         "detect_grep_lines",
         "detect_test_runner",
+        "detect_test_runner_uncached",
         "detect_unified_diff",
         "is_diagnostic_line",
         "is_kubectl_status_line",
@@ -856,7 +866,9 @@
         "_is_collapse_only_block": "tameru.compress_context",
         "_is_critical_line": "tameru.compress_context",
         "_is_directive_line": "tameru.compress_context",
+        "_is_directive_line_uncached": "tameru.compress_context",
         "_is_error_line": "tameru.compress_context",
+        "_is_error_line_uncached": "tameru.compress_context",
         "_is_filler_query": "tameru.compress_context",
         "_is_frame_line": "tameru.compress_context",
         "_is_framework_frame": "tameru.compress_context",
@@ -867,6 +879,7 @@
         "_is_syllabic_ord": "tameru.compress_context",
         "_is_trace_line": "tameru.compress_context",
         "_is_trust_risk_line": "tameru.compress_context",
+        "_is_trust_risk_line_uncached": "tameru.compress_context",
         "_is_weak_failure_line": "tameru.compress_context",
         "_isolated_warn_lines": "tameru.compress_context",
         "_join_huge_sample": "tameru.compress_context",
@@ -882,6 +895,7 @@
         "_lines_digest_key": "tameru.compress_context",
         "_log_error_retention": "tameru.compress_context",
         "_log_fingerprint": "tameru.compress_context",
+        "_log_fingerprint_uncached": "tameru.compress_context",
         "_looks_indented_frame": "tameru.compress_context",
         "_looks_like_csv": "tameru.compress_context",
         "_looks_like_line_records": "tameru.compress_context",
@@ -933,6 +947,7 @@
         "_rare_anchor_extras": "tameru.compress_context",
         "_rare_template_lines": "tameru.compress_context",
         "_read_ccr_record": "tameru.compress_context",
+        "_real_answer_is_directive": "tameru.compress_context",
         "_rebase_anchored": "tameru.compress_context",
         "_receipt_hashes": "tameru.compress_context",
         "_reconcile_selection": "tameru.compress_context",
@@ -948,6 +963,9 @@
         "_reuse_probe_or_none": "tameru.compress_context",
         "_run_cli": "tameru.compress_context",
         "_scaled_huge_line_removal": "tameru.compress_context",
+        "_scan_bool_cached": "tameru.supersession",
+        "_scan_cached": "tameru.supersession",
+        "_scan_line_cached": "tameru.compress_context",
         "_score_blocks_memo": "tameru.compress_context",
         "_score_one_block": "tameru.compress_context",
         "_score_select_render": "tameru.compress_context",
@@ -1114,6 +1132,7 @@
         "_ARTIFACT_SHAPE_RE",
         "_ASCII_SYMBOL_RUN_RE",
         "_ASCII_WORD_RUN_RE",
+        "_ASSERTION_HEAD_RE",
         "_ASSIGN_RE",
         "_BRACKET_DENORM",
         "_BRACKET_NEUTRAL",
@@ -1191,6 +1210,7 @@
         "_DIRECTIVE_RETURN_LITERAL_RE",
         "_DIRECTIVE_ROLE_SWITCH_RE",
         "_DIRECTIVE_TOKENS",
+        "_DIRECTIVE_TOKEN_RE",
         "_DIRECTIVE_TOOL_AUTH_RE",
         "_DIRECTIVE_VALUE_CLAIM_RE",
         "_DIRECTIVE_YOU_MUST_RE",
@@ -1372,6 +1392,7 @@
         "_SENTENCE_BREAK_RE",
         "_SINGLE_QUOTED_RE",
         "_SINGLE_QUOTED_STRICT_RE",
+        "_SOURCE_RETURN_RE",
         "_SPAN_KIND_SAMPLE",
         "_STACK_FRAME_LINE_RE",
         "_STATE_CHANGE_PREFILTER",
@@ -1564,7 +1585,9 @@
         "_is_collapse_only_block",
         "_is_critical_line",
         "_is_directive_line",
+        "_is_directive_line_uncached",
         "_is_error_line",
+        "_is_error_line_uncached",
         "_is_filler_query",
         "_is_frame_line",
         "_is_framework_frame",
@@ -1575,6 +1598,7 @@
         "_is_syllabic_ord",
         "_is_trace_line",
         "_is_trust_risk_line",
+        "_is_trust_risk_line_uncached",
         "_is_weak_failure_line",
         "_isolated_warn_lines",
         "_join_huge_sample",
@@ -1590,6 +1614,7 @@
         "_lines_digest_key",
         "_log_error_retention",
         "_log_fingerprint",
+        "_log_fingerprint_uncached",
         "_looks_indented_frame",
         "_looks_like_csv",
         "_looks_like_line_records",
@@ -1641,6 +1666,7 @@
         "_rare_anchor_extras",
         "_rare_template_lines",
         "_read_ccr_record",
+        "_real_answer_is_directive",
         "_rebase_anchored",
         "_receipt_hashes",
         "_reconcile_selection",
@@ -1656,6 +1682,9 @@
         "_reuse_probe_or_none",
         "_run_cli",
         "_scaled_huge_line_removal",
+        "_scan_bool_cached",
+        "_scan_cached",
+        "_scan_line_cached",
         "_score_blocks_memo",
         "_score_one_block",
         "_score_select_render",
@@ -1950,16 +1979,6 @@
         "search_units"
       ]
     },
-    "tameru.core": {
-      "owners": {},
-      "private": [],
-      "public": []
-    },
-    "tameru.core._state": {
-      "owners": {},
-      "private": [],
-      "public": []
-    },
     "tameru.coverage_reports": {
       "owners": {
         "ReportSelection": "tameru.structured_reports",
@@ -2067,12 +2086,14 @@
         "_notable_order": "tameru.folding",
         "_query_terms": "tameru.folding",
         "_reject_nonfinite": "tameru.folding",
+        "_scan_cached": "tameru.supersession",
         "_strip_ansi_line": "tameru.folding",
         "_volatile": "tameru.folding",
         "fold_lossless": "tameru.folding",
         "json_brief": "tameru.folding",
         "loads_for_rewrite": "tameru.structured_reports",
-        "mask_template": "tameru.folding"
+        "mask_template": "tameru.folding",
+        "mask_template_uncached": "tameru.folding"
       },
       "private": [
         "_ANSI_PASSES",
@@ -2108,6 +2129,7 @@
         "_notable_order",
         "_query_terms",
         "_reject_nonfinite",
+        "_scan_cached",
         "_strip_ansi_line",
         "_volatile"
       ],
@@ -2122,6 +2144,7 @@
         "json_brief",
         "loads_for_rewrite",
         "mask_template",
+        "mask_template_uncached",
         "math",
         "re"
       ]
@@ -2307,64 +2330,6 @@
         "select_lcov",
         "select_report",
         "yaml_requires_original"
-      ]
-    },
-    "tameru.foundation": {
-      "owners": {},
-      "private": [],
-      "public": []
-    },
-    "tameru.foundation.canonical_json": {
-      "owners": {
-        "canonical_bytes": "tameru.foundation.canonical_json",
-        "canonical_dumps": "tameru.foundation.canonical_json"
-      },
-      "private": [],
-      "public": [
-        "Any",
-        "annotations",
-        "canonical_bytes",
-        "canonical_dumps",
-        "json"
-      ]
-    },
-    "tameru.foundation.digest": {
-      "owners": {
-        "canonical_bytes": "tameru.foundation.canonical_json",
-        "sha256_bytes": "tameru.foundation.digest",
-        "sha256_canonical": "tameru.foundation.digest",
-        "sha256_text": "tameru.foundation.digest"
-      },
-      "private": [],
-      "public": [
-        "Any",
-        "annotations",
-        "canonical_bytes",
-        "hashlib",
-        "sha256_bytes",
-        "sha256_canonical",
-        "sha256_text"
-      ]
-    },
-    "tameru.foundation.state_registry": {
-      "owners": {
-        "StateEntry": "tameru.foundation.state_registry",
-        "clear_all": "tameru.foundation.state_registry",
-        "entries": "tameru.foundation.state_registry",
-        "register": "tameru.foundation.state_registry"
-      },
-      "private": [
-        "_REGISTRY"
-      ],
-      "public": [
-        "Callable",
-        "KINDS",
-        "StateEntry",
-        "annotations",
-        "clear_all",
-        "dataclass",
-        "entries",
-        "register"
       ]
     },
     "tameru.gap_kind": {
@@ -2935,6 +2900,7 @@
         "_append_scoped": "tameru.supersession",
         "_assignments": "tameru.supersession",
         "_assignments_tracked": "tameru.supersession",
+        "_assignments_uncached": "tameru.supersession",
         "_begin_scan_cache": "tameru.supersession",
         "_boolean_severity_scalar": "tameru.supersession",
         "_close_ended_prose_sequences": "tameru.supersession",
@@ -2978,6 +2944,7 @@
         "_reassigns": "tameru.supersession",
         "_same_named_scope": "tameru.supersession",
         "_same_setting": "tameru.supersession",
+        "_scan_bool_cached": "tameru.supersession",
         "_scan_cached": "tameru.supersession",
         "_scope_identity": "tameru.supersession",
         "_scope_sets": "tameru.supersession",
@@ -2999,6 +2966,7 @@
       },
       "private": [
         "_ASSIGN_RE",
+        "_BOOL_SCAN_BITS",
         "_BRACKET_PAIRS",
         "_EVENT_SEMICOLON_FIELD_RE",
         "_FENCED_SCOPE",
@@ -3029,6 +2997,7 @@
         "_append_scoped",
         "_assignments",
         "_assignments_tracked",
+        "_assignments_uncached",
         "_begin_scan_cache",
         "_boolean_severity_scalar",
         "_close_ended_prose_sequences",
@@ -3072,6 +3041,7 @@
         "_reassigns",
         "_same_named_scope",
         "_same_setting",
+        "_scan_bool_cached",
         "_scan_cached",
         "_scope_identity",
         "_scope_sets",
