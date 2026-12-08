@@ -4,6 +4,7 @@ import pytest
 
 from tameru import format_adapters, industrial, unicode_profile
 from tameru.foundation import unicode_profile as foundation_unicode_profile
+from tameru.formats import profiles as formats_profiles
 
 
 @pytest.mark.parametrize("separator", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
@@ -49,7 +50,7 @@ def test_complete_profile_does_not_repeat_the_safety_scan(text, monkeypatch):
     def unexpected(value):
         raise AssertionError("complete profile was scanned twice")
 
-    monkeypatch.setattr(industrial, "unicode_safety_counts", unexpected)
+    monkeypatch.setattr(formats_profiles, "unicode_safety_counts", unexpected)
     result = industrial._profile_input(text)
     expected = unicode_profile.profile_text(text)
     assert (result.bidi_controls, result.bidi_overrides, result.malformed_surrogates) == (
@@ -66,7 +67,7 @@ def test_truncated_profile_still_scans_safety_in_the_omitted_middle(monkeypatch)
         scans.append(value)
         return real_scan(value)
 
-    monkeypatch.setattr(industrial, "unicode_safety_counts", spy)
+    monkeypatch.setattr(formats_profiles, "unicode_safety_counts", spy)
     result = industrial._profile_input(text, industrial.IndustrialLimits(max_profile_chars=4))
     assert scans == [text]
     assert result.profile_truncated
