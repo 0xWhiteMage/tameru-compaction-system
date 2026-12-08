@@ -695,18 +695,22 @@
     "tameru.cli": {
       "owners": {
         "_budget_ratio": "tameru.cli",
+        "_cli_read": "tameru.cli",
         "_min_savings_ratio": "tameru.cli",
         "_nonneg_int": "tameru.cli",
         "_parse_args": "tameru.cli",
         "_pos_int": "tameru.cli",
+        "_run_cli": "tameru.cli",
         "main": "tameru.cli"
       },
       "private": [
         "_budget_ratio",
+        "_cli_read",
         "_min_savings_ratio",
         "_nonneg_int",
         "_parse_args",
-        "_pos_int"
+        "_pos_int",
+        "_run_cli"
       ],
       "public": [
         "Iterable",
@@ -765,7 +769,6 @@
         "_cl_logfmt_pairs": "tameru.compress_context",
         "_clear_memos": "tameru.compress_context",
         "_clear_tool_payloads": "tameru.compress_context",
-        "_cli_read": "tameru.compress_context",
         "_collapse_blanks": "tameru.compress_context",
         "_collect_reasons": "tameru.compress_context",
         "_comment_only_value": "tameru.supersession",
@@ -961,7 +964,6 @@
         "_restored_block": "tameru.compress_context",
         "_return_literal_is_directive": "tameru.compress_context",
         "_reuse_probe_or_none": "tameru.compress_context",
-        "_run_cli": "tameru.compress_context",
         "_scaled_huge_line_removal": "tameru.compress_context",
         "_scan_bool_cached": "tameru.supersession",
         "_scan_cached": "tameru.supersession",
@@ -1484,7 +1486,6 @@
         "_cl_logfmt_pairs",
         "_clear_memos",
         "_clear_tool_payloads",
-        "_cli_read",
         "_collapse_blanks",
         "_collect_reasons",
         "_comment_only_value",
@@ -1680,7 +1681,6 @@
         "_restored_block",
         "_return_literal_is_directive",
         "_reuse_probe_or_none",
-        "_run_cli",
         "_scaled_huge_line_removal",
         "_scan_bool_cached",
         "_scan_cached",

@@ -37,6 +37,12 @@ def _scan_cached(kind: str, key: Any, compute: Callable[[], T]) -> T:
     return cast(T, cache[cache_key])
 
 
+_RX_LINE_CAP = 2000
+"""Maximum line length fed to a scan-cached classifier; longer lines are
+truncated before scanning so a pathological paste cannot blow up scan cost.
+Single-sourced here (foundation) because both the analysis kernel and the
+trust screen cap lines before classification."""
+
 _BOOL_SCAN_BITS = {
     "directive": (1, 2),
     "trust": (4, 8),

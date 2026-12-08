@@ -14,6 +14,7 @@ import pytest
 
 import frozen_vectors as fv
 from tameru import compress_context as cc
+import tameru.trust.trust_lines as tl
 from tameru.analysis import fingerprints as afp
 from tameru import supersession
 
@@ -63,7 +64,7 @@ def test_a_clean_text_still_persists(tmp_path) -> None:
 def test_a_removed_ccr_secret_screen_is_detected(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Seeded mutation: with the screen weakened to always-pass, the
     # screen-before-persist check above must fail (a write is attempted).
-    monkeypatch.setattr(cc, "_contains_secret", lambda text: False)
+    monkeypatch.setattr(cc, "_contains_secret", lambda text: False)  # harness looks up cc.<name> at call time
     result, writes, files = fv.ccr_persist_attempt(tmp_path / "ccr", SECRET_TEXT)
     assert not (result is None and not writes and not files)
 
