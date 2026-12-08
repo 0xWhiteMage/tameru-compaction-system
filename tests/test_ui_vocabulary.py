@@ -62,6 +62,8 @@ def test_the_ai_is_called_the_ai() -> None:
 def test_the_four_strengths_and_status_phrases_the_spec_names_are_all_there() -> None:
     data = load()
     assert [data["strength"][key]["name"]["en"] for key in ("off", "less", "normal", "more")] == ["Off", "Less", "Normal", "More"]
+    assert data["strength"]["custom"]["en"] == "Custom"
+    assert data["strength"]["customize"]["en"] == "Customize"
     for key in ("notConnected", "notRunning", "notRunningRetrying", "problem", "waitingStep", "off", "shortened", "keptOnly", "idleUntil", "idle"):
         assert key in data["status"], key
     assert data["brand"]["kana"]["en"] == "(ためる)", "ASCII parentheses around the kana"
