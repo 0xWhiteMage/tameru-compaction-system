@@ -1047,7 +1047,7 @@ def adapt_grep_lines(
         for path, recs in per_file.items()
     )
 
-    def render(keep_all: bool) -> tuple[str, int]:
+    def render(keep_all: bool, compact_cross: bool = False) -> tuple[str, int]:
         out: list[str] = []
         kept_total = 0
         # v1.4.1: with a caller marker (a host's long elision marker, ~100
@@ -1060,13 +1060,22 @@ def adapt_grep_lines(
         def line_of(r: _GrepRec) -> str:
             return f"  L{r.lineno}{':' if r.kind == 'm' else '-'} {r.text}"
 
+        cross_emitted = False
+        compact_matches = 0
+        compact_chars = 0
+
         def flush_cross() -> None:
-            nonlocal cross, cross_show_marker
+            nonlocal cross, cross_show_marker, cross_emitted, compact_matches, compact_chars
             n_match = sum(1 for r in cross if r.kind == "m")
             if n_match:
                 omitted = len("\n".join(r.raw for r in cross))
-                default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
-                out.append("  " + _marker(gap_marker, omitted, len(text), default, "matches"))
+                if compact_cross:
+                    compact_matches += n_match
+                    compact_chars += omitted
+                else:
+                    default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
+                    out.append("  " + _marker(gap_marker, omitted, len(text), default, "matches"))
+                    cross_emitted = True
             cross = []
             cross_show_marker = False
 
@@ -1155,8 +1164,17 @@ def adapt_grep_lines(
                     run.append(r)
             flush()
         flush_cross()
+        if compact_cross and compact_matches:
+            default = f"[… {_plural(compact_matches, 'match')} omitted …]"
+            out.append("  " + _marker(gap_marker, compact_chars, len(text), default, "matches"))
         out.extend(other)
-        return "\n".join(out), kept_total
+        rendered = "\n".join(out)
+        if not compact_cross and cross_emitted and len(rendered) >= len(text):
+            # Per-run markers consumed the grouping savings: one compact
+            # summary keeps the hit groups (and their source paths) inside
+            # the adapter's shorter-than-input contract instead.
+            return render(keep_all, compact_cross=True)
+        return rendered, kept_total
 
     if matcher.empty:
         lossless, kept = render(True)
