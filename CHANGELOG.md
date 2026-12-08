@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: fact restores whose YAML bullet/mapping ancestor frame is absent from the extract are now declined rather than appended bare, so a nested setting can no longer be misattributed to a sibling section that happened to survive (owner ruling: decline misattributable restores).
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance

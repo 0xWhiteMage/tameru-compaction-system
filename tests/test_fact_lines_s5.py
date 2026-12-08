@@ -1668,3 +1668,35 @@ def test_restored_opener_joins_its_surviving_array_entry():
     # A dead entry still restores as its own element.
     out2 = cc._restored_block('w = 2', ['v = """'], lh, oi, before.split("\n"))
     assert tomllib.loads(out2) == {"w": 2, "x": [{"v": "body\n"}]}
+
+
+def test_fact_floor_declines_restore_when_ancestor_chain_not_in_output():
+    from tameru.compress_context import compress_context
+    # `batch_color = green550` lives under the production bullet. When the
+    # extract keeps only the staging frame, restoring it bare frames it as
+    # staging's setting — worse than missing. Owner ruling: decline the
+    # restore when the setting's ancestor chain is not represented.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "purple991", ccr=False, citations=False)
+    assert "batch_color = purple991" in result.compressed_text
+    assert "batch_color = green550" not in result.compressed_text
+
+
+def test_fact_floor_restores_scoped_setting_when_its_chain_survives():
+    from tameru.compress_context import compress_context
+    # Control: when the production frame survives in the extract, the restore
+    # still proceeds.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "production", ccr=False, citations=False)
+    assert "batch_color = green550" in result.compressed_text
+

@@ -4252,6 +4252,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
             for i, pos, ln, must in pending
             if not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
             and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))
+            and _restore_scope_represented(ln, scope_of, kept)
         ]
     else:
         line_headers = {}
@@ -4263,6 +4264,28 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
         orig_index,
         before_lines,
     )
+
+
+def _restore_scope_represented(ln: str, scope_of, kept_lines) -> bool:
+    """A restore lands bare — or under its INI/TOML header — so a fact nested
+    under YAML bullets/mappings whose nearest ancestor frame is absent from
+    the output would read as the wrong section's setting. Owner ruling:
+    decline the restore rather than misattribute the fact."""
+    bare = re.sub(r"^\s*[-*+]\s+", "", ln).strip()
+    if scope_of is None or _ASSIGN_RE.match(bare) is None:
+        return True
+    entry = scope_of.get(ln)
+    if not entry or len(entry) < 2 or not entry[1]:
+        return True
+    labels = []
+    for parent in entry[1]:
+        label = parent if isinstance(parent, str) else (parent[1] if len(parent) >= 2 else "")
+        if label and not label.startswith("") and not label.startswith("```"):
+            labels.append(label)
+    if not labels:
+        return True
+    want = labels[-1] + ":"
+    return any(kept_ln.strip() == want for kept_ln in kept_lines)
 
 
 def _restore_fact_lines(before: str, after: str) -> str:
@@ -4289,7 +4312,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
-               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))]
+               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
+               and _restore_scope_represented(ln, scope_of, kept)]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
     # E12: protected outcome lines get the same treatment.
@@ -4593,6 +4617,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         if f[3] not in compressed and not (marked and _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index))
         and not _fact_variant_present(f[3], kept, tuple(s for s in (f[1], f[2]) if s))
         and not _pair_kept(f)
+        and _restore_scope_represented(f[3], scope_of, kept)
     ]
     if not missing:
         return compressed
