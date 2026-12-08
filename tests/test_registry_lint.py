@@ -26,12 +26,13 @@ def _row(**overrides):
     return row
 
 
-def _lint(rows):
-    return check_registry.lint_registry({"schema": "tameru.test-registry/1", "rows": rows}, ROOT)
+def _lint(rows, local="o/r"):
+    return check_registry.lint_registry({"schema": "tameru.test-registry/1", "rows": rows}, ROOT, local=local)
 
 
 def test_shipped_registry_is_valid():
-    assert _lint(REGISTRY["rows"]) == []
+    rows = {"schema": "tameru.test-registry/1", "rows": REGISTRY["rows"]}
+    assert check_registry.lint_registry(rows, ROOT) == []
 
 
 def test_orphan_threat_fails():
@@ -64,4 +65,32 @@ def test_required_row_needs_binding():
 
 def test_valid_row_passes():
     row = _row(bindings=[{"repo": "o/r", "kind": "pytest", "ref": "tests/test_layering.py::test_clean_tree_passes"}])
+    assert _lint([row]) == []
+
+
+def test_foreign_repo_binding_fails():
+    row = _row(bindings=[{"repo": "other/foreign", "kind": "pytest", "ref": "tests/test_layering.py::test_real_tree_matches_baseline"}])
+    assert any("foreign repository" in f for f in _lint([row]))
+
+
+def test_helper_function_is_not_evidence():
+    row = _row(bindings=[{"repo": "o/r", "kind": "pytest", "ref": "tests/test_registry_lint.py::_row"}])
+    assert any("not a collectible" in f for f in _lint([row]))
+
+
+def test_nested_function_is_not_evidence(tmp_path):
+    test_file = ROOT / "tests" / "_tmp_nested_probe.py"
+    test_file.write_text(
+        "def outer():\n    def test_inner():\n        pass\n",
+        encoding="utf-8",
+    )
+    try:
+        row = _row(bindings=[{"repo": "o/r", "kind": "pytest", "ref": "tests/_tmp_nested_probe.py::test_inner"}])
+        assert any("not a collectible" in f for f in _lint([row]))
+    finally:
+        test_file.unlink()
+
+
+def test_collectable_test_passes():
+    row = _row(bindings=[{"repo": "o/r", "kind": "pytest", "ref": "tests/test_registry_lint.py::test_collectable_test_passes"}])
     assert _lint([row]) == []

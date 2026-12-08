@@ -20,8 +20,10 @@ lint enforces:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -46,34 +48,77 @@ REQUIRED_FIELDS = (
 PYTEST_REF = re.compile(r"^(?P<path>[^:]+?\.py)::(?P<test>[A-Za-z_][A-Za-z0-9_]*)$")
 
 
-def _binding_problems(binding: dict[str, Any], workflows_text: str, root: Path) -> list[str]:
+def _collectable_test(path: Path, test: str) -> bool:
+    """True when pytest would collect ``test`` from ``path``: a top-level (or Test-class
+    method) function whose name carries the test prefix. Helpers, nested functions and
+    commented-out code never count as evidence."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError:
+        return False
+    if not test.startswith("test"):
+        return False
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == test:
+            return True
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == test:
+                    return True
+    return False
+
+
+def local_repo(root: Path) -> str | None:
+    """The checkout's own 'owner/name', parsed from the origin remote; None when unknown."""
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"], cwd=root, capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        return None
+    m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", proc.stdout.strip())
+    return m.group(1) if m else None
+
+
+def _binding_problems(
+    binding: dict[str, Any], workflows_text: str, root: Path, local: str | None
+) -> list[str]:
     problems: list[str] = []
     if not binding.get("repo"):
         problems.append("binding lacks a repository qualifier")
     kind = binding.get("kind")
     ref = binding.get("ref", "")
+    foreign = local is not None and binding.get("repo") not in (None, "", local)
+    if foreign and kind in ("pytest", "script", "job"):
+        problems.append(
+            f"binding names foreign repository {binding.get('repo')!r}: executable evidence "
+            f"cannot be verified by this lint (checkout is {local!r}); cross-repository evidence "
+            "belongs in the row's 'evidence' text"
+        )
+        return problems
     if kind == "pytest":
         m = PYTEST_REF.match(ref)
         if not m:
             problems.append(f"pytest binding {ref!r} is not '<path>::<test>'")
-        else:
+        elif not foreign:
             path = root / m.group("path")
             if not path.is_file():
                 problems.append(f"pytest binding {ref!r}: file does not exist")
-            elif f"def {m.group('test')}(" not in path.read_text(encoding="utf-8"):
-                problems.append(f"pytest binding {ref!r}: no such test function in the file")
+            elif not _collectable_test(path, m.group("test")):
+                problems.append(
+                    f"pytest binding {ref!r}: not a collectible pytest test in the file"
+                )
     elif kind == "job":
-        if not re.search(rf"\n  {re.escape(ref)}:\s*\n", workflows_text):
+        if not foreign and not re.search(rf"\n  {re.escape(ref)}:\s*\n", workflows_text):
             problems.append(f"job binding {ref!r}: not a job key in any workflow file")
     elif kind == "script":
-        if not (root / ref).is_file():
+        if not foreign and not (root / ref).is_file():
             problems.append(f"script binding {ref!r}: file does not exist")
     else:
         problems.append(f"binding kind {kind!r} unknown (expected pytest|job|script)")
     return problems
 
 
-def lint_registry(registry: dict[str, Any], root: Path) -> list[str]:
+def lint_registry(registry: dict[str, Any], root: Path, local: str | None = None) -> list[str]:
     failures: list[str] = []
     if registry.get("schema") != SCHEMA_ID:
         failures.append(f"registry schema is {registry.get('schema')!r}, expected {SCHEMA_ID!r}")
@@ -83,6 +128,8 @@ def lint_registry(registry: dict[str, Any], root: Path) -> list[str]:
     workflows_text = "\n".join(
         p.read_text(encoding="utf-8") for p in sorted(root.glob(".github/workflows/*.yml"))
     )
+    if local is None:
+        local = local_repo(root)
     seen: set[str] = set()
     for i, row in enumerate(rows):
         label = row.get("id", f"row[{i}]")
@@ -116,7 +163,7 @@ def lint_registry(registry: dict[str, Any], root: Path) -> list[str]:
         if row.get("required") is True and not bindings:
             failures.append(f"{label}: required row has no bindings to executed controls")
         for binding in bindings:
-            for problem in _binding_problems(binding, workflows_text, root):
+            for problem in _binding_problems(binding, workflows_text, root, local):
                 failures.append(f"{label}: {problem}")
     return failures
 
