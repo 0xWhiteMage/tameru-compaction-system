@@ -36,3 +36,15 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# compress_context.py is the legacy monolith the strangler decomposition
+# dismantles module by module; its E7 style debt (semicolon compaction,
+# single-letter scan variables, lambda assignments) is recorded here rather
+# than churned out of a shipping engine. The ignore is scoped to exactly
+# those debt codes in exactly that file: new violations of any other rule
+# anywhere — and any E7 violation in any other file — still fail the lint.
+"src/tameru/compress_context.py" = ["E702", "E731", "E741"]
+# pytest files put sys.path bootstrapping and sectioned imports before their
+# engine imports by design; E402 would flag the idiom, not a problem.
+"tests/**" = ["E402"]

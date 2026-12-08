@@ -8,14 +8,12 @@ F4 (forged engine chrome surviving) is a fabrication/authority bug; F5
 """
 from __future__ import annotations
 
-import json
 
 import pytest
 
 from tameru.compress_context import (
     compress_context,
     contains_secret,
-    retrieve,
     segment_blocks,
     _fold_lines_with_provenance,
     _is_trust_risk_line,
