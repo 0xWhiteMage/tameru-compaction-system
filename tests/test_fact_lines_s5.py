@@ -1699,4 +1699,3 @@ def test_fact_floor_restores_scoped_setting_when_its_chain_survives():
     text = "\n".join(lines[:15] + body + lines[15:])
     result = compress_context(text, "production", ccr=False, citations=False)
     assert "batch_color = green550" in result.compressed_text
-
