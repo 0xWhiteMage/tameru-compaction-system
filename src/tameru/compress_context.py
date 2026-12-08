@@ -56,13 +56,13 @@ from .error_lines import (
     _OUTCOME_ANOMALY_RE,
     _OUTCOME_ERR_NEAR_RE,
     _outcome_is_error_line,
-    _outcome_is_doc_link_line,
-    _outcome_is_frame_line,
+    _outcome_is_doc_link_line as _outcome_is_doc_link_line,
+    _outcome_is_frame_line as _outcome_is_frame_line,
 )
 from .folding import fold_lossless, json_brief, mask_template
 from .format_adapters import FILLER_WORDS
 from .gap_kind import call_gap_marker, gap_accepts_kind
-from .markers import REDACTED_MARKER, marker_name as _marker_name
+from .markers import REDACTED_MARKER
 from .industrial import (
     IndustrialLimits,
     IndustrialResult,
@@ -72,13 +72,13 @@ from .industrial import (
 from .structured_reports import REPORT_FORMATS, loads_for_rewrite, report_format
 from .supersession import (
     apply_supersession,
-    _append_scoped,
+    _append_scoped as _append_scoped,
     _assignments,
     _ASSIGN_RE,
     _begin_scan_cache,
     _end_scan_cache,
     _comment_only_value,
-    _document_headers,
+    _document_headers as _document_headers,
     _document_scopes,
     _confirmed_settings_scopes,
     _distinctive_key,
@@ -92,7 +92,7 @@ from .unicode_profile import (
     count_token_units,
     script_of,
     search_units,
-    token_units,
+    token_units as token_units,
     unicode_safety_counts,
 )
 
@@ -114,7 +114,7 @@ except Exception:
 # pyproject.toml and src/tameru/__init__.py.
 ENGINE_VERSION = "1.10.0"
 
-from .content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
+from .content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo  # noqa: E402
 
 # S7: the scored-blocks memo is byte-capped too, under its own budget.
 _SCORED = ContentCache(max_bytes=16 << 20, stable_weight=True)
@@ -3021,7 +3021,6 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         stripped_last[_ln.strip()] = _i
     out_pos: dict[int, int] = {}
     str_start = -1
-    str_delim = '"""'
     for i, ln in enumerate(parts):
         out_pos[i] = len(out)
         in_s = inside_basic or inside_literal
