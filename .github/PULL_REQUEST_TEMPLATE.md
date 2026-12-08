@@ -21,6 +21,13 @@ Fixes #
 - [ ] Refactor (no behaviour change; the golden corpus is unchanged)
 - [ ] Tooling or CI
 
+## Scope
+
+- Target branch: `main` <!-- or the branch agreed with the maintainer -->
+- Non-goals: <!-- what this PR deliberately does not do -->
+- Risk tier: <!-- low / medium / high — the maintainer confirms -->
+- Acceptance criteria: <!-- the observable outcomes that show this is done -->
+
 ## Changes made
 
 <!-- File paths and what changed in each. -->
@@ -33,6 +40,12 @@ Fixes #
 
 1.
 2.
+
+## Compatibility and rollback
+
+- Behaviour or default changes: <!-- none, or what changes for existing callers -->
+- Migration / rollback: <!-- how to undo this, or N/A -->
+- Missing tests or limits of this change: <!-- or N/A -->
 
 ## Checklist
 
@@ -70,6 +83,11 @@ Fixes #
 
 - [ ] I updated the README, `docs/` or docstrings if behaviour or options changed, or N/A
 - [ ] I added a line under `[Unreleased]` in the CHANGELOG, or N/A
+
+## Review notes
+
+- Evidence links: <!-- CI runs, benchmark results, measurement files -->
+- Outstanding decisions or questions for the maintainer:
 
 ## Screenshots or logs
 
