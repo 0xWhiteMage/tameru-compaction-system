@@ -1,0 +1,12 @@
+# Files checked by `mypy --strict` in addition to every new package under src/tameru/*/.
+# The CI checker scripts are held to strict typing so the protected evaluator's own code
+# cannot decay. Add paths here only; removing a path to silence a type error fails review.
+scripts/check_required_checks.py
+scripts/check_workflows.py
+scripts/check_no_secrets.py
+scripts/check_ruff_baseline.py
+scripts/run_mypy_strict.py
+scripts/run_pip_audit.py
+scripts/check_dag.py
+scripts/check_registry.py
+scripts/check_agent_fixtures.py
