@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import tameru.compress_context as cc
+import tameru.core.legacy_ccr as ccr
 
 
 def _java_case():
@@ -87,7 +88,8 @@ def test_ccr_store_called_once_per_call(tmp_path, monkeypatch):
         calls.append(1)
         return real_store(caller_text, ccr_dir)
 
-    monkeypatch.setattr(cc, "_ccr_store", spy)
+    monkeypatch.setattr(ccr, "_ccr_store", spy)  # owner module: normal path resolves here
+    monkeypatch.setattr(cc, "_ccr_store", spy)  # reuse-defer path stores through compress_context
 
     monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
     cc.compress_context(text, ccr=True, ccr_dir=tmp_path / "a", **COMMON)
@@ -123,7 +125,8 @@ def test_auto_strategy_stores_once(tmp_path, monkeypatch):
         calls.append(1)
         return real_store(caller_text, ccr_dir)
 
-    monkeypatch.setattr(cc, "_ccr_store", spy)
+    monkeypatch.setattr(ccr, "_ccr_store", spy)  # owner module: normal path resolves here
+    monkeypatch.setattr(cc, "_ccr_store", spy)  # reuse-defer path stores through compress_context
     monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
     result = cc.compress_context(
         text, ccr=True, ccr_dir=tmp_path / "a", strategy="auto", **COMMON
@@ -140,7 +143,8 @@ def test_store_failure_falls_through(tmp_path, monkeypatch):
     def boom(caller_text, ccr_dir):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cc, "_ccr_store", boom)
+    monkeypatch.setattr(ccr, "_ccr_store", boom)  # owner module: normal path resolves here
+    monkeypatch.setattr(cc, "_ccr_store", boom)  # reuse-defer path stores through compress_context
 
     monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
     a = cc.compress_context(text, ccr=True, ccr_dir=tmp_path / "a", **COMMON)

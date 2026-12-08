@@ -9,10 +9,9 @@ re-exports the exact legacy surface.
 import re
 import unicodedata
 
-from ..foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS, content_memo
+from ..foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS
 from ..foundation.scan_cache import _RX_LINE_CAP, _scan_line_cached
 from ..foundation.text import GUTTER_RE, strip_ansi
-from ..foundation.version import ENGINE_VERSION
 from .secrets import _contains_secret_cached, _secret_scan
 
 _FENCE_RUN_RE = re.compile(r"(`{3,}|~{3,})")

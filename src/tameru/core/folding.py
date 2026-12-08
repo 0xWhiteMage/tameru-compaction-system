@@ -34,7 +34,7 @@ from ..analysis.mask import (
     _M_PATH as _M_PATH,
     _M_SQ as _M_SQ,
     _M_TS as _M_TS,
-    _UUID_RE as _M_UUID,
+    _UUID_RE as _M_UUID,  # noqa: F401 — re-exported by the flat folding shim
     _volatile as _volatile,
     mask_template as mask_template,
     mask_template_uncached as mask_template_uncached,

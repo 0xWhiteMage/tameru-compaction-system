@@ -13,11 +13,9 @@ import stat
 import time
 import hashlib
 import json
-import re
 from typing import Any, Iterable, Optional, cast
 
 from ..foundation.limits import IndustrialResult
-from ..foundation.version import ENGINE_VERSION
 from .classify import _is_level_error_line
 
 
