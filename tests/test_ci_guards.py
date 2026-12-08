@@ -106,6 +106,56 @@ def test_evaluator_rejects_truncated_checkruns_page():
     assert any("truncated" in f for f in failures)
 
 
+def _run_checks(run_id: str, conclusion: str = "success") -> dict:
+    """Check-run payload whose every leg belongs to one workflow run."""
+    runs = []
+    i = 0
+    for spec in EXPECTED["jobs"].values():
+        for name in spec["check_runs"]:
+            i += 1
+            runs.append({
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "html_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{i}",
+            })
+    return {"total_count": len(runs), "check_runs": runs}
+
+
+def test_evaluator_ignores_cancelled_duplicate_from_superseded_run():
+    # Concurrency cancels an older same-SHA workflow run; its cancelled legs must
+    # not fail the current run's aggregator.
+    current = _run_checks("111")
+    superseded = _run_checks("222", conclusion="cancelled")
+    checks = {
+        "total_count": len(current["check_runs"]) + len(superseded["check_runs"]),
+        "check_runs": current["check_runs"] + superseded["check_runs"],
+    }
+    failures = check_required_checks.evaluate(
+        EXPECTED, _needs(), checks, "pull_request", run_id="111")
+    assert failures == []
+    # Without run binding the same payload still fails — the filter is the fix.
+    assert check_required_checks.evaluate(EXPECTED, _needs(), checks, "pull_request")
+
+
+def test_evaluator_still_rejects_cancelled_leg_in_current_run():
+    checks = _run_checks("111")
+    checks["check_runs"][0]["conclusion"] = "cancelled"
+    failures = check_required_checks.evaluate(
+        EXPECTED, _needs(), checks, "pull_request", run_id="111")
+    assert failures
+
+
+def test_evaluator_run_binding_does_not_hide_missing_leg():
+    # A leg that only ran in a superseded workflow run is still missing for the
+    # current run: binding must not turn foreign evidence into coverage.
+    checks = _run_checks("222")
+    failures = check_required_checks.evaluate(
+        EXPECTED, _needs(), checks, "pull_request", run_id="111")
+    assert failures
+    assert any("missing" in f for f in failures)
+
+
 def test_evaluator_rejects_attribution_skip_on_pr():
     needs = _needs()
     needs["attribution"]["result"] = "skipped"
