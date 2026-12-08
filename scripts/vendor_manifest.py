@@ -76,7 +76,7 @@ _DATA_SUFFIXES = {".json"}
 # Licence/notice files from the repository root that travel with the bundle.
 _REPO_FILES = ("LICENSE", "NOTICE")
 # Host-owned names recorded in the manifest outside digest parity.
-HOST_OWNED = ("__init__.py", "VENDORED.json")
+HOST_OWNED = ("__init__.py", "__main__.py", "VENDORED.json")
 
 _PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

@@ -326,3 +326,121 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("manifests stamped: ['plugin.yaml']", out)
         # A dry run writes nothing.
         self.assertIn("Tameru 0.0.1", self.manifest.read_text(encoding="utf-8"))
+
+
+class StampOnlyProtectionTests(unittest.TestCase):
+    """--stamp-only means glue-only: no module copying, no pruning, ever."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name) / "glue"
+        self.target.mkdir()
+        (self.target / "__init__.py").write_text("# glue\n", encoding="utf-8")
+        (self.target / "engine_hook.py").write_text("# harness glue module\n", encoding="utf-8")
+        (self.target / "plugin.yaml").write_text(
+            "description: uses Tameru 0.0.1 engine\n", encoding="utf-8")
+        # a pre-existing VENDORED.json recording files that are not in the glue dir
+        (self.target / "VENDORED.json").write_text(json.dumps({
+            "schema": "tameru.vendor-manifest/1",
+            "files": [{"path": "old_module.py", "owner": "engine",
+                       "sha256": "0" * 64, "size": 1}],
+        }), encoding="utf-8")
+
+    def test_stamp_only_write_keeps_glue_and_sidecar(self):
+        code, out, _ = _run(str(self.target), "--manifest", "plugin.yaml", "--stamp-only")
+        self.assertEqual(code, 0)
+        self.assertTrue((self.target / "engine_hook.py").is_file())
+        self.assertTrue((self.target / "__init__.py").is_file())
+
+    def test_stamp_only_check_reports_no_stale(self):
+        code, out = self._check("--manifest", "plugin.yaml")
+        self.assertNotIn("stale", out)
+
+    def _check(self, *extra: str) -> tuple[int, str]:
+        code, out, _ = _run(str(self.target), "--stamp-only", "--check", *extra)
+        return code, out
+
+
+class MainPyOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name) / "tameru"
+        self.target.mkdir()
+
+    def _synced_target(self) -> None:
+        code, _, err = _run(str(self.target))
+        assert code == 0, err
+
+    def test_root_main_py_is_never_removed(self):
+        self._synced_target()
+        (self.target / "__main__.py").write_text("# harness entry\n", encoding="utf-8")
+        code, out, _ = _run(str(self.target), "--check")
+        self.assertNotIn("__main__.py", out.replace("src/tameru", ""))
+        code2, _, _ = _run(str(self.target))
+        self.assertTrue((self.target / "__main__.py").is_file())
+
+    def test_nested_main_py_is_stale_upstream_owned(self):
+        self._synced_target()
+        sub = self.target / "sub"
+        sub.mkdir()
+        (sub / "__main__.py").write_text("# not harness-owned\n", encoding="utf-8")
+        code, out, _ = _run(str(self.target), "--check")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("stale" in line and "__main__.py" in line for line in out.splitlines()))
+
+
+class DirtyTreeRefusalTests(unittest.TestCase):
+    def test_unclean_export_tree_refuses_sync(self):
+        # Only meaningful inside a real checkout; skipped in exported trees.
+        if not (sync.REPO_ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        dirty = sync.vm.export_dirty_lines(sync.REPO_ROOT)
+        if not dirty:
+            self.skipTest("export tree is clean; refusal path covered by vendor-manifest tests")
+        target = Path(tempfile.mkdtemp())
+        (target / "__init__.py").write_text("# glue\n", encoding="utf-8")
+        code, _, err = _run(str(target))
+        self.assertEqual(code, 2)
+        self.assertIn("unclean export tree", err)
+
+
+class AttributionRefusalUnitTests(unittest.TestCase):
+    """The refusal path itself, independent of the checkout's state."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name) / "tameru"
+        self.target.mkdir()
+        (self.target / "__init__.py").write_text("# glue\n", encoding="utf-8")
+
+    def _with_dirty(self, lines):
+        original = sync.vm.export_dirty_lines
+        sync.vm.export_dirty_lines = lambda root: lines
+        self.addCleanup(setattr, sync.vm, "export_dirty_lines", original)
+
+    def test_dirty_lines_refuse_write_sync(self):
+        if not (sync.REPO_ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        self._with_dirty([" M src/tameru/compress_context.py"])
+        code, _, err = _run(str(self.target))
+        self.assertEqual(code, 2)
+        self.assertIn("unclean export tree", err)
+
+    def test_dirty_lines_refuse_check(self):
+        if not (sync.REPO_ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        self._with_dirty(["?? src/tameru/newmodule.py"])
+        code, _, err = _run(str(self.target), "--check")
+        self.assertEqual(code, 2)
+        self.assertIn("unclean export tree", err)
+
+    def test_git_failure_refuses_sync(self):
+        if not (sync.REPO_ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        self._with_dirty(None)
+        code, _, err = _run(str(self.target))
+        self.assertEqual(code, 2)
+        self.assertIn("git status failed", err)

@@ -65,7 +65,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "src" / "tameru"
 
 # Files the harness owns inside the vendored directory itself.
-_HOST_OWNED = {"__init__.py", "VENDORED.json"}
+# Root-level only: a nested ``sub/__main__.py`` is upstream-owned package code.
+_HOST_OWNED = {"__init__.py", "__main__.py", "VENDORED.json"}
 
 
 def _load_vendor_manifest():
@@ -77,6 +78,22 @@ def _load_vendor_manifest():
 
 
 vm = _load_vendor_manifest()
+
+
+def _attribution_problems() -> list[str]:
+    """Dirty or untracked exportable state that would misattribute the sync.
+
+    The sync copies working-tree bytes but stamps VENDORED.json with the HEAD
+    commit, so anything uncommitted in the export scopes makes the recorded
+    provenance a lie. Mirrors the generation-side invariant in
+    scripts/vendor_manifest.py.
+    """
+    if not (REPO_ROOT / ".git").exists():
+        return []
+    dirty = vm.export_dirty_lines(REPO_ROOT)
+    if dirty is None:
+        return ["git status failed inside the checkout; cannot verify the export tree is clean"]
+    return dirty
 
 
 def _upstream_version() -> str:
@@ -187,18 +204,27 @@ def _manifest_paths(target: Path, entries: list[str] | None) -> list[Path]:
 def _check(target: Path, entries: list[str] | None, stamp_only: bool,
            profile: str) -> int:
     """Read-only drift check. Prints a list of differences, returns 0 or 1."""
+    attribution = _attribution_problems()
+    if attribution:
+        print("error: refusing to check from an unclean export tree; commit or remove "
+              "uncommitted export-relevant state first:", file=sys.stderr)
+        for line in attribution[:10]:
+            print(f"  {line}", file=sys.stderr)
+        return 2
     version = _upstream_version()
     problems: list[str] = []
     wanted = _wanted(profile, stamp_only)
-    prev = _prev_vendored(target)
+    prev = set() if stamp_only else _prev_vendored(target)
     for rel, src in wanted.items():
         dst = target / rel
         if not dst.is_file():
             problems.append(f"missing:  {rel} (upstream file absent from target)")
         elif _read_lf(dst) != _read_lf(src):
             problems.append(f"differs:  {rel} (content differs from upstream)")
-    for rel in _stale(target, wanted, prev):
-        problems.append(f"stale:    {rel} (no longer upstream; a sync would remove it)")
+    if not stamp_only:
+        # stamp-only means glue-only: no modules are copied, so nothing can be stale.
+        for rel in _stale(target, wanted, prev):
+            problems.append(f"stale:    {rel} (no longer upstream; a sync would remove it)")
     if not stamp_only:
         sidecar = target / "VENDORED.json"
         expected = _expected_vendored_json(profile)
@@ -278,10 +304,18 @@ def main(argv: list[str] | None = None) -> int:
         if hit:
             print(f"error: refusing to sync a denylisted engine: {hit}", file=sys.stderr)
             return 2
+        attribution = _attribution_problems()
+        if attribution:
+            print("error: refusing to sync from an unclean export tree; the vendored "
+                  "provenance would misattribute uncommitted bytes to the HEAD commit. "
+                  "Commit or remove export-relevant state first:", file=sys.stderr)
+            for line in attribution[:10]:
+                print(f"  {line}", file=sys.stderr)
+            return 2
 
     version = _upstream_version()
     wanted = _wanted(args.profile, args.stamp_only)
-    prev = _prev_vendored(target)
+    prev = set() if args.stamp_only else _prev_vendored(target)
     changed = []
     for rel, src in wanted.items():
         dst = target / rel
@@ -293,8 +327,9 @@ def main(argv: list[str] | None = None) -> int:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(payload)
 
-    # Remove stale vendored files that no longer exist upstream.
-    stale = _stale(target, wanted, prev)
+    # Remove stale vendored files that no longer exist upstream. Stamp-only
+    # syncs copy no modules, so nothing can be stale and no pruning happens.
+    stale = [] if args.stamp_only else _stale(target, wanted, prev)
     for rel in stale:
         if not args.dry_run:
             (target / rel).unlink()
