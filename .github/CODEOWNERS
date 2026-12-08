@@ -11,3 +11,24 @@
 /SECURITY.md                          @0xWhiteMage
 /LICENSE                              @0xWhiteMage
 /NOTICE                               @0xWhiteMage
+# Protected evaluator surface (CI gates): changing these changes what "green" means.
+/AGENT_CONTRACT.md                    @0xWhiteMage
+/tests/registry.json                  @0xWhiteMage
+/tests/test_layering.py               @0xWhiteMage
+/tests/test_ci_guards.py              @0xWhiteMage
+/tests/agent_contract/                @0xWhiteMage
+/scripts/ci_expected_checks.json      @0xWhiteMage
+/scripts/check_required_checks.py     @0xWhiteMage
+/scripts/check_workflows.py           @0xWhiteMage
+/scripts/workflow_allow.json          @0xWhiteMage
+/scripts/check_no_secrets.py          @0xWhiteMage
+/scripts/secret_scan_baseline.json    @0xWhiteMage
+/scripts/check_ruff_baseline.py       @0xWhiteMage
+/scripts/ruff_baseline.json           @0xWhiteMage
+/scripts/run_mypy_strict.py           @0xWhiteMage
+/scripts/mypy_strict_paths.txt        @0xWhiteMage
+/scripts/run_pip_audit.py             @0xWhiteMage
+/scripts/check_dag.py                 @0xWhiteMage
+/scripts/dag_module_map.json          @0xWhiteMage
+/scripts/dag_baseline.json            @0xWhiteMage
+/scripts/check_registry.py            @0xWhiteMage
