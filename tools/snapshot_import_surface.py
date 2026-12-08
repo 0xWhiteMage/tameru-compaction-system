@@ -89,30 +89,52 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.assert_identical:
         baseline = json.loads(Path(args.assert_identical).read_text(encoding="utf-8"))
-        if baseline != snap:
-            before_mods = baseline.get("modules", {})
-            after_mods = snap.get("modules", {})
-            diffs: list[str] = []
-            for dotted in sorted(set(before_mods) | set(after_mods)):
-                if before_mods.get(dotted) != after_mods.get(dotted):
-                    diffs.append(dotted)
-            print(f"import surface CHANGED in {len(diffs)} module(s):", file=sys.stderr)
-            for dotted in diffs[:20]:
-                b, a = before_mods.get(dotted, {}), after_mods.get(dotted, {})
-                for key in ("public", "private"):
-                    added = sorted(set(a.get(key, [])) - set(b.get(key, [])))
-                    removed = sorted(set(b.get(key, [])) - set(a.get(key, [])))
-                    for n in added:
-                        print(f"  {dotted}: +{n} (added {key[:-1]})", file=sys.stderr)
-                    for n in removed:
-                        print(f"  {dotted}: -{n} (removed {key[:-1]})", file=sys.stderr)
-                for name in sorted(set(b.get("owners", {})) | set(a.get("owners", {}))):
-                    if b.get("owners", {}).get(name) != a.get("owners", {}).get(name):
-                        print(f"  {dotted}.{name}: owner "
-                              f"{b.get('owners', {}).get(name)!r} -> {a.get('owners', {}).get(name)!r}",
-                              file=sys.stderr)
+        # Strangler-move semantics: the layered packages (foundation/, core/, and
+        # their future siblings) are EXPECTED to grow as moves land — new modules
+        # appear, package __init__ objects gain submodule attributes, and moved
+        # symbols change their recorded owner to the layered module (that change
+        # IS the per-shim identity proof: shim.f is pkg.f). The invariant under
+        # test is the PRE-V2 FLAT surface: no name added or removed in any module
+        # the baseline records outside the layered packages, and no owner change
+        # whose destination is not a layered package.
+        layered = ("tameru.foundation", "tameru.core")
+
+        def is_layered(dotted: str) -> bool:
+            return any(dotted == pkg or dotted.startswith(pkg + ".") for pkg in layered)
+
+        viol: list[str] = []
+        before_mods = baseline.get("modules", {})
+        after_mods = snap.get("modules", {})
+        for dotted in sorted(set(before_mods) | set(after_mods)):
+            if is_layered(dotted):
+                continue  # layered growth is the exercise itself
+            if dotted not in before_mods:
+                viol.append(f"{dotted}: new module outside the layered packages")
+                continue
+            if dotted not in after_mods:
+                viol.append(f"{dotted}: module missing")
+                continue
+            b, a = before_mods[dotted], after_mods[dotted]
+            for key in ("public", "private"):
+                added = sorted(set(a.get(key, [])) - set(b.get(key, [])))
+                removed = sorted(set(b.get(key, [])) - set(a.get(key, [])))
+                for n in added:
+                    viol.append(f"{dotted}: +{n} (added {key[:-1]} in flat surface)")
+                for n in removed:
+                    viol.append(f"{dotted}: -{n} (removed {key[:-1]} from flat surface)")
+            for name in sorted(set(b.get("owners", {})) | set(a.get("owners", {}))):
+                bo = b.get("owners", {}).get(name)
+                ao = a.get("owners", {}).get(name)
+                if bo != ao and not (ao and is_layered(ao)):
+                    viol.append(f"{dotted}.{name}: owner {bo!r} -> {ao!r} (not a layered relocation)")
+        if viol:
+            print(f"import surface VIOLATED ({len(viol)}):", file=sys.stderr)
+            for v in viol[:30]:
+                print(f"  {v}", file=sys.stderr)
             return 1
-        print(f"import surface identical ({len(snap['modules'])} modules)")
+        grown = sorted(d for d in set(after_mods) - set(before_mods) if is_layered(d))
+        note = f", +{len(grown)} layered module(s)" if grown else ""
+        print(f"import surface holds ({len(after_mods)} modules{note})")
         return 0
 
     if args.out:

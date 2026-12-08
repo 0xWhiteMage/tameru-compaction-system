@@ -108,9 +108,10 @@ try:
     DEFAULT_CCR_DIR = Path.home() / ".tameru" / "cache" / "context-compress-ccr"
 except Exception:
     DEFAULT_CCR_DIR = Path(tempfile.gettempdir()) / ".tameru" / "cache" / "context-compress-ccr"
-# Engine release this module ships in; the release bump keeps it in step with
-# pyproject.toml and src/tameru/__init__.py.
-ENGINE_VERSION = "1.10.0"
+# Engine release this module ships in; the declaration moved to
+# tameru.foundation.version in the strangler decomposition (S1.1). Binding it
+# here keeps the module surface unchanged.
+from .foundation.version import ENGINE_VERSION
 
 from .content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
 
