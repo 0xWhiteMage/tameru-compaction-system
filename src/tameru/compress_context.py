@@ -67,7 +67,7 @@ from .foundation.text import (
     _FAST_ACCOUNTING_DELETE,
     _FAST_ACCOUNTING_PUNCT as _FAST_ACCOUNTING_PUNCT,
     _SENTENCE_BREAK_RE as _SENTENCE_BREAK_RE,
-    _nfkc,
+    _nfkc as _nfkc,
     _prose_key,
     _split_cjk_edges as _split_cjk_edges,
     _split_prose_sentences,
@@ -166,7 +166,7 @@ from .foundation.version import ENGINE_VERSION
 from .foundation.content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
 
 from .foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS, _QUERY_MEMO_CHARS as _QUERY_MEMO_CHARS
-from .foundation.scan_cache import _scan_line_cached
+from .foundation.scan_cache import _scan_line_cached as _scan_line_cached
 from .foundation.text import _norm_newlines
 from .analysis.terms import (
     _CAMEL_RE as _CAMEL_RE,
@@ -198,6 +198,86 @@ from .analysis.terms import (
     _term_test as _term_test,
     _topic_terms as _topic_terms,
     FILLER_WORDS as FILLER_WORDS,
+)
+from .core.fingerprints import (
+    _FACT_ASSIGN_RE as _FACT_ASSIGN_RE,
+    _FACT_FLOOR_MAX_LINES as _FACT_FLOOR_MAX_LINES,
+    _FACT_INLINE_EQ_RE as _FACT_INLINE_EQ_RE,
+    _FACT_KEY as _FACT_KEY,
+    _FACT_KEY_HEAD as _FACT_KEY_HEAD,
+    _FACT_OFF as _FACT_OFF,
+    _FACT_PROTECT_FP_MAX as _FACT_PROTECT_FP_MAX,
+    _FACT_VALUE_ALNUM_RE as _FACT_VALUE_ALNUM_RE,
+    _PROGRESS_RE as _PROGRESS_RE,
+    _block_fingerprint as _block_fingerprint,
+    _dup_fp as _dup_fp,
+    _fact_dense as _fact_dense,
+    _fact_lines_key as _fact_lines_key,
+    _fact_lines_uncached as _fact_lines_uncached,
+    _fact_parts as _fact_parts,
+    _fact_protected_set as _fact_protected_set,
+    _fact_summary_lines as _fact_summary_lines,
+    _lines_digest_key as _lines_digest_key,
+    _log_fingerprint as _log_fingerprint,
+    _log_fingerprint_uncached as _log_fingerprint_uncached,
+    _protected_fact_lines as _protected_fact_lines,
+    _protected_facts_lines as _protected_facts_lines,
+)
+from .core.classify import (
+    _ACCESS_LOG_LINE_RE as _ACCESS_LOG_LINE_RE,
+    _BUILD_NOISE_RE as _BUILD_NOISE_RE,
+    _CALL_FRAME_RE as _CALL_FRAME_RE,
+    _CL_CHAT_ANY_RE as _CL_CHAT_ANY_RE,
+    _CL_CHAT_RE as _CL_CHAT_RE,
+    _CL_CHAT_TAG_RE as _CL_CHAT_TAG_RE,
+    _CL_COMMENT_RE as _CL_COMMENT_RE,
+    _CL_DEFINITION_RE as _CL_DEFINITION_RE,
+    _CL_FENCE_RE as _CL_FENCE_RE,
+    _CL_HEADING_RE as _CL_HEADING_RE,
+    _CL_IMPORT_RE as _CL_IMPORT_RE,
+    _CL_JSON_KEY_RE as _CL_JSON_KEY_RE,
+    _CL_LIST_RE as _CL_LIST_RE,
+    _CL_LOGFMT_RE as _CL_LOGFMT_RE,
+    _CL_LOG_ANY_RE as _CL_LOG_ANY_RE,
+    _CL_LOG_RE as _CL_LOG_RE,
+    _CL_TABLE_RE as _CL_TABLE_RE,
+    _CL_TRACE_RE as _CL_TRACE_RE,
+    _COMPILING_RE as _COMPILING_RE,
+    _CRIT_LINE_RE as _CRIT_LINE_RE,
+    _FRAMEWORK_RE as _FRAMEWORK_RE,
+    _FRAME_START_RE as _FRAME_START_RE,
+    _KLOG_LINE_RE as _KLOG_LINE_RE,
+    _LEAD_ROLE_RE as _LEAD_ROLE_RE,
+    _LEAD_TS_RE as _LEAD_TS_RE,
+    _LETTERS_RE as _LETTERS_RE,
+    _PROGRESS_BAR_RE as _PROGRESS_BAR_RE,
+    _PROGRESS_WORD_RE as _PROGRESS_WORD_RE,
+    _REDIS_LINE_RE as _REDIS_LINE_RE,
+    _SYSLOG_PREFIX_RE as _SYSLOG_PREFIX_RE,
+    _WARN_LEVEL_RE as _WARN_LEVEL_RE,
+    _WEAK_CODE_RE as _WEAK_CODE_RE,
+    _WEAK_EXCLUDE_RE as _WEAK_EXCLUDE_RE,
+    _WEAK_EXITED_RE as _WEAK_EXITED_RE,
+    _WEAK_FAILED_TO_RE as _WEAK_FAILED_TO_RE,
+    _WEAK_FAILURE_WORD_RE as _WEAK_FAILURE_WORD_RE,
+    _WEAK_HTTP_5XX_RE as _WEAK_HTTP_5XX_RE,
+    _WEAK_LINE_HINT_RE as _WEAK_LINE_HINT_RE,
+    _WEAK_STATUS_RE as _WEAK_STATUS_RE,
+    _WEAK_STRUCT_LEVEL_RE as _WEAK_STRUCT_LEVEL_RE,
+    _cl_logfmt_pairs as _cl_logfmt_pairs,
+    _crit_scan_start as _crit_scan_start,
+    _is_build_noise_line as _is_build_noise_line,
+    _is_collapse_only_block as _is_collapse_only_block,
+    _is_critical_line as _is_critical_line,
+    _is_frame_line as _is_frame_line,
+    _is_framework_frame as _is_framework_frame,
+    _is_level_error_line as _is_level_error_line,
+    _is_progress_bar as _is_progress_bar,
+    _is_sink_noise as _is_sink_noise,
+    _is_trace_line as _is_trace_line,
+    _is_weak_failure_line as _is_weak_failure_line,
+    _lead_ts_end as _lead_ts_end,
+    classify_line as classify_line,
 )
 from .analysis.fingerprints import (
     _BRACKET_DENORM as _BRACKET_DENORM,
@@ -867,105 +947,20 @@ def _estimate_tokens(text: str) -> int:
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
-_CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
-_CL_FENCE_RE = re.compile(r"^(```|~~~)")
-_CL_TRACE_RE = re.compile(
-    r"^(Traceback|Caused by:|Error:|Exception:|[A-Za-z]+Error\b|at\s+\S+\(|\s*File\s+\".+\", line \d+"
-    # 1.10.0 (structure): per-language chain heads and frames. Packaged Java/.NET exception types,
-    # "Exception in thread", .NET "Unhandled exception." and "---> inner", Python chaining sentences,
-    # Go goroutines and panics, JS "at fn (file:line:col)" frames and "[cause]".
-    r"|Exception in thread\b|Unhandled exception\.|--->\s|Suppressed:|During handling of the above"
-    r"|The above exception was|goroutine \d+ \[|panic:|\[cause\]"
-    r"|from\s+\S+:\d+:in\s|[\w./-]+:\d+:in\s+[`']"
-    r"|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\}|Stack trace:$"
-    r"|(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*(?:Exception|Error)\b(?::|\s|$)"
-    r"|at\s+(?:async\s+)?(?:new\s+)?[^\s(]+\s\([^()\s]*:\d+:\d+\)|at\s+(?:async\s+)?\S+:\d+:\d+$)"
-)
-_CL_LOG_RE = re.compile(
-    r"^\[?(20\d\d-\d\d-\d\d|20\d\d/\d\d/\d\d[ T]\d\d:\d\d:\d\d|\d\d:\d\d:\d\d|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|INFO|WARN|WARNING|ERROR|DEBUG|TRACE|ERR|FAIL|FATAL|OK|(?:info|warn|fail|crit|dbug|trce):)\]?"
-)
-_CL_LOGFMT_RE = re.compile(
-    r"^(?:ts|time|timestamp|t)=[^\s]+(?:\s+level=[A-Za-z0-9_.]+|\s+.*\slevel=[A-Za-z0-9_.]+)"
-    r"|^level=[A-Za-z0-9_.]+(?:\s+(?:msg=|message=)|\s+.*\s(?:msg=|message=))"
-)
 
-def _cl_logfmt_pairs(t: str) -> int:
-    return len(re.findall(r"(?:^|\s)[A-Za-z_][A-Za-z0-9_.]*=", t))
-_CL_IMPORT_RE = re.compile(r"^(import|from)\s+|^#include\s+|^using\s+")
-_CL_DEFINITION_RE = re.compile(
-    r"^(def|class|async\s+def|function|const|let|var|public|private|protected|static|fn|func)\b"
-)
-_CL_LIST_RE = re.compile(r"^[-*+]\s+|\d+\.\s+")
-_CL_TABLE_RE = re.compile(r"^\|.*\|$")
-_CL_CHAT_RE = re.compile(r"^(User|Assistant|System|Tool|Developer):")
-_CL_CHAT_TAG_RE = re.compile(r"^\[(user|assistant|system|tool|developer)\]", re.IGNORECASE)
 # Perf: the two chat probes merge into one scan; the tag alternative keeps
 # its own (?i:) scope so the name alternative stays case-sensitive.
-_CL_CHAT_ANY_RE = re.compile("(?:" + _CL_CHAT_RE.pattern + ")|(?i:" + _CL_CHAT_TAG_RE.pattern + ")")
-_CL_JSON_KEY_RE = re.compile(r'^"[A-Za-z0-9_]+"\s*:')
-_CL_COMMENT_RE = re.compile(r"^(\/\/|#|\/\*|\*)")
 
 
-def _is_trace_line(line: str) -> bool:
-    """``classify_line(line) == "trace"`` without the checks that cannot win:
-    a heading starts with ``#`` and a fence with a backtick or tilde, which no
-    trace pattern can start with."""
-    t = line.strip()
-    return bool(t) and _CL_TRACE_RE.match(t) is not None
 
 
-_SYSLOG_PREFIX_RE = re.compile(
-    r"^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d\d:\d\d:\d\d \S+ [\w.@/()-]+(?:\[\d+\])?: "
-    r"|^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d) \S+ [\w.@/()-]+(?:\[\d+\])?: "
-    r"|^\[\s*\d+\.\d{3,}\] "
-)
 
 
-_KLOG_LINE_RE = re.compile(r"^[IWEF]\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ [\w.-]+:\d+\] ")
-_ACCESS_LOG_LINE_RE = re.compile(
-    r'^\S+ \S+ \S+ \[\d{1,2}/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4}\] "([A-Z]+) \S+ HTTP/[\d.]+" (\d)\d\d '
-)
-_REDIS_LINE_RE = re.compile(r"^\d+:[XCSM] \d{1,2} [A-Z][a-z]{2}(?: \d{4})? \d\d:\d\d:\d\d\.\d{3} ([.*#-]) ")
 # Perf: the five log-line probes all mean "log" — one compiled alternation
 # runs them in a single pass. Boolean use only; the capture groups of
 # _REDIS_LINE_RE / _ACCESS_LOG_LINE_RE are read through their own patterns.
-_CL_LOG_ANY_RE = re.compile(
-    "(?:" + ")|(?:".join(
-        p.pattern
-        for p in (_CL_LOG_RE, _SYSLOG_PREFIX_RE, _REDIS_LINE_RE, _KLOG_LINE_RE, _ACCESS_LOG_LINE_RE)
-    ) + ")"
-)
 
 
-def classify_line(line: str) -> str:
-    t = _nfkc(line.strip())  # 1.10.0: full-width text classifies as the ASCII it looks like
-    if not t:
-        return "blank"
-    if _CL_HEADING_RE.match(t):
-        return "heading"
-    if _CL_FENCE_RE.match(t):
-        return "fence"
-    if _CL_TRACE_RE.match(t):
-        return "trace"
-    if _CL_LOG_ANY_RE.match(t):
-        return "log"
-    if _CL_LOGFMT_RE.match(t) and _cl_logfmt_pairs(t) >= 3:
-        return "log"
-    if _CL_IMPORT_RE.match(t):
-        return "import"
-    if _CL_DEFINITION_RE.match(t):
-        return "definition"
-    if _CL_LIST_RE.match(t):
-        return "list"
-    if _CL_TABLE_RE.match(t):
-        return "table"
-    if _CL_CHAT_ANY_RE.match(t):
-        return "chat"
-    if t[:1] in "{[" or _CL_JSON_KEY_RE.match(t):
-        return "json"
-    if _CL_COMMENT_RE.match(t):
-        return "comment"
-    return "text"
 
 
 def _json_lines_parse(lines: list[str]) -> bool:
@@ -1035,14 +1030,6 @@ def _collapse_blanks(lines: list[str]) -> list[str]:
     return out
 
 
-_PROGRESS_RE = re.compile(
-    r"^\[?[=#_>\-*\s]{3,}\d{1,3}%[^\n]*$"
-    r"|^Compiling [\w-]+ v[\d.]+"
-    r"|^Downloading\b"
-    r"|^Downloading crates"
-    r"|^Pulling fs layer"
-    r"|^Step \d+/\d+",
-)
 
 _ERROR_RE = re.compile(
     r"error|ERROR|panic:|Caused by|Traceback|Exception|FAILED|fatal|FATAL"
@@ -1050,34 +1037,10 @@ _ERROR_RE = re.compile(
 )
 
 
-def _log_fingerprint_uncached(line: str) -> str | None:
-    """Template form of a log line: volatile fields -> placeholders.
-
-    Returns None for marker lines ([\u00d7N] ...) so re-running preprocessing
-    never re-collapses its own output markers (NTK idempotency invariant).
-    """
-    if line.lstrip().startswith(("[\u00d7", "[last] ")):
-        return None
-    stripped = _PROGRESS_RE.match(line.strip())
-    if stripped:
-        return None
-    # v1.4.0 (E10): volatile fields (ids, ips, timestamps, durations, quoted
-    # strings, paths) are masked before the digits, by the same function the
-    # error fingerprint uses.
-    # Access-log 2xx/3xx fold by method/status class; 4xx/5xx stay verbatim.
-    access = _ACCESS_LOG_LINE_RE.match(line.strip())
-    if access and access.group(2) in "45":
-        return None
-    s = mask_template(line[:_RX_LINE_CAP].lower())
-    if access:
-        s = f"{s[:220]} <{access.group(1)} {access.group(2)}xx>"
-    return s[:240] or None
 
 
 
 
-def _log_fingerprint(line: str) -> str:
-    return _scan_line_cached("logfp", line, lambda: _log_fingerprint_uncached(line))
 
 
 def _template_long_enough(line: str) -> bool:
@@ -1089,32 +1052,8 @@ def _template_long_enough(line: str) -> bool:
     return len(_DIGITS_RE.sub("#", " ".join(line[:_RX_LINE_CAP].lower().split()))) > 12
 
 
-_PROGRESS_BAR_RE = re.compile(r"(\[[=#>\-. ]*\]\s*)?\d{1,3}\s*(%|/\s*\d+)")
-_COMPILING_RE = re.compile(r"^Compiling [\w-]+ ")
-_PROGRESS_WORD_RE = re.compile(
-    r"\b(downloading|uploading|fetching|extracting|receiving|resolving|"
-    r"writing|counting|compressing|copying|processing|progress|"
-    r"pulling|installing|unpacking)\b",
-    re.IGNORECASE,
-)
-_LETTERS_RE = re.compile(r"[A-Za-z]")
 
 
-def _is_progress_bar(line: str) -> bool:
-    t = line.strip()
-    if not t:
-        return False
-    # (the pattern needs a literal "%" or "/": most lines have neither)
-    if ("%" in t or "/" in t) and _PROGRESS_BAR_RE.search(t):
-        has_progress_word = _PROGRESS_WORD_RE.search(t) is not None
-        for m in _PROGRESS_BAR_RE.finditer(t):
-            if "%" in m.group(0) or m.group(1) is not None:
-                return True
-            if has_progress_word:
-                return True
-            if not _LETTERS_RE.search(t.replace(m.group(0), "", 1)):
-                return True
-    return bool(_COMPILING_RE.match(t))
 
 
 # ---------------------------------------------------------------------------
@@ -1130,13 +1069,6 @@ def _is_progress_bar(line: str) -> bool:
 # ("Mar 14 12:00:03") and bare "HH:MM:SS[.mmm]", optionally bracketed. It
 # must not by itself make a line "critical" (E1) or a "critical line" for the
 # verifier (E3).
-_LEAD_TS_RE = re.compile(
-    r"^\s*[\[(]?(?:"
-    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
-    r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"
-    r"|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
-    r")[\])]?[ \t]*"
-)
 
 
 # Critical-line pre-computation (Baseline RAG-style): lines that carry
@@ -1147,42 +1079,17 @@ _LEAD_TS_RE = re.compile(
 # after up to two blanks and a "[" or "("): a line-leading timestamp is a log
 # prefix, not a fact. _is_critical_line() widens that to every leading
 # timestamp form and chat role labels.
-_CRIT_LINE_RE = re.compile(
-    r"\b(?:error|exception|traceback|fatal|critical)\b"   # error keywords
-    r"|\bconfig(?:uration)?\s*[=:]"                       # config assignments
-    r"|\b(?:port|host|user|password|url|token|key)\s*[=:]"  # key-value pairs
-    r"|(?<!^)(?<!^[ \t])(?<!^[ \t][ \t])(?<!^[\[(])(?<!^[ \t][\[(])"
-    r"\b20[2-3]\d-\d{2}-\d{2}\b"                          # dates (not line-leading)
-    r"|\b\d+\.\d+\.\d+(?:\.\d+)?\b",                      # version numbers
-    re.IGNORECASE,
-)
 
 
 # A leading chat role label ("User: ...", "Tool: ...") is a speaker tag, not a
 # `user:` key-value fact. The old buggy call (pos=2, case-sensitive) never
 # matched it either; IGNORECASE would, and boost every user turn.
-_LEAD_ROLE_RE = re.compile(r"[ \t]*(?:User|Assistant|System|Tool|Developer)[ \t]*:[ \t]*")
 
 
-def _lead_ts_end(line: str) -> int:
-    """Index just past a leading timestamp prefix (0 when there is none)."""
-    m = _LEAD_TS_RE.match(line)
-    return m.end() if m else 0
 
 
-def _crit_scan_start(line: str) -> int:
-    """Where a critical-line scan starts: after a leading timestamp and/or
-    chat role label, which are line prefixes rather than facts."""
-    pos = _lead_ts_end(line)
-    m = _LEAD_ROLE_RE.match(line, pos)
-    return m.end() if m else pos
 
 
-def _is_critical_line(line: str) -> bool:
-    """Does ``line`` carry an operational fact (error keyword, config or
-    key-value assignment, date, version)? A bare leading timestamp or chat
-    role label does not count (E1)."""
-    return _CRIT_LINE_RE.search(line, _crit_scan_start(line)) is not None
 
 
 # Level-tagged error lines. Case-sensitive on purpose: "error" in prose is not
@@ -1199,9 +1106,6 @@ _ERR_LEVEL_TAG_RE = re.compile(r"\[(?:ERROR|FATAL|CRITICAL|PANIC|FAIL(?:ED|URE)?
 
 
 
-def _is_level_error_line(line: str) -> bool:
-    """A level-tagged ERROR/FATAL/CRITICAL/PANIC/FAIL* log line."""
-    return _ERR_LEVEL_RE.search(_without_zero_counts(_nfkc(line[:_RX_LINE_CAP]))) is not None
 
 
 # Every way a line can be an error line contains one of these literals (the
@@ -1252,7 +1156,6 @@ _PINNED_BLOCK_TEXTS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("t
 # no stage may re-enable it on a sparser intermediate text. Read by ``_fact_protected_set`` and
 # ``_restore_fact_lines``; ``preprocess`` carries it into ``_preprocess_cached``'s memo key so a
 # dense call can never poison (or reuse) a sparse call's cached preprocess output.
-_FACT_OFF: "contextvars.ContextVar[bool]" = contextvars.ContextVar("tameru_fact_off", default=False)
 
 _ERROR_EXEMPLAR_MAX = 16
 # 1.10.0 (S5, E6): the protected error exemplars of the caller's original text — the first line
@@ -1307,30 +1210,15 @@ _OUTCOME_PROTECTED: "contextvars.ContextVar" = contextvars.ContextVar(
 
 _FRAME_HIT_SLOTS = 1
 _STRUCT_COLLAPSE_MIN = 12  # structural (query-less) pass: templates seen fewer times stay verbatim
-_FRAME_START_RE = re.compile(r"^\s*(?:at\s+\S|File\s+\"|from\s+\S+:\d+|#\d+\s+\S+\(\d+\):|#\d+\s+\{main\})")
 _GO_FRAME_FUNC_RE = re.compile(r"^[\w./*()\[\]{}-]+\(.*\)$")
 _FRAME_TAIL_RE = re.compile(r"^\s*(?:\.\.\.\s+\d+\s+(?:more|common frames omitted)\b|---\s*End of inner exception)")
-_FRAMEWORK_RE = re.compile(
-    r"org\.springframework"
-    r"|(?<![\w.])(?:java|javax|jdk|sun|System|Microsoft|scala|kotlin|kotlinx|akka|jakarta)\."
-    r"|node_modules|site-packages|/gems/|/lib/ruby/|/vendor/"
-    r"|(?<![\w.-])(?:runtime|internal)/"
-)
 _FRAMES_FOLDED_RE = re.compile(r"^\s*\.\.\. \d+ frames omitted$")
 
 
-def _is_framework_frame(frame: str) -> bool:
-    """A frame inside the language runtime or a framework (so not the caller's own code)."""
-    return _FRAMEWORK_RE.search(frame[:_RX_LINE_CAP]) is not None
 
 
-_CALL_FRAME_RE = re.compile(r"^\s+[\w./$*()\[\]-]+\([^()\n]*:\d+\)")
 
 
-def _is_frame_line(line: str) -> bool:
-    """A stack-frame line (Java/.NET/JS ``at ...``, Python ``File "..."``, Ruby ``from f:1``, indented ``fn(file:line)``); not an exception head or a ``... N more`` tail."""
-    capped = line[:_RX_LINE_CAP]
-    return _FRAME_START_RE.match(capped) is not None or _CALL_FRAME_RE.match(capped) is not None
 
 
 def _indent_of(line: str) -> int:
@@ -1452,30 +1340,9 @@ def _fold_trace_run(
 # 1.10.0 (build output): lines that only say "still working" -- compile / link / resolve / download / install
 # steps and passing-test rows. A run of them becomes "[×N] <first line>"; failures, diagnostics, resolver
 # conflicts ("npm ERR!", "ERROR: Cannot install") and summary lines are never noise.
-_BUILD_NOISE_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:Compiling|Building|Restoring|Linking|Generating|Copying|Resolving|Fetching|Unpacking|Preparing|Scanning|Packaging|Transpiling|Bundling)\s+\S"
-    r"|\[\s*\d+%\]\s+(?:Building|Linking|Scanning|Generating)\b"
-    r"|\[\d+/\d+\]\s+(?:Building|Linking|Scanning|Generating|Compiling|CXX|CC|AR|LINK)\b"
-    r"|[\w./\\-]+\.(?:cpp|cc|cxx|c|cs|java|kt|go|rs|ts)\s*$"
-    r"|(?:clang|clang\+\+|gcc|g\+\+|cc|c\+\+|javac|cl)\S*\s+(?:-c|/c)\s"
-    r"|(?:Collecting|Downloading|Downloaded|Using cached|Requirement already satisfied|Obtaining|Building wheel|Created wheel|Stored in directory|Looking in indexes)\b"
-    r"|npm (?:WARN deprecated|http fetch|timing|notice)\b"
-    r"|\[INFO\]\s+(?:Downloading|Downloaded)\s+from\b"
-    r"|(?:PASS|PASSED|Passed|ok)\s+\S"
-    r"|(?:✓|✔|√)\s*\S"
-    r"|---\s+PASS:\s"
-    r"|test\s+\S+\s+\.\.\.\s+ok$"
-    r")"
-)
 _BUILD_NOISE_RUN_MIN = 4
 
 
-def _is_build_noise_line(line: str) -> bool:
-    if _BUILD_NOISE_RE.match(line[:_RX_LINE_CAP]) is None:
-        return False
-    low = line.casefold()
-    return not ("error" in low or "fail" in low or "warn" in low and "deprecated" not in low)
 
 
 def _fold_build_noise(lines: list[str]) -> list[str]:
@@ -1504,43 +1371,10 @@ def _fold_build_noise(lines: list[str]) -> list[str]:
 # "key => value", or a JSON/log/CSV line with an embedded "k=v". The key is 1-60 chars of word
 # chars, '.', '-' and space or CJK; the value has at least one alphanumeric or CJK character.
 # Linear passes, bounded quantifiers.
-_FACT_KEY_HEAD = r"[\w.\-一-鿿]"
-_FACT_KEY = rf"{_FACT_KEY_HEAD}(?:[\w.\- 一-鿿]{{0,58}}{_FACT_KEY_HEAD})?"
-_FACT_ASSIGN_RE = re.compile(
-    rf"^[ \t]*(?:#|;|//|--)?[ \t]*"
-    rf"(?P<key>{_FACT_KEY})[ \t]*(?:=>|->|=|:)[ \t]*"
-    rf"(?P<value>\S[^\n]{{0,399}}?)[ \t]*$"
-)
-_FACT_INLINE_EQ_RE = re.compile(
-    rf"(?P<key>{_FACT_KEY_HEAD}(?:[\w.\-一-鿿]{{0,58}}{_FACT_KEY_HEAD})?)"
-    r"=(?P<value>[^\s\"',}\])]{1,120})"
-)
-_FACT_VALUE_ALNUM_RE = re.compile(r"[^\W_]")
-_FACT_PROTECT_FP_MAX = 2  # rarity: a fingerprint seen more times is filler, not a fact
-_FACT_FLOOR_MAX_LINES = 8
 _FACT_FLOOR_RATIO = 0.15
 _FLOOR_MIN_CHARS = 256
 
 
-def _fact_parts(line: str) -> tuple[str, str] | None:
-    """``(key, value)`` when ``line`` is fact-shaped, else ``None``. Shape is judged on the
-    NFKC view (full-width ``：``/``＝`` count as ``:``/``=``); callers keep the raw line, so the
-    output bytes are never normalised."""
-    probe = line if line.isascii() else unicodedata.normalize("NFKC", line)
-    if "=" not in probe and ":" not in probe and "->" not in probe:
-        return None
-    rest = probe[_lead_ts_end(probe):]
-    m = _FACT_ASSIGN_RE.match(rest)
-    if m is not None:
-        key, value = m.group("key"), m.group("value")
-    else:
-        m = _FACT_INLINE_EQ_RE.search(rest)
-        if m is None:
-            return None
-        key, value = m.group("key"), m.group("value")
-    if _FACT_VALUE_ALNUM_RE.search(value) is None:
-        return None
-    return key.strip(), value
 
 
 
@@ -1691,134 +1525,20 @@ def _output_value_contradictions(text: str) -> int:
         values.setdefault(key, set()).add(value)
     return sum(1 for vals in values.values() if len(vals) > 1)
 
-def _protected_fact_lines(
-    lines: list[str], fingerprint=_log_fingerprint
-) -> list[tuple[int, str, str, str]]:
-    """``(index, key, value, line)`` of the lines the S5 rule protects: fact-shaped, not an error
-    line (errors are covered by error anchoring), and rare — its ``_log_fingerprint`` occurs at most
-    ``_FACT_PROTECT_FP_MAX`` times in the text, so repeated filler is not a fact. A pure CSV row
-    without an assignment is not fact-shaped. When the same normalised key appears on several
-    fact-shaped lines, only the LAST one is protected (newest wins). ``fingerprint`` lets callers
-    share a memoised ``_log_fingerprint`` (every line is fingerprinted once)."""
-    # Perf: shape/error detection is memoised per distinct CANDIDATE line (a repeated
-    # non-candidate only re-runs the cheap shape test); the rarity (fingerprint) pass
-    # only runs when a candidate exists and fingerprints each distinct line once. S7: the
-    # memos hold candidates only — memoising every distinct line pinned ~2 MiB at 1M.
-    eval_memo: dict[str, tuple[tuple[str, str], bool]] = {}
-    fp_memo: dict[str, object] = {}
-    cands: list[tuple[int, str, str, object, str]] = []
-    cand_fps: set[object] = set()
-    for i, ln in enumerate(lines):
-        try:
-            parts, is_err = eval_memo[ln]
-        except KeyError:
-            parts = _fact_parts(ln)
-            if parts is None:
-                continue
-            # 1.10.0 (S5, E5): a secret-bearing line is never protected — a credentials strip is
-            # a safety deletion the floor/restore must not resurrect. Covers both env-keyed
-            # assignments (``DB_PASSWORD=…``) the env-dump reducer removes and secret-shaped
-            # values inside fact-shaped prose (``config note: key AKIA… stored``).
-            probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
-            em = _env_match(probe)
-            is_err = (
-                _is_error_line(ln)
-                or _secret_scan(probe)
-                or (em is not None and _env_is_sensitive(em.group(1), em.group(2)))
-            )
-            eval_memo[ln] = (parts, is_err)
-        if is_err:
-            continue
-        try:
-            fp = fp_memo[ln]
-        except KeyError:
-            fp = fp_memo[ln] = fingerprint(ln)
-        cand_fps.add(fp)
-        cands.append((i, parts[0], parts[1], fp, ln))
-    if not cands:
-        return []
-    counts: dict[object, int] = {}
-    for ln in lines:
-        try:
-            fp = fp_memo[ln]
-        except KeyError:
-            fp = fingerprint(ln)   # non-candidates are counted, not memoised
-        if fp is not None and fp in cand_fps:
-            counts[fp] = counts.get(fp, 0) + 1
-    kept = [c for c in cands if c[3] is None or counts.get(c[3], 0) <= _FACT_PROTECT_FP_MAX]
-    last_at_key: dict[str, int] = {}
-    for pos, c in enumerate(kept):
-        last_at_key[" ".join(c[1].casefold().split())] = pos
-    protected = set(last_at_key.values())
-    return [(i, k, v, ln) for pos, (i, k, v, _fp, ln) in enumerate(kept) if pos in protected]
 
 
-def _fact_dense(facts, nonblank: int) -> bool:
-    """1.10.0 (S5, E4): the text is fact-DENSE — more than ``_FACT_FLOOR_MAX_LINES`` fact
-    candidates, or facts on more than a tenth of the non-blank lines — when the S5 machinery
-    (exemptions, the selection floor, ``fact_lines_dropped``, its confidence caps) stays off:
-    S5 protects buried facts, not config/git-log dumps that are facts throughout."""
-    return bool(facts) and (len(facts) > _FACT_FLOOR_MAX_LINES or 10 * len(facts) > nonblank)
 
 
-def _fact_protected_set(lines: list[str], fingerprint=_log_fingerprint) -> set[int]:
-    """Indices into ``lines`` of the protected fact lines — empty on a fact-dense text. Larger
-    inputs go through the ``_fact_summary`` memo so every stage that sees the same text
-    shares one detection."""
-    if _FACT_OFF.get():
-        return set()
-    if len(lines) >= 16:
-        return {i for i, _k, _v, _ln in _protected_facts_lines(lines)}
-    facts = _protected_fact_lines(lines, fingerprint)
-    nonblank = sum(1 for ln in lines if ln.strip())
-    if _fact_dense(facts, nonblank):
-        return set()
-    return {i for i, _k, _v, _ln in facts}
 
 
-def _fact_lines_uncached(lines: list[str]) -> tuple[tuple[tuple[int, str, str, str], ...], bool]:
-    facts = _protected_fact_lines(lines)
-    nonblank = sum(1 for ln in lines if ln.strip())
-    dense = _fact_dense(facts, nonblank)
-    return (() if dense else tuple(facts)), dense
 
 
-def _lines_digest_key(lines: list[str], name: str) -> str:
-    """``content_key``-style digest over pre-split lines under analysis ``name`` (S7):
-    digested in 4096-line slices — C-speed joins, no full-size copy — where a text-keyed
-    memo's ``"\\n".join(lines)`` was a second 2 MiB copy at 1M. ``\\n`` never occurs inside
-    a line and each slice is length-prefixed, so the digest is unambiguous."""
-    digest = hashlib.sha256()
-    for part in (ENGINE_VERSION, name):
-        digest.update(part.encode("utf-8", "surrogatepass"))
-        digest.update(b"\x00")
-    digest.update(len(lines).to_bytes(8, "little"))
-    for i in range(0, len(lines), 4096):
-        encoded = "\n".join(lines[i : i + 4096]).encode("utf-8", "surrogatepass")
-        digest.update(len(encoded).to_bytes(4, "little"))
-        digest.update(encoded)
-    return digest.hexdigest()[:32]
 
 
-def _fact_lines_key(lines: list[str]) -> str:
-    return _lines_digest_key(lines, "fact_summary")
 
 
-def _fact_summary_lines(lines: list[str]) -> tuple[tuple[tuple[int, str, str, str], ...], bool]:
-    """The ``_fact_summary`` memo keyed on the caller's own ``lines`` — same records, no join."""
-    key = _fact_lines_key(lines)
-    hit = _CONTENT.get(key)
-    if hit is _MISS:
-        hit = _fact_lines_uncached(lines)
-        _CONTENT.set(key, hit)
-    return hit
 
 
-def _protected_facts_lines(lines: list[str]) -> tuple[tuple[int, str, str, str], ...]:
-    """``_protected_facts`` for an already-split text (the join length gates the memo)."""
-    if sum(map(len, lines)) + len(lines) - 1 <= _MEMO_MAX_CHARS:
-        return _fact_summary_lines(lines)[0]
-    return _fact_lines_uncached(lines)[0]
 
 
 def _fact_summary_uncached(text: str) -> tuple[tuple[tuple[int, str, str, str], ...], bool]:
@@ -7090,18 +6810,6 @@ def _any_test(tests: list[Callable[[str], bool]], lower: str) -> bool:
 
 
 
-@functools.lru_cache(maxsize=16384)
-def _dup_fp(text: str) -> str:
-    """Duplicate-block key: lowercased, volatile fields masked per line (``mask_template``), capped at 240."""
-    parts: list[str] = []
-    size = -1
-    for line in text[:4000].split("\n"):
-        masked = mask_template(line.lower())
-        parts.append(masked)
-        size += len(masked) + 1
-        if size >= 240:
-            break
-    return " ".join(parts)[:240]
 
 
 # A query term directly after a negator only counts when the block also shows failure/negation.
@@ -7805,12 +7513,6 @@ def score_blocks(
     return scored
 
 
-def _is_sink_noise(text: str) -> bool:
-    """Trailing `-- filler` / `# filler` comments are not a recency sink."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return False
-    return all(re.match(r"^(--|#)\s*filler\b", ln, re.IGNORECASE) for ln in lines)
 
 
 def _query_signal(blocks: list[dict[str, Any]]) -> float:
@@ -8351,11 +8053,6 @@ def _counterfactual_overlap_ambiguity(
     return False
 
 
-def _is_collapse_only_block(block) -> bool:
-    lines = [ln for ln in block.get("text", "").splitlines() if ln.strip()]
-    if not lines:
-        return False
-    return all(ln.lstrip().startswith(("[\u00d7", "[last] ")) for ln in lines)
 
 
 def select_adaptive(
@@ -10025,14 +9722,6 @@ def cache_wrap(compressed: str, query: str) -> str:
 _FLAGGED_BLOCK_WITHHELD = "[§] (flagged block withheld)"
 
 
-def _block_fingerprint(block: dict[str, Any]) -> str:
-    """Stable fingerprint for freeze-on-first-sight: type + id + content.
-
-    The block id distinguishes repeated identical records that can receive
-    different head/middle/tail decisions. Appending turns preserves prior ids.
-    """
-    content_hash = hashlib.sha256(block["text"].encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
-    return f"{block['type']}:{block.get('id', '?')}:{content_hash}"
 
 
 _FREEZE_PREFIX_CHARS = 500
@@ -11024,7 +10713,6 @@ def inspect_compressibility(text: str, query: str) -> dict[str, Any]:
 # error as the most important thing in a log.
 # ---------------------------------------------------------------------------
 
-_WARN_LEVEL_RE = re.compile(r"\b(?:WARN|WARNING)\b")
 _EVID_VERSION_RE = re.compile(r"\bv?\d+\.\d+(?:\.\d+)+\b")
 _EVID_SHA_RE = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")
 _EVID_KV_RE = re.compile(r"\b[A-Za-z_][\w.-]{0,63}=\S")
@@ -11608,56 +11296,8 @@ def _strip_anchor_prefix(line: str) -> str:
 # Weak failure anchors: a fallback for the no-query error-anchored objective when a log carries
 # its only failure as a non-ERROR line. A cheap literal prefilter lets ~99% of lines skip the rest
 # (perf: must not slow the 9000-line INFO log bench).
-_WEAK_LINE_HINT_RE = re.compile(
-    r"WARN|warn|Failed|exited with|status=|code=|HTTP/"
-)
-_WEAK_STRUCT_LEVEL_RE = re.compile(
-    r"(?i)\b(?:level|lvl|severity)\s*[\"']?\s*[=:]\s*[\"']?(?:warn|warning)\b"
-)
-_WEAK_FAILURE_WORD_RE = re.compile(
-    r"\b(?:failed|failure|failing|fails|timeout|timed\s+out|refused|denied|"
-    r"unreachable|rejected|aborted|unavailable|unauthorized|forbidden|crashed|"
-    r"exhausted|could\s+not|unable\s+to)\b",
-    re.IGNORECASE,
-)
-_WEAK_FAILED_TO_RE = re.compile(r"[fF]ailed to [a-z]")
-_WEAK_EXITED_RE = re.compile(r"[eE]xited with (?:code|status) [1-9]\d*\b")
-_WEAK_STATUS_RE = re.compile(r"[sS]tatus=[1-9]\d*/")
-_WEAK_CODE_RE = re.compile(r"[cC]ode=(?:killed|dumped)")
-_WEAK_HTTP_5XX_RE = re.compile(r'HTTP/\d(?:\.\d)?"\s5\d\d\s\d+')
-_WEAK_EXCLUDE_RE = re.compile(
-    r"succeeded|recovered|resolved|no longer|0 failed|without fail",
-    re.IGNORECASE,
-)
 
 
-def _is_weak_failure_line(line: str) -> bool:
-    """Weak failure anchor: a non-error line that still signals a failure, used only as a fallback
-    inside ``_anchor_regions`` when there are no error-fingerprint exemplars. True when the line
-    (after ``_without_zero_counts``) has a warning level token AND a failure word, or a level-less
-    strong failure shape (systemd ``Failed to``/``status=N/``, ``exited with code/status N``,
-    ``code=killed|dumped``, or an HTTP access-log 5xx status), and is not excluded by a
-    recovery/zero-count phrase."""
-    line = line[:_RX_LINE_CAP]
-    if "PHP Warning:" in line:
-        line = _without_zero_counts(line)
-        return not _WEAK_EXCLUDE_RE.search(line)
-    if not _WEAK_LINE_HINT_RE.search(line):
-        return False
-    line = _without_zero_counts(line)
-    if _WEAK_EXCLUDE_RE.search(line):
-        return False
-    if (
-        _WARN_LEVEL_RE.search(line) or _WEAK_STRUCT_LEVEL_RE.search(line)
-    ) and _WEAK_FAILURE_WORD_RE.search(line):
-        return True
-    return bool(
-        _WEAK_FAILED_TO_RE.search(line)
-        or _WEAK_EXITED_RE.search(line)
-        or _WEAK_STATUS_RE.search(line)
-        or _WEAK_CODE_RE.search(line)
-        or _WEAK_HTTP_5XX_RE.search(line)
-    )
 
 
 _ISO_LEVEL_TOKEN_RE = re.compile(r"\b(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING)\b")
