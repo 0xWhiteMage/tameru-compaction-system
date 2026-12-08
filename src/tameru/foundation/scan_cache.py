@@ -31,4 +31,4 @@ def _scan_cached(kind: str, key, compute):
     return cache[cache_key]
 
 
-register("scan_cache.contextvar", __name__, "contextvar", lambda: _SCAN_CACHE.set({}))
+register("scan_cache.contextvar", __name__, "contextvar", lambda: _SCAN_CACHE.set(None))
