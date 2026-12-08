@@ -7737,22 +7737,18 @@ def _score_blocks_memo(
 
 def _clear_memos() -> None:
     """Forget every remembered analysis (tests and benchmarks use this to
-    measure a cold call; the engine never needs it)."""
-    from . import contract_gates
-    from .foundation import unicode_profile
-    from .formats import profiles as industrial_profiles
+    measure a cold call; the engine never needs it).
 
-    for fn in (
-        _contains_secret_cached, _error_fingerprints_cached, _extract_critical_lines_cached,
-        _preprocess_cached, _brief_scan_cached,
-        _block_link_terms_cached, _extract_entities_cached, _extract_terms_cached,
-        _estimate_tokens_cached, _evidence_blob,
-        industrial_profiles._profile_input_cached, unicode_profile._search_units_cached,
-        contract_gates._distinctive_query_terms_cached, contract_gates._source_blob,
-    ):
-        fn.cache_clear()
-    _CONTENT.clear()
-    _SCORED.clear()
+    Registry-driven since S1.9: every sweepable cache in the census clears,
+    which is exactly the historical frozen set plus the memo registrations
+    the strangler moves added. Census-only entries (compiled-pattern caches)
+    keep their contents — clearing them is cost without effect.
+    """
+    from .foundation.state_registry import entries as _state_entries
+
+    for entry in _state_entries():
+        if entry.sweep:
+            entry.clear()
 
 
 def cache_stats() -> dict[str, Any]:
@@ -16552,3 +16548,27 @@ def _run_cli(args) -> int:
     return 0
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# State census: compress_context's own memoisation registers for the sweep.
+# content_memo wrappers self-register through the decorator; the plain
+# lru_caches and the scored-blocks cache register here. _compiled_term_pattern
+# is census-only — like cached_compile it memoises immutable compiled regexps.
+# The registration machinery deletes itself: the flat module surface must not grow.
+def _register_compress_context_state() -> None:
+    from .foundation.state_registry import register as _register_state
+
+    for name, fn, sweep in (
+        ("compress_context.preprocess", _preprocess_cached, True),
+        ("compress_context.brief_scan", _brief_scan_cached, True),
+        ("compress_context.extract_entities", _extract_entities_cached, True),
+        ("compress_context.extract_terms", _extract_terms_cached, True),
+        ("compress_context.inflection_stem", _inflection_stem, True),
+        ("compress_context.compiled_term_pattern", _compiled_term_pattern, False),
+        ("compress_context.dup_fp", _dup_fp, True),
+    ):
+        _register_state(name, __name__, "lru_cache", fn.cache_clear, sweep=sweep)
+    _register_state("compress_context.scored_blocks", __name__, "content_cache", _SCORED.clear)
+
+
+_register_compress_context_state()
+del _register_compress_context_state
