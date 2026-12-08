@@ -83,10 +83,8 @@ def collect_edges(path: Path, rel_parts: list[str], modules: dict[str, Path] | N
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == PACKAGE_ROOT:
-                    tgt = "__init__"  # bare `import tameru` binds the facade itself
-                else:
-                    tgt = _module_of(alias.name)
+                # bare `import tameru` binds the facade itself
+                tgt = "__init__" if alias.name == PACKAGE_ROOT else _module_of(alias.name)
                 if tgt is not None and tgt != src:
                     edges.append(Edge(src, tgt, node.lineno, "import"))
         elif isinstance(node, ast.ImportFrom):
