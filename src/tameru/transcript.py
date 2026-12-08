@@ -13,13 +13,12 @@ from collections.abc import Callable
 from typing import Any
 
 from .contract_gates import GENERIC_WORDS
+from .foundation.text import _nfkc, _split_cjk_edges
 from .compress_context import (
     _SUMMARY_STRUCTURED_TOKEN_RE,
     _detect_json_payloads,
     _extract_entities,
     _extract_terms,
-    _nfkc,
-    _split_cjk_edges,
     _json_query_needles,
     _selector_patterns,
     _summary_preserves_required_facts,
