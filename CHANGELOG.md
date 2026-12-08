@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Fixed: a fenced or documentation copy of a reassigned setting no longer supersedes the earlier live value when no live copy of the replacement is proven to survive in the extract — supersession now requires the surviving copies to outnumber what the examples alone explain, so a live setting is never dropped on documentation evidence alone.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance

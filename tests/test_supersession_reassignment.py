@@ -1923,6 +1923,46 @@ def test_indented_uppercase_info_colon_boolean_outside_yaml_does_not_hide_earlie
     assert new in result.compressed_text
 
 
+def test_example_only_survivor_does_not_veto_the_live_setting():
+    # The live `worker_mode = parallel` and its fenced example copy are
+    # textually identical. When the extract carries only as many copies as the
+    # examples, no live copy is proven to survive — the example must not veto
+    # the earlier live setting (owner ruling: no supersession without proven
+    # live evidence).
+    from tameru.compress_context import _fact_superseded_in, _marked_lines
+
+    doc = "\n".join([
+        "[production]",
+        "worker_mode = sequential",
+        "worker_mode = parallel",
+        "```toml",
+        "worker_mode = parallel",
+        "```",
+    ])
+    lines = doc.split("\n")
+    scope_of = supersession._document_scopes(doc)
+    orig_last = {}
+    orig_first = {}
+    for pos, ln in enumerate(lines):
+        orig_first.setdefault(ln, pos)
+        orig_last[ln] = pos
+    line_scopes = supersession._line_scopes(doc)
+
+    # Only one copy of the replacement survives — the count the examples alone
+    # explain: the live setting must NOT be superseded.
+    marked = _marked_lines(["[production]", "worker_mode = parallel"])
+    assert not _fact_superseded_in(
+        "worker_mode = sequential", marked, orig_last, line_scopes, None, scope_of, None, orig_first
+    )
+
+    # Control: when both copies survive, a live occurrence is proven and the
+    # reassignment still supersedes.
+    marked_both = _marked_lines(["[production]", "worker_mode = parallel", "worker_mode = parallel"])
+    assert _fact_superseded_in(
+        "worker_mode = sequential", marked_both, orig_last, line_scopes, None, scope_of, None, orig_first
+    )
+
+
 def test_fenced_boolean_log_example_does_not_hide_later_settings_updates():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"
