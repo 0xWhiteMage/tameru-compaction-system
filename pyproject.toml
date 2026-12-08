@@ -24,4 +24,5 @@ dev = ["pytest>=7", "tomli>=2; python_version < '3.11'"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-tameru = ["presets.json", "prices.json", "loss_profiles.json", "calibration.json"]
+# Recursive globs applying to every discovered package, including future subpackages.
+"*" = ["*.json", "**/*.json"]

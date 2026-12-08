@@ -144,8 +144,19 @@ Check a vendored copy for drift without changing anything (for CI):
 python scripts/sync_to_harness.py <plugin_dir> --check
 ```
 
-`--check` lists modules whose content differs, upstream modules missing from the target and stale vendored modules a sync would remove. It exits 1 if anything differs and 0 if
-the copy is in sync, and never writes.
+`--check` lists modules whose content differs, upstream modules missing from the target, stale vendored modules a sync would remove and a missing or stale
+`VENDORED.json`. It exits 1 if anything differs and 0 if the copy is in sync, and never writes.
+
+`--profile host-embedded|full` selects the approved export profile (default `full`; `host-embedded` is the same set minus `semantic.py`, which only matters
+with the optional `semantic` extra). The sync is recursive: nested modules and data under `src/tameru` are copied at their relative paths, a `.py` file no
+longer exported is removed at any depth, and a `.json`/notice file recorded by the previous `VENDORED.json` goes stale with it. A data file the harness owns
+itself and never vendored is left alone.
+
+Each sync writes `VENDORED.json` — a `tameru.vendor-manifest/1` record of the exact engine commit, version, protocol, profile, provenance label and
+per-file SHA-256 (over LF-normalised bytes) it copied. `python scripts/vendor_manifest.py verify <plugin_dir>` checks a vendored tree against it
+strictly (missing, drifted or extra files, symlinks, unsafe paths, a doctored digest and denylisted engine versions are all reported), and
+`python scripts/vendor_manifest.py generate` emits the same manifest for an engine commit without a target. `scripts/vendor_denylist.json` lists recalled
+engine versions; a sync refuses to vendor one.
 
 **`--manifest` is optional and usually should not be used.** It stamps the engine's version and description into a plugin manifest, which makes the plugin's version follow the
 engine's. Plugins here version independently (see [REPOSITORIES.md](REPOSITORIES.md)), so leave it out unless a host's manifest is meant to track the engine. If you do use
@@ -156,14 +167,16 @@ directory that vendors no modules.
 
 | File | Owner | Updated by sync? |
 |---|---|---|
-| `src/tameru/*.py` (all modules except `__init__.py`) | upstream | **yes** — copied wholesale |
+| `src/tameru/**` (all `*.py` except the root `__init__.py`/`__main__.py`, plus `*.json` at any depth) | upstream | **yes** — copied wholesale |
 | `presets.json`, `prices.json`, `loss_profiles.json`, `calibration.json` | upstream | **yes** — copied alongside the modules |
+| `LICENSE`, `NOTICE` | upstream | **yes** — shipped with the bundle |
 | `__init__.py` (registration/engine class) | harness | no — upstream's `__init__.py` is package metadata, not shipped |
+| `VENDORED.json` (provenance record) | this script | **yes** — rewritten on every sync |
 | `plugin.yaml` / manifest | harness | no, unless `--manifest` is given (version + description stamped only) |
 | tests, docs, benchmarks | upstream | not vendored |
 
 **Update workflow:** merge changes here → run the engine checkout's `scripts/sync_to_harness.py` with the plugin's vendored directory as target →
-record the engine commit it now matches (`VENDORED_FROM`) → commit. The sync is a file
+the written `VENDORED.json` already records the engine commit it now matches (`VENDORED_FROM`) → commit. The sync is a file
 copy; nothing else to maintain. Run `sync_to_harness.py --check` in the plugin repo's CI
 to catch a vendored copy that has drifted from upstream.
 

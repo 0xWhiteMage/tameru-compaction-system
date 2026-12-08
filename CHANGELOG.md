@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- `scripts/sync_to_harness.py` is now recursive and profile-aware: it copies `src/tameru` at any depth under `--profile host-embedded|full`, removes stale `.py` files and previously vendored `.json`/notice files, refuses to sync an engine on `scripts/vendor_denylist.json`, and writes `VENDORED.json` (a `tameru.vendor-manifest/1` record of commit, version, protocol, profile and per-file digests) on every run. `--check` also reports a missing or stale `VENDORED.json`, and the byte-compile check no longer leaves `__pycache__` behind. Package data now ships via recursive globs, so future nested packages are covered; `tests/test_packaging.py` proves a clean wheel build, install and import.
+
 ### Added
 - Added `scripts/vendor_manifest.py` and the `tameru.vendor-manifest/1` schema (`schemas/tameru.vendor-manifest/1.json`): deterministic generation of a vendored-file inventory keyed by relative path with SHA-256 over LF-normalised bytes, `host-embedded`/`full` export profiles, host-owned `__init__.py`/`VENDORED.json` entries outside digest parity, a versioned module→component map slot, a parseable provenance label, and a recall denylist (`scripts/vendor_denylist.json`). `verify` checks a vendored directory strictly — missing, drifted or extra files, symlinks, unsafe paths, case-colliding or duplicate entries, a doctored digest and denylisted versions are all reported. `check-version` proves `__init__.py`, `compress_context` and `pyproject.toml` state one version and that it round-trips through the release-tag mapping.
 
