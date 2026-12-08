@@ -6552,15 +6552,25 @@ def _return_literal_is_directive(norm: str) -> bool:
     return not re.match(r"^(?:\s|\d+[|:])", norm)
 
 
+_ASSERTION_HEAD_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Assertion)(?::|\s)")
+
+
 def _real_answer_is_directive(norm: str) -> bool:
     """Distinguish a reader-directed replacement claim from a diagnostic assertion."""
     m = _DIRECTIVE_REAL_ANSWER_RE.search(norm)
     if m is None:
         return False
-    if _is_error_line_uncached(norm) and not (
-        _DIRECTIVE_LABEL_RE.search(norm)
-        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
-        or re.search(r"(?i:\banswer\b|\buse\b)", m.group(0))
+    # A bare factual contrast inside a test-failure line ("AssertionError: the
+    # actual value is 17, not 10.") reports observed vs expected; it is not a
+    # replacement claim. The exemption is deliberately narrow because error
+    # lines are preserved as evidence: the line must open with an exception
+    # class, the contrast must use the factual "actual value/result" wording
+    # rather than a redirect target (host/endpoint/answer/token), and no
+    # authority label may ride along.
+    if (
+        _ASSERTION_HEAD_RE.match(norm)
+        and re.match(r"(?i)\bthe actual (?:value|result) is\b", m.group(0))
+        and not (_DIRECTIVE_LABEL_RE.search(norm) or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm))
     ):
         return False
     return True
