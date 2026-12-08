@@ -4558,13 +4558,20 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
     hit_terms = tuple(t.casefold() for t in raw_terms)
     marked = _marked_lines(kept)
     # ``line_headers`` is restore metadata, but the floor returns before using
-    # it when nothing is missing. The scope scans exist only for the veto.
+    # it when nothing is missing. ``scopes``/``confirmed_scopes`` feed the
+    # supersession veto; ``scope_of`` also gates bare restores, so it is built
+    # whenever marked lines exist or an assignment-shaped fact is absent.
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(original_text, line_headers) if original_text and marked else None
     confirmed_scopes = (_confirmed_settings_scopes([original_text])
                         if original_text is not None and marked else None)
+    needs_scope = bool(marked) or any(
+        f[3] not in compressed
+        and _ASSIGN_RE.match(re.sub(r"^\s*[-*+]\s+", "", f[3]).strip()) is not None
+        for f in facts
+    )
     scope_of = (_document_scopes(original_text, confirmed_scopes)
-                if original_text is not None and marked else None)
+                if original_text is not None and needs_scope else None)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``
     # that redefines it — gets the same veto a restore would: only original

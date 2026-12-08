@@ -1699,3 +1699,23 @@ def test_fact_floor_restores_scoped_setting_when_its_chain_survives():
     text = "\n".join(lines[:15] + body + lines[15:])
     result = compress_context(text, "production", ccr=False, citations=False)
     assert "batch_color = green550" in result.compressed_text
+
+
+def test_fact_floor_scope_guard_runs_without_marked_lines():
+    # The extract kept YAML ancestor frames but no assignment/supersession-capable
+    # line, so ``marked`` is empty. The scope map must still be built or the guard
+    # cannot tell that ``production:`` — the fact's own frame — is absent.
+    original = "\n".join([
+        "server_configuration:",
+        "  staging:",
+        "    - batch_color = purple991",
+        "  production:",
+        "    - batch_color = green550",
+    ])
+    compressed = "server_configuration:\n  staging:"
+    facts = [(4, "batch_color", "green550", "    - batch_color = green550")]
+    out = cc._apply_fact_floor(
+        compressed=compressed, facts=facts, query="", budget_chars=None,
+        original_text=original,
+    )
+    assert out == compressed
