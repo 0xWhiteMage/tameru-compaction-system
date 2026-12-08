@@ -9,7 +9,7 @@ from typing import Callable, Mapping
 from .format_adapters import (
     FormatLimits, FormatResult, adapt_format, adapt_report, detect_format, yaml_requires_original,
 )
-from .unicode_profile import profile_text, unicode_safety_counts
+from .foundation.unicode_profile import profile_text, unicode_safety_counts
 
 
 @dataclass(frozen=True)

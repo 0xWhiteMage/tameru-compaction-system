@@ -3,6 +3,7 @@ import json
 import pytest
 
 from tameru import format_adapters, industrial, unicode_profile
+from tameru.foundation import unicode_profile as foundation_unicode_profile
 
 
 @pytest.mark.parametrize("separator", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
@@ -38,7 +39,7 @@ def test_vertical_probe_consumes_at_most_three_graphemes_per_line(monkeypatch):
             consumed.append(i)
             yield "α"
 
-    monkeypatch.setattr(unicode_profile, "iter_graphemes", clusters)
+    monkeypatch.setattr(foundation_unicode_profile, "iter_graphemes", clusters)
     assert not unicode_profile._looks_vertical_ocr("\n".join(["α" * 100] * 6))
     assert len(consumed) == 18
 
