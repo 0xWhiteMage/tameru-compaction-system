@@ -267,7 +267,8 @@
     "runtime": "C13",
     "protocol": "C14",
     "projection.codecs": "C18a",
-    "observation": "C10"
+    "observation": "C10",
+    "intent": "C08"
   },
   "modules": {
     "__init__": "facade",
