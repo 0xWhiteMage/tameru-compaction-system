@@ -129,7 +129,8 @@ def test_implied_requests_rejects_nonfinite_share(value):
 
 
 def test_nested_preset_options_cannot_poison_cache(monkeypatch):
-    monkeypatch.setattr(presets, "_cache", {"test": {"pin_patterns": ["first"]}})
+    from tameru.context_planner.v1 import presets as _presets_impl
+    monkeypatch.setattr(_presets_impl, "_cache", {"test": {"pin_patterns": ["first"]}})
     resolved = presets.resolve_preset("test")
     resolved["pin_patterns"].append("second")
     assert presets.resolve_preset("test") == {"pin_patterns": ["first"]}
