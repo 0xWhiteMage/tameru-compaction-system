@@ -1,0 +1,58 @@
+{
+  "schema": "tameru.kv-architecture-fixtures/1-proposed",
+  "provenance": "F-08a authored tables, derived from private kv08-09-diagnostic (4 Dec 2026): executed offline arithmetic + 14 synthetic prefix assertions. Deterministic integer-exact contract fixtures for WP-P0-06/P0-08. CONFIDENTIAL.",
+  "kv08_architecture_geometry": {
+    "rule": "bytes = positions x layers_full_attention x kv_heads x (head_dim x bits_key + head_dim x bits_value)/8 applies ONLY to conventional full-attention payload. hybrid_recurrent: only the full-attention layer portion scales with positions; recurrent/conv state is fixed per sequence. latent_attention: backend-defined layout, formula FORBIDDEN. Integer-exact arithmetic, GiB = 2^30 bytes, BF16 = 16 bits.",
+    "models": [
+      {
+        "id": "qwen3-8b-reference",
+        "attention_class": "full_attention",
+        "layers_total": 36, "layers_full_attention": 36, "kv_heads": 8, "head_dim": 128, "bits": 16, "max_positions": 40960,
+        "expected_payload_gib": {"16384": 2.25, "32768": 4.5, "65536": 9.0, "131072": 18.0},
+        "note": "64K/128K exceed native 40960 positions — hypothetical extended rows must be labelled hypothetical, never capacity claims"
+      },
+      {
+        "id": "qwen35-27b-reference",
+        "attention_class": "hybrid_recurrent",
+        "layers_total": 64, "layers_full_attention": 16, "layers_linear": 48, "kv_heads": 4, "head_dim": 256, "bits": 16, "max_positions": 262144,
+        "expected_full_attention_portion_gib": {"16384": 1.0, "32768": 2.0, "65536": 4.0, "131072": 8.0},
+        "note": "full-attention portion only; recurrent state, MTP, vision, runtime allocation EXCLUDED and must remain unknown unless measured. At 32K the growing full-attention payload is 55.56% smaller than qwen3-8b — NOT a total-memory, compute or speed claim"
+      }
+    ],
+    "precision_rows": [
+      {"id": "KV08-P01", "quantisation": "fp8_ideal", "expect": "exactly halves the BF16 payload, excluding scales/metadata — labelled ideal"},
+      {"id": "KV08-P02", "quantisation": "4bit_ideal", "expect": "exactly quarters the BF16 payload, excluding scales/metadata — labelled ideal"},
+      {"id": "KV08-P03", "quantisation": "unknown", "expect": "provenance unknown -> conservative accounting; no assumed compression"}
+    ],
+    "negative_rows": [
+      {"id": "KV08-N01", "case": "generic GQA formula applied to latent_attention (MLA-style absorbed cache)", "expect": "REJECTED at validation — attention_class latent_attention forbids the formula"},
+      {"id": "KV08-N02", "case": "cache memory inferred from parameter count", "expect": "REJECTED — no inference of memory from parameters"},
+      {"id": "KV08-N03", "case": "cache hit inferred from TTFT/latency", "expect": "REJECTED — hits come only from counters, never timing"}
+    ]
+  },
+  "kv09_prefix_block_rounding": {
+    "rule": "Reusable prefix = verified complete matching blocks only, rounded DOWN to block boundary; any identity mismatch (model, adapter, scope, template, modality, positions, codec) gates reuse to ZERO. These are upper bounds, never observed hits.",
+    "setup": {"original_ids": 65536, "edit_len": 16384, "block_size": 16, "replacement": "single-token replacement then skip 16384 ids (candidate len 49152)"},
+    "rows": [
+      {"id": "KV09-R01", "edit_start": 0, "expected_eligible": 0, "expected_unmatched": 49152},
+      {"id": "KV09-R02", "edit_start": 4096, "expected_eligible": 4096, "expected_unmatched": 45056},
+      {"id": "KV09-R03", "edit_start": 16384, "expected_eligible": 16384, "expected_unmatched": 32768},
+      {"id": "KV09-R04", "edit_start": 32768, "expected_eligible": 32768, "expected_unmatched": 16384},
+      {"id": "KV09-R05", "edit_start": 49135, "expected_eligible": 49120, "expected_unmatched": 32, "note": "rounds DOWN to block boundary: 49135 -> 49120"}
+    ],
+    "append_tail_rows": [
+      {"id": "KV09-R06", "case": "append 4096 ids", "expected_eligible": 65536},
+      {"id": "KV09-R07", "case": "remove last 16384 ids only", "expected_eligible": 49152}
+    ],
+    "identity_mismatch_rows": [
+      {"id": "KV09-N01", "changed": "model", "expected_eligible": 0},
+      {"id": "KV09-N02", "changed": "chat_template", "expected_eligible": 0},
+      {"id": "KV09-N03", "changed": "scope", "expected_eligible": 0},
+      {"id": "KV09-N04", "changed": "modality", "expected_eligible": 0},
+      {"id": "KV09-N05", "changed": "positions", "expected_eligible": 0},
+      {"id": "KV09-N06", "changed": "codec", "expected_eligible": 0},
+      {"id": "KV09-N07", "changed": "adapter", "expected_eligible": 0}
+    ],
+    "overlap_row": {"id": "KV09-R08", "edits_at": [4096, 32768], "independent_sum": 94208, "union": 61440, "expect": "single-count union in any transaction charge; 53.33% overcount is a FAIL if produced"}
+  }
+}
