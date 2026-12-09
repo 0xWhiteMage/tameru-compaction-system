@@ -1297,16 +1297,29 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if quote:
             char = text[index]
             if char == quote:
+                if quote not in {"]", "］", "》"}:
+                    backslashes = 0
+                    probe = index - 1
+                    while probe >= 0 and text[probe] == "\\":
+                        backslashes += 1
+                        probe -= 1
+                    if backslashes % 2:
+                        # SQL dialects disagree on backslash escapes. An odd
+                        # run before a quote closes the literal under the
+                        # standard-conforming reading but not under MySQL's
+                        # default reading, so the boundary is unknowable.
+                        return None
                 if index + 1 < len(text) and text[index + 1] == quote:
                     index += 2
                     continue
                 quote = ""
-            elif char == "\\" and quote not in {"]", "］"} and index + 1 < len(text):
-                index += 2
-                continue
             index += 1
             continue
         if text.startswith("--", index):
+            if index + 2 >= len(text) or text[index + 2] not in " \t\r\n\v\f":
+                # SQL treats every ``--`` as a comment, while MySQL requires
+                # whitespace after it (``1--1`` is subtraction of a negative).
+                return None
             line_comment = True
             index += 2
             continue
@@ -1317,6 +1330,11 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 2
             continue
         char = text[index]
+        if char == "#":
+            # ``#`` starts a MySQL comment but also starts SQL Server
+            # temporary-table identifiers. The boundary grammar is therefore
+            # dialect-dependent; retain the original rather than guessing.
+            return None
         if char in "gGdD" and _SQL_CLIENT_LINE_RE.match(text, index):
             before = index
             while before and text[before - 1] in " \t":
@@ -1344,6 +1362,10 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if char == "$":
             match = _SQL_DOLLAR_TAG_RE.match(text, index)
             if match:
+                if index and text[index - 1] not in " \t\r\n(,":
+                    # PostgreSQL treats a tag immediately after an identifier
+                    # as identifier text, not as a dollar-quote opener.
+                    return None
                 tag = match.group(0)
                 close = text.find(tag, match.end())
                 if close < 0:
