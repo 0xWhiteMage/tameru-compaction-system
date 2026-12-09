@@ -37,8 +37,6 @@ from .agent_formats import (
     detect_test_runner,
     detect_unified_diff,
     is_numbered_code,
-    is_diagnostic_line,
-    is_kubectl_status_line,
     preprocess_test_output,
     rejects_table,
     _env_is_sensitive,
@@ -47,7 +45,7 @@ from .agent_formats import (
 from .contract_gates import (
     GENERIC_WORDS,
     distinctive_query_terms,
-    han_units,
+    han_units as han_units,
     query_has_distinctive_selectors,
     query_profile,
 )
@@ -58,9 +56,9 @@ from .error_lines import (
     _outcome_is_doc_link_line as _outcome_is_doc_link_line,
     _outcome_is_frame_line as _outcome_is_frame_line,
 )
-from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS
-from .foundation.scan_cache import _begin_scan_cache, _end_scan_cache, _scan_bool_cached
+from .analysis.mask import mask_template
+from .folding import fold_lossless, json_brief
+from .foundation.scan_cache import _begin_scan_cache, _end_scan_cache, _scan_bool_cached as _scan_bool_cached
 from .foundation.gap_kind import call_gap_marker, gap_accepts_kind
 from .foundation.text import (
     _ANSI_RE,
@@ -71,11 +69,11 @@ from .foundation.text import (
     _SENTENCE_BREAK_RE as _SENTENCE_BREAK_RE,
     _nfkc,
     _prose_key,
-    _split_cjk_edges,
+    _split_cjk_edges as _split_cjk_edges,
     _split_prose_sentences,
     strip_ansi,
 )
-from .markers import REDACTED_MARKER, marker_name as _marker_name
+from .markers import REDACTED_MARKER, marker_name as _marker_name  # noqa: F401 — surface re-export
 from .foundation.limits import IndustrialLimits, IndustrialResult
 from .formats.profiles import industrial_preprocess, profile_input
 from .structured_reports import REPORT_FORMATS, loads_for_rewrite, report_format
@@ -90,14 +88,14 @@ from .supersession import (
     _confirmed_settings_scopes,
     _distinctive_key,
     _line_scopes,
-    _scan_cached,
+    _scan_cached as _scan_cached,
     _supersedes,
     _SUPERSESSION_MARKERS,
 )
 from .foundation.unicode_profile import (
     count_token_units,
-    script_of,
-    search_units,
+    script_of as script_of,
+    search_units as search_units,
     token_units as token_units,
     unicode_safety_counts,
 )
@@ -107,6 +105,64 @@ from .foundation.unicode_profile import (
 # here keeps the module surface unchanged.
 from .foundation.version import ENGINE_VERSION
 from .foundation.content_cache import CACHE as _CONTENT, ContentCache, _MISS, content_key, content_memo
+
+from .foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS, _QUERY_MEMO_CHARS as _QUERY_MEMO_CHARS
+from .foundation.scan_cache import _scan_line_cached
+from .foundation.text import _norm_newlines
+from .analysis.terms import (
+    _CAMEL_RE as _CAMEL_RE,
+    _CAPS_RE as _CAPS_RE,
+    _DOTTED_RE as _DOTTED_RE,
+    _FILLER_QUERY_WORDS as _FILLER_QUERY_WORDS,
+    _INFLECT_RE_TAIL as _INFLECT_RE_TAIL,
+    _INFLECT_SUFFIXES as _INFLECT_SUFFIXES,
+    _KANA_STOP as _KANA_STOP,
+    _PATH_RE as _PATH_RE,
+    _QUOTED_RE as _QUOTED_RE,
+    _STOP as _STOP,
+    _TERM_TOKEN_RE as _TERM_TOKEN_RE,
+    _URI_RE as _URI_RE,
+    _WEAK_NEXT_CHAT as _WEAK_NEXT_CHAT,
+    _compiled_term_pattern as _compiled_term_pattern,
+    _extract_entities as _extract_entities,
+    _extract_entities_cached as _extract_entities_cached,
+    _extract_entities_scan as _extract_entities_scan,
+    _extract_terms as _extract_terms,
+    _extract_terms_cached as _extract_terms_cached,
+    _extract_terms_scan as _extract_terms_scan,
+    _inflection_stem as _inflection_stem,
+    _is_filler_query as _is_filler_query,
+    _is_han_ord as _is_han_ord,
+    _is_syllabic_ord as _is_syllabic_ord,
+    _query_hit_terms as _query_hit_terms,
+    _term_in_text as _term_in_text,
+    _term_test as _term_test,
+    _topic_terms as _topic_terms,
+    FILLER_WORDS as FILLER_WORDS,
+)
+from .analysis.fingerprints import (
+    _BRACKET_DENORM as _BRACKET_DENORM,
+    _COUNT_PREFIX_RE as _COUNT_PREFIX_RE,
+    _ERR_BRACKET_LEVEL_RE as _ERR_BRACKET_LEVEL_RE,
+    _ERR_EXC_RE as _ERR_EXC_RE,
+    _ERR_LEVEL_RE as _ERR_LEVEL_RE,
+    _ERR_NEGATED_RE as _ERR_NEGATED_RE,
+    _ERR_PANIC_RE as _ERR_PANIC_RE,
+    _ERR_STRUCT_LEVEL_RE as _ERR_STRUCT_LEVEL_RE,
+    _ERR_TRACEBACK as _ERR_TRACEBACK,
+    _ERROR_LINE_HINT_RE as _ERROR_LINE_HINT_RE,
+    _FINGERPRINT_CAP as _FINGERPRINT_CAP,
+    _RX_LINE_CAP as _RX_LINE_CAP,
+    _STACK_FRAME_LINE_RE as _STACK_FRAME_LINE_RE,
+    _error_fp as _error_fp,
+    _error_fingerprints_cached as _error_fingerprints_cached,
+    _error_fingerprints_scan as _error_fingerprints_scan,
+    _is_error_line as _is_error_line,
+    _is_error_line_uncached as _is_error_line_uncached,
+    _without_zero_counts as _without_zero_counts,
+    is_diagnostic_line as is_diagnostic_line,
+    is_kubectl_status_line as is_kubectl_status_line,
+)
 
 try:  # optional semantic tier — never required
     from .semantic import resolve_tier
@@ -438,9 +494,6 @@ _BRACKET_NEUTRAL = str.maketrans({"[": "\uff3b", "]": "\uff3d", "\u27ea": "\u300
 # fullwidth square brackets back to ASCII (mapping them here too is belt and
 # braces); the CJK angles need an explicit mapping because they do not
 # decompose.
-_BRACKET_DENORM = str.maketrans(
-    {"\uff3b": "[", "\uff3d": "]", "\u300a": "\u27ea", "\u300b": "\u27eb"}
-)
 
 
 def _neutralize_forged_markers(text: str) -> str:
@@ -621,11 +674,9 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
 # output again (a retry with another budget, a brief after an extract, an
 # error check on the original) pays for the scan once. Results are immutable
 # or copied on the way out, so a caller can never alter a cached value.
-_MEMO_MIN_CHARS = 2048
 # Texts above this are not remembered: six entries of an 8 MB input across a dozen
 # caches would pin hundreds of MB in a long-lived server process. Ordinary tool
 # output is far below it.
-_MEMO_MAX_CHARS = 1_000_000
 _MEMO_MAX_QUERY_CHARS = 32_768
 _MEMO_ENTRIES = 6
 
@@ -799,26 +850,6 @@ def contains_secret(text: str) -> bool:
     """
     return _contains_secret(text if isinstance(text, str) else str(text or ""))
 
-_STOP = {
-    "what", "how", "does", "do", "the", "is", "are", "was", "were", "why",
-    "when", "where", "which", "who", "whom", "whose", "this", "that", "with",
-    "into", "about", "for", "and", "or", "of", "to", "a", "an", "in", "on",
-    "it", "be", "as", "by", "from", "at", "if", "not", "can", "you", "we",
-    "they", "them", "their", "our", "your", "please", "tell", "give", "show",
-    "explain", "summarize", "summary", "function", "return", "class", "def",
-    "import", "hmm",
-} | {
-    # es / pt / fr / it / de / id / ms / tr / pl question and function words
-    "qué", "que", "cuál", "cuándo", "dónde", "cómo", "por", "porqué", "el",
-    "los", "las", "una", "del", "con", "hubo", "qual", "quando", "onde",
-    "porque", "como", "uma", "com", "foi", "les", "une", "des", "quoi",
-    "quand", "où", "pourquoi", "comment", "che", "cosa", "dove", "perché",
-    "gli", "der", "das", "was", "wann", "warum", "wie", "und", "apa",
-    "kapan", "bila", "mengapa", "kenapa", "bagaimana", "yang", "ini", "itu",
-    "dengan", "untuk", "pada", "neden", "nasıl", "kiedy", "gdzie",
-    "dlaczego", "jak"
-}
-_KANA_STOP = frozenset("のはがをにでともへやかなねよわさぞぜしてただす")
 
 _TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|"
@@ -830,14 +861,6 @@ _TOKEN_RE = re.compile(
 # Query-term tokens: like _TOKEN_RE, but a Latin word also takes letters with
 # diacritics (Latin-1 Supplement letters, Latin Extended-A/B, Latin Extended
 # Additional for Vietnamese) and combining marks, so "réplica" stays one term.
-_TERM_TOKEN_RE = re.compile(
-    r"[A-Za-z_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]"
-    r"[A-Za-z_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF0-9\u0300-\u036F]*"
-    r"|\d+(?:\.\d+)?|"
-    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]|"
-    r"[\u3040-\u30ff]{2,}|[\uac00-\ud7a3]{2,}|"
-    r"[\u0600-\u06ff]{2,}|[\u0e00-\u0e7f]{2,}"
-)
 # Long punctuation runs (progress dots, rulers) cost real tokens: ~1 per 4
 # chars. Only runs of 16+ so ordinary code/prose estimates do not move.
 _ASCII_SYMBOL_RUN_RE = re.compile(r"[!-/:-@\[-`{-~]{16,}")
@@ -848,18 +871,12 @@ _ASCII_SYMBOL_RUN_RE = re.compile(r"[!-/:-@\[-`{-~]{16,}")
 # savings gate downstream (the compressed render looked "longer" than an
 # input that was estimated at 4 tokens, forcing a false fail-open).
 _ASCII_WORD_RUN_RE = re.compile(r"[A-Za-z0-9_]{32,}")
-_CAMEL_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b")
 # Slash is required between segments. `(?:/?[\w.-]+){2,}` is catastrophic
 # on long hyphenated ids (acmecorp-genesis-v14-focused-node22-raw).
 # v1.4.0 (E2): segments are bounded and a match may only start at the start of
 # a run, so a 20k-char run without separators is linear instead of quadratic.
 # Segments over 255 chars are not paths (hash blobs); normal inputs match as
 # before.
-_PATH_RE = re.compile(r"(?<![\w.-])(?:[\w.-]{1,255}/){2,}[\w.-]{1,255}")
-_DOTTED_RE = re.compile(r"\b[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)+\b")
-_QUOTED_RE = re.compile(r"[\"']([^\"']{2,64})[\"']")
-_CAPS_RE = re.compile(r"\b[A-Z]{2,24}\b")
-_URI_RE = re.compile(r"\b[a-z][a-z0-9+.-]{0,31}://\S+")
 
 
 _REUSE_PROBE_RESULT = True
@@ -1031,8 +1048,6 @@ def _estimate_tokens(text: str) -> int:
     return max(1, count_token_units(text) + runs)
 
 
-def _norm_newlines(text: str) -> str:
-    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
@@ -1245,12 +1260,6 @@ def _log_fingerprint_uncached(line: str) -> str | None:
     return s[:240] or None
 
 
-def _scan_line_cached(kind: str, line: str, compute):
-    if len(line) <= 512:
-        if kind in {"directive", "trust", "error"}:
-            return _scan_bool_cached(kind, line, compute)
-        return _scan_cached(kind, line, compute)
-    return compute()
 
 
 def _log_fingerprint(line: str) -> str:
@@ -1301,7 +1310,6 @@ def _is_progress_bar(line: str) -> bool:
 # Regex scans of a single line look at its first 2000 chars only: a 20k-char
 # run (base64 blob, minified bundle) must not make backtracking regexes
 # quadratic. The full line is still kept/emitted by callers.
-_RX_LINE_CAP = 2000
 
 
 # A leading log timestamp is a prefix, not a fact: ISO / RFC3339, syslog
@@ -1368,35 +1376,13 @@ def _is_critical_line(line: str) -> bool:
 # Uppercase level tokens; a trailing `_WORD` continuation still counts
 # (`ERROR_CODE`, `FATAL_ERROR`) — the underscore joins the level to its
 # classifier, it does not make the word benign. Plurals (`ERRORS`) stay out.
-_ERR_LEVEL_RE = re.compile(r"\b(?:ERROR|FATAL|CRITICAL|PANIC|FAIL(?:ED|URE)?)(?:_\w+)?\b")
 _ERR_LEVEL_TAG_RE = re.compile(r"\[(?:ERROR|FATAL|CRITICAL|PANIC|FAIL(?:ED|URE)?)\]")
-_ERR_STRUCT_LEVEL_RE = re.compile(
-    r"(?:^|[\s{,])\"?(?:level|lvl|severity|log\.level)\"?\s*[=:]\s*\"?(?:error|err|fatal|critical|crit|panic|emerg|alert)\b",
-    re.IGNORECASE,
-)
-_ERR_BRACKET_LEVEL_RE = re.compile(r"\[(?:[A-Za-z_]+:)?(?:error|crit|alert|emerg)\]")
-_ERR_EXC_RE = re.compile(r"^\s*(?:\w+\.)*\w*(?:Error|Exception):")
-_ERR_PANIC_RE = re.compile(r"\bpanic:")
-_ERR_TRACEBACK = "Traceback (most recent call last)"
 # "0 errors", "errors: 0", "failed=0" report success; they are not errors. Only
 # a literal zero count negates: "no error body" / "no error handler" are the
 # TEXT of a real ERROR line, and a decimal ("ERROR: 0.5 exceeds ...") is not a
 # count.
-_ERR_NEGATED_RE = re.compile(
-    r"\b0\s+(?:errors?|failures?|failed|fatals?)\b"
-    r"|\b(?:errors?|failures?|failed|fatals?|critical)(?:_\w+)?\s*[=:]\s*0(?!\w|\.\d)",
-    re.IGNORECASE,
-)
-_COUNT_PREFIX_RE = re.compile(r"^\s*\[(?:\u00d7\d+|last)\]\s*")
-_FINGERPRINT_CAP = 160
 
 
-def _without_zero_counts(s: str) -> str:
-    """``s`` with its literal-zero count phrases ("0 errors", "errors: 0",
-    "failed=0") removed. A line is negated only when nothing else in it signals
-    a failure: Maven's ``[ERROR] Tests run: 5, Failures: 2, Errors: 0`` reports
-    a failure *and* a zero count, and must stay an error line."""
-    return _ERR_NEGATED_RE.sub(" ", s)
 
 
 def _is_level_error_line(line: str) -> bool:
@@ -1408,119 +1394,20 @@ def _is_level_error_line(line: str) -> bool:
 # zero-count removal below only deletes text), so a line without any is not
 # one. Perf (v1.5.0): one scan replaces four regexes on the ~99% of log lines
 # that are not errors.
-_ERROR_LINE_HINT_RE = re.compile(
-    r"ERROR|FATAL|CRITICAL|PANIC|FAIL|Error:|Exception:|Traceback \(most recent call last\)|panic:|level|lvl|severity|Level|LEVEL|Severity|SEVERITY|error\]|crit\]|alert\]|emerg\]"
-)
 
 
 _DIAG_EXEMPLAR_CAP = 32
 # An indented "at <callee> (<file>:<line>)" / "at <callee> in <file>:line N" frame (Java, .NET, JS).
-_STACK_FRAME_LINE_RE = re.compile(
-    r"^[ \t]+at\s+\S[^\n]*?(?:\([^()\n]*:\d+(?::\d+)?\)|\bin\s+\S+:line\s+\d+|:\d+:\d+$)"
-    r"|^#\d+\s+(?:\S+\(\d+\):|\{main\})"
-)
 
 
-def _is_error_line_uncached(line: str) -> bool:
-    """Level-tagged error, structured level field (``level=error``, JSON
-    ``"level": "error"``), ``XxxError:``/``Exception:`` head, traceback head or
-    Go panic, or a multi-language compiler/test/runtime diagnostic
-    (agent_formats.DIAGNOSTIC_LINE_RE) — the lines :func:`error_fingerprints` keys on."""
-    capped = _nfkc(line[:_RX_LINE_CAP])
-    if _STACK_FRAME_LINE_RE.match(capped) is not None:
-        # 1.10.0: an indented stack FRAME ("    at pkg.Cls.m(File.java:12)") is a location, not an error: the
-        # exception head above it is the error. Frames fold; the heads they hang from are what must survive.
-        return False
-    if is_diagnostic_line(capped) and _ERR_NEGATED_RE.search(capped) is None:
-        return True
-    if _ERROR_LINE_HINT_RE.search(capped) is None:
-        return False
-    s = _without_zero_counts(capped)
-    # The exception head is anchored at the line start: look past a "[×N] "
-    # collapse prefix so the same failure keeps its key after a fold, and
-    # past a pytest ``E `` margin — pytest indents the failure payload into
-    # ``E       AssertionError: …``, and that line is the error the whole
-    # traceback exists for.
-    head = s
-    prefix = _COUNT_PREFIX_RE.match(s)
-    if prefix:
-        head = s[prefix.end():]
-    pytest_e = re.match(r"^E[ \t]+", head)
-    if pytest_e is not None:
-        head = head[pytest_e.end():]
-    return bool(
-        _ERR_LEVEL_RE.search(s)
-        or _ERR_EXC_RE.match(head)
-        or _ERR_STRUCT_LEVEL_RE.search(s)
-        or _ERR_BRACKET_LEVEL_RE.search(s)
-        or _ERR_TRACEBACK in s
-        or _ERR_PANIC_RE.search(s)
-    )
 
 
-def _error_fp(line: str) -> str:
-    """Stable fingerprint of an error line: volatile fields are masked.
-
-    A leading ``[×N] `` collapse marker is stripped, the line lowercased,
-    UUIDs -> ``<uuid>``, hex runs of 6+ -> ``<hex>`` (before digits, so ids
-    that differ only in digit placement still collide), digits -> ``#``,
-    whitespace collapsed, capped at 160 chars.
-    """
-    s = _COUNT_PREFIX_RE.sub("", _nfkc(line[:_RX_LINE_CAP]), count=1).lower()
-    return mask_template(s.translate(_BRACKET_DENORM))[:_FINGERPRINT_CAP]
 
 
-def error_fingerprints(text: str, *, status_rows: bool = True) -> dict[str, str]:
-    """Map error fingerprint -> first exemplar line, in original order (v1.4.0).
-
-    An error line is a level-tagged ``ERROR``/``FATAL``/``CRITICAL``/``PANIC``/
-    ``FAIL``/``FAILED``/``FAILURE`` line (uppercase tokens, case-sensitive), an
-    ``XxxError:`` / ``Exception:`` head line, a ``Traceback (most recent call
-    last)`` line or a Go ``panic:`` line. Lines that report zero errors
-    ("0 errors", "errors: 0", "failed=0") are not errors.
-
-    The fingerprint masks everything volatile (see :func:`_error_fp`), so 500
-    repeats of one failure share a key and the first one is the exemplar.
-    Deterministic and stable under compaction: for compressed text ``c`` that
-    kept an exemplar of every failure, ``error_fingerprints(x).keys() <=
-    error_fingerprints(c).keys()`` — a host can use that as a retention check.
-
-    ``status_rows=False`` leaves out kubectl pod status rows and Warning event
-    rows (``agent_formats.is_kubectl_status_line``): hosts that size summaries
-    or briefs by error count use it so per-pod state does not crowd out
-    distinct failures.
-    """
-    if not text:
-        return {}
-    if type(text) is str and _MEMO_MIN_CHARS <= len(text) <= _MEMO_MAX_CHARS:
-        result = dict(_error_fingerprints_cached(text))
-    elif type(text) is str:
-        # Huge inputs bypass the process-wide memo's size cap, but repeated
-        # scans inside one compression may still share the pure result.
-        result = dict(_scan_cached("error-fingerprints", text, lambda: _error_fingerprints_scan(text)))
-    else:
-        result = _error_fingerprints_scan(text)
-    if not status_rows:
-        result = {k: v for k, v in result.items() if not is_kubectl_status_line(v)}
-    return result
 
 
-def _error_fingerprints_scan(text: str) -> dict[str, str]:
-    found: dict[str, str] = {}
-    if not text:
-        return found
-    for line in _norm_newlines(text).split("\n"):
-        if not _is_error_line(line):
-            continue
-        fp = _error_fp(line)
-        if fp and fp not in found:
-            found[fp] = line
-    return found
 
 
-@content_memo("error_fingerprints", max_chars=_MEMO_MAX_CHARS, version=lambda: ENGINE_VERSION)
-def _error_fingerprints_cached(text: str) -> dict[str, str]:
-    return _error_fingerprints_scan(text)
 
 
 _TRACE_KEEP_HEAD = 3  # exception head + outermost frames (Java/Go/JS put the head first)
@@ -6689,8 +6576,6 @@ def _is_trust_risk_line(line: str) -> bool:
     return _scan_line_cached("trust", line, lambda: _is_trust_risk_line_uncached(line))
 
 
-def _is_error_line(line: str) -> bool:
-    return _scan_line_cached("error", line, lambda: _is_error_line_uncached(line))
 
 
 def preprocess_filler_comments(text: str, query: str) -> str:
@@ -7113,190 +6998,36 @@ def _looks_like_repetitive_tool_output(lines: list[str]) -> bool:
     return repeated >= 0.5 * len(non_blank)
 
 
-_QUERY_MEMO_CHARS = 8192  # was 2048: a tool call plus a 2000-character user message is longer than that
-
-
-def _is_han_ord(o: int) -> bool:
-    """Han: unified, Extension A, compatibility ideographs, Extension B and later (supplementary planes)."""
-    return 0x3400 <= o <= 0x4DBF or 0x4E00 <= o <= 0x9FFF or 0xF900 <= o <= 0xFAFF or 0x20000 <= o <= 0x2FA1F
-
-
-def _is_syllabic_ord(o: int) -> bool:
-    """A script whose terms match by substring (no word boundaries): Han, kana, hangul, Arabic, Thai."""
-    return (
-        _is_han_ord(o)
-        or 0x3040 <= o <= 0x30FF
-        or 0xAC00 <= o <= 0xD7A3
-        or 0x0600 <= o <= 0x06FF
-        or 0x0E00 <= o <= 0x0E7F
-    )
 
 
 
-def _extract_terms(query: str) -> list[str]:
-    if type(query) is str and len(query) <= _QUERY_MEMO_CHARS:
-        return list(_extract_terms_cached(query))
-    return _extract_terms_scan(query)
 
 
-@functools.lru_cache(maxsize=256)
-def _extract_terms_cached(query: str) -> tuple[str, ...]:
-    return tuple(_extract_terms_scan(query))
 
 
-def _extract_terms_scan(query: str) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-    query = _split_cjk_edges(_nfkc(query or ""))
-    for raw in _TERM_TOKEN_RE.findall(query):
-        term = raw.lower().strip("؟?!.،,;:…\"'()[]")
-        if not term:
-            continue
-        o = ord(raw[0]) if raw else 0
-        if _is_han_ord(o):
-            continue  # 1.10.0: Han is read as bigrams and trigrams below; a single character is never a term
-        is_cjk = _is_syllabic_ord(o)
-        if (len(term) <= 2 and not is_cjk) or term in _STOP or term in _KANA_STOP or term in seen:
-            continue
-        seen.add(term)
-        terms.append(term)
-    for raw in search_units(query or "")[:128]:
-        term = raw.strip("؟?!.،,;:…\"'()[]")
-        if not term or term in seen or term in _STOP or term in _KANA_STOP:
-            continue
-        representative = next((char for char in term if char.isalnum()), term[0])
-        script = script_of(representative)
-        if script in {"han", "kana", "hangul", "arabic"}:
-            continue
-        if len(term) <= 2 and script in {None, "latin", "greek", "cyrillic"}:
-            continue
-        seen.add(term)
-        terms.append(term)
-    # Hyphenated compound names in the query ("titanium-torsion-rod") are
-    # single search terms too — the tokenizer splits them on "-".
-    for m in re.findall(r"\b\w+(?:-\w+)+\b", query):
-        m = m.lower()
-        if m not in _STOP and m not in seen:
-            seen.add(m)
-            terms.append(m)
-    # 1.10.0: Han bigrams/trigrams, minus function words (的/是/了 ...), after the Latin terms.
-    for unit in han_units(query):
-        if unit not in seen:
-            seen.add(unit)
-            terms.append(unit)
-    return terms
 
 
-_WEAK_NEXT_CHAT = frozenset(
-    {
-        "keep",
-        "track",
-        "every",
-        "detail",
-        "details",
-        "next",
-        "chat",
-        "start",
-        "work",
-        "please",
-        "note",
-        "final",
-        "begin",
-    }
-) | FILLER_WORDS | frozenset(
-    # v1.4.0 (E6): conversational filler — a reply made only of these names
-    # nothing in the document ("continue", "thanks", "go ahead", "keep going",
-    # "carry on", "sounds good"). FILLER_WORDS (format_adapters.py) supplies
-    # continue/thanks/thank/ahead/proceed/okay/sure/lgtm/sounds/good/great/
-    # yes/yeah/yep/cool/done/again/retry/going/carry/nice/perfect/…
-    {"sounds", "looks", "works"}
-)
+
+
+
+
 
 # Words that, alone or together, make a query "filler only": the reply to the
 # agent rather than a question about the text ("fix it", "ok thanks", "LGTM").
 # Such a query is treated as an EMPTY query on every path (see
 # _is_filler_query) — adapters, destructive preprocess, selection, fail-open.
-_FILLER_QUERY_WORDS = frozenset(
-    _WEAK_NEXT_CHAT
-    | _STOP
-    | {"fix", "fixes", "do", "so", "now", "then"}
-    | {
-        # Filler-only: these words only make a query filler when every query word is filler; not stop words because report/resume/happened are real terms in longer queries.
-        "happened", "happen", "overview", "tldr", "report", "resume",
-        "resumen", "resumir", "résume", "résumé", "résumer", "rapport",
-        "informe", "pasó", "ocurrió", "sucedió", "resumo", "resuma",
-        "aconteceu", "ocorreu", "relatório", "riassumi", "riassunto",
-        "successo", "rapporto", "ringkasan", "rangkuman", "ringkaskan",
-        "terjadi", "laporan", "özetle", "özet", "oldu", "rapor", "podsumuj",
-        "podsumowanie", "raport", "zusammenfassung", "passiert", "bericht",
-        "le", "la", "el", "lo", "il", "de", "du", "di", "o", "a", "e", "y",
-        "un", "me", "mi", "se", "ist", "est", "ce", "ne", "es", "isso",
-        "esto", "ça", "qu",
-        # Filler-only summary/report words for more languages (sv, nl, da, no, fi, cs, ro, hu, el, ru, uk, de, fr).
-        "sammanfatta", "sammanfattning", "hände", "hänt",
-        "samenvatting", "samenvatten", "vat", "samen", "gebeurd", "verslag",
-        "opsummer", "opsummering", "oppsummer", "oppsummering", "sammendrag", "skete", "skjedde",
-        "yhteenveto", "tiivistä", "tapahtui", "raportti",
-        "shrnutí", "shrň", "shrnout", "stalo",
-        "rezumat", "rezumă", "rezumați", "rezuma", "întâmplat",
-        "összefoglaló", "összefoglalás", "foglald", "össze",
-        "περίληψη", "σύνοψη",
-        "резюме", "итог", "итоги", "кратко", "отчет", "отчёт", "резюмируй",
-        "підсумок", "підсумуй", "звіт",
-        "zusammenfassen", "fasse", "zusammen", "synthèse"
-    }
-)
-
-
-def _is_filler_query(query: str) -> bool:
-    """True when every word of the query is conversational filler.
-
-    Uppercase variants count ("OK", "LGTM" would otherwise pass the
-    distinctive-identifier gate as CAPS tokens). A query with any other word —
-    a digit-bearing token, an identifier, a topical noun — is not filler.
-    """
-    words = re.findall(r"[^\W_]+", (query or "").casefold())
-    return bool(words) and all(w in _FILLER_QUERY_WORDS for w in words)
-
-
-def _topic_terms(query: str) -> list[str]:
-    """English topic words that are not stop/generic/next-chat filler."""
-    return [
-        t
-        for t in _extract_terms(query)
-        if len(t) >= 4
-        and t not in _STOP
-        and t not in GENERIC_WORDS
-        and t not in _WEAK_NEXT_CHAT
-    ]
-
-
-def _extract_entities(query: str) -> list[str]:
-    if type(query) is str and len(query) <= _QUERY_MEMO_CHARS:
-        return list(_extract_entities_cached(query))
-    return _extract_entities_scan(query)
-
-
-@functools.lru_cache(maxsize=256)
-def _extract_entities_cached(query: str) -> tuple[str, ...]:
-    return tuple(_extract_entities_scan(query))
 
 
 
 
-def _extract_entities_scan(query: str) -> list[str]:
-    found: list[str] = []
-    query = _split_cjk_edges(_nfkc(query or ""))
-    # Every entity shape needs a path/dot/quote delimiter or an uppercase
-    # letter; lowercase prose and ordinary code need no six-regex scan.
-    if query.islower() and "/" not in query and "." not in query and '"' not in query and "'" not in query:
-        return found
-    for rx in (_URI_RE, _PATH_RE, _DOTTED_RE, _CAMEL_RE, _QUOTED_RE, _CAPS_RE):
-        for m in rx.finditer(query):
-            val = m.group(1) if m.lastindex else m.group(0)
-            if val and val not in found and len(val) >= 2:
-                found.append(val)
-    return found
+
+
+
+
+
+
+
+
 
 
 _GIT_ONELINE_RE = re.compile(r"^[0-9a-f]{7,40}\s+\d{4}-\d{2}-\d{2}\s")
@@ -7857,67 +7588,12 @@ def _soft_has(text: str, needle: str) -> bool:
     return needle.lower() in text.lower()
 
 
-_INFLECT_SUFFIXES = ("ures", "ure", "ing", "ed", "es", "s")
-_INFLECT_RE_TAIL = r"(?:s|es|ed|ing|ure|ures)?"
 
 
-@functools.lru_cache(maxsize=4096)
-def _inflection_stem(term: str) -> str | None:
-    if not (term.isascii() and term.isalpha() and len(term) >= 4):
-        return None
-    for suffix in _INFLECT_SUFFIXES:
-        if term.endswith(suffix):
-            remainder = term[:-len(suffix)]
-            if len(remainder) < 4:
-                continue
-            if suffix == "s" and (remainder[-1] in "sui" or term.endswith("ss")):
-                continue
-            return remainder
-    return term
 
 
-@functools.lru_cache(maxsize=4096)
-def _compiled_term_pattern(pattern: str) -> re.Pattern[str]:
-    """Compile a term pattern once, independent of the ``re`` module cache."""
-    return re.compile(pattern)
 
 
-def _term_test(term: str) -> Callable[[str], bool]:
-    """``lambda lower: _term_in_text(term, lower)`` with the pattern compiled once."""
-    if not term:
-        return lambda lower: False
-    syllabic = _is_syllabic_ord(ord(term[0]))
-    if syllabic or len(term) > 5:
-        def base(lower: str) -> bool:
-            return term in lower
-    else:
-        if term.isdigit():
-            # Clock-shaped digit:colondigit is not a hit, but a dotted-quad
-            # segment before the colon is ("127.0.0.1:8080" names the port).
-            # re lookbehind must be fixed-width, so the dotted exception is
-            # three alternatives: a 1-3 digit octet after the dot.
-            search = _compiled_term_pattern(
-                rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)"
-            ).search
-        elif term.isalpha():
-            # Treat underscore as a boundary for short alphabetic terms
-            # literal first so the regex engine can use its fast prefix scan
-            search = _compiled_term_pattern(rf"{re.escape(term)}(?<![^\W_]{re.escape(term)})(?![^\W_])").search
-        else:
-            search = _compiled_term_pattern(rf"\b{re.escape(term)}\b").search
-
-        def base(lower: str) -> bool:
-            return search(lower) is not None
-    stem = _inflection_stem(term)
-    if stem is None:
-        return base
-    inflect = _compiled_term_pattern(rf"\b{re.escape(stem)}{_INFLECT_RE_TAIL}\b").search
-
-    def test(lower: str) -> bool:
-        return base(lower) or (stem in lower and inflect(lower) is not None)
-
-    return test
 
 
 def _any_test(tests: list[Callable[[str], bool]], lower: str) -> bool:
@@ -7927,35 +7603,6 @@ def _any_test(tests: list[Callable[[str], bool]], lower: str) -> bool:
     return False
 
 
-def _term_in_text(term: str, lower: str) -> bool:
-    """Substring for long / syllabic terms; word-boundary for short Latin.
-
-    Branches mirror ``_term_test`` exactly: the two are documented and tested
-    as equivalent, and the clock-time and underscore-boundary exceptions the
-    compiled version learned apply here too.
-    """
-    if not term:
-        return False
-    syllabic = _is_syllabic_ord(ord(term[0]))
-    if syllabic or len(term) > 5:
-        base = term in lower
-    else:
-        if term.isdigit():
-            base = re.search(
-                rf"(?:(?<!\d:)|(?<=\.\d:)|(?<=\.\d\d:)|(?<=\.\d\d\d:))"
-                rf"\b{re.escape(term)}\b(?!:\d)",
-                lower,
-            ) is not None
-        elif term.isalpha():
-            # Treat underscore as a boundary for short alphabetic terms
-            base = re.search(rf"{re.escape(term)}(?<![^\W_]{re.escape(term)})(?![^\W_])", lower) is not None
-        else:
-            base = re.search(rf"\b{re.escape(term)}\b", lower) is not None
-    if not base:
-        stem = _inflection_stem(term)
-        if stem is not None and stem in lower and re.search(rf"\b{re.escape(stem)}{_INFLECT_RE_TAIL}\b", lower):
-            return True
-    return base
 
 
 @functools.lru_cache(maxsize=16384)
@@ -9939,15 +9586,17 @@ def _query_basis(
 
 
 def _error_retention(original: str, compressed: str) -> tuple[int, int]:
+    from .analysis.fingerprints import error_fingerprints as _analysis_error_fingerprints
     """(kept, total) of the original's error fingerprints (error heads) that the compressed text still holds.
     Trust-risk lines are never a fingerprint to keep."""
     want = {
-        fp for fp, example in error_fingerprints(original, status_rows=False).items()
+        fp
+        for fp, example in _analysis_error_fingerprints(original, status_row_pred=is_kubectl_status_line).items()
         if not _is_trust_risk_line(example)
     }
     if not want:
         return 0, 0
-    have = set(error_fingerprints(compressed, status_rows=False))
+    have = set(_analysis_error_fingerprints(compressed, status_row_pred=is_kubectl_status_line))
     return len(want & have), len(want)
 
 
@@ -11900,20 +11549,6 @@ _EVID_FILE_RE = re.compile(
 _EVIDENCE_LINE_CAP = 2000
 
 
-def _query_hit_terms(query: str) -> list[str]:
-    """Lowercase, deduplicated query terms worth searching lines for."""
-    if not query or _is_filler_query(query):
-        return []
-    terms: list[str] = []
-    seen: set[str] = set()
-    for term in [
-        t for t in distinctive_query_terms(query) if not t.startswith("script:")
-    ] + _topic_terms(query):
-        key = term.casefold()
-        if key and key not in seen:
-            seen.add(key)
-            terms.append(key)
-    return terms
 
 
 def _rank_query_hits(
@@ -16639,8 +16274,34 @@ def _run_cli(args) -> int:
             json.dumps(decision_cache, ensure_ascii=False),
         )
     return 0
+def error_fingerprints(text: str, *, status_rows: bool = True) -> dict[str, str]:
+    """Map error fingerprint -> first exemplar line, in original order (v1.4.0).
+
+An error line is a level-tagged ``ERROR``/``FATAL``/``CRITICAL``/``PANIC``/
+``FAIL``/``FAILED``/``FAILURE`` line (uppercase tokens, case-sensitive), an
+``XxxError:`` / ``Exception:`` head line, a ``Traceback (most recent call
+last)`` line or a Go ``panic:`` line. Lines that report zero errors
+("0 errors", "errors: 0", "failed=0") are not errors.
+
+The fingerprint masks everything volatile (see :func:`_error_fp`), so 500
+repeats of one failure share a key and the first one is the exemplar.
+Deterministic and stable under compaction: for compressed text ``c`` that
+kept an exemplar of every failure, ``error_fingerprints(x).keys() <=
+error_fingerprints(c).keys()`` — a host can use that as a retention check.
+
+``status_rows=False`` leaves out kubectl pod status rows and Warning event
+rows (``agent_formats.is_kubectl_status_line``): hosts that size summaries
+or briefs by error count use it so per-pod state does not crowd out
+distinct failures."""
+    from .analysis.fingerprints import error_fingerprints as _impl
+    pred = None if status_rows else is_kubectl_status_line
+    return _impl(text, status_row_pred=pred)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
 
 # State census: compress_context's own memoisation registers for the sweep.
 # content_memo wrappers self-register through the decorator; the plain
@@ -16653,10 +16314,6 @@ def _register_compress_context_state() -> None:
     for name, fn, sweep in (
         ("compress_context.preprocess", _preprocess_cached, True),
         ("compress_context.brief_scan", _brief_scan_cached, True),
-        ("compress_context.extract_entities", _extract_entities_cached, True),
-        ("compress_context.extract_terms", _extract_terms_cached, True),
-        ("compress_context.inflection_stem", _inflection_stem, True),
-        ("compress_context.compiled_term_pattern", _compiled_term_pattern, False),
         ("compress_context.dup_fp", _dup_fp, True),
     ):
         _register_state(name, __name__, "lru_cache", fn.cache_clear, sweep=sweep)

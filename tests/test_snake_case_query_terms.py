@@ -1,4 +1,5 @@
-from tameru.compress_context import _term_test, compress_context
+from tameru.analysis.terms import _term_test
+from tameru.compress_context import compress_context
 
 
 def test_short_alphabetic_terms_match_snake_case():

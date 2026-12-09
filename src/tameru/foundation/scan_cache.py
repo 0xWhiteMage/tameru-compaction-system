@@ -64,3 +64,13 @@ def _reset_scan_cache() -> None:
 
 
 register("scan_cache.contextvar", __name__, "contextvar", _reset_scan_cache)
+
+
+def _scan_line_cached(kind: str, line: str, compute: Callable[[], T]) -> T:
+    if len(line) <= 512:
+        if kind in {"directive", "trust", "error"}:
+            # the bool kinds are fixed strings; callers pass bool-returning
+            # compute for them, so the generic parameter is bool there.
+            return cast(T, _scan_bool_cached(kind, line, cast(Callable[[], bool], compute)))
+        return _scan_cached(kind, line, compute)
+    return compute()

@@ -37,7 +37,7 @@ def test_frozen_list_covered_by_sweepable_census():
 def test_census_only_entries_do_not_sweep():
     non_sweep = {e.name for e in entries() if not e.sweep}
     assert "regex_cache.compiled_patterns" in non_sweep
-    assert "compress_context.compiled_term_pattern" in non_sweep
+    assert "analysis.terms.compiled_term_pattern" in non_sweep
 
 
 def test_clear_memos_twice_and_compiled_patterns_survive():

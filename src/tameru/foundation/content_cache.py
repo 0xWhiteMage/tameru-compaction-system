@@ -279,3 +279,12 @@ def _engine_version() -> str:
     from .version import ENGINE_VERSION
 
     return ENGINE_VERSION
+
+
+# Standard memo sizing policy for the compression pipeline (S1b): texts smaller
+# than the minimum are cheap enough to recompute, texts larger than the maximum are
+# not pinned in the process-wide cache. Single-sourced here; compress_context and
+# contract_gates import them back.
+_MEMO_MIN_CHARS = 2048
+_MEMO_MAX_CHARS = 1_000_000
+_QUERY_MEMO_CHARS = 8192  # was 2048: a tool call plus a 2000-character user message is longer than that

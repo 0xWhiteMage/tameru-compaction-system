@@ -23,6 +23,7 @@ from .agent_formats import (
     looks_like_code,
     rejects_table,
 )
+from .analysis.terms import FILLER_WORDS as FILLER_WORDS
 from .contract_gates import GENERIC_WORDS, distinctive_query_terms
 from .error_lines import _outcome_is_error_line
 from .foundation.gap_kind import call_gap_marker
@@ -176,14 +177,6 @@ def _record_limit_result(
 # including here, where the plain-word fallback below would otherwise turn
 # "continue" into a row selector ("98% saved, 1 CSV row kept").
 # compress_context.py extends its next-chat stoplist from this set.
-FILLER_WORDS = frozenset(
-    {
-        "continue", "thanks", "thank", "ahead", "proceed", "okay", "ok",
-        "sure", "lgtm", "sounds", "good", "great", "yes", "yeah", "yep",
-        "cool", "done", "again", "retry", "going", "carry", "nice",
-        "perfect", "please", "alright", "fine", "thx", "yup", "go", "fix",
-    }
-)
 
 
 # v1.4.1: a command-line option copied into the query with the command
