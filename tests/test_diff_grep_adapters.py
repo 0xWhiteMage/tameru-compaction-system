@@ -283,6 +283,21 @@ class TestGrep:
         assert result.receipt["adapter"]["name"] == "grep"
         assert "ERROR database exploded" in result.compressed_text
 
+    def test_grouped_rows_of_a_backup_file_stay_with_their_file(self):
+        # `logs/app.log-2-backup` holds `-2-`, which the flat-input heuristic
+        # misreads as a context delimiter for `logs/app.log`; grouped rows must
+        # keep the heading's identity instead of being re-parsed.
+        rows = ["logs/app.log"]
+        rows.append("  1: needle first-hit plus padding text")
+        rows += [f"  {n}: unrelated filler row padding text {n}" for n in range(2, 30)]
+        rows.append("logs/app.log-2-backup")
+        rows += [f"  {100 + i}: needle hit {i} extra padding text" for i in range(6)]
+        result = compress_context("\n".join(rows), "needle", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "logs/app.log-2-backup  (6 matches)" in result.compressed_text
+        for i in range(6):
+            assert f"needle hit {i}" in result.compressed_text
+
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
         for file_no in range(5):
