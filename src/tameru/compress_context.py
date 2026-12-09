@@ -82,6 +82,7 @@ from .supersession import (
     _document_scopes,
     _confirmed_settings_scopes,
     _distinctive_key,
+    _FUNC_DEF_RE,
     _line_scopes,
     _scan_bool_cached,
     _scan_cached,
@@ -4284,7 +4285,26 @@ def _restore_scope_represented(ln: str, scope_of, kept_lines) -> bool:
     if not labels:
         return True
     want = labels[-1] + ":"
-    return any(kept_ln.strip() == want for kept_ln in kept_lines)
+    if any(kept_ln.strip() == want for kept_ln in kept_lines):
+        return True
+    frame = labels[-1]
+    if not frame.startswith(("fn ", "cls ")):
+        return False
+    # Code scopes carry internal ``fn``/``cls`` labels, not the literal
+    # ``def foo():``/``class Foo:`` line — the frame counts as represented
+    # when a kept declaration normalizes to the same scope label.
+    return any(_code_frame_label(kept_ln) == frame for kept_ln in kept_lines)
+
+
+def _code_frame_label(line: str) -> str:
+    """The ``fn``/``cls`` scope label a declaration line mints — the same
+    normalization ``_document_scopes`` applies to code parents."""
+    fm = _FUNC_DEF_RE.match(line)
+    if fm is None:
+        return ""
+    kw = " ".join(fm.group("kind").split())
+    kind = "cls" if kw == "class" else "fn " + kw
+    return kind + " " + fm.group("fn")
 
 
 def _restore_fact_lines(before: str, after: str) -> str:

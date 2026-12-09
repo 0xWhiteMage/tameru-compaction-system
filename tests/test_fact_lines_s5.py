@@ -1719,3 +1719,21 @@ def test_fact_floor_scope_guard_runs_without_marked_lines():
         original_text=original,
     )
     assert out == compressed
+
+
+def test_restore_scope_guard_matches_surviving_code_frames():
+    # ``_document_scopes`` labels code parents ``fn def foo``/``cls Foo`` —
+    # internal names, not the literal ``def foo():`` line. The guard must
+    # recognise the surviving declaration, or every fact inside a live
+    # function/class frame is declined even though its chain is present.
+    before = "def load_settings():\n    batch_color = green550\n    return batch_color"
+    scope_of = cc._document_scopes(before)
+    ln = "    batch_color = green550"
+    kept = ["def load_settings():", "    return batch_color"]
+    assert cc._restore_scope_represented(ln, scope_of, kept) is True
+    # The frame genuinely absent still declines.
+    assert cc._restore_scope_represented(ln, scope_of, ["    return batch_color"]) is False
+    before_cls = "class Settings:\n    batch_color = green550"
+    scope_cls = cc._document_scopes(before_cls)
+    assert cc._restore_scope_represented(ln, scope_cls, ["class Settings:", "    pass"]) is True
+    assert cc._restore_scope_represented(ln, scope_cls, ["    pass"]) is False
