@@ -1,0 +1,90 @@
+"""Architecture-aware capability profiles (WP-P0-06, KV08).
+
+Per-(model, backend, template) cache geometry. The hard rule: conventional
+KV-payload arithmetic applies ONLY to full attention (or the full-attention
+layer portion of hybrid recurrent). Latent attention layout is
+backend-defined — applying the generic formula there is FORBIDDEN, and
+``unknown`` forces conservative full-uncached-cost accounting.
+All arithmetic is integer-exact: no floats anywhere in cost geometry.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+ATTENTION_CLASSES = (
+    "full_attention",
+    "sliding_window",
+    "hybrid_recurrent",
+    "latent_attention",
+    "unknown",
+)
+
+
+class LatentGeometryForbidden(TypeError):
+    """KV08: the generic formula may not be applied to latent_attention."""
+
+
+@dataclass(frozen=True)
+class ArchitectureProfile:
+    """Cache/resource geometry for one (model, backend, template) triple."""
+
+    model_ref: str
+    backend_ref: str
+    template_ref: str
+    attention_class: str  # one of ATTENTION_CLASSES
+    layers_total: int
+    layers_full_attention: int
+    sliding_window_tokens: int
+    kv_heads: int
+    head_dim: int
+    bits_key: int  # 4/8/16/32
+    bits_value: int
+    max_positions: int
+    cache_block_size: int
+    recurrent_state_bytes: int = 0  # fixed per sequence, hybrid_recurrent only
+    config_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if self.attention_class not in ATTENTION_CLASSES:
+            raise ValueError(f"attention_class must be one of {ATTENTION_CLASSES}")
+
+
+def full_attention_bytes_per_position(profile: ArchitectureProfile) -> int:
+    """Bytes one position costs in one full-attention layer: integer-exact.
+
+    positions x layers x kv_heads x (head_dim*bits_key + head_dim*bits_value)/8
+    is the KV08 identity; this is the per-position per-layer kernel of it.
+    """
+    bits = profile.head_dim * profile.bits_key + profile.head_dim * profile.bits_value
+    if bits % 8 != 0:
+        raise ValueError("head geometry must be byte-aligned")
+    return profile.kv_heads * (bits // 8)
+
+
+def kv_payload_bytes(positions: int, profile: ArchitectureProfile) -> int:
+    """Cache payload in bytes for ``positions`` under KV08 discipline.
+
+    * full_attention: positions scale every layer.
+    * sliding_window: positions are capped at the window before scaling —
+      the cache never holds more than the window per layer.
+    * hybrid_recurrent: only the full-attention layers scale with positions;
+      recurrent/conv state is a fixed per-sequence constant.
+    * latent_attention: FORBIDDEN — layout is backend-defined (raises).
+    * unknown: FORBIDDEN as well — callers must degrade conservatively
+      upstream, never silently apply a guessed geometry.
+    """
+    if positions < 0:
+        raise ValueError("positions must be non-negative")
+    if profile.attention_class in ("latent_attention", "unknown"):
+        raise LatentGeometryForbidden(
+            f"generic KV formula forbidden for {profile.attention_class}"
+        )
+    per_pos = full_attention_bytes_per_position(profile)
+    if profile.attention_class == "full_attention":
+        return positions * profile.layers_full_attention * per_pos
+    if profile.attention_class == "sliding_window":
+        cap = min(positions, profile.sliding_window_tokens)
+        return cap * profile.layers_full_attention * per_pos
+    # hybrid_recurrent: full-attention portion scales, recurrent state fixed
+    scaled = positions * profile.layers_full_attention * per_pos
+    return scaled + profile.recurrent_state_bytes
