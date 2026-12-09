@@ -19,6 +19,7 @@ from tameru.compress_context import (
     _is_trust_risk_line,
     _strip_artifact_noise,
 )
+from tameru.core import pipeline as cpipe
 
 
 # A body that actually compresses: dense log rows plus one error and one answer.
@@ -389,7 +390,7 @@ def test_fold_provenance_skips_the_table_scan_when_no_row_fold_exists(monkeypatc
             return None
 
     pattern = CountingPattern()
-    monkeypatch.setattr(cc, "_TABLE_ROW_RE", pattern)
+    monkeypatch.setattr(cpipe, "_TABLE_ROW_RE", pattern)
     padded = ("record" + " " * 200) + "\nmore items"
     assert cc._fold_lines_with_provenance(padded) == set()
     assert pattern.calls == 0
@@ -406,7 +407,7 @@ def test_fold_provenance_scans_neighbours_once_not_once_per_fold(monkeypatch):
             return None
 
     pattern = CountingPattern()
-    monkeypatch.setattr(cc, "_FRAME_LINE_RE", pattern)
+    monkeypatch.setattr(cpipe, "_FRAME_LINE_RE", pattern)
     lines = ["INFO ordinary record"] * 200 + ["  ... 4 frames omitted"] * 50
     cc._fold_lines_with_provenance("\n".join(lines))
     assert pattern.calls <= len(lines)

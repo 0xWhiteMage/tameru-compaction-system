@@ -21,6 +21,7 @@ import pytest
 from tameru import agent_formats as af
 from tameru.formats import families_meta as fmt_meta
 from tameru import compress_context as cc
+from tameru.core import pipeline as cpipe
 import tameru.trust.secrets as tsec
 from tameru.analysis import fingerprints as afp
 from tameru import folding
@@ -114,7 +115,7 @@ def test_preprocess_logs_fingerprints_each_line_once(monkeypatch):
 
 
 def test_retries_reuse_the_analysis_of_the_same_text(monkeypatch):
-    logs = Counter(monkeypatch, cc, "preprocess_logs")
+    logs = Counter(monkeypatch, cpipe, "preprocess_logs")  # owner module post-S9-inversion
     scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     segmented = Counter(monkeypatch, cseg, "segment_blocks")  # owner module: memo resolves internally
     secrets = SearchCounter(monkeypatch, tsec, "_SECRETS_RE")  # owner module
@@ -630,7 +631,7 @@ def test_early_exit_declines_when_the_fold_does_not_clear_min_savings(monkeypatc
 
 
 def test_built_in_anchor_scores_once_and_runs_no_probe(monkeypatch):
-    probes = Counter(monkeypatch, cc, "compress_context")
+    probes = Counter(monkeypatch, cpipe, "compress_context")  # owner module post-S9-inversion
     scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     rng = random.Random(2)
     vocab = [f"{a}{b}" for a in "abcdefghij" for b in "klmnopqrst"]
@@ -644,7 +645,7 @@ def test_built_in_anchor_scores_once_and_runs_no_probe(monkeypatch):
 
 
 def test_probe_runs_only_up_to_the_retry_cap(monkeypatch):
-    probes = Counter(monkeypatch, cc, "compress_context")
+    probes = Counter(monkeypatch, cpipe, "compress_context")  # owner module post-S9-inversion
     kw = dict(anchor_errors=True, min_savings_ratio=0.1, **KW)
     q = "tell me about the ratio"  # a topic word that is on no line: an uninformative objective
     small = app_log(120)
