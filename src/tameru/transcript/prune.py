@@ -1,5 +1,9 @@
 """Transcript-level extractive prune — harness-agnostic, no host imports.
 
+Strangler S10a relocation: byte-identical move of the flat transcript.py
+into the transcript/ package (C05). Canonical-owner rewiring: contract_gates
+shim -> core.gates, compress_context facade -> core.pipeline.
+
 Operates on OpenAI-style message lists (``[{"role": ..., "content": ...}]``),
 the convention shared by Hermes, OpenCode, Codex, and most agent harnesses.
 Turns bulky old tool-result payloads into extractive keep/drop using the
@@ -12,20 +16,21 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from .contract_gates import GENERIC_WORDS
-from .foundation.text import _nfkc, _split_cjk_edges
-from .compress_context import (
-    _SUMMARY_STRUCTURED_TOKEN_RE,
-    _detect_json_payloads,
-    _extract_entities,
-    _extract_terms,
-    _json_query_needles,
-    _selector_patterns,
-    _summary_preserves_required_facts,
-    _FLAGGED_BLOCK_WITHHELD,
-    compress_context,
-    preprocess_json,
+from ..core.gates import GENERIC_WORDS as GENERIC_WORDS
+from ..foundation.text import _nfkc as _nfkc, _split_cjk_edges as _split_cjk_edges
+from ..analysis.terms import _extract_entities as _extract_entities, _extract_terms as _extract_terms
+from ..core.pipeline import (
+    _SUMMARY_STRUCTURED_TOKEN_RE as _SUMMARY_STRUCTURED_TOKEN_RE,
+    _selector_patterns as _selector_patterns,
+    _summary_preserves_required_facts as _summary_preserves_required_facts,
+    compress_context as compress_context,
 )
+from ..core.preprocess.json import (
+    _detect_json_payloads as _detect_json_payloads,
+    _json_query_needles as _json_query_needles,
+    preprocess_json as preprocess_json,
+)
+from ..core.render import _FLAGGED_BLOCK_WITHHELD as _FLAGGED_BLOCK_WITHHELD
 
 MIN_TOOL_CHARS = 800
 PROTECT_LAST_TOOL = 2

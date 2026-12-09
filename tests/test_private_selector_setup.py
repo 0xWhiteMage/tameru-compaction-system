@@ -5,6 +5,7 @@ from tameru.formats import format_adapters as format_adapters_impl
 from tameru.structured_reports import ReportSelection
 
 transcript = importlib.import_module("tameru.transcript")
+prune = importlib.import_module("tameru.transcript.prune")
 
 
 def test_plain_text_skips_report_selector_setup(monkeypatch):
@@ -44,8 +45,8 @@ def test_json_answer_query_is_casefolded_once_and_keeps_substring_exclusion(monk
             calls.append(self)
             return super().casefold()
 
-    monkeypatch.setattr(transcript, "preprocess_json", lambda content, query: content)
-    monkeypatch.setattr(transcript, "_json_query_needles", lambda query: ["target"])
+    monkeypatch.setattr(prune, "preprocess_json", lambda content, query: content)
+    monkeypatch.setattr(prune, "_json_query_needles", lambda query: ["target"])
     text = '[{"target":"one"},{"target":"two"},{"target":"tar"},{"target":true}]'
     answers, booleans = transcript._json_query_answer_requirements(text, Query("TARGET"))
     assert answers == {"one", "two"}

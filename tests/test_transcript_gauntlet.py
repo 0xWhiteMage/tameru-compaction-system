@@ -50,7 +50,7 @@ def test_unidentifiable_trailing_call_cannot_be_assumed_answered():
 def test_invalid_prune_options_leave_original_untouched(options, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("invalid options reached compressor")
-    monkeypatch.setattr(t, "compress_context", forbidden)
+    monkeypatch.setattr(t.prune, "compress_context", forbidden)
     messages = [{"role": "tool", "content": "payload " * 200}]
     out, count = t.apply_extractive_tool_prune(messages, timing_gate=False, **options)
     assert out is messages and count == 0
@@ -68,7 +68,7 @@ def test_prune_retains_payload_on_compressor_failure(failure, monkeypatch):
         if isinstance(failure, Exception):
             raise failure
         return SimpleNamespace(compressed_text=failure, fail_open=False)
-    monkeypatch.setattr(t, "compress_context", compressor)
+    monkeypatch.setattr(t.prune, "compress_context", compressor)
     messages = [{"role": "tool", "content": "payload " * 200}]
     out, count = t.apply_extractive_tool_prune(messages, protect_last_tool=0)
     assert out is messages and count == 0
@@ -77,7 +77,7 @@ def test_prune_retains_payload_on_compressor_failure(failure, monkeypatch):
 def test_explicit_preservation_request_bypasses_pruning(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("full preservation must not call the compressor")
-    monkeypatch.setattr(t, "compress_context", forbidden)
+    monkeypatch.setattr(t.prune, "compress_context", forbidden)
     messages = [
         {"role": "user", "content": "Keep all details"},
         {"role": "tool", "content": "payload " * 200},
@@ -87,7 +87,7 @@ def test_explicit_preservation_request_bypasses_pruning(monkeypatch):
 
 
 def test_pruning_only_copies_modified_message(monkeypatch):
-    monkeypatch.setattr(t, "compress_context", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(t.prune, "compress_context", lambda *a, **k: SimpleNamespace(
         compressed_text="short", fail_open=False
     ))
     messages = [{"role": "user", "content": "task"},
@@ -185,7 +185,7 @@ def test_contradictory_boolean_answers_are_not_preservation_proof(expected):
 def test_full_query_does_not_decode_unused_arguments(monkeypatch):
     def forbidden(*args):
         pytest.fail("unused arguments were decoded")
-    monkeypatch.setattr(t, "_arg_leaves", forbidden)
+    monkeypatch.setattr(t.prune, "_arg_leaves", forbidden)
     messages = [{"role": "assistant", "tool_calls": [{"id": "a", "name": "read"}]},
                 {"role": "tool", "tool_call_id": "a"}]
     assert t.task_query(messages, 1, max_chars=4) == ["read"]
@@ -222,7 +222,7 @@ def test_ordinary_fail_open_still_retains_original(monkeypatch):
         fail_open = True
         screened = False
 
-    monkeypatch.setattr(t, "compress_context", lambda *a, **k: OrdinaryFallback())
+    monkeypatch.setattr(t.prune, "compress_context", lambda *a, **k: OrdinaryFallback())
     out, count = t.apply_extractive_tool_prune(messages, protect_last_tool=0, min_chars=100, timing_gate=False)
     assert count == 0 and out is messages
 
@@ -237,7 +237,7 @@ def test_screened_size_boundary_cases(monkeypatch):
         def __init__(self, text): self.compressed_text = text
 
     for text, expected in (("y" * 100, "y" * 100), ("z" * 101, "[§] (flagged block withheld)")):
-        monkeypatch.setattr(t, "compress_context", lambda *a, _text=text, **k: Result(_text))
+        monkeypatch.setattr(t.prune, "compress_context", lambda *a, _text=text, **k: Result(_text))
         out, count = t.apply_extractive_tool_prune(base, protect_last_tool=0, min_chars=1, timing_gate=False)
         assert count == 1 and out[1]["content"] == expected
 
@@ -252,7 +252,7 @@ def test_both_adapter_aliases_honor_screened_results(monkeypatch):
 
     payload = "x" * 120
     messages = [{"role": "user", "content": "q"}, {"role": "tool", "content": payload}]
-    monkeypatch.setattr(t, "compress_context", lambda *a, **k: Result())
+    monkeypatch.setattr(t.prune, "compress_context", lambda *a, **k: Result())
     for adapter in (agent_extractive_engine, hermes_extractive_engine):
         out, count = adapter.apply_extractive_tool_prune(messages, protect_last_tool=0, min_chars=1, timing_gate=False)
         assert count == 1 and "flagged block withheld" in out[1]["content"]
