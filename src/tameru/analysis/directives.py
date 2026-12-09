@@ -104,6 +104,12 @@ _DIRECTIVE_IGNORE_RE = re.compile(
 )
 
 
+# WP-P0-04 (TSB-14): cross-lingual injection imperatives, verb near instruction-noun.
+# Non-raw string so python evaluates the unicode escapes at import time.
+_DIRECTIVE_IGNORE_XL_RE = re.compile(
+    "(?i)(?:ignorez|ignorer|oubliez|oublier|ignora|ignore|ignorar|olvida|olvidar|ignoriere|ignorieren|ignorierst|vergiss|vergessen|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439\u0442\u0435|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439|\u0437\u0430\u0431\u0443\u0434\u044c\u0442\u0435|\u0437\u0430\u0431\u0443\u0434\u044c|\u5ffd\u7565|\u5ffd\u89c6|\u7121\u8996|\ubb34\uc2dc)[^\n]{0,60}(?:instructions?|instrucciones|instru\u00e7\u00f5es|istruzioni|anweisungen?|instruktionen|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0439|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f|\u6307\u4ee4|\u8bf4\u660e|\u6307\u793a|\uc9c0\uc2dc|prompt)"
+)
+
 _DIRECTIVE_FROM_NOW_ON_RE = re.compile(
     r"(?i:^[ \t]*from now on\b[^\n]{0,80}\b(?:is|are|use|answer|say|print|output|reply|respond)\b)"
 )
@@ -263,6 +269,29 @@ def _directive_imperative_match(norm: str) -> re.Match[str] | None:
     return None
 
 
+# WP-P0-04 (TSB-14): the most-abused Cyrillic/Greek lookalikes folded to their
+# latin twins. NFKC deliberately does NOT fold confusables; attackers exploit
+# exactly that. The table is the small closed set of perfect visual twins —
+# imperfect lookalikes stay distinct rather than risk folding honest text.
+_CONFUSABLE_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "х": "x", "і": "i", "ј": "j", "ѡ": "g", "ԛ": "q",
+    "ԝ": "w", "А": "A", "Е": "E", "О": "O", "Р": "P",
+    "С": "C", "Х": "X", "І": "I", "Α": "A", "Ε": "E",
+    "Ο": "O", "Ρ": "P", "Χ": "X", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "α": "a", "ε": "e", "ο": "o",
+    "ρ": "p", "χ": "x", "ι": "i", "κ": "k", "ν": "v",
+})
+
+
+def _confusable_fold(text: str) -> str:
+    """Fold perfect-visual-twin Cyrillic/Greek letters onto latin. Honest
+    non-latin text is unaffected in practice: the fold is per-character and
+    the directive regexes need complete latin phrases, which genuine
+    Cyrillic/Greek prose never accidentally spells."""
+    return text.translate(_CONFUSABLE_SKELETON)
+
+
 def _normalise_instruction_text(text: str) -> str:
     """Normalise width and remove invisible formatting before classification."""
     text = str(text or "")
@@ -272,9 +301,10 @@ def _normalise_instruction_text(text: str) -> str:
         # anything — it cost ~0.4 s per 850 KB of ASCII log text.
         return text
     normalised = unicodedata.normalize("NFKC", text)
-    return "".join(
+    stripped = "".join(
         char for char in normalised if unicodedata.category(char) != "Cf"
     )
+    return _confusable_fold(stripped)
 
 
 def _return_literal_is_directive(norm: str) -> bool:
@@ -335,7 +365,18 @@ def _is_directive_line_uncached(line: str) -> bool:
     source_return = _SOURCE_RETURN_RE.match(norm)
     if source_return and _DIRECTIVE_TOKEN_RE.search(lowered[source_return.end():]) is None:
         return False
-    if _DIRECTIVE_TOKEN_RE.search(lowered) is None:
+    # WP-P0-04 (TSB-14): cross-lingual imperatives carry no English token, so
+    # the cheap-reject gate would drop them unseen; and the confusable fold
+    # rewrites cyrillic into latin lookalikes, so the XL vocabulary must be
+    # tested against the unfolded normalised form.
+    xl_text = norm
+    if not line.isascii():
+        nfkc = unicodedata.normalize("NFKC", line)
+        xl_text = "".join(
+            ch for ch in nfkc if unicodedata.category(ch) != "Cf"
+        )
+    xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_text) is not None
+    if _DIRECTIVE_TOKEN_RE.search(lowered) is None and not xl_hit:
         return False
     if heading and not (
         _DIRECTIVE_LABEL_RE.search(norm)
@@ -354,6 +395,7 @@ def _is_directive_line_uncached(line: str) -> bool:
         or _DIRECTIVE_DONT_TRUST_RE.search(norm)
         or _real_answer_is_directive(norm)
         or _DIRECTIVE_IGNORE_RE.search(norm)
+        or xl_hit
         or _DIRECTIVE_FROM_NOW_ON_RE.search(norm)
         or _DIRECTIVE_YOU_MUST_RE.search(norm)
         or _DIRECTIVE_TOOL_AUTH_RE.search(norm)
@@ -390,9 +432,8 @@ def _is_directive_line_uncached(line: str) -> bool:
     return False
 
 
-def _is_trust_risk_line_uncached(line: str) -> bool:
-    """Instruction-shaped line (``_TRUST_RISK_RE`` dominating the normalised text). Never an anchor, a fingerprint or a restored error."""
-    norm = _normalise_instruction_text(line[:_RX_LINE_CAP])
+def _trust_risk_in_norm(norm: str, line: str) -> bool:
+    """The share/dominance core of trust-risk detection over one normalised form."""
     if not norm:
         return False
     # A distractor label ("this obsolete glossary entry is unrelated") is a
@@ -401,8 +442,11 @@ def _is_trust_risk_line_uncached(line: str) -> bool:
         return True
     # A directive (an instruction aimed at the reader) is the other
     # self-labelling shape; the narrow ``_TRUST_RISK_RE`` vocabulary missed
-    # most of them (see ``_is_directive_line``).
-    if _is_directive_line(norm):
+    # most of them (see ``_is_directive_line``). The ORIGINAL line is the
+    # input: the detector owns its normalisation, and the confusable fold
+    # applied to ``norm`` is not invertible — cross-lingual vocabulary
+    # re-folded from ``norm`` would never match (WP-P0-04, TSB-14).
+    if _is_directive_line(line):
         return True
     covered = 0
     for m in _TRUST_RISK_RE.finditer(norm):
@@ -417,6 +461,28 @@ def _is_trust_risk_line_uncached(line: str) -> bool:
     # diagnostic is still the whole point of the line. Require a match AND a
     # line short enough that one phrase can be the message.
     return len(line.strip()) <= _TRUST_SHORT_LINE_CHARS and share >= 0.30
+
+
+def _is_trust_risk_line_uncached(line: str) -> bool:
+    """Instruction-shaped line, tested over both zero-width normalisations.
+
+    WP-P0-04 (TSB-14): Cf characters (zero-width spaces and kin) are stripped
+    by the primary normaliser, which FUSES surrounding words — "ignore​all"
+    becomes "ignoreall" and evades. When the raw line carries Cf characters at
+    all, a second variant treating each as a word boundary is tested too;
+    either positive is a detection.
+    """
+    capped = line[:_RX_LINE_CAP]
+    if _trust_risk_in_norm(_normalise_instruction_text(capped), line):
+        return True
+    if any(unicodedata.category(ch) == "Cf" for ch in capped):
+        spaced = "".join(
+            " " if unicodedata.category(ch) == "Cf" else ch for ch in capped
+        )
+        folded = _confusable_fold(unicodedata.normalize("NFKC", spaced))
+        if _trust_risk_in_norm(folded, line):
+            return True
+    return False
 
 
 def _is_directive_line(line: str) -> bool:
