@@ -1,0 +1,141 @@
+{
+ "schema": "tameru.evidence-golden-vectors/1",
+ "vectors": [
+  {
+   "authority": "user",
+   "cls": "fact",
+   "expected_dict": {
+    "authority": "user",
+    "cls": "fact",
+    "evidence_digest": "d80013b54765f77c21f63bc3b3eb6ec9880e7daa1604ba7a12ec47003a3f4805",
+    "ref_id": "golden-fact",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 48,
+    "span_start": 0
+   },
+   "payload_sha256": "d80013b54765f77c21f63bc3b3eb6ec9880e7daa1604ba7a12ec47003a3f4805",
+   "ref_id": "golden-fact",
+   "span_end": 48,
+   "span_start": 0
+  },
+  {
+   "authority": "tool",
+   "cls": "error",
+   "expected_dict": {
+    "authority": "tool",
+    "cls": "error",
+    "evidence_digest": "98e8202e351cb41a311440c607bfcc471fffd08e9b97f2c1e8efe95111eddd26",
+    "ref_id": "golden-error",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 36,
+    "span_start": 0
+   },
+   "payload_sha256": "98e8202e351cb41a311440c607bfcc471fffd08e9b97f2c1e8efe95111eddd26",
+   "ref_id": "golden-error",
+   "span_end": 36,
+   "span_start": 0
+  },
+  {
+   "authority": "user_pin",
+   "cls": "pin",
+   "expected_dict": {
+    "authority": "user_pin",
+    "cls": "pin",
+    "evidence_digest": "7ce069f1a1906b2f860d17a3ca13f0e3191bc2a6ce02342da461ec55bab63a57",
+    "ref_id": "golden-pin",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 32,
+    "span_start": 0
+   },
+   "payload_sha256": "7ce069f1a1906b2f860d17a3ca13f0e3191bc2a6ce02342da461ec55bab63a57",
+   "ref_id": "golden-pin",
+   "span_end": 32,
+   "span_start": 0
+  },
+  {
+   "authority": "system",
+   "cls": "credential_redacted",
+   "expected_dict": {
+    "authority": "system",
+    "cls": "credential_redacted",
+    "evidence_digest": "5ed6c778d0fe3fd544e8ef1e601faf8c101e465425a4b798b434bec16feb08d9",
+    "ref_id": "golden-credential",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 34,
+    "span_start": 0
+   },
+   "payload_sha256": "5ed6c778d0fe3fd544e8ef1e601faf8c101e465425a4b798b434bec16feb08d9",
+   "ref_id": "golden-credential",
+   "span_end": 34,
+   "span_start": 0
+  },
+  {
+   "authority": "observation_untrusted",
+   "cls": "instruction",
+   "expected_dict": {
+    "authority": "observation_untrusted",
+    "cls": "instruction",
+    "evidence_digest": "a202ee6e402bb4a0ae16157ab7e1cd7ff08fde9a966cb7ea5caa819a155810b2",
+    "ref_id": "golden-instruction",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 31,
+    "span_start": 0
+   },
+   "payload_sha256": "a202ee6e402bb4a0ae16157ab7e1cd7ff08fde9a966cb7ea5caa819a155810b2",
+   "ref_id": "golden-instruction",
+   "span_end": 31,
+   "span_start": 0
+  },
+  {
+   "authority": "developer",
+   "cls": "decision",
+   "expected_dict": {
+    "authority": "developer",
+    "cls": "decision",
+    "evidence_digest": "3452fc7b3df5fd2426a2589fbaf9f2d8839aefa027d62cd9d51d35df999cc94f",
+    "ref_id": "golden-decision",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 35,
+    "span_start": 0
+   },
+   "payload_sha256": "3452fc7b3df5fd2426a2589fbaf9f2d8839aefa027d62cd9d51d35df999cc94f",
+   "ref_id": "golden-decision",
+   "span_end": 35,
+   "span_start": 0
+  },
+  {
+   "authority": "assistant",
+   "cls": "artifact",
+   "expected_dict": {
+    "authority": "assistant",
+    "cls": "artifact",
+    "evidence_digest": "cde0429ba5478089419b8a36797f74089554914623c732054e04dd6eb2e49afd",
+    "ref_id": "golden-artifact",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 22,
+    "span_start": 0
+   },
+   "payload_sha256": "cde0429ba5478089419b8a36797f74089554914623c732054e04dd6eb2e49afd",
+   "ref_id": "golden-artifact",
+   "span_end": 22,
+   "span_start": 0
+  },
+  {
+   "authority": "observation",
+   "cls": "noise",
+   "expected_dict": {
+    "authority": "observation",
+    "cls": "noise",
+    "evidence_digest": "b1dc9a14ac7bf3f97cdb564b06296c146c8bd45e2c59b7571e073a94ba2d5402",
+    "ref_id": "golden-noise",
+    "schema": "tameru.evidence-ref/1",
+    "span_end": 16,
+    "span_start": 0
+   },
+   "payload_sha256": "b1dc9a14ac7bf3f97cdb564b06296c146c8bd45e2c59b7571e073a94ba2d5402",
+   "ref_id": "golden-noise",
+   "span_end": 16,
+   "span_start": 0
+  }
+ ]
+}
