@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import unicodedata
 import re
-from typing import Any
+from typing import Any, cast
 
 from ..error_lines import _OUTCOME_ERR_NEAR_RE, _outcome_is_error_line
 from ..formats.families_system import _env_is_sensitive, _env_match
+from ..foundation.content_cache import CACHE as _CONTENT, _MEMO_MAX_CHARS, _MISS
 from ..foundation.scan_cache import _RX_LINE_CAP
 from ..foundation.text import _DIGITS_RE
 from ..trust.secrets import (
@@ -21,7 +22,7 @@ from ..trust.secrets import (
 )
 from ..trust.trust_lines import _is_trust_risk_line
 from .classify import _is_progress_bar, _is_sink_noise
-from .fingerprints import _FACT_PROTECT_FP_MAX, _log_fingerprint
+from .fingerprints import _FACT_PROTECT_FP_MAX, _lines_digest_key, _log_fingerprint
 
 
 
@@ -609,3 +610,30 @@ def _outcome_lines_scan(lines: list[str]) -> tuple[tuple[int, str, str, str], ..
 _TEST_FILE_NOISE_RE = re.compile(
     r"ExperimentalWarning|Use `node --trace-warnings|^\s*[✓✔]\s"
 )
+
+def _stream_break_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str, str], ...]:
+    """``_stream_break_lines_scan`` over the caller's pre-split, newline-normalised
+    lines (memoised like ``_fact_summary_lines`` — the impl shares its
+    ``protected_source`` split with the fact pass rather than paying a second
+    line-objects copy at 1M). Texts over the memo cap skip the cache rather than
+    pay a second fingerprint pass on a repeat call."""
+    if n_chars <= _MEMO_MAX_CHARS:
+        key = _lines_digest_key(lines, "stream_break_lines")
+        hit = _CONTENT.get(key)
+        if hit is _MISS:
+            hit = _stream_break_lines_scan(lines)
+            _CONTENT.set(key, hit)
+        return cast("tuple[tuple[int, str, str, str], ...]", hit)
+    return _stream_break_lines_scan(lines)
+
+def _outcome_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str, str], ...]:
+    """Memoised ``_outcome_lines_scan`` over the shared ``protected_source``
+    split — same cache contract as ``_stream_break_lines``."""
+    if n_chars <= _MEMO_MAX_CHARS:
+        key = _lines_digest_key(lines, "outcome_lines")
+        hit = _CONTENT.get(key)
+        if hit is _MISS:
+            hit = _outcome_lines_scan(lines)
+            _CONTENT.set(key, hit)
+        return cast("tuple[tuple[int, str, str, str], ...]", hit)
+    return _outcome_lines_scan(lines)
