@@ -1,4 +1,5 @@
 import tameru.compress_context as cc
+from tameru.core import pipeline as cpipe
 
 
 def test_rare_topic_fallback_does_not_probe_with_untrusted_log_line(monkeypatch):
@@ -15,7 +16,7 @@ def test_rare_topic_fallback_does_not_probe_with_untrusted_log_line(monkeypatch)
         probe_queries.append(query)
         return real(context, query, **kwargs)
 
-    monkeypatch.setattr(cc, "compress_context", record_probe)
+    monkeypatch.setattr(cpipe, "compress_context", record_probe)
     real(text, "did cron fail to send mail", anchor_errors=True, ccr=False)
 
     assert not probe_queries
