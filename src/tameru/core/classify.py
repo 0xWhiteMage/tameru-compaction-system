@@ -13,6 +13,7 @@ from ..analysis.fingerprints import _ERR_LEVEL_RE, _without_zero_counts
 from ..foundation.scan_cache import _RX_LINE_CAP
 from ..foundation.text import _nfkc
 from ..analysis.logscan import _ACCESS_LOG_LINE_RE as _ACCESS_LOG_LINE_RE, _COMPILING_RE as _COMPILING_RE, _LETTERS_RE as _LETTERS_RE, _PROGRESS_BAR_RE as _PROGRESS_BAR_RE, _PROGRESS_WORD_RE as _PROGRESS_WORD_RE, _is_progress_bar as _is_progress_bar
+from ..analysis.outcome import _is_sink_noise as _is_sink_noise
 
 _CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
 
@@ -204,12 +205,6 @@ def _is_build_noise_line(line: str) -> bool:
     low = line.casefold()
     return not ("error" in low or "fail" in low or "warn" in low and "deprecated" not in low)
 
-def _is_sink_noise(text: str) -> bool:
-    """Trailing `-- filler` / `# filler` comments are not a recency sink."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return False
-    return all(re.match(r"^(--|#)\s*filler\b", ln, re.IGNORECASE) for ln in lines)
 
 def _is_collapse_only_block(block: dict[str, Any]) -> bool:
     lines = [ln for ln in block.get("text", "").splitlines() if ln.strip()]

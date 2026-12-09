@@ -2,21 +2,5 @@
   "version": 1,
   "comment": "Recorded DAG violations, shrink-only. A move PR adds entries to 'moved' (old dotted module -> new dotted module) to relocate a baseline entry 1:1; the new module must exist in the tree.",
   "moved": {},
-  "edges": [
-    {
-      "from": "compress_context",
-      "to": "cli",
-      "sites": 1
-    },
-    {
-      "from": "compress_context",
-      "to": "semantic",
-      "sites": 1
-    },
-    {
-      "from": "formats.format_adapters",
-      "to": "compress_context",
-      "sites": 2
-    }
-  ]
+  "edges": []
 }
