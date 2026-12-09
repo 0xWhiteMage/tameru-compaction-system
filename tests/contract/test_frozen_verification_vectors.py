@@ -14,6 +14,7 @@ import pytest
 
 import frozen_vectors as fv
 from tameru import compress_context as cc
+import tameru.core.fingerprints as cfp
 import tameru.trust.trust_lines as tl
 from tameru.analysis import fingerprints as afp
 from tameru import supersession
@@ -83,7 +84,7 @@ def test_a_weakened_error_line_detector_is_detected(
 def test_a_weakened_protected_fact_shape_is_detected(
     stored: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cc, "_fact_parts", lambda line: None)
+    monkeypatch.setattr(cfp, "_fact_parts", lambda line: None)  # owner module: internal callers resolve here
     cc._CONTENT.clear()  # the fact summary is memoised across calls
     mismatches = fv.check_verification_vectors(stored)
     assert any(m.startswith("protected_facts[") for m in mismatches), mismatches
