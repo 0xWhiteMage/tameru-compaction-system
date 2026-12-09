@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.policy-snapshot/1",
+  "title": "tameru.policy-snapshot/1",
+  "description": "Immutable snapshot of the compaction policy in force for a decision chain: digest-stamped so receipts prove which policy produced them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "policy_digest",
+    "strategy",
+    "budget_tokens",
+    "pin_count",
+    "flags"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.policy-snapshot/1"
+    },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "strategy": {
+      "type": "string",
+      "enum": [
+        "extract",
+        "compress",
+        "hybrid"
+      ]
+    },
+    "budget_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "pin_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "typed_retention": {
+          "type": "boolean"
+        },
+        "semantic_enabled": {
+          "type": "boolean"
+        },
+        "quarantine": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "typed_retention",
+        "semantic_enabled",
+        "quarantine"
+      ]
+    }
+  }
+}

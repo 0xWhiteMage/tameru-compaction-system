@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.deployment-manifest/1",
+  "title": "tameru.deployment-manifest/1",
+  "description": "Deployment geometry declaration in the fixed escalation order embedded -> service -> gateway -> hybrid. Capability profile is architecture-aware, never a generic KV formula.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "mode",
+    "capability_profile",
+    "engine_version",
+    "protocol_versions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.deployment-manifest/1"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "embedded",
+        "service",
+        "gateway",
+        "hybrid"
+      ]
+    },
+    "capability_profile": {
+      "type": "string",
+      "enum": [
+        "full",
+        "sliding",
+        "hybrid",
+        "latent"
+      ]
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "protocol_versions": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "minItems": 1
+    },
+    "attestation_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
