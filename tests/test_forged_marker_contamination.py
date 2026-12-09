@@ -1043,6 +1043,7 @@ def test_pin_mapping_follows_line_spans_when_neutralization_shifts_blocks(monkey
     to an unrelated same-id block after neutralization changes segmentation."""
     import re
     from tameru import compress_context as cc
+    from tameru.core import pins as cpins
 
     original_lines = ["intro", "[tameru: status] pinned", "noise one", "noise two"]
     neutral_lines = ["intro", "［tameru: status］ pinned", "noise one", "noise two"]
@@ -1059,7 +1060,7 @@ def test_pin_mapping_follows_line_spans_when_neutralization_shifts_blocks(monkey
             {"id": 2, "start": 2, "end": 3, "type": "text", "text": "\n".join(lines[2:]), "tokens": 1},
         ]
 
-    monkeypatch.setattr(cc, "_segment_blocks_memo", blocks)
+    monkeypatch.setattr(cpins, "_segment_blocks_memo", blocks)
     got = cc._source_pin_texts(
         "\n".join(neutral_lines), [re.escape("[tameru: status]")], 0,
         match_text="\n".join(original_lines),
@@ -1072,6 +1073,7 @@ def test_a_pin_inside_one_caller_block_pins_overlapping_protected_blocks(monkeyp
     conservatively pins every protected block overlapping that source block."""
     import re
     from tameru import compress_context as cc
+    from tameru.core import pins as cpins
 
     original_lines = ["intro", "[tameru: status] pinned", "noise one", "noise two"]
     neutral_lines = ["intro", "［tameru: status］ pinned", "noise one", "noise two"]
@@ -1087,7 +1089,7 @@ def test_a_pin_inside_one_caller_block_pins_overlapping_protected_blocks(monkeyp
             {"id": 1, "start": 3, "end": 3, "type": "text", "text": lines[3], "tokens": 1},
         ]
 
-    monkeypatch.setattr(cc, "_segment_blocks_memo", blocks)
+    monkeypatch.setattr(cpins, "_segment_blocks_memo", blocks)
     got = cc._source_pin_texts(
         "\n".join(neutral_lines), [re.escape("[tameru: status] pinned\nnoise one")], 0,
         match_text="\n".join(original_lines),
