@@ -26,6 +26,7 @@ from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
 from tameru.core import supersession as ss
+from tameru.core import scoring as cscore
 from tameru.core import segment as cseg
 from tameru.compress_context import compress_context
 from tameru import content_cache as cc_content_cache
@@ -114,7 +115,7 @@ def test_preprocess_logs_fingerprints_each_line_once(monkeypatch):
 
 def test_retries_reuse_the_analysis_of_the_same_text(monkeypatch):
     logs = Counter(monkeypatch, cc, "preprocess_logs")
-    scored = Counter(monkeypatch, cc, "score_blocks")
+    scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     segmented = Counter(monkeypatch, cseg, "segment_blocks")  # owner module: memo resolves internally
     secrets = SearchCounter(monkeypatch, tsec, "_SECRETS_RE")  # owner module
     # a credential keyword, so the screen has to run its regex (the literal
@@ -596,7 +597,7 @@ def test_public_compression_opens_and_resets_supersession_scan_cache(monkeypatch
 
 @pytest.mark.parametrize("query", ["", "continue", "ok thanks", "what happened to req-9999zz?"])
 def test_early_exit_skips_scoring_for_an_empty_filler_or_absent_objective(monkeypatch, query):
-    scored = Counter(monkeypatch, cc, "score_blocks")
+    scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     result = compress_context(LOG, query, min_savings_ratio=0.1, **KW)
     assert scored.calls == 0, "the structural fold clears min_savings_ratio, so nothing is scored"
     assert not result.fail_open and result.receipt["structural_collapse_only"] is True
@@ -608,7 +609,7 @@ def test_early_exit_skips_scoring_for_an_empty_filler_or_absent_objective(monkey
 
 
 def test_a_normal_call_scores_exactly_once(monkeypatch):
-    scored = Counter(monkeypatch, cc, "score_blocks")
+    scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     result = compress_context(LOG, QUERY, **KW)
     assert scored.calls == 1 and not result.fail_open
     compress_context(LOG, QUERY, **KW)  # warm memo: the scored blocks are remembered, not recomputed
@@ -622,7 +623,7 @@ def test_early_exit_never_saves_less_than_the_structural_pass(monkeypatch):
 
 
 def test_early_exit_declines_when_the_fold_does_not_clear_min_savings(monkeypatch):
-    scored = Counter(monkeypatch, cc, "score_blocks")
+    scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     unique = "\n".join(f"2026-03-14 12:00:{i % 60:02d} INFO  step {'abcdefghij'[i % 10]}{i} finished ok" for i in range(60))
     result = compress_context(unique, "continue", min_savings_ratio=0.25, **KW)
     assert scored.calls == 1 and result.fail_open and result.compressed_text == unique
@@ -630,7 +631,7 @@ def test_early_exit_declines_when_the_fold_does_not_clear_min_savings(monkeypatc
 
 def test_built_in_anchor_scores_once_and_runs_no_probe(monkeypatch):
     probes = Counter(monkeypatch, cc, "compress_context")
-    scored = Counter(monkeypatch, cc, "score_blocks")
+    scored = Counter(monkeypatch, cscore, "score_blocks")  # owner module post-S6b
     rng = random.Random(2)
     vocab = [f"{a}{b}" for a in "abcdefghij" for b in "klmnopqrst"]
     lines = [f"2026-03-14 12:00:{i % 60:02d} INFO  step {rng.choice(vocab)} {rng.choice(vocab)} finished" for i in range(80)]
