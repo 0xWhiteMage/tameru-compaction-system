@@ -338,7 +338,7 @@ def test_bounded_setting_restores_under_its_table():
     assert bound != big and bound.startswith("cfg = vvv")
     out = cc._restore_facts([(1, "cfg", "v" * 9000, bound)], after, before)
     lines = out.split("\n")
-    pos = next(i for i, l in enumerate(lines) if l.startswith("cfg = vvv"))
+    pos = next(i for i, line in enumerate(lines) if line.startswith("cfg = vvv"))
     assert lines.index("[a]") < pos < lines.index("[b]")
 
 
@@ -394,7 +394,7 @@ def test_shared_prefix_bounded_lines_resolve_to_their_own_table():
     after = "[a]\n[b]\n[c]\nz = 1"
     out = cc._restore_facts([(3, "cfg", "B", big_b)], after, before)
     lines = out.split("\n")
-    pos = next(i for i, l in enumerate(lines) if l.startswith("cfg = vvv"))
+    pos = next(i for i, line in enumerate(lines) if line.startswith("cfg = vvv"))
     assert lines.index("[b]") < pos < lines.index("[c]")
 
 

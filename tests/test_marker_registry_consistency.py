@@ -8,12 +8,11 @@ lists are compared here.
 """
 from __future__ import annotations
 
-import re
 
 import pytest
 
 from tameru import compress_context as cc
-from tameru.markers import ENGINE_MARKERS, PREFIX_MARKERS
+from tameru.markers import ENGINE_MARKERS
 
 
 # One sample per registry name, in the shape the registry documents.
