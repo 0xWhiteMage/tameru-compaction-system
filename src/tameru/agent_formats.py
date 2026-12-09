@@ -419,6 +419,9 @@ _GREP_CTX_SPLIT_RE = re.compile(r"-(\d{1,10})(?=-)")
 _GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):\d+:")
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+# Line-number distance within which a same-group match evidences a grep
+# context window around it (rotation/context ambiguity resolution).
+_GREP_CTX_EVIDENCE_WINDOW = 10
 _GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
 _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 _GROUPED_GREP_MIN_ROWS = 5
@@ -465,6 +468,12 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     if not lengths:
         return parsed
     longest = max(lengths)
+    group_of: list[int] = []
+    group = 0
+    for line in lines:
+        group_of.append(group)
+        if line == "--":
+            group += 1
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
@@ -476,8 +485,32 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
                 # of ``path``, not context line YYYY of ``path``. A real ISO
                 # date in context text is followed by whitespace, not ``:N:``.
+                # The two readings are genuinely ambiguous when the context
+                # body opens with a timestamp, so independent evidence decides:
+                # a match of the base file adjacent inside the same `--` group
+                # means a real context window; other rows of the rotated path
+                # mean the file was really searched. With neither, the row is
+                # left unparsed rather than given a source location it may not
+                # have — the adapter then preserves the input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
-                    break
+                    base = line[: m.start()]
+                    ctx_lineno = int(m.group(1))
+                    rotated = parsed[index][1] if parsed[index] is not None else None
+                    adjacent = any(
+                        p is not None and p[0] == "m" and p[1] == base
+                        and abs(p[2] - ctx_lineno) <= _GREP_CTX_EVIDENCE_WINDOW
+                        and group_of[k] == group_of[index]
+                        for k, p in enumerate(parsed)
+                    )
+                    if not adjacent:
+                        supported = any(
+                            k != index and p is not None and p[0] == "m" and p[1] == rotated
+                            for k, p in enumerate(parsed)
+                        )
+                        if supported:
+                            break
+                        parsed[index] = None
+                        break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
