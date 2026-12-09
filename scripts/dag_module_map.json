@@ -294,7 +294,8 @@
     "protocol": "C14",
     "cli": "C14",
     "api": "C14",
-    "semantic": "C17"
+    "semantic": "C17",
+    "observation": "C10"
   },
   "compat_shims": [
     "content_cache",
