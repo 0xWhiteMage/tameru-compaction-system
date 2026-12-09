@@ -10,6 +10,7 @@ import re
 from ..foundation.content_cache import _MEMO_MAX_CHARS, content_memo
 from ..foundation.version import ENGINE_VERSION
 from .markers import REDACTED_MARKER
+from ..analysis.directives import _SECRET_LITERALS as _SECRET_LITERALS, _SECRET_LITERALS_CASEFOLDED as _SECRET_LITERALS_CASEFOLDED
 
 _SECRETS_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -135,14 +136,6 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?:\\[^\r\n]|[^:\\\r\n]){1,1024}\r?$)"
 )
 
-_SECRET_LITERALS = (
-    "-----BEGIN ", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-    "xox", "sk-", "eyJ", "AIza", "_live_",
-    "ASIA", "ya29.", "1//0", "hf_", "npm_", "pypi-AgE", "SG.", "glpat-", "dckr_pat_",
-    "xapp-", "hooks.slack.com", "/api/webhooks/", "_test_", "whsec_", "dop_v1_", "shp",
-    "sq0", "SK", ":AA", "Key=", "sig=", "://", "sshpass", "curl", "TOKEN", "ACCESS_KEY", "key-",
-    "redis-cli", "machine ", "login ", "password ",
-)
 # The one alternative that has no literal: a ``.pgpass`` record ``host:port:database:user:password`` at the start of a
 # line. A bare ":" used to stand for it, which every timestamp satisfies, so no log was ever ruled out. This hint is the
 # record's first three fields and their colons (a superset of the full pattern): an ordinary log line has a space where
@@ -158,7 +151,6 @@ _SECRET_FOLDED_LITERALS = (
     "pgpassword", "rediscliauth", "rediscli_auth", "rediscli-auth",
     "redis-cli", "machine ", "login ",
 )
-_SECRET_LITERALS_CASEFOLDED = tuple(lit.lower() for lit in _SECRET_LITERALS)
 
 def _secret_scan(text: str) -> bool:
     if text.isascii() and not any(lit in text for lit in _SECRET_LITERALS):

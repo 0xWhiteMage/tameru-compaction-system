@@ -62,6 +62,7 @@
   },
   "universal_imports": [
     "C01",
+    "C01b",
     "C06"
   ],
   "allowed_edges": [
