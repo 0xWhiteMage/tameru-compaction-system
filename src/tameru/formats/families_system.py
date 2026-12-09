@@ -10,8 +10,8 @@ import statistics
 from typing import Sequence, cast
 
 from ..foundation.text import _DIGITS_RE
+from ..analysis.directives import _ENV_LINE_RE as _ENV_LINE_RE, _ENV_LOGFMT_TAIL_RE as _ENV_LOGFMT_TAIL_RE, _ENV_SECRET_KEY_RE as _ENV_SECRET_KEY_RE, _LINE_CAP as _LINE_CAP, _env_is_sensitive as _env_is_sensitive, _env_match as _env_match
 
-_LINE_CAP = 400  # test-runner structure lines are short; a longer line is data
 
 _LINT_LINE_RE = re.compile(r"^(?:\./)?[\w.@/\\-]+\.\w{1,6}(?::\d+:(?:\d+:)?|\(\d+(?:,\d+){0,3}\):)\s+(\S.*)$")
 
@@ -163,26 +163,9 @@ def _classify_slowlog(lines: list[str]) -> tuple[list[bool], list[int], list[int
 
     return keep, tests, suites
 
-_ENV_LINE_RE = re.compile(r"^(?:export |declare -x )?([A-Za-z_][A-Za-z0-9_.]*)=(.*)$")
-
-_ENV_SECRET_KEY_RE = re.compile(r"(?i)password|passwd|secret|token|api_?key|access_?key|private_?key|credential|auth")
 
 _ENV_DIGITS_RE = _DIGITS_RE
 
-_ENV_LOGFMT_TAIL_RE = re.compile(r"\s[A-Za-z_][\w.]*=")
-
-def _env_is_sensitive(key: str, value: str) -> bool:
-    return bool(_ENV_SECRET_KEY_RE.search(key) or (len(value) >= 20 and " " not in value))
-
-def _env_match(line: str) -> re.Match[str] | None:
-    if len(line) > _LINE_CAP:
-        return None
-    m = _ENV_LINE_RE.match(line)
-    if m is None:
-        return None
-    if _ENV_LOGFMT_TAIL_RE.search(m.group(2)):
-        return None
-    return m
 
 def _detect_env_dump(text: str) -> bool:
     if text.count("=") < 20:
