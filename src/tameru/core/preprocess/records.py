@@ -12,7 +12,7 @@ _FLAT_RECORD_RE = re.compile(r"^[^\s:#][^:\n]{0,200}:\s+\S.*$")
 
 def preprocess_flat_records(text: str, query: str) -> str:
     """Select exact rows from a flat key/value record dump."""
-    from ...compress_context import _error_protected_set, _fact_protected_set, _selector_patterns
+    from ..pipeline import _error_protected_set, _fact_protected_set, _selector_patterns
 
     if not query_has_distinctive_selectors(query):
         return text

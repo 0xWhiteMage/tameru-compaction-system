@@ -130,7 +130,8 @@ def _run_cli(args) -> int:
 
     # the pipeline is imported lazily so argument-parse failures exit before
     # the engine loads (test_cli_exits_before_loading_engine_or_limits).
-    from .compress_context import _write_private_atomic, compress_context
+    from .core.legacy_ccr import _write_private_atomic
+    from .core.pipeline import compress_context
     from .foundation.limits import IndustrialLimits
     if args.context_file == "-":
         try:

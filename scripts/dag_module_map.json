@@ -244,6 +244,10 @@
     {
       "from": "C18a",
       "to": "C11"
+    },
+    {
+      "from": "C03",
+      "to": "C17"
     }
   ],
   "package_prefixes": {
@@ -273,7 +277,6 @@
     "structured_reports": "C02",
     "junit_reports": "C02",
     "coverage_reports": "C02",
-    "compress_context": "C03",
     "folding": "C03",
     "_protect_patterns": "C03",
     "markers": "C04",
@@ -298,7 +301,8 @@
     "gap_kind",
     "industrial",
     "regex_cache",
-    "unicode_profile"
+    "unicode_profile",
+    "compress_context"
   ],
   "init_import_whitelist": {}
 }

@@ -310,7 +310,7 @@ def _find_rows(obj: Any) -> tuple[list[dict[str, Any]], str | None, dict[str, An
 def _query_terms(query: str) -> list[str]:
     if not query:
         return []
-    from ..compress_context import _query_hit_terms  # lazy: avoids an import cycle
+    from .pipeline import _query_hit_terms  # lazy: avoids an import cycle
 
     return _query_hit_terms(query)
 
@@ -321,7 +321,7 @@ def _notable_order(rows: list[dict[str, Any]], dumped: list[str], terms: list[st
     ranked: list[tuple[int, int, int]] = []  # (class, rarity, index)
     seen: set[int] = set()
     if terms:
-        from ..compress_context import _term_in_text  # lazy, see above
+        from ..analysis.terms import _term_in_text  # lazy, see above
 
         term_rows: list[tuple[int, list[str]]] = []
         freq: Counter[str] = Counter()
