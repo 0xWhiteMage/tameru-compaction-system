@@ -17,6 +17,8 @@ Gate order (fixed, cross-language pinned):
   the declared state view.
 * V4 uneconomic — the delta has effect: at least one operation is not a
   pure no-op against the declared view.
+* V6 authority_violation — security hard veto (fail-closed): a delta never
+  mutates records of strictly higher authority. V5/V7+ land in P1-07.
 
 V5+ arrive with their own milestones; the gate list is closed per version.
 """
@@ -50,6 +52,7 @@ class PreparedTransaction:
     known_targets: frozenset[str]
     known_evidence: frozenset[str]
     target_authorities: dict[str, Authority]
+    pinned_targets: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,7 @@ def prepare(
     known_targets: Iterable[str] = (),
     known_evidence: Iterable[str] = (),
     target_authorities: dict[str, Authority] | None = None,
+    pinned_targets: Iterable[str] = (),
 ) -> PreparedTransaction:
     """Validate the raw delta and freeze the evaluation context.
 
@@ -82,6 +86,7 @@ def prepare(
         known_targets=frozenset(known_targets),
         known_evidence=frozenset(known_evidence),
         target_authorities=dict(target_authorities or {}),
+        pinned_targets=frozenset(pinned_targets),
     )
 
 
@@ -108,12 +113,12 @@ def _v1_lexical(prep: PreparedTransaction) -> GateResult:
 
 
 def _v2_constraint(prep: PreparedTransaction) -> GateResult:
+    # pin immutability is a user-level functional constraint: a pinned record
+    # may not be mutated, full stop. Functional fail-open class — the mutation
+    # is rejected but the system keeps last valid state.
     for op in prep.delta.operations:
-        target_auth = prep.target_authorities.get(op.target)
-        if target_auth is not None and target_auth.dominates(prep.delta.authority):
-            # mutation of a strictly higher-authority record: never allowed
-            if op.op not in ("add",):
-                return GateResult("V2", False, "constraint_loss")
+        if op.op not in ("add",) and op.target in prep.pinned_targets:
+            return GateResult("V2", False, "constraint_loss")
     return GateResult("V2", True, "ok")
 
 
@@ -137,12 +142,25 @@ def _v4_economic(prep: PreparedTransaction) -> GateResult:
     return GateResult("V4", True, "ok")
 
 
+def _v6_authority(prep: PreparedTransaction) -> GateResult:
+    # ADR-007 lattice as a security hard veto (fail-closed): a delta may never
+    # mutate records of strictly higher authority. Unlike functional gates this
+    # is not a keep-last-valid-state matter — it is a privilege violation.
+    for op in prep.delta.operations:
+        target_auth = prep.target_authorities.get(op.target)
+        if target_auth is not None and target_auth.dominates(prep.delta.authority):
+            if op.op not in ("add",):
+                return GateResult("V6", False, "authority_violation")
+    return GateResult("V6", True, "ok")
+
+
 _GATES = (
     ("V0", _v0_structure),
     ("V1", _v1_lexical),
     ("V2", _v2_constraint),
     ("V3", _v3_dependency),
     ("V4", _v4_economic),
+    ("V6", _v6_authority),
 )
 
 
