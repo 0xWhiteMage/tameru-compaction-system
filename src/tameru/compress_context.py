@@ -199,6 +199,64 @@ from .analysis.terms import (
     _topic_terms as _topic_terms,
     FILLER_WORDS as FILLER_WORDS,
 )
+from .core.preprocess.records import (
+    _FLAT_RECORD_RE as _FLAT_RECORD_RE,
+    _GIT_ONELINE_RE as _GIT_ONELINE_RE,
+    _KV_RECORD_RE as _KV_RECORD_RE,
+    _NPM_VERBOSE_RE as _NPM_VERBOSE_RE,
+    _looks_like_line_records as _looks_like_line_records,
+    preprocess_flat_records as preprocess_flat_records,
+)
+from .core.preprocess.json import (
+    _JSON_OPENER_RE as _JSON_OPENER_RE,
+    _JSON_SCAN_RE as _JSON_SCAN_RE,
+    _JSON_SUMMARY_STOP_WORDS as _JSON_SUMMARY_STOP_WORDS,
+    _JSON_SUMMARY_TRIGGERS as _JSON_SUMMARY_TRIGGERS,
+    _compact_json as _compact_json,
+    _crush_embedded_json as _crush_embedded_json,
+    _crush_json_items as _crush_json_items,
+    _crush_json_text as _crush_json_text,
+    _crush_value as _crush_value,
+    _detect_json_payloads as _detect_json_payloads,
+    _json_lines_parse as _json_lines_parse,
+    _json_query_needles as _json_query_needles,
+    _preprocess_json as _preprocess_json,
+    _summarize_json_arrays as _summarize_json_arrays,
+    _summarize_ndjson as _summarize_ndjson,
+    _unsafe_restored_line as _unsafe_restored_line,
+    preprocess_json as preprocess_json,
+)
+from .core.preprocess.quotes import (
+    _CITATION_SHAPE_RE as _CITATION_SHAPE_RE,
+    _DEFAULT_ELISION_LINE as _DEFAULT_ELISION_LINE,
+    _GUTTER_RE as _GUTTER_RE,
+    _QUOTE_OPENERS as _QUOTE_OPENERS,
+    _SECTION_KEY_SEG as _SECTION_KEY_SEG,
+    _SECTION_LIKE_RE as _SECTION_LIKE_RE,
+    _SINGLE_QUOTED_RE as _SINGLE_QUOTED_RE,
+    _SINGLE_QUOTED_STRICT_RE as _SINGLE_QUOTED_STRICT_RE,
+    _TRIPLE_QUOTED_SAME_LINE_RE as _TRIPLE_QUOTED_SAME_LINE_RE,
+    _TRIPLE_RUN_DQ as _TRIPLE_RUN_DQ,
+    _TRIPLE_RUN_RE as _TRIPLE_RUN_RE,
+    _TRIPLE_RUN_SQ as _TRIPLE_RUN_SQ,
+    _advance_triple_state as _advance_triple_state,
+    _arr_view as _arr_view,
+    _blank_same_line_triples as _blank_same_line_triples,
+    _delim_view as _delim_view,
+    _first_close_pos as _first_close_pos,
+    _has_unescaped_triple as _has_unescaped_triple,
+    _norm_header as _norm_header,
+    _odd_backslashes as _odd_backslashes,
+    _quote_opens as _quote_opens,
+    _toml_code_part as _toml_code_part,
+    _toml_section_scope as _toml_section_scope,
+    _toml_string_repair as _toml_string_repair,
+    _triple_close_positions as _triple_close_positions,
+    _triple_positions_from as _triple_positions_from,
+    _triple_quoted_lines as _triple_quoted_lines,
+    _unclosed_quote_pos as _unclosed_quote_pos,
+    _unescaped_triple_count as _unescaped_triple_count,
+)
 from .core.fingerprints import (
     _FACT_ASSIGN_RE as _FACT_ASSIGN_RE,
     _FACT_FLOOR_MAX_LINES as _FACT_FLOOR_MAX_LINES,
@@ -402,7 +460,6 @@ _CCR_POINTER_RE = re.compile(r"\[CC-Retrieve: (?P<hash>[0-9a-f]{24})\]")
 # conservative no-op check so previously compressed text short-circuits instead
 # of being reprocessed. This does NOT prove the marker was authored by Tameru;
 # inline mentions inside normal lines deliberately do not match.
-_DEFAULT_ELISION_LINE = re.compile(r'^[ \t]*\[…(?: [0-9]{1,12} [^\]\r\n]{1,120} omitted …)?\][ \t]*\r?$', re.MULTILINE)
 
 # Spans that only make sense inside engine output: a line carrying one of them
 # in an otherwise ordinary document is a forged marker (or copied engine
@@ -963,27 +1020,6 @@ _PIN_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
 
-def _json_lines_parse(lines: list[str]) -> bool:
-    """True when the text is JSON: the whole text parses, or at least half of the first 50 non-blank lines
-    parse on their own as JSON objects/arrays (NDJSON)."""
-    text = "\n".join(lines).strip()
-    if not text or text[:1] not in "{[":
-        sample = [ln.strip() for ln in lines if ln.strip()][:50]
-    else:
-        try:
-            json.loads(text)
-            return True
-        except (ValueError, RecursionError):
-            sample = [ln.strip() for ln in lines if ln.strip()][:50]
-    ok = 0
-    for ln in sample:
-        if ln[:1] in "{[":
-            try:
-                json.loads(ln)
-                ok += 1
-            except (ValueError, RecursionError):
-                pass
-    return bool(sample) and ok * 2 >= len(sample)
 
 
 def route_content_type(lines: list[str]) -> str:
@@ -1886,44 +1922,11 @@ _SECTION_HEAD_RE = re.compile(r"^\s*\[")
 # A line that can be a TOML/INI section head: bare or quoted key chars,
 # closes with brackets, then only an optional comment. Array rows like
 # ``[3,4],`` or values like ``[x] = y`` are content, not headers.
-_SECTION_KEY_SEG = r"(?:[A-Za-z0-9_-]+(?: +[A-Za-z0-9_-]+)*|\"[^\"]*\"|'[^']*')"
-_SECTION_LIKE_RE = re.compile(
-    rf"^\s*\[+\s*{_SECTION_KEY_SEG}"
-    rf"(?:\s*\.\s*{_SECTION_KEY_SEG})*\s*\]+\s*([#;].*)?$"
-)
-
-def _triple_close_positions(line: str, delim: str) -> list[int]:
-    """Positions of ``delim`` occurrences that close a TOML multiline string.
-
-    A basic string's quotes are escaped only by an ODD run of preceding
-    backslashes — an even run is escaped backslashes (literal content), so a
-    bare ``(?<!\\\\)`` lookbehind misses every closer after an escaped
-    backslash pair. A literal string has no escapes at all: every occurrence
-    closes.
-    """
-    out = []
-    i = line.find(delim)
-    while i >= 0:
-        if delim == "'''" or not _odd_backslashes(line, i):
-            out.append(i)
-            i = line.find(delim, i + 3)
-        else:
-            # Escaped: step one quote so an adjacent real closer — the
-            # ``\\"`` of ``\\"`` immediately followed by the closing run —
-            # is not skipped over.
-            i = line.find(delim, i + 1)
-    return out
 
 
-def _unescaped_triple_count(line: str, delim: str) -> int:
-    return len(_triple_close_positions(line, delim))
 
 
-def _has_unescaped_triple(line: str, delim: str) -> bool:
-    return bool(_triple_close_positions(line, delim))
-def _first_close_pos(line: str, delim: str) -> int | None:
-    ps = _triple_close_positions(line, delim)
-    return ps[0] if ps else None
+
 
 def _advance_multiline_state(code: str, state: str | None) -> str | None:
     """Advance TOML multiline-string state across one line, position
@@ -1996,153 +1999,22 @@ def _advance_multiline_state(code: str, state: str | None) -> str | None:
             continue
         i += 1
     return state
-_TRIPLE_RUN_RE = re.compile(r'"""|\'\'\'')
-
-
-def _odd_backslashes(ln: str, pos: int) -> bool:
-    """``True`` when an odd run of ``\\`` precedes ``pos`` — the delimiter
-    at ``pos`` is escaped (a backslash-quoted triple opens nothing)."""
-    i = pos - 1
-    while i >= 0 and ln[i] == "\\":
-        i -= 1
-    return (pos - i) % 2 == 0
-
-
-def _blank_same_line_triples(ln: str) -> tuple[str, list[tuple[int, int]]]:
-    """``ln`` with closed same-line ``'''``/``\"\"\"`` runs blanked, plus the
-    (start, end) of each UNPAIRED delimiter left standing — the run's real
-    openers. Single pass, no regex backtracking: a delimiter escaped by an
-    odd ``\\`` run is content; otherwise consecutive same-kind delimiters
-    pair off as closed runs and the leftover is the opener.
-
-    A ``'''`` run reads TWO ways: Python treats ``\\'''`` as escaped so the
-    run stays open; a TOML literal string never escapes so it closes. The
-    literal read wins here — ``'''abc\\'''`` blanks like ``'C:\\path\\'``
-    does in ``_toml_code_part`` — because a missed same-line literal feeds
-    live-looking ``k = v`` lines to the veto where a false opener only
-    masks content."""
-    runs = [
-        (m.start(), m.group(0))
-        for m in _TRIPLE_RUN_RE.finditer(ln)
-        # Basic strings escape (\\""" is content, never a delimiter); TOML
-        # literal strings never do — a \''' still closes the run.
-        if m.group(0) == "'''" or not _odd_backslashes(ln, m.start())
-    ]
-    spans: list[tuple[int, int]] = []
-    waiting: dict[str, list[int]] = {}
-    for s, q in runs:
-        if waiting.get(q):
-            s0 = waiting[q].pop()
-            if not waiting[q]:
-                del waiting[q]
-            spans.append((s0, s + 3))
-            # An opposite-kind run inside the closed span is string
-            # content — ``'''a"""'''`` holds no real ``"""`` opener.
-            other = "'''" if q == '"""' else '"""'
-            if other in waiting:
-                waiting[other] = [p for p in waiting[other] if not s0 <= p <= s]
-                if not waiting[other]:
-                    del waiting[other]
-        else:
-            waiting.setdefault(q, []).append(s)
-    unpaired = [(s, s + 3) for qs in waiting.values() for s in qs]
-    if not spans:
-        return ln, unpaired
-    # An opposite-kind pair inside an open string nests INSIDE its span —
-    # walking raw spans rewinds past the outer end and re-emits the tail,
-    # exposing the real closer. Merge overlapping spans first.
-    merged: list[list[int]] = []
-    for s, e in sorted(spans):
-        if merged and s < merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([s, e])
-    parts: list[str] = []
-    pos = 0
-    for s, e in merged:
-        parts.append(ln[pos:s])
-        parts.append(" " * (e - s))
-        pos = e
-    parts.append(ln[pos:])
-    return "".join(parts), unpaired
-_SINGLE_QUOTED_RE = re.compile(
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\'[^\']*\''
-)
-_QUOTE_OPENERS = " \t=:[,{(\"'"
-
-
-def _quote_opens(line: str, i: int) -> bool:
-    """True when a ``'``/``"`` at ``i`` can start a quoted value — a lone
-    quote mid-word (``ba'a``, ``it's``) is prose, not an unclosed literal.
-    A Python-style prefix (``r".."``, ``rb'..'``) counts when the letter
-    itself sits at a value position."""
-    if i == 0:
-        return True
-    p = line[i - 1]
-    if p in _QUOTE_OPENERS:
-        return True
-    if p in "rbufRBUF":
-        j = i - 2
-        if j < 0:
-            return True
-        return (line[j] in _QUOTE_OPENERS
-                or (line[j] in "rbufRBUF"
-                    and (j - 1 < 0 or line[j - 1] in _QUOTE_OPENERS)))
-    return False
-
-
-def _unclosed_quote_pos(
-    scrubbed: str, tri_runs: list[tuple[int, int]] = ()
-) -> int | None:
-    """Offset of a lone ``'``/``"`` that opens a literal and never closes,
-    or ``None`` — a lone quote only swallows the line where it can start a
-    value, quotes a matched literal covers (``'t'`` in ``'t''''``) are
-    paired, not unclosed, and a quote inside a ``\'\'\'``/``\"\"\"`` run
-    belongs to the run, never to a literal."""
-    covered: list[tuple[int, int]] = [
-        m.span() for m in _SINGLE_QUOTED_RE.finditer(scrubbed)
-    ]
-    for m2 in re.finditer(r"(?<!')'(?!')|(?<!\")\"(?!\")", scrubbed):
-        s = m2.start()
-        if any(a <= s < b for a, b in covered):
-            continue
-        if any(a <= s < b for a, b in tri_runs):
-            continue
-        if _quote_opens(scrubbed, s):
-            return s
-    return None
 
 
 
-_TRIPLE_RUN_DQ = re.compile(r'(?<![\\"])"{3,5}(?!")')
-
-_TRIPLE_RUN_SQ = re.compile(r"(?<![\\'])'{3,5}(?!')")
-
-_TRIPLE_QUOTED_SAME_LINE_RE = re.compile(
-    r'"""(?:[^"]|"(?!""))*"""|\'\'\'(?:[^\']|\'(?!\'\'))*\'\'\'')
-
-_SINGLE_QUOTED_STRICT_RE = re.compile(
-    r'(?<!")"(?!"")(?:\\.|[^"\\])*"(?!")'
-    r"|(?<!')'(?!'')[^']*'(?!')"
-)
 
 
-def _toml_code_part(line: str) -> str:
-    """The line before any ``#`` comment, for TOML structure scanning.
 
-    A ``#`` inside a single-line string is content, so closed quoted spans
-    are blanked before looking for the comment — triple-quoted first, so a
-    same-line triple-quoted value holding ``#`` does not split into
-    single-quoted pairs and hide the closing delimiter from the mask in
-    ``_restored_block``. An unclosed triple quote is never blanked: it
-    legitimately opens a multiline string. Not a full TOML lex, just
-    enough to keep comment quotes from desyncing."""
-    scrubbed, _ = _blank_same_line_triples(line)
-    scrubbed = _SINGLE_QUOTED_RE.sub(
-        lambda m: " " * len(m.group(0)), scrubbed
-    )
-    cut = scrubbed.find("#")
-    return line if cut < 0 else line[:cut]
+
+
+
+
+
+
+
+
+
+
 
 
 def _quote_aware_code_part(ln: str) -> str:
@@ -2184,380 +2056,22 @@ def _quote_aware_code_part(ln: str) -> str:
     return scrubbed[:cut]
 
 
-def _unsafe_restored_line(ln: str) -> bool:
-    """The line-level safety screens a verbatim restore must honour: the
-    credential scan, the env-dump reducer's sensitive key/value test, and
-    the trust-risk (injection-shaped) check — the same predicates the
-    fact/error protection rules apply."""
-    probe = ln if ln.isascii() else unicodedata.normalize("NFKC", ln)
-    if _secret_scan(probe) or _is_trust_risk_line(probe):
-        return True
-    em = _env_match(probe)
-    return em is not None and _env_is_sensitive(em.group(1), em.group(2))
-
-def _norm_header(s: str) -> str:
-    """Section text minus insignificant whitespace. Whitespace between
-    tokens is free in TOML headers (``[a . b]`` == ``[a.b]``) but inside a
-    quoted key it is significant — ``[[\"a b\"]]`` is not ``[[\"ab\"]]`` and
-    must not normalize to it."""
-    out: list[str] = []
-    q = ""
-    esc = False
-    for ch in s:
-        if q:
-            out.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\" and q == '"':
-                esc = True
-            elif ch == q:
-                q = ""
-        elif ch in "\"'":
-            q = ch
-            out.append(ch)
-        elif not ch.isspace():
-            out.append(ch)
-    return "".join(out)
-
-
-def _delim_view(l: str, inside: bool) -> str:
-    """The part of a line where a ``'''``/``\"\"\"`` can act as a
-    delimiter. Inside a multiline string the raw line is right — a
-    closer inside a quoted-looking span still closes. Outside one,
-    same-line quoted spans are blanked first so a ``\"\"\"`` sitting
-    inside a single-line literal (``x = 'has \"\"\" triple'``) is
-    content, not an opener."""
-    if inside:
-        return l
-    blank = lambda m: " " * len(m.group(0))
-    s = _toml_code_part(l)
-    s = _TRIPLE_QUOTED_SAME_LINE_RE.sub(blank, s)
-    return _SINGLE_QUOTED_STRICT_RE.sub(blank, s)
-
-
-def _arr_view(code: str, inside_basic: bool, inside_literal: bool) -> str:
-    """The part of one line that lives outside multiline strings — where
-    ``[``/``]`` count toward array-literal depth. ``code`` is the
-    ``_delim_view`` output: raw while inside a string, already blanked
-    outside one. Inside a string everything up to the closer is content;
-    the remainder is ordinary code (a closer can sit mid-line, e.g.
-    ``s = \"\"\"x\"\"\" + [1]``). Outside one, everything from the first
-    unescaped triple quote is string content — brackets in an opener's
-    tail (``x = \"\"\"[a``) are content, not array syntax."""
-    if inside_basic:
-        # The closer is the LAST three quotes of a 3-5 run — the first quotes
-        # are content. A 6+ run is close+open: cut at the first triple so the
-        # rest reads as the opener it is.
-        m = _TRIPLE_RUN_DQ.search(code)
-        if m:
-            code = _delim_view(code[m.end():], False)
-        else:
-            p = _first_close_pos(code, '"""')
-            code = _delim_view(code[p + 3:], False) if p is not None else ""
-    elif inside_literal:
-        m = _TRIPLE_RUN_SQ.search(code)
-        if m:
-            code = _delim_view(code[m.end():], False)
-        else:
-            p = _first_close_pos(code, "'''")
-            code = _delim_view(code[p + 3:], False) if p is not None else ""
-    cuts = [
-        p
-        for p in (_first_close_pos(code, '"""'), _first_close_pos(code, "'''"))
-        if p is not None
-    ]
-    return code[: min(cuts)] if cuts else code
-
-
-def _toml_section_scope(lines: list[str]):
-    """TOML section structure of ``lines``.
-
-    Returns ``(head_text, enclosing_idx, ancestors, in_string)``:
-    ``head_text[j]`` is the text of a real section header at line ``j``;
-    ``enclosing_idx[i]`` is the index of the nearest preceding real
-    header (a line's TOML scope); ``ancestors[j]`` is the ordered list of
-    ancestor header indices a header at ``j`` needs minted if they did
-    not survive — derived from its own dotted path, in the document's own
-    form (``[[x]]`` when the doc used an array, ``[x]`` otherwise);
-    ``in_string`` holds the indices that are multiline-string content.
-    Positions, not texts: two ``[[x]]`` entries share one text but are
-    distinct entries that must each mint."""
-    head_text: dict[int, str] = {}
-    enclosing_idx: dict[int, int] = {}
-    ancestors: dict[int, list[int]] = {}
-    in_string: set[int] = set()
-    inside_basic = inside_literal = False
-    arr_depth = 0
-    cur_idx: int | None = None
-    last_pos: dict[str, int] = {}
-    last_pos_norm: dict[str, int] = {}
-    for i, ln in enumerate(lines):
-        in_s = inside_basic or inside_literal
-        if in_s:
-            in_string.add(i)
-        else:
-            sv = _GUTTER_RE.sub("", ln, count=1).strip()
-            if cur_idx is not None:
-                enclosing_idx[i] = cur_idx
-            # ``arr_depth`` keeps a row like ``[1]`` inside a multiline
-            # array literal from reading as a header — while a real
-            # numeric table ``[123]`` (depth 0) still counts.
-            if arr_depth == 0 and _SECTION_LIKE_RE.match(sv):
-                head_text[i] = sv
-                if cur_idx is not None:
-                    enclosing_idx[i] = cur_idx
-                anc: list[int] = []
-                if "." in sv:
-                    inner = [
-                        seg.strip()
-                        for seg in sv.lstrip("[").rstrip("]").split(".")
-                    ]
-                    for k in range(len(inner) - 1, 0, -1):
-                        prefix = ".".join(inner[:k])
-                        pos = last_pos.get(
-                            "[[" + prefix + "]]", last_pos.get("[" + prefix + "]")
-                        )
-                        if pos is None:
-                            # The header may carry insignificant whitespace
-                            # (``[a . b]``) while the doc spells it canonically.
-                            pos = last_pos_norm.get(
-                                "[[" + prefix + "]]",
-                                last_pos_norm.get("[" + prefix + "]"),
-                            )
-                        if pos is not None:
-                            anc.append(pos)
-                    anc.reverse()
-                ancestors[i] = anc
-                last_pos[sv] = i
-                last_pos_norm[_norm_header(sv)] = i
-                cur_idx = i
-        code = _delim_view(ln, in_s)
-        view = _arr_view(code, inside_basic, inside_literal)
-        arr_depth = max(0, arr_depth + view.count("[") - view.count("]"))
-        if not inside_literal and _unescaped_triple_count(code, '"""') % 2:
-            inside_basic = not inside_basic
-        if not inside_basic and _unescaped_triple_count(code, "'''") % 2:
-            inside_literal = not inside_literal
-    return head_text, enclosing_idx, ancestors, in_string
 
 
 
-def _triple_positions_from(line: str, delim: str, pos: int) -> list[int]:
-    return [p for p in _triple_close_positions(line, delim) if p >= pos]
 
 
-def _advance_triple_state(ln: str, inside_basic: bool, inside_literal: bool):
-    """Triple-quote state after one line, scanned in position order.
-
-    Once a string closes mid-line the rest is code again — delimiter-looking
-    runs in its comment tail are text, because the outside view blanks them.
-    Per-kind independent parity would count them as openers. Returns
-    ``(inside_basic, inside_literal)``.
-    """
-    ln, _ = _blank_same_line_triples(ln)
-    pos = 0
-    view_out = _delim_view(ln, False)
-    n = len(ln)
-    while pos < n:
-        if inside_basic:
-            ps = _triple_positions_from(ln, '"""', pos)
-            if not ps:
-                break
-            inside_basic = False
-            pos = ps[0] + 3
-        elif inside_literal:
-            ps = _triple_positions_from(ln, "'''", pos)
-            if not ps:
-                break
-            inside_literal = False
-            pos = ps[0] + 3
-        else:
-            dq = _triple_positions_from(view_out, '"""', pos)
-            sq = _triple_positions_from(view_out, "'''", pos)
-            first_dq = dq[0] if dq else n + 1
-            first_sq = sq[0] if sq else n + 1
-            if first_dq == n + 1 and first_sq == n + 1:
-                break
-            if first_sq < first_dq:
-                inside_literal = True
-                pos = first_sq + 3
-            else:
-                inside_basic = True
-                pos = first_dq + 3
-    return inside_basic, inside_literal
 
 
-_CITATION_SHAPE_RE = re.compile(r"\[§[0-9a-f]{0,16}\]\s")
 
 
-def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
-    """Close a multiline TOML string whose closer was dropped with the
-    lines around it. Emitted while still inside one, a section header or
-    gap marker would be swallowed as string content — so the closer goes
-    out first. A string still open at the end is closed there."""
-    out: list[str] = []
-    inside_basic = inside_literal = False
-    in_fence = False
-    in_s_fence = False
-    # later_fence[i]: another ``` line follows line i. A ``` inside a TOML
-    # string opens content fence only while it still closes ahead — with its
-    # own closer dropped the "fence" is just dropped lines, and a real header
-    # after it must still force the string's closer out.
-    later_fence = [False] * len(parts)
-    for i in range(len(parts) - 2, -1, -1):
-        later_fence[i] = later_fence[i + 1] or parts[i + 1].strip().startswith("```")
-    # closes_later: parity of the remaining delimiter quotes. An ODD count
-    # means a quote cannot pair off — our string's own closer survives, so
-    # header-shaped lines are content and must not force an early close.
-    # An EVEN count means every later quote pairs up (a different string's
-    # opener and closer) — ours was dropped and the early close is needed.
-    # The toggles come from the same forward lexing the emit pass uses —
-    # quote runs inside string content or a trailing comment never count.
-    dq_t = [False] * len(parts)
-    sq_t = [False] * len(parts)
-    sim_basic = sim_literal = False
-    sim_fence = False
-    for i, ln in enumerate(parts):
-        if not (sim_basic or sim_literal) and ln.strip().startswith("```"):
-            sim_fence = not sim_fence
-            continue
-        if sim_fence:
-            continue
-        pb, pl = sim_basic, sim_literal
-        sim_basic, sim_literal = _advance_triple_state(ln, sim_basic, sim_literal)
-        dq_t[i] = pb != sim_basic
-        sq_t[i] = pl != sim_literal
-    dq_par = [False] * len(parts)
-    sq_par = [False] * len(parts)
-    for i in range(len(parts) - 2, -1, -1):
-        dq_par[i] = dq_par[i + 1] ^ dq_t[i + 1]
-        sq_par[i] = sq_par[i + 1] ^ sq_t[i + 1]
-    # A plain header text is unique in valid TOML, so when the SAME text
-    # appears more than once in the extract every occurrence but one is
-    # string content. The early close is suppressed at all but the LAST
-    # occurrence — the content copies keep scanning as string body, and
-    # the close still fires at the last one, which is the real header
-    # whenever it survives. Array-of-tables headers repeat legitimately
-    # and are exempt.
-    stripped_last: dict[str, int] = {}
-    for _i, _ln in enumerate(parts):
-        stripped_last[_ln.strip()] = _i
-    out_pos: dict[int, int] = {}
-    str_start = -1
-    for i, ln in enumerate(parts):
-        out_pos[i] = len(out)
-        in_s = inside_basic or inside_literal
-        if not in_s:
-            in_s_fence = False
-        sv = ln.strip()
-        if not in_s and sv.startswith("```"):
-            in_fence = not in_fence
-            out.append(ln)
-            continue
-        scan_suppressed = False
-        if sv.startswith("[§"):
-            if not in_s:
-                # Citation annotations embed quoted content verbatim —
-                # their quote runs are not TOML delimiters, so the line is
-                # emitted untouched and never scanned.
-                out.append(ln)
-                continue
-            # Inside a multiline string the shape means something else
-            # entirely: a source content line may genuinely start with
-            # "[§" (and carry the string's real closer), while an emitted
-            # citation landing mid-string marks the exact point a drop
-            # happened — the trigger below must see it, but its quoted
-            # fragments ("{head}"…"{tail}") are text, not delimiters.
-            # The digest-shaped annotation form is never scanned; any
-            # other "[§" line is content and scans normally.
-            scan_suppressed = bool(_CITATION_SHAPE_RE.match(sv))
-        if in_fence:
-            # Fenced code is kept verbatim — a """/''' or a header-shaped
-            # line inside it is code content, never TOML syntax.
-            out.append(ln)
-            continue
-        if in_s and sv.startswith("```"):
-            # A Markdown fence *inside* a TOML string is content too:
-            # header-shaped lines in it stay string content and must not
-            # force the closer out early.
-            in_s_fence = not in_s_fence
-        unclosed_s_fence = in_s_fence and not later_fence[i]
-        closes_later = (inside_basic and dq_par[i]) or (
-            inside_literal and sq_par[i]
-        )
-        header_trigger = sv in header_texts and not (
-            sv.startswith("[")
-            and not sv.startswith("[[")
-            and stripped_last.get(sv, -1) != i
-        )
-        trigger_shape = in_s and (not in_s_fence or unclosed_s_fence) and (
-            _DEFAULT_ELISION_LINE.match(sv)
-            or scan_suppressed
-            or header_trigger
-        )
-        delim = '"""' if inside_basic else "'''"
-        hazard_at = -1
-        if trigger_shape:
-            for j in range(str_start + 1, i):
-                if _triple_close_positions(parts[j], delim):
-                    hazard_at = j
-                    break
-        self_closes = (
-            trigger_shape
-            and sv.startswith("[§")
-            and not scan_suppressed
-            and bool(_triple_close_positions(ln, delim))
-        )
-        if trigger_shape and not self_closes and (not closes_later or hazard_at >= 0):
-            # A same-kind delimiter run between the opener and here closes
-            # the string early in real TOML — the parity "closer" behind
-            # it can never be reached, so it cannot be ours. Mint the close
-            # before the first such run so the extract still parses.
-            at = out_pos[hazard_at] if hazard_at >= 0 else len(out)
-            out.insert(at, delim)
-            # Re-sync the scan with the mutated reality: the minted closer
-            # ends the string before the hazard line, so everything from
-            # there on is fresh code — re-scan it or later delimiters of
-            # the intervening string would toggle phantom episodes.
-            inside_basic = inside_literal = False
-            str_start = -1
-            rescan_from = hazard_at if hazard_at >= 0 else i
-            for k in range(rescan_from, i):
-                if parts[k].strip().startswith("[§"):
-                    continue
-                hb = inside_basic or inside_literal
-                inside_basic, inside_literal = _advance_triple_state(
-                    parts[k], inside_basic, inside_literal
-                )
-                if hb and not (inside_basic or inside_literal):
-                    if not re.match(r"\s*[A-Za-z0-9_.\-]+\s*=", parts[k]):
-                        str_start = -1
-                if not hb and (inside_basic or inside_literal) and str_start < 0:
-                    str_start = k
-            in_s = False
-        out.append(ln)
-        if scan_suppressed:
-            # The annotation's quoted fragments are text — advancing the
-            # delimiter scan over them would toggle phantom string state.
-            continue
-        was_in = in_s
-        inside_basic, inside_literal = _advance_triple_state(ln, inside_basic, inside_literal)
-        if was_in and not (inside_basic or inside_literal):
-            # The scan says the string closed here — but on an assignment-
-            # shaped line (``x = \"\"\"``) that delimiter is far more
-            # likely the opener of a LATER string whose own closer survives:
-            # the close is ambiguous, so the unclosed chain continues and
-            # the line stays a premature-close hazard for the repair.
-            if not re.match(r"\s*[A-Za-z0-9_.\-]+\s*=", ln):
-                str_start = -1
-        if not was_in and (inside_basic or inside_literal):
-            if str_start < 0:
-                str_start = i
-    if inside_basic:
-        out.append('"""')
-    elif inside_literal:
-        out.append("'''")
-    return out
+
+
+
+
+
+
+
 
 
 
@@ -3726,157 +3240,6 @@ def _restore_fact_lines(before: str, after: str) -> str:
     )
 
 
-def _triple_quoted_lines(text: str) -> set[str]:
-    """Lines that open, close or sit inside a ``\"\"\"``/``'''`` run — TOML
-    multiline strings, Python docstrings and the like. A ``k = v`` inside
-    one is example text, never a live setting, so it can neither be vetoed
-    as stale nor veto a real assignment."""
-    masked: set[str] = set()
-    inside: str | None = None
-    for ln in (text or "").split("\n"):
-        if inside is not None:
-            masked.add(ln)
-            # A ``"""`` basic-string run closes on a delimiter an odd
-            # backslash run does not escape; TOML literal strings never
-            # escape — any ``'''`` ends the run.
-            if inside == "'''":
-                if inside in ln:
-                    inside = None
-            elif _has_unescaped_triple(ln, '"""'):
-                inside = None
-            continue
-        if '"""' not in ln and "'''" not in ln:
-            continue
-        # A ``"""`` inside a comment (``# use """ for multiline``) is prose,
-        # not a delimiter — count quotes only in the code part of the line.
-        # And a ``#``/``;`` inside a quoted literal is content, not a comment
-        # start: a naive ``re.split`` at either char would cut before a real
-        # ``"""`` that follows it in the value (``x = 'has # a """'``) and
-        # leave the string opener uncounted.
-        scrubbed, _ = _blank_same_line_triples(ln)
-        tri_runs = [
-            (m3.start(), m3.end()) for m3 in re.finditer(r'"""|\'\'\'', scrubbed)
-        ]
-
-        lit_spans: list[tuple[int, int]] = []
-
-        def _blank_literal(m):
-            s, e = m.span()
-            # A literal that swallowed a ``'''``/``"""`` run whole (e.g.
-            # ``'a """'``) is blanked; a bare ``""``/``''`` match that only
-            # overlaps the run's own quotes (``x = 'a' """``) is the opener
-            # and must survive. A "literal" starting INSIDE a run (its first
-            # quote is the run's last) is part of the run — keep only the
-            # run's own quote chars; blanking the rest hides stray
-            # delimiters its content may hold (``x = '''x"""'``).
-            if any(ts < s < te for ts, te in tri_runs):
-                return "".join(
-                    c if any(ts <= s + i < te for ts, te in tri_runs) else " "
-                    for i, c in enumerate(m.group(0))
-                )
-            if any(s <= ts and e >= te for ts, te in tri_runs) or not any(
-                s < te and e > ts for ts, te in tri_runs
-            ):
-                return " " * (e - s)
-            # A bare ``""``/``''`` whose chars are all run chars is a
-            # pseudo-literal — it overlaps a real ``'''``/``"""`` match, not
-            # a literal — so it is not a literal span for the cuts below.
-            if not all(
-                any(ts <= s + i < te for ts, te in tri_runs)
-                for i in range(e - s)
-            ):
-                lit_spans.append((s, e))
-            return m.group(0)
-
-        scrubbed = _SINGLE_QUOTED_RE.sub(_blank_literal, scrubbed)
-        m = next(
-            (
-                mm
-                for mm in re.finditer(r"[#;]", scrubbed)
-                if not any(a <= mm.start() < b for a, b in lit_spans)
-            ),
-            None,
-        )
-        cut = m.start() if m is not None else len(scrubbed)
-        # A ``'``/``"`` left unblanked never closed: a ``"""`` after it is
-        # inside that literal, not an opener (``x = 'a # b """`` unclosed), so cut
-        # there too — but only where the quote can start a value (``x = ba'a"""``
-        # is a lone apostrophe, not an unclosed literal — its ``"""`` opens).
-        uq = _unclosed_quote_pos(scrubbed, tri_runs)
-        if uq is not None:
-            cut = min(cut, uq)
-        code = scrubbed[:cut]
-        # Delimiters toggle in position order: ``x = ''' """`` opens a
-        # LITERAL string (the ``"""`` is its content) — checking ``"""``
-        # first would mis-track the open kind and mask past the real
-        # closer. A ``\'\'\'`` run always toggles (TOML literals do not
-        # escape); a ``\"\"\"`` run toggles only when unescaped.
-        pos = 0
-        while (m := re.search(r'"""|\'\'\'', code[pos:])) is not None:
-            m_start = pos + m.start()
-            kind = m.group(0)
-            if inside is None and (
-                any(a <= m_start < b for a, b in lit_spans)
-                or (kind == '"""' and _odd_backslashes(code, m_start))
-            ):
-                # The match's first quote is a kept literal's char or an
-                # escaped quote — ``'a b'''`` is ``'a b'`` then ``''`` and
-                # ``x = "a\"""""`` is ``"a\""`` then ``"""`` — so the real
-                # run can start one or two chars later. Check the raw line:
-                # the run's chars may sit in a blanked pseudo-literal or
-                # past the unclosed-quote cut. Inside an open string a
-                # match is only a closer or content — this literal
-                # bookkeeping does not apply.
-                for p in (m_start + 1, m_start + 2):
-                    if (
-                        ln[p : p + 3] == kind
-                        and not any(a <= p < b for a, b in lit_spans)
-                        and not (kind == '"""' and _odd_backslashes(code, p))
-                    ):
-                        inside = kind
-                        pos = p + 3
-                        break
-                else:
-                    pos = m_start + 1
-                continue
-            if inside is not None and kind == '"""' and _odd_backslashes(code, m_start):
-                # an escaped quote may be followed by the real closer — retry
-                # one char in, so ``\""""`` still closes.
-                pos = m_start + 1
-                continue
-            if inside is None:
-                inside = kind
-            elif kind == inside:
-                inside = None
-            pos = pos + m.end()
-        if inside is not None and uq is not None and uq < (m.start() if m else len(scrubbed)):
-            # A lone quote that can open a value cut the code part — but a
-            # string that opened BEFORE it holds it as content, and the
-            # region the cut hid may carry the real closer
-            # (``x = "a\"""""x 'y"""`` closes). Rescan the tail for it; a
-            # lone ``'``/``"`` can never straddle the boundary, so starting
-            # past ``uq`` cannot split a delimiter.
-            pos = uq + 1
-            tail = scrubbed[: m.start() if m else len(scrubbed)]
-            while (m2 := re.search(r'"""|\'\'\'', tail[pos:])) is not None:
-                m_start = pos + m2.start()
-                kind = m2.group(0)
-                if kind == '"""' and _odd_backslashes(tail, m_start):
-                    pos = m_start + 1
-                    continue
-                if inside is None:
-                    if any(a <= m_start < b for a, b in lit_spans):
-                        # a ``"""``/``'''`` a kept literal covers is content,
-                        # not an opener — same guard as the main scan
-                        pos = m_start + 1
-                        continue
-                    inside = kind
-                elif kind == inside:
-                    inside = None
-                pos = pos + m2.end()
-        if inside is not None:
-            masked.add(ln)
-    return masked
 
 
 def _eq_assignment_line(ln: str) -> bool:
@@ -5201,271 +4564,15 @@ def _looks_indented_frame(line: str) -> bool:
     return False
 
 
-def _crush_value(
-    val: Any,
-    depth: int,
-    query_needles: list[str],
-    query_selectors: list[re.Pattern[str]] | None = None,
-) -> Any:
-    if query_selectors is None:
-        query_selectors = _selector_patterns(query_needles)
-    if depth > 10:
-        return val
-    if val is None:
-        return None
-    if isinstance(val, list):
-        if not val:
-            return []
-        matching = []
-        rest = []
-        for item in val:
-            blob = json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item
-            if query_selectors and any(selector.search(blob) for selector in query_selectors):
-                matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors)
-                )
-            else:
-                rest.append(item)
-        # No Baseline RAG first-3 cliff: if nothing matches, keep the
-        # whole array. Destructive crush only happens when needles hit.
-        if matching:
-            leftover = len(val) - len(matching)
-            if leftover > 0:
-                matching.append(f"... {leftover} more items")
-            return matching
-        return [
-            _crush_value(x, depth + 1, query_needles, query_selectors)
-            for x in val
-        ]
-    if isinstance(val, dict):
-        out: dict[str, Any] = {}
-        for k, v in val.items():
-            if v is None:
-                continue
-            if isinstance(v, list) and not v:
-                continue
-            if isinstance(v, str) and not re.search(r"\s", v):
-                # Opaque values are commonly hashes, tokens or identifiers;
-                # shortening or dropping them destroys their exact meaning.
-                out[k] = v
-                continue
-            if isinstance(v, str) and len(v) > 200:
-                if query_selectors and any(
-                    selector.search(v) for selector in query_selectors
-                ):
-                    out[k] = v
-                    continue
-                # lcc TRIM refusal: if the tail being cut carries a
-                # qualifier/negation cue, truncation can invert the claim
-                # ("granted to all staff" ← "…, except contractors").
-                # A longer safe value beats a shorter misleading one.
-                if _QUALIFIER_CUE_RE.search(v, 100):
-                    out[k] = v
-                    continue
-                out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
-                continue
-            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors)
-        return out
-    return val
 
 
-def _json_query_needles(query: str) -> list[str]:
-    terms = set(distinctive_query_terms(query))
-    terms.update(_extract_entities(query))
-    strong = {
-        term
-        for term in terms
-        if any(ch.isdigit() for ch in term)
-        or "-" in term
-        or "_" in term
-        or len(term) >= 8
-    }
-    return sorted(strong or terms)
-
-_JSON_SUMMARY_STOP_WORDS = {
-    "which", "what", "where", "when", "there", "their", "about", "with",
-    "from", "that", "this", "have", "were", "been", "does", "didn", "why",
-    "show", "list", "item", "items",
-}
-_JSON_SUMMARY_TRIGGERS = (
-    "error", "fail", "exception", "denied", "invalid", "refund",
-    "suspend", "timeout", "quota", "reject", "cancel",
-)
-
-def _summarize_json_arrays(value: Any, query: str) -> tuple[Any, bool]:
-    changed = False
-    query_words = set()
-    for word in re.findall(r"[a-z]+", query.lower()):
-        if len(word) < 4 or word in _JSON_SUMMARY_STOP_WORDS:
-            continue
-        query_words.add(word)
-        for suffix in ("s", "ed", "ing"):
-            if word.endswith(suffix) and len(word) - len(suffix) >= 4:
-                query_words.add(word[:-len(suffix)])
-
-    def process(node: Any, depth: int) -> Any:
-        nonlocal changed
-        if depth > 10:
-            return node
-        if isinstance(node, dict):
-            return {key: process(val, depth + 1) for key, val in node.items()}
-        if isinstance(node, list):
-            items = [process(item, depth + 1) for item in node]
-            if len(items) >= 20 and all(isinstance(item, dict) for item in items):
-                key_counts = {}
-                for item in items:
-                    for key in item:
-                        key_counts[key] = key_counts.get(key, 0) + 1
-                common = {key for key, count in key_counts.items() if count >= len(items) * 0.9}
-                dominant = {}
-                dominant_counts = {}
-                for key in common:
-                    values = [item.get(key) for item in items]
-                    if all(isinstance(val, (str, bool)) or val is None for val in values):
-                        value_counts = {}
-                        for val in values:
-                            value_counts[val] = value_counts.get(val, 0) + 1
-                        best, best_count = max(value_counts.items(), key=lambda kv: kv[1])
-                        if best_count >= len(items) * 0.8:
-                            dominant[key] = best
-                            dominant_counts[key] = best_count
-                keep = []
-                item_texts = [json.dumps(item, ensure_ascii=False).lower() for item in items]
-                distinctive_query_words = {
-                    word
-                    for word in query_words
-                    if sum(word in item_text for item_text in item_texts) <= len(items) * 0.2
-                }
-                for item, item_text in zip(items, item_texts):
-                    unusual = any(key not in common for key in item)
-                    if not unusual:
-                        unusual = any(item.get(key) != val for key, val in dominant.items())
-                    if not unusual:
-                        unusual = any(trigger in item_text for trigger in _JSON_SUMMARY_TRIGGERS)
-                    if not unusual and distinctive_query_words:
-                        unusual = any(word in item_text for word in distinctive_query_words)
-                    if unusual:
-                        keep.append(item)
-                if keep and len(keep) <= len(items) * 0.2:
-                    changed = True
-                    first = items[0]
-                    new_items = []
-                    if not any(first is item for item in keep):
-                        new_items.append(first)
-                    new_items.extend(keep)
-                    omitted = len(items) - len(new_items)
-                    common_ordered = [key for key in first if key in common]
-                    if dominant:
-                        summary = "; ".join(
-                            f"{key}={json.dumps(dominant[key], ensure_ascii=False)} x{dominant_counts[key]}"
-                            for key in common_ordered
-                            if key in dominant
-                        ) or "no dominant values"
-                    else:
-                        summary = "no dominant values"
-                    new_items.append(
-                        f"... {omitted} similar items omitted (keys: {', '.join(common_ordered)}; "
-                        f"original array: {summary})"
-                    )
-                    return new_items
-            return items
-        return node
-
-    return process(value, 0), changed
-
-def _summarize_ndjson(stripped: str, query: str) -> str | None:
-    lines = [line for line in stripped.splitlines() if line.strip()]
-    if len(lines) < 20:
-        return None
-
-    parsed = []
-    for line in lines:
-        try:
-            obj = loads_for_rewrite(line)
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(obj, dict):
-            return None
-        parsed.append(obj)
-
-    try:
-        result, changed = _summarize_json_arrays(parsed, query)
-    except RecursionError:
-        return None
-
-    if not changed or not isinstance(result, list):
-        return None
-
-    used = set()
-    rendered = []
-    for item in result:
-        if isinstance(item, str):
-            rendered.append(item)
-        else:
-            for j, candidate in enumerate(parsed):
-                if j in used:
-                    continue
-                if candidate == item:
-                    used.add(j)
-                    rendered.append(lines[j])
-                    break
-            else:
-                return None
-
-    rendered_text = "\n".join(rendered)
-    if len(rendered_text) < len(stripped) * 0.92:
-        return rendered_text
-    return None
 
 
-def preprocess_json(text: str, query: str) -> str:
-    """Crush whole-document JSON. 1.10.0 (S5): protected fact lines inside the text are restored
-    verbatim — the crush may shorten them but may not delete them."""
-    if not isinstance(text, str):
-        raise TypeError(f"text must be str, got {type(text).__name__}")
-    if not isinstance(query, str):
-        raise TypeError(f"query must be str, got {type(query).__name__}")
-    return _restore_fact_lines(text, _crush_json_text(text, query))
 
 
-def _crush_json_text(text: str, query: str) -> str:
-    stripped = text.strip()
-    if not query_has_distinctive_selectors(query):
-        try:
-            parsed = loads_for_rewrite(stripped)
-        except (ValueError, RecursionError):
-            ndjson = _summarize_ndjson(stripped, query)
-            if ndjson is not None:
-                return ndjson
-            return text
-        try:
-            result, changed = _summarize_json_arrays(parsed, query)
-        except RecursionError:
-            return text
-        if changed:
-            try:
-                dumped = json.dumps(result, ensure_ascii=False, indent=2)
-            except (TypeError, ValueError, RecursionError):
-                return text
-            if len(dumped) < len(stripped) * 0.92:
-                return dumped
-        return text
-    needles = _json_query_needles(query)
-    try:
-        parsed = loads_for_rewrite(stripped)
-    except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
-        return text
-    try:
-        crushed = _crush_value(parsed, 0, needles)
-    except RecursionError:
-        return text
-    try:
-        dumped = json.dumps(crushed, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError, RecursionError):
-        return text
-    if len(dumped) < len(stripped) * 0.92:
-        return dumped
-    return text
+
+
+
 
 
 def _looks_like_csv(text: str) -> bool:
@@ -5544,37 +4651,8 @@ def preprocess_csv(
     return "\n".join(out)
 
 
-_FLAT_RECORD_RE = re.compile(r"^[^\s:#][^:\n]{0,200}:\s+\S.*$")
 
 
-def preprocess_flat_records(text: str, query: str) -> str:
-    """Select exact rows from a flat key/value record dump."""
-    if not query_has_distinctive_selectors(query):
-        return text
-    lines = text.split("\n")
-    if any(not line.strip() for line in lines):
-        return text
-    if len(lines) < 6 or not all(_FLAT_RECORD_RE.match(line) for line in lines):
-        return text
-    terms = [
-        term
-        for term in distinctive_query_terms(query)
-        if not term.startswith("script:")
-    ]
-    selectors = _selector_patterns(terms)
-    # 1.10.0 (S5): flat records are key/value facts — a row the selectors miss stays.
-    # 1.10.0 (S5, E6): so does a protected error exemplar.
-    fact_protected = (
-        _fact_protected_set(lines) | _error_protected_set(lines)
-    )
-    kept = [
-        line
-        for index, line in enumerate(lines)
-        if index in fact_protected or any(rx.search(line) for rx in selectors)
-    ]
-    if not kept or len(kept) == len(lines):
-        return text
-    return "\n".join(kept)
 
 _TEST_SUMMARY_RE = re.compile(r"Tests\s+\d+\s+passed", re.IGNORECASE)
 _TEST_FILE_NOISE_RE = re.compile(
@@ -5820,8 +4898,6 @@ def unwrap_hermes_tool(text: str) -> str:
     return unwrap_tool_payload(text).inner
 
 
-def _compact_json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -5930,7 +5006,6 @@ _HINT_ROUTES = {
     "text": "text",
 }
 # Line-number gutter of numbered code: `cat -n` ("   12\t...") or `N|`.
-_GUTTER_RE = _AGENT_GUTTER_RE  # `N\t` (cat -n), `N|` (Hermes read_file), `N: `
 
 
 def _marker_tuple(markers: Iterable[str] | str | None, name: str = "recursion_markers") -> tuple[str, ...]:
@@ -6235,37 +5310,11 @@ def _looks_like_repetitive_tool_output(lines: list[str]) -> bool:
 
 
 
-_GIT_ONELINE_RE = re.compile(r"^[0-9a-f]{7,40}\s+\d{4}-\d{2}-\d{2}\s")
-_NPM_VERBOSE_RE = re.compile(
-    r"^\d+\s+(verbose|info|silly|http|warn|error|timing)\b"
-)
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 
-def _looks_like_line_records(lines: list[str]) -> bool:
-    """Git oneline / npm verbose / key/value listings: one record per line.
-
-    Covers sysctl-style and settings-table lines instead of 10-line chunks.
-    """
-    sample = [ln for ln in lines[:80] if ln.strip()]
-    if len(sample) < 8:
-        return False
-    git_n = sum(1 for ln in sample if _GIT_ONELINE_RE.match(ln))
-    npm_n = sum(1 for ln in sample if _NPM_VERBOSE_RE.match(ln))
-    if git_n >= 6 or npm_n >= 6:
-        return True
-    if len(sample) >= 20:
-        kv_n = sum(
-            1
-            for ln in sample
-            if len(ln) <= 200 and _KV_RECORD_RE.match(ln)
-        )
-        if kv_n * 10 >= len(sample) * 9:
-            return True
-    return False
 
 
-_KV_RECORD_RE = re.compile(r"^[A-Za-z_][\w.\-/]*\s*(?:=|\|)\s*\S")
 
 
 def _split_mixed_trust_block(lines: list[str]) -> list[tuple[int, int]]:
@@ -10485,159 +9534,14 @@ def list_ccr(
 # type-specific policy system.
 # ---------------------------------------------------------------------------
 
-_JSON_OPENER_RE = re.compile(r"[{\[]")
-_JSON_SCAN_RE = re.compile(r'[\\"{}\[\]]')
 
 
-def _detect_json_payloads(text: str) -> list[tuple[int, int, str]]:
-    """Find JSON object/array spans in the text.
-
-    Returns a list of (start, end, json_string) tuples where start/end are
-    character offsets into the original text.
-
-    Perf (v1.5.0): the scanners jump between the characters that can change
-    their state (openers; quotes, backslashes and brackets) instead of
-    stepping through every character; the spans are unchanged.
-    """
-    payloads = []
-    i = 0
-    n = len(text)
-    find_opener = _JSON_OPENER_RE.search
-    find_special = _JSON_SCAN_RE.search
-    while i < n:
-        opener = find_opener(text, i)
-        if opener is None:
-            break
-        i = opener.start()
-        # Try to find the matching close
-        depth = 0
-        in_string = False
-        j = i
-        while True:
-            hit = find_special(text, j)
-            if hit is None:
-                j = n
-                break
-            j = hit.start()
-            c = text[j]
-            if c == "\\":
-                if in_string:
-                    j += 2  # the escaped character is skipped, whatever it is
-                    continue
-            elif c == '"':
-                in_string = not in_string
-            elif not in_string:
-                if c in "{[":
-                    depth += 1
-                else:
-                    depth -= 1
-                    if depth == 0:
-                        break
-            j += 1
-        if j < n and depth == 0:
-            candidate = text[i:j + 1]
-            # Only count if it's a reasonable JSON payload (> 200 chars)
-            if len(candidate) > 200:
-                payloads.append((i, j + 1, candidate))
-            i = j + 1
-        else:
-            # The first unmatched opener already scanned the remaining
-            # suffix. Restarting at every later opener makes malformed
-            # input quadratic. Stop and preserve the original text; the
-            # caller's fail-open path is safer than speculative recovery.
-            break
-    return payloads
 
 
-def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | None:
-    """Crush redundant array items in a JSON payload.
-
-    Only arrays longer than max_keep and consisting entirely of objects
-    are eligible. An eligible array is reduced to its query matches only
-    if at least one item matches. Return None if rewriting does not help.
-    """
-    try:
-        data = loads_for_rewrite(payload)
-    except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
-        return None
-
-    # Find arrays to crush: top-level list, or dicts with list values
-    # whose items are dicts (the "catalog" pattern).
-    arrays_to_crush: list[list] = []
-    pending = [data]
-    while pending:
-        obj = pending.pop()
-        if isinstance(obj, list) and len(obj) > max_keep:
-            if all(isinstance(item, dict) for item in obj):
-                arrays_to_crush.append(obj)
-        elif isinstance(obj, dict):
-            pending.extend(reversed(obj.values()))
-
-    if not arrays_to_crush:
-        return None
-
-    if not query_has_distinctive_selectors(query):
-        return None
-    query_terms = set(_json_query_needles(query))
-    if not query_terms:
-        return None
-    query_selectors = _selector_patterns(query_terms)
-
-    total_crushed = 0
-    for arr in arrays_to_crush:
-        kept_items = []
-        for item in arr:
-            try:
-                item_str = json.dumps(item, ensure_ascii=False)
-            except RecursionError:
-                return None
-            if any(selector.search(item_str) for selector in query_selectors):
-                kept_items.append(item)
-        if not kept_items or len(kept_items) == len(arr):
-            continue
-
-        total_crushed += len(arr) - len(kept_items)
-
-        arr[:] = kept_items
-
-    if total_crushed == 0:
-        return None
-
-    try:
-        result = json.dumps(data, indent=2, ensure_ascii=False)
-    except RecursionError:
-        return None
-    # Only use the crushed version if it's actually shorter
-    if len(result) < len(payload):
-        return result
-    return None
 
 
-def _preprocess_json(text: str, query: str) -> str:
-    """Detect and crush JSON payloads in the text. 1.10.0 (S5): protected fact lines are restored
-    verbatim — the crush may shorten them but may not delete them."""
-    return _restore_fact_lines(text, _crush_embedded_json(text, query))
 
 
-def _crush_embedded_json(text: str, query: str) -> str:
-    """Find JSON spans, crush redundant array items, and splice the crushed versions back into the
-    text. Falls back to the original text if no JSON is found or crushing doesn't help."""
-    payloads = _detect_json_payloads(text)
-    if not payloads:
-        return text
-
-    parts: list[str] = []
-    cursor = 0
-    for start, end, payload in payloads:
-        crushed = _crush_json_items(payload, query)
-        if crushed is not None:
-            parts.extend((text[cursor:start], crushed))
-            cursor = end
-
-    if not parts:
-        return text
-    parts.append(text[cursor:])
-    return "".join(parts)
 
 
 def inspect_compressibility(text: str, query: str) -> dict[str, Any]:
