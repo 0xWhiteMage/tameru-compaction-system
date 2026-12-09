@@ -11,6 +11,7 @@ except ModuleNotFoundError:  # Python 3.10 — dev extra installs tomli
     import tomli as tomllib
 
 from tameru import compress_context as cc
+from tameru.core import pipeline as cpipe
 from tameru.transcript import build_query, build_selector_query
 
 OPTS = dict(ccr=False, citations=False, min_savings_ratio=0.10, strategy="extract")
@@ -147,11 +148,11 @@ def test_fact_lines_dropped_and_confidence_cap():
 
 def test_fact_drop_confidence_caps(monkeypatch):
     text = "\n".join([TICK] * 60 + ["cfg_x = 9"])
-    monkeypatch.setattr(cc, "_count_fact_lines_dropped", lambda facts, out: 3)
+    monkeypatch.setattr(cpipe, "_count_fact_lines_dropped", lambda facts, out: 3)
     with_selectors = cc.compress_context(text, "cfg_x 7order9", **OPTS)
     assert with_selectors.fact_lines_dropped == 3
     assert with_selectors.confidence <= 0.98
-    monkeypatch.setattr(cc, "_count_fact_lines_dropped", lambda facts, out: 5)
+    monkeypatch.setattr(cpipe, "_count_fact_lines_dropped", lambda facts, out: 5)
     no_selectors = cc.compress_context(text, "continue", **OPTS)
     assert no_selectors.confidence <= max(0.0, 1.0 - 0.1 * 5)
 
@@ -185,7 +186,7 @@ def test_selector_query_gates_the_destructive_prefilters(monkeypatch):
         calls.append(query)
         return orig(text, query, content_hint)
 
-    monkeypatch.setattr(cc, "preprocess", spy)
+    monkeypatch.setattr(cpipe, "preprocess", spy)
     text = "host,port,status\n" + "\n".join(f"host-{i:02d},8{i:02d}0,up" for i in range(20))
     full = "terminal\nquery_metrics --instance host-07\nwhat happened"
     cc.compress_context(text, full, selector_query="what happened", **OPTS)
@@ -204,7 +205,7 @@ def test_selector_query_gates_but_full_query_selects(monkeypatch):
         seen.append(query)
         return orig(text, query, gap_marker)
 
-    monkeypatch.setattr(cc, "preprocess_csv", spy)
+    monkeypatch.setattr(cpipe, "preprocess_csv", spy)
     text = "host,port,status\n" + "\n".join(f"host-{i:02d},8{i:02d}0,up" for i in range(20))
     full = "terminal\nquery_metrics host-07\nshow host-99"
     res = cc.compress_context(text, full, selector_query="show host-99", **OPTS)

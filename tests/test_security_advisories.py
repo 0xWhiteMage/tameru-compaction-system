@@ -10,6 +10,7 @@ import pytest
 
 from tameru.agent_formats import is_diagnostic_line
 from tameru.compress_context import compress_context, contains_secret
+from tameru.core import pipeline as cpipe
 
 
 def _log_lines(n=120, err_at=70):
@@ -105,10 +106,8 @@ def test_progress_line_ignores_trailing_padding():
 # ---------------------------------------------------------------- GHSA-rx84
 
 def test_anchor_probes_do_not_call_the_summary_endpoint(monkeypatch):
-    import tameru.compress_context as cc
-
     calls = []
-    monkeypatch.setattr(cc, "_summarise_with_llm",
+    monkeypatch.setattr(cpipe, "_summarise_with_llm",
                         lambda *a, **k: calls.append(k) or None)
     lines = [f"2026-01-01 00:00:00 INFO worker finished polling shard {i}" for i in range(100)]
     lines.insert(15, "2026-01-01 00:01:00 ERROR worker exhausted local disk quota")
