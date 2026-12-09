@@ -8,7 +8,7 @@ import re
 from typing import Callable
 
 from tameru import format_adapters as fa
-from tameru.format_adapters import FormatResult, _contains_selector, _decline, _indent, _with_gaps
+from tameru.format_adapters import FormatLimits, FormatResult, _contains_selector, _decline, _indent, _with_gaps
 
 
 def _adapt_yaml_reference(

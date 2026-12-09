@@ -14,9 +14,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any
 
-from .decide import EVPolicy, ForcedAlternative, Policy, decide, ev_terms
+from .decide import ForcedAlternative, Policy, decide, ev_terms
 
 EVENTS = ("trigger", "cache_cold", "prefix_rewritten", "step")
 """Moments a plan may be asked for. The first three are cache-broken: the suffix is rewritten anyway."""

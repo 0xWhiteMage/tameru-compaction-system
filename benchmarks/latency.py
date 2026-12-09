@@ -25,7 +25,6 @@ import json
 import os
 import platform
 import random
-import statistics
 import sys
 import time
 from pathlib import Path
@@ -126,9 +125,9 @@ def _gen_source(rng: random.Random, size: int) -> str:
             f'    """Handle step {fn} of the pipeline."""',
             f"    limit = ctx.get('limit_{fn % 9}', {rng.randint(1, 100)})",
             "    items = [i for i in request.items if i.valid]",
-            f"    if len(items) > limit:",
+            "    if len(items) > limit:",
             f"        raise ValueError('too many items for step {fn}')",
-            f"    total = sum(i.price * i.qty for i in items)",
+            "    total = sum(i.price * i.qty for i in items)",
             f"    ctx.log('step {fn}', total=total)",
             "    return {'total': total, 'count': len(items)}",
             "",
