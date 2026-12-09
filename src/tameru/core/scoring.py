@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from ..analysis.fingerprints import (
     _ERR_NEGATED_RE,
@@ -428,14 +428,14 @@ def _score_one_block(
     # contexts, boost error/traceback blocks and penalize pure INFO
     # noise so the signal stands out from the chatter.
     if is_log_context:
-        if log_err_re.search(b["text"]):
+        if cast(re.Pattern[str], log_err_re).search(b["text"]):
             score += 3.0
             if reason == "context":
                 reason = "log error"
         else:
             lines = b["text"].splitlines()
             noise_lines = sum(
-                1 for block_line in lines if log_noise_re.match(block_line)
+                1 for block_line in lines if cast(re.Pattern[str], log_noise_re).match(block_line)
             )
             if noise_lines >= len(lines) * 0.8 and len(lines) >= 2:
                 score -= 1.5
@@ -577,8 +577,12 @@ def score_blocks(
     term_tests = [(t, _term_test(t)) for t in terms]
     negated = {m.group(1) for m in _NEGATED_TERM_RE.finditer((query or "").lower())}
     if negated:
+        def _negated_test(test: Callable[[str], bool]) -> Callable[[str], bool]:
+            def _run(lower: str, _test: Callable[[str], bool] = test) -> bool:
+                return _test(lower) and _FAILURE_EVIDENCE_RE.search(lower) is not None
+            return _run
         term_tests = [
-            (t, lambda lower, _test=test: _test(lower) and _FAILURE_EVIDENCE_RE.search(lower) is not None)
+            (t, _negated_test(test))
             if t in negated
             else (t, test)
             for t, test in term_tests
