@@ -5,9 +5,6 @@
     "network": "The optional LLM-summary strategy (strategy='summarise') posts to a caller-supplied endpoint, loopback by default, remote only with an explicit opt-in. The default strategy never reaches it, and no host enables it."
   },
   "allowed": {
-    "src/tameru/compress_context.py::file-write::.unlink()": 1,
-    "src/tameru/compress_context.py::network::urllib.error": 1,
-    "src/tameru/compress_context.py::network::urllib.request": 1,
     "src/tameru/core/accounting.py::file-write::.mkdir()": 1,
     "src/tameru/core/accounting.py::file-write::open(mode='a')": 1,
     "src/tameru/core/legacy_ccr.py::file-write::.mkdir()": 2,
@@ -17,6 +14,9 @@
     "src/tameru/core/legacy_ccr.py::file-write::os.replace()": 1,
     "src/tameru/core/legacy_ccr.py::file-write::tempfile.mkstemp()": 1,
     "src/tameru/core/legacy_ccr.py::home-path::Path.home()": 1,
-    "src/tameru/core/legacy_ccr.py::home-path::tempfile.gettempdir()": 1
+    "src/tameru/core/legacy_ccr.py::home-path::tempfile.gettempdir()": 1,
+    "src/tameru/core/pipeline.py::file-write::.unlink()": 1,
+    "src/tameru/core/pipeline.py::network::urllib.error": 1,
+    "src/tameru/core/pipeline.py::network::urllib.request": 1
   }
 }
