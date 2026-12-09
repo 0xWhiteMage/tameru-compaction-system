@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.commit-request/1",
+  "title": "tameru.commit-request/1",
+  "description": "Verifier-approved commit: the only object that may reach a production commit path. Binding is cryptographic; a mismatched pair is a reject, never a repair.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "commit_id",
+    "correlation_id",
+    "decision_digest",
+    "delta_id",
+    "branch",
+    "auth_context_digest",
+    "gates_passed"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.commit-request/1"
+    },
+    "commit_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "correlation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "decision_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "delta_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "auth_context_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "gates_passed": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "enum": [
+          "V0",
+          "V1",
+          "V2",
+          "V3",
+          "V4",
+          "V5",
+          "V6",
+          "V7",
+          "V8",
+          "V9",
+          "V10"
+        ]
+      }
+    }
+  }
+}

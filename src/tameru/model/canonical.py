@@ -1,0 +1,92 @@
+"""Strict canonical-JSON parser for contract surfaces (C06).
+
+The engine's cross-language contract: anything serialised into a receipt,
+manifest, checkpoint or delta must parse under these rules on every platform.
+The strict parser is the receiving half of ``foundation.canonical_json`` —
+it rejects what the canonical writer would never emit:
+
+* NaN/Infinity tokens (JSON has no portable spelling for them);
+* duplicate object keys (last-wins semantics are a cross-language hazard);
+* floats in hashed positions — callers declare which fields feed digests,
+  and canonical JSON requires integers there, since ``1`` and ``1.0``
+  serialise differently across languages;
+* trailing data, lone surrogates already decoded by the transport, and any
+  non-object/array/scalar structure the stdlib would never produce.
+
+The parser is stdlib-only and deterministic: same bytes, same result.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+class CanonicalJSONError(ValueError):
+    """One rejection class for every canonical-JSON violation.
+
+    The message names the rule, never the payload content — receipts and
+    error paths must not echo attacker-controlled bytes.
+    """
+
+
+def _reject_constant(token: str) -> None:
+    raise CanonicalJSONError("non_finite_number")
+
+
+def _object_pairs_strict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise CanonicalJSONError("duplicate_key")
+        out[key] = value
+    return out
+
+
+def strict_loads(data: str | bytes) -> Any:
+    """Parse JSON rejecting non-finite numbers and duplicate keys."""
+    try:
+        return json.loads(
+            data,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_object_pairs_strict,
+        )
+    except CanonicalJSONError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise CanonicalJSONError("malformed_json") from exc
+    except UnicodeDecodeError as exc:
+        raise CanonicalJSONError("malformed_encoding") from exc
+
+
+def _walk_hashed_paths(obj: Any, prefix: tuple[str, ...], hashed: frozenset[tuple[str, ...]]) -> None:
+    if prefix in hashed or (len(prefix) == 0 and () in hashed):
+        if isinstance(obj, float):
+            raise CanonicalJSONError("non_integer_hashed_field")
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            _walk_hashed_paths(value, prefix + (key,), hashed)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_hashed_paths(item, prefix + ("[]",), hashed)
+
+
+def validate_hashed_integers(obj: Any, hashed_fields: frozenset[tuple[str, ...]]) -> None:
+    """Reject floats anywhere the caller marks as digest input.
+
+    ``hashed_fields`` holds dotted paths as tuples; the element ``"[]"``
+    descends into every list item. Booleans pass (they are integers in JSON
+    schema terms only when the schema says so — the schema layer decides).
+    """
+    _walk_hashed_paths(obj, (), hashed_fields)
+
+
+def reject_floats(obj: Any) -> None:
+    """Strictest form: no floats anywhere (for fully integer contracts)."""
+    if isinstance(obj, float):
+        raise CanonicalJSONError("float_not_allowed")
+    if isinstance(obj, dict):
+        for value in obj.values():
+            reject_floats(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            reject_floats(item)

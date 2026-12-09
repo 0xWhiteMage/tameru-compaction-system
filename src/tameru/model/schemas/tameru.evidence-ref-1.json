@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.evidence-ref/1",
+  "title": "tameru.evidence-ref/1",
+  "description": "One typed reference from canonical state to evidence. Digest-addressed spans; cls is the closed P0-03 classification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "ref_id",
+    "evidence_digest",
+    "cls",
+    "span_start",
+    "span_end",
+    "authority"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.evidence-ref/1"
+    },
+    "ref_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "evidence_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "cls": {
+      "type": "string",
+      "enum": [
+        "fact",
+        "decision",
+        "pin",
+        "error",
+        "credential_redacted",
+        "instruction",
+        "artifact",
+        "noise"
+      ]
+    },
+    "span_start": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "span_end": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "authority": {
+      "type": "string",
+      "enum": [
+        "system",
+        "developer",
+        "user_pin",
+        "user",
+        "assistant",
+        "tool",
+        "observation",
+        "observation_untrusted"
+      ]
+    }
+  }
+}
