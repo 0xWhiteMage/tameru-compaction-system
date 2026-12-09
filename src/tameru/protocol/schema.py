@@ -1,5 +1,9 @@
 """Engine-owned request and result schema for a host worker process (1.10.0 interface layer).
 
+Strangler S10b relocation: byte-identical move of the flat protocol.py into
+the protocol/ package (C14). Canonical rewiring: compress_context facade ->
+core.pipeline, contract_gates shim -> core.gates.
+
 A host that runs the engine in a worker sends one JSON object per request. This module decides what
 is accepted, so every host shares one list of fields, types, ranges and closed enums. It performs no
 I/O. Rules:
@@ -28,27 +32,30 @@ from __future__ import annotations
 
 import math
 import re
-from itertools import islice
-from typing import Any, Mapping
+from itertools import islice as islice
+from typing import Any as Any, Mapping as Mapping
 
-from .compress_context import ENGINE_VERSION, RESULT_SCHEMA
-from .contract_gates import QUERY_BASES
-from .decide import _EV_STRENGTHS, EVPolicy, Policy
-from .loss import profile_names as loss_profile_names
-from .plan import (
-    ACTIONS,
-    EVENTS,
-    HOST_MODES,
-    STOCK_ACTIONS,
-    CacheState,
-    Candidate,
-    Plan,
-    PlanInput,
-    PlanItem,
-    _RISK_ORDER,
+from ..core.pipeline import RESULT_SCHEMA as RESULT_SCHEMA
+from ..foundation.version import ENGINE_VERSION as ENGINE_VERSION
+from ..core.gates import QUERY_BASES as QUERY_BASES
+from ..decide import _EV_STRENGTHS as _EV_STRENGTHS, EVPolicy as EVPolicy, Policy as Policy
+from ..loss import profile_names as profile_names
+loss_profile_names = profile_names
+from ..plan import (
+    ACTIONS as ACTIONS,
+    EVENTS as EVENTS,
+    HOST_MODES as HOST_MODES,
+    STOCK_ACTIONS as STOCK_ACTIONS,
+    CacheState as CacheState,
+    Candidate as Candidate,
+    Plan as Plan,
+    PlanInput as PlanInput,
+    PlanItem as PlanItem,
+    _RISK_ORDER as _RISK_ORDER,
 )
-from .presets import preset_names, resolve_preset
-from .prices import profile_names as price_profile_names
+from ..presets import preset_names as preset_names, resolve_preset as resolve_preset
+from ..prices import profile_names as profile_names
+price_profile_names = profile_names
 
 PROTOCOL_VERSION = 3
 MAX_PIN_PATTERNS = 16
@@ -218,7 +225,7 @@ def regex_risk(pattern: str) -> bool:
             optional += 1
         elif ch == "{" and _BRACE_QUANT.match(pattern, i):
             cur[0] = True
-            low, comma, high = _BRACE_BODY.match(pattern, i).groups()
+            low, comma, high = _BRACE_BODY.match(pattern, i).groups()  # type: ignore[union-attr]
             if (comma and not high) or (high or low) and int(high or low) >= _BIG_BOUND:
                 unbounded += 1
             else:
@@ -254,7 +261,7 @@ def _declared_protocol(request: Mapping[str, Any], allowed: tuple[int, ...]) -> 
     declared = request.get("protocol", PROTOCOL_VERSION)
     if isinstance(declared, bool) or declared not in allowed:
         raise ProtocolError("bad_protocol")
-    return declared
+    return declared  # type: ignore[no-any-return]
 
 
 def validate_request(request: Mapping[str, Any]) -> dict[str, Any]:
