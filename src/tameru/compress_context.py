@@ -2299,7 +2299,12 @@ def _fact_superseded_in(
             return entry, None
         surviving = sum(1 for m in marked if m == o)
         if surviving <= data_count:
-            return entry, None
+            # No surviving copy is provably live — every copy in the output can
+            # be documentation, so the replacement never reached the extract as
+            # a live setting. Supersession on the example's evidence would drop
+            # the earlier live setting and leave neither live line; decline
+            # instead (owner ruling: no supersession without proven live evidence).
+            return None, -1
         live = [(i, e) for i, e in enumerate(occurrences) if not _is_data(e)]
         # Surviving copies provably include a live occurrence, but not WHICH one when
         # several live occurrences differ: identical assignments in different sections
@@ -2328,6 +2333,8 @@ def _fact_superseded_in(
         newer_is_later = _later(o)
         if scope_of is not None:
             resolved_scope, ordinal = _replacement_scope(o, line)
+            if ordinal == -1:
+                return False
             if ordinal is not None:
                 section = _occurrence_section(resolved_scope)
                 if section is not None:
