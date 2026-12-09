@@ -54,8 +54,9 @@ class DecisionRecord:
 
     def divergence(self) -> int | None:
         """ADT07-R06: predicted-vs-realised divergence feeds reconciliation."""
-        if self.realised_saving() is not None and self.estimated_saving_tokens is not None:
-            return self.observed_saving_tokens - self.estimated_saving_tokens  # type: ignore[operator]
+        observed = self.realised_saving()
+        if observed is not None and self.estimated_saving_tokens is not None:
+            return observed - self.estimated_saving_tokens
         return None
 
     def to_dict(self) -> dict[str, object]:
@@ -98,7 +99,7 @@ def assert_content_free(record: dict[str, object]) -> None:
                 raise ValueError(f"content-free violation at {path}: oversized string")
             return
         if isinstance(value, dict):
-            for key, val in value.items():  # type: ignore[union-attr]
+            for key, val in value.items():
                 scan(val, f"{path}.{key}")
             return
         if isinstance(value, (list, tuple)):
