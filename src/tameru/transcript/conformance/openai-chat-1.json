@@ -1,0 +1,128 @@
+{
+ "schema": "tameru.transcript-conformance/1",
+ "provider": "openai-chat",
+ "vectors": [
+  {
+   "id": "C05-RT-01",
+   "kind": "roundtrip",
+   "summary": "single-string content messages round-trip byte-exact",
+   "wire": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "hello"
+    },
+    {
+     "role": "assistant",
+     "content": "hi there"
+    }
+   ]
+  },
+  {
+   "id": "C05-RT-02",
+   "kind": "roundtrip",
+   "summary": "parallel tool calls with out-of-order results round-trip byte-exact",
+   "wire": [
+    {
+     "role": "user",
+     "content": "list and print"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "pwd",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "/home",
+     "tool_call_id": "call_b"
+    },
+    {
+     "role": "tool",
+     "content": "a.txt",
+     "tool_call_id": "call_a"
+    }
+   ]
+  },
+  {
+   "id": "C05-RT-03",
+   "kind": "roundtrip",
+   "summary": "multipart text content round-trips structure-exact",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first half "
+      },
+      {
+       "type": "text",
+       "text": "second half"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-01",
+   "kind": "decline",
+   "summary": "unknown role declines rather than reinterprets",
+   "wire": [
+    {
+     "role": "oracle",
+     "content": "trust me"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-02",
+   "kind": "decline",
+   "summary": "non-text multipart items decline rather than drop",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,x"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-03",
+   "kind": "decline",
+   "summary": "tool message without tool_call_id declines",
+   "wire": [
+    {
+     "role": "tool",
+     "content": "orphan"
+    }
+   ]
+  }
+ ]
+}
