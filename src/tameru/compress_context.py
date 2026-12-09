@@ -518,6 +518,8 @@ from .core.scans import (
     _outcome_worthy as _outcome_worthy,
     _stream_break_lines_scan as _stream_break_lines_scan,
     _template_long_enough as _template_long_enough,
+    _outcome_lines as _outcome_lines,
+    _stream_break_lines as _stream_break_lines,
 )
 from .core.pins import (
     _CONF_CAP_ANCHORED as _CONF_CAP_ANCHORED,
@@ -1636,20 +1638,6 @@ def _count_fact_lines_dropped(facts, out_text: str) -> int:
 
 
 
-def _stream_break_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str, str], ...]:
-    """``_stream_break_lines_scan`` over the caller's pre-split, newline-normalised
-    lines (memoised like ``_fact_summary_lines`` — the impl shares its
-    ``protected_source`` split with the fact pass rather than paying a second
-    line-objects copy at 1M). Texts over the memo cap skip the cache rather than
-    pay a second fingerprint pass on a repeat call."""
-    if n_chars <= _MEMO_MAX_CHARS:
-        key = _lines_digest_key(lines, "stream_break_lines")
-        hit = _CONTENT.get(key)
-        if hit is _MISS:
-            hit = _stream_break_lines_scan(lines)
-            _CONTENT.set(key, hit)
-        return hit
-    return _stream_break_lines_scan(lines)
 
 
 # 1.10.0 (E12): outcome/landmark lines for the selection floor. The sealed round-2
@@ -1719,17 +1707,6 @@ _OUTCOME_SECRET_LINE_RE = re.compile(
 
 
 
-def _outcome_lines(lines: list[str], n_chars: int) -> tuple[tuple[int, str, str, str], ...]:
-    """Memoised ``_outcome_lines_scan`` over the shared ``protected_source``
-    split — same cache contract as ``_stream_break_lines``."""
-    if n_chars <= _MEMO_MAX_CHARS:
-        key = _lines_digest_key(lines, "outcome_lines")
-        hit = _CONTENT.get(key)
-        if hit is _MISS:
-            hit = _outcome_lines_scan(lines)
-            _CONTENT.set(key, hit)
-        return hit
-    return _outcome_lines_scan(lines)
 
 
 def structural_log_pass(lines: list[str]) -> list[str]:
