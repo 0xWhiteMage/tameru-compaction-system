@@ -13,14 +13,10 @@ contracts enforced here rather than by convention:
 from __future__ import annotations
 
 import hashlib
-import itertools
 from typing import Iterable
 
 from ..model.records import Receipt, TokenCount
 from .tokenizer import DEFAULT_TOKENIZER, TokenizerPort
-
-_counter = itertools.count(1)
-
 
 def content_digest(text: str) -> str:
     """SHA-256 of exact content — the only form in which content leaves."""
@@ -46,8 +42,14 @@ def build_receipt2(
     are estimates; a host-injected exact tokenizer flips the flags without
     any change here.
     """
+    # receipt_id is content-derived, never sequenced: identical calls produce
+    # identical receipts (the engine determinism charter); distinct content
+    # yields distinct ids with digest strength.
+    stable = hashlib.sha256(
+        (correlation_id + "|" + content_digest(input_text) + "|" + content_digest(output_text)).encode("utf-8")
+    ).hexdigest()
     return Receipt(
-        receipt_id=f"r{next(_counter):012d}",
+        receipt_id="r" + stable[:24],
         correlation_id=correlation_id,
         input_digest=content_digest(input_text),
         output_digest=content_digest(output_text),

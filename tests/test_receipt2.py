@@ -42,10 +42,12 @@ def test_receipt2_exact_when_host_tokenizer_injected():
     assert r.tokens_after.value == 1
 
 
-def test_receipt2_unique_ids():
+def test_receipt2_deterministic_ids_for_identical_calls():
     r1 = build_receipt2(correlation_id="c1", input_text="a", output_text="b")
     r2 = build_receipt2(correlation_id="c1", input_text="a", output_text="b")
-    assert r1.receipt_id != r2.receipt_id
+    assert r1.receipt_id == r2.receipt_id  # determinism charter
+    r3 = build_receipt2(correlation_id="c1", input_text="different", output_text="b")
+    assert r3.receipt_id != r1.receipt_id  # distinct content, distinct id
 
 
 def test_counter_invariant_additional_llm_calls():

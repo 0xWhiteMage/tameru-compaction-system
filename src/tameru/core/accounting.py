@@ -155,6 +155,27 @@ def _build_receipt(
             citations=citations,
         )
     )
+    # WP-P0-05: receipt/2 travels alongside the v1 receipt — additive opt-in
+    # key; digest-only content binding, zero raw content, additional_llm_calls
+    # fixed at zero by the type. Tokens carry estimate:v1 provenance until a
+    # host injects an exact tokenizer.
+    try:
+        from .receipts2 import build_receipt2
+
+        r2 = build_receipt2(
+            correlation_id=query_hash,
+            input_text=caller_text or "",
+            output_text=result_text or "",
+            selected=tuple(str(i) for i in kept if isinstance(i, int)),
+            considered=tuple(str(b["id"]) for b in scored if isinstance(b, dict) and "id" in b),
+            realised=tuple(str(i) for i in kept if isinstance(i, int)),
+            reason_codes=(),
+            veto=bool(verifier and verifier.get("verdict") == "reject") if isinstance(verifier, dict) else False,
+            risk_summary=str(risk) if risk else None,
+        )
+        receipt["receipt2"] = r2.to_dict()
+    except Exception:
+        pass  # accounting is fail-open: receipt/2 is additive evidence, never a failure source
     return receipt, query_hash
 def _write_audit_log(
     *,
