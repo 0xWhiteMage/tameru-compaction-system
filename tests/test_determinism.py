@@ -33,7 +33,16 @@ def _run_probe(seed: str) -> dict[str, str]:
 
 @pytest.mark.perf
 def test_compress_context_is_seed_independent():
-    runs = {seed: _run_probe(seed) for seed in SEEDS}
+    # the seeds are independent subprocesses: run them concurrently. Serial
+    # execution multiplies wall time by the seed count, which on loaded
+    # Windows CI runners pushed this test past an hour and looked exactly
+    # like a hang (no output until completion). Parallel cost is the
+    # slowest probe, not the sum.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(SEEDS)) as pool:
+        results = list(pool.map(_run_probe, SEEDS))
+    runs = dict(zip(SEEDS, results))
     base = runs[SEEDS[0]]
     assert len(base) > 200  # musubi q0-q8 x options + r2 dev S5 cases, both profiles
     for seed in SEEDS[1:]:
