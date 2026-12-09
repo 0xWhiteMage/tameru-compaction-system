@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 import tameru.transcript as transcript
+import tameru.transcript.prune as prune
 from tameru.transcript import (
     apply_extractive_tool_prune,
     last_user_text,
@@ -385,9 +386,9 @@ class TaskQueryBoundedWorkTests(unittest.TestCase):
                 self.sizes.append(len(string))
                 return self.rx.sub(repl, string)
 
-        data_uri, long_token = Spy(transcript._DATA_URI_RE), Spy(transcript._LONG_TOKEN_RE)
-        with mock.patch.object(transcript, "_DATA_URI_RE", data_uri), mock.patch.object(
-            transcript, "_LONG_TOKEN_RE", long_token
+        data_uri, long_token = Spy(prune._DATA_URI_RE), Spy(prune._LONG_TOKEN_RE)
+        with mock.patch.object(prune, "_DATA_URI_RE", data_uri), mock.patch.object(
+            prune, "_LONG_TOKEN_RE", long_token
         ):
             parts = task_query(messages, idx)
         self.assertTrue(any(p.startswith("LAST-USER: error in /usr/lib") for p in parts))
@@ -427,7 +428,7 @@ class TaskQueryBoundedWorkTests(unittest.TestCase):
         for _ in range(3000):
             text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
             limit = rng.choice([1, 5, 20, 100, 600])
-            with mock.patch.object(transcript, "_CLEAN_WINDOW_MIN", rng.choice([1, 8, 32, 64, 200])):
+            with mock.patch.object(prune, "_CLEAN_WINDOW_MIN", rng.choice([1, 8, 32, 64, 200])):
                 part = transcript._clean_query_text(text, limit)
             full = transcript._clean_query_text(text)
             self.assertEqual(part[:limit], full[:limit], (text, limit))
