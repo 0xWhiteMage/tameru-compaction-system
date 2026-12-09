@@ -2241,7 +2241,12 @@ def test_null_yaml_child_keeps_parent_before_later_sibling_end_to_end():
         *("ordinary filler row %d" % i for i in range(100)),
     ))
     result = compress_context(doc, "alpha endpoints", ccr=False, citations=False)
-    assert "  node:\n    endpoints:" in result.compressed_text
+    compressed = result.compressed_text
+    # YAML structure requires the parent to precede the nested heading and
+    # later sibling, not for them to be adjacent; unrelated restored scalar
+    # evidence may occupy its own source position between them.
+    assert compressed.index("  node:") < compressed.index("    endpoints:")
+    assert compressed.index("    endpoints:") < compressed.index("  another:")
 
 
 def test_yaml_list_items_render_with_dropped_parent_before_sibling():
