@@ -862,7 +862,7 @@ def _resolve_tier_lazy(tier: Any = None) -> Any:
     # C03->C03 lazy edge: compress_context owns the optional C17 semantic
     # wiring (try/except with passthrough fallback); importing it here keeps
     # core/selection inside the sanctioned DAG while preserving behavior.
-    from ..compress_context import resolve_tier
+    from ..semantic import resolve_tier
     return resolve_tier(tier)
 
 
