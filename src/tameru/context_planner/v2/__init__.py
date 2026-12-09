@@ -1,6 +1,11 @@
 """Context Planner v2 (WP-P0-06): cache-aware transaction-cost planning."""
 from __future__ import annotations
 
+from .adoption import FUNNEL_STAGES as FUNNEL_STAGES
+from .adoption import AdoptionReceipt as AdoptionReceipt
+from .adoption import CandidateOutcome as CandidateOutcome
+from .adoption import proposal_digest_for as proposal_digest_for
+from .adoption import reconcile as reconcile
 from .cache import CACHE_STATES as CACHE_STATES
 from .cache import CacheIdentity as CacheIdentity
 from .cache import PrefixReuse as PrefixReuse
@@ -19,6 +24,9 @@ from .cost import MICRO as MICRO
 from .cost import PROFILES as PROFILES
 from .cost import CostProfile as CostProfile
 from .cost import transaction_cost as transaction_cost
+from .horizon import RemainingTurns as RemainingTurns
+from .horizon import amortized_cost as amortized_cost
+from .horizon import degenerate as degenerate
 from .observe import ADOPTION_STATUSES as ADOPTION_STATUSES
 from .observe import KEEP_REASONS as KEEP_REASONS
 from .observe import DecisionRecord as DecisionRecord
