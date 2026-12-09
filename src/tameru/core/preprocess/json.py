@@ -57,7 +57,8 @@ def _crush_value(
     query_selectors: list[re.Pattern[str]] | None = None,
 ) -> Any:
     if query_selectors is None:
-        from ...compress_context import _QUALIFIER_CUE_RE as _qcr, _selector_patterns
+        from ..selection import _QUALIFIER_CUE_RE as _qcr
+        from ..pipeline import _selector_patterns
 
         query_selectors = _selector_patterns(query_needles)
     if depth > 10:
@@ -275,7 +276,7 @@ def preprocess_json(text: str, query: str) -> str:
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not isinstance(query, str):
         raise TypeError(f"query must be str, got {type(query).__name__}")
-    from ...compress_context import _restore_fact_lines
+    from ..restoration import _restore_fact_lines
 
     return _restore_fact_lines(text, _crush_json_text(text, query))
 
@@ -417,7 +418,7 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
     query_terms = set(_json_query_needles(query))
     if not query_terms:
         return None
-    from ...compress_context import _selector_patterns
+    from ..pipeline import _selector_patterns
 
     query_selectors = _selector_patterns(query_terms)
 
@@ -453,7 +454,7 @@ def _crush_json_items(payload: str, query: str, max_keep: int = 50) -> str | Non
 def _preprocess_json(text: str, query: str) -> str:
     """Detect and crush JSON payloads in the text. 1.10.0 (S5): protected fact lines are restored
     verbatim — the crush may shorten them but may not delete them."""
-    from ...compress_context import _restore_fact_lines
+    from ..restoration import _restore_fact_lines
 
     return _restore_fact_lines(text, _crush_embedded_json(text, query))
 

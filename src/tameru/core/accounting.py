@@ -22,7 +22,7 @@ from .classify import _is_level_error_line
 def _error_fingerprints_lazy(text: str) -> dict[str, str]:
     # C03->C03 lazy edge: error_fingerprints stays in compress_context until
     # its own stage; importing lazily keeps accounting inside the DAG.
-    from ..compress_context import error_fingerprints
+    from .pipeline import error_fingerprints
     return error_fingerprints(text)
 
 

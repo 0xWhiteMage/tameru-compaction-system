@@ -53,7 +53,7 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
         _PROGRESS_BAR_RE,
         _PROGRESS_WORD_RE,
     )
-    from ..compress_context import (
+    from ..analysis.outcome import (
         _OUTCOME_BAR_RE,
         _outcome_worthy,
     )
