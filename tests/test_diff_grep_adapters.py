@@ -297,6 +297,45 @@ class TestGrep:
         header = next(lines[i] for i in range(hit - 1, -1, -1) if not lines[i].startswith(" "))
         assert header.startswith("src/pkg/mod2.py  (")
 
+    def test_sparse_path_grouped_rows_keep_the_hit_file(self):
+        rows = []
+        for file_no in range(100):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = compress_context("\n".join(rows), "handler_42", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m42.py  (1 match)\n  L42: def handler_42(): pass" in result.compressed_text
+        assert len(result.compressed_text) < 200
+
+    def test_sparse_grouped_query_can_select_a_named_file(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = adapt_grep_lines("\n".join(rows), "what is in src/m7.py", gap_marker=None)
+        assert "src/m7.py  (1 match)" in result.text
+        assert "handler_7" in result.text
+        assert "handler_8" not in result.text
+
+    def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
+        rows = []
+        for file_no in range(6):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 20):
+                rows.append(f"  {line_no}: needle repeated")
+        result = adapt_grep_lines("\n".join(rows), "needle", gap_marker=None)
+        for file_no in range(6):
+            assert f"src/m{file_no}.py" in result.text
+
+    def test_dropped_grouped_files_keep_an_omission_marker(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = adapt_grep_lines("\n".join(rows), "handler_7", gap_marker=_marker)
+        assert "src/m7.py  (1 match)" in result.text
+        assert "<<gap" in result.text
+
     def test_query_matches_are_kept_grouped_with_counts(self):
         res = adapt_grep_lines(GREP, "where is handler_4 used?", gap_marker=None)
         lines = res.text.split("\n")

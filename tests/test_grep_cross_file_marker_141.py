@@ -75,3 +75,45 @@ def test_compress_context_grep_with_host_marker_keeps_the_definition():
     assert not res.fail_open
     assert "class StockConflict(RuntimeError):" in res.compressed_text
     assert len(res.compressed_text) < 0.6 * len(text)
+
+
+def test_alternating_short_misses_collapse_to_one_summary_marker():
+    """Interleaved short no-hit files make per-run markers cost more than the
+    rows they omit; the extract must stay shorter than the input or the adapter
+    rejects its own grouping. The budget collapse keeps every hit group with
+    its source path and emits a single compact summary instead."""
+    lines = []
+    for i in range(20):
+        body = "x" if i % 2 == 0 else f"# FIXME: stage {i}"
+        lines.append(f"d/{i}  (1 match)")
+        lines.append(f"  L1: {body}")
+    text = "\n".join(lines)
+
+    result = adapt_grep_lines(text, "FIXME")
+
+    assert result is not None
+    assert len(result.text) < len(text)
+    # every hit group survives with its source path
+    for i in range(1, 20, 2):
+        assert f"d/{i}  (1 match)" in result.text
+        assert f"FIXME: stage {i}" in result.text
+    # one compact summary for the dropped files, not one marker per run
+    assert result.text.count("omitted") == 1
+    assert "10 matches omitted" in result.text
+
+
+def test_per_run_markers_kept_when_they_fit_the_budget():
+    """When per-run markers do not consume the savings, the positional markers
+    stay: they carry information about where omissions happened."""
+    lines = []
+    for i in range(20):
+        body = "x" * 40 if i % 2 == 0 else f"# FIXME: stage {i}"
+        lines.append(f"dir/file{i}.py  (1 match)")
+        lines.append(f"  L1: {body}")
+    text = "\n".join(lines)
+
+    result = adapt_grep_lines(text, "FIXME")
+
+    assert result is not None
+    assert len(result.text) < len(text)
+    assert result.text.count("omitted") > 1
