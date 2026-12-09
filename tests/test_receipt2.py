@@ -42,10 +42,12 @@ def test_receipt2_exact_when_host_tokenizer_injected():
     assert r.tokens_after.value == 1
 
 
-def test_receipt2_unique_ids():
+def test_receipt2_deterministic_ids_for_identical_calls():
     r1 = build_receipt2(correlation_id="c1", input_text="a", output_text="b")
     r2 = build_receipt2(correlation_id="c1", input_text="a", output_text="b")
-    assert r1.receipt_id != r2.receipt_id
+    assert r1.receipt_id == r2.receipt_id  # determinism charter
+    r3 = build_receipt2(correlation_id="c1", input_text="different", output_text="b")
+    assert r3.receipt_id != r1.receipt_id  # distinct content, distinct id
 
 
 def test_counter_invariant_additional_llm_calls():
@@ -53,3 +55,29 @@ def test_counter_invariant_additional_llm_calls():
     for i in range(8):
         r = build_receipt2(correlation_id=f"c{i}", input_text="x" * (i + 1), output_text="y")
         assert r.to_dict()["additional_llm_calls"] == 0
+
+
+def _receipt2_text() -> str:
+    return "\n".join(
+        [f"2026-11-05 10:00:{i % 60:02d} INFO request handled ok id={1000 + i}" for i in range(50)]
+        + ["ERROR real failure: out of disk quota"]
+    )
+
+
+def test_compress_context_default_preserves_v1_receipt_shape():
+    from tameru.core.pipeline import compress_context
+
+    res = compress_context(_receipt2_text(), "what is the real failure", ccr=False, citations=False)
+    assert "receipt2" not in res.receipt
+
+
+def test_compress_context_emit_receipt2_opt_in():
+    from tameru.core.pipeline import compress_context
+
+    kwargs = dict(ccr=False, citations=False, emit_receipt2=True)
+    r1 = compress_context(_receipt2_text(), "what is the real failure", **kwargs)
+    r2 = compress_context(_receipt2_text(), "what is the real failure", **kwargs)
+    receipt2 = r1.receipt["receipt2"]
+    validate(receipt2, load_schema("receipt/2"))
+    assert receipt2["additional_llm_calls"] == 0
+    assert receipt2["receipt_id"] == r2.receipt["receipt2"]["receipt_id"]

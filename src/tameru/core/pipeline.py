@@ -5215,6 +5215,7 @@ def _compress_context_impl(
     content_hint: str | None = None,
     inline_short_gaps: bool = False,
     selector_query: str | None = None,
+    emit_receipt2: bool = False,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
 ) -> CompressResult:
@@ -6000,6 +6001,7 @@ def _compress_context_impl(
         requested_mode=requested_mode, result_text=result_text, risk=risk, savings=savings,
         scored=scored, selection=selection, strategy=strategy,
         structural_collapse_only=structural_collapse_only, verifier=verifier,
+        emit_receipt2=emit_receipt2,
     )
     __cr.receipt = receipt
 
@@ -6513,6 +6515,7 @@ def compress_context(
     inline_short_gaps: bool = False,
     redact_secrets: bool = False,
     selector_query: str | None = None,
+    emit_receipt2: bool = False,
     _ccr_defer: bool = False,
     _internal_sample: bool = False,
 ) -> CompressResult:
@@ -6639,7 +6642,8 @@ def compress_context(
             recursion_markers=recursion_markers, artifact_markers=artifact_markers,
             content_hint=content_hint,
             inline_short_gaps=inline_short_gaps, redact_secrets=redact_secrets,
-            selector_query=selector_query, _ccr_defer=_ccr_defer,
+            selector_query=selector_query, emit_receipt2=emit_receipt2,
+            _ccr_defer=_ccr_defer,
             _internal_sample=True,
         )
         if res.fail_open and res.screened:
@@ -6684,7 +6688,8 @@ def compress_context(
         prose_brief=prose_brief, gap_marker=gap_marker, recursion_markers=recursion_markers,
         artifact_markers=artifact_markers,
         content_hint=content_hint, inline_short_gaps=inline_short_gaps,
-        selector_query=selector_query, _ccr_defer=_ccr_defer,
+        selector_query=selector_query, emit_receipt2=emit_receipt2,
+        _ccr_defer=_ccr_defer,
         _internal_sample=_internal_sample,
         )
     except _StructuredAnchorDepthFailure:
