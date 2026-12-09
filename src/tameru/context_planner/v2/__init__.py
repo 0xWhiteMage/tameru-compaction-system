@@ -1,0 +1,39 @@
+"""Context Planner v2 (WP-P0-06): cache-aware transaction-cost planning."""
+from __future__ import annotations
+
+from .cache import CACHE_STATES as CACHE_STATES
+from .cache import CacheIdentity as CacheIdentity
+from .cache import PrefixReuse as PrefixReuse
+from .cache import reusable_prefix as reusable_prefix
+from .cache import unknown_prefix as unknown_prefix
+from .capability import ATTENTION_CLASSES as ATTENTION_CLASSES
+from .capability import ArchitectureProfile as ArchitectureProfile
+from .capability import LatentGeometryForbidden as LatentGeometryForbidden
+from .capability import full_attention_bytes_per_position as full_attention_bytes_per_position
+from .capability import kv_payload_bytes as kv_payload_bytes
+from .cost import CLOUD_CACHED as CLOUD_CACHED
+from .cost import LOCAL_CONCURRENT as LOCAL_CONCURRENT
+from .cost import LOCAL_SINGLE_STREAM as LOCAL_SINGLE_STREAM
+from .cost import MEMORY_CONSTRAINED as MEMORY_CONSTRAINED
+from .cost import MICRO as MICRO
+from .cost import PROFILES as PROFILES
+from .cost import CostProfile as CostProfile
+from .cost import transaction_cost as transaction_cost
+from .observe import ADOPTION_STATUSES as ADOPTION_STATUSES
+from .observe import KEEP_REASONS as KEEP_REASONS
+from .observe import DecisionRecord as DecisionRecord
+from .observe import assert_content_free as assert_content_free
+from .observe import no_op_keep_record as no_op_keep_record
+from .reconcile import HysteresisGate as HysteresisGate
+from .reconcile import ReconciliationState as ReconciliationState
+from .reconcile import initial_state as initial_state
+from .reconcile import observe_outcome as observe_outcome
+from .select import COMPARATORS as COMPARATORS
+from .select import EVENT_KINDS as EVENT_KINDS
+from .select import STOCK_STATES as STOCK_STATES
+from .select import CandidateAction as CandidateAction
+from .select import DecisionContext as DecisionContext
+from .select import PlannerDecision as PlannerDecision
+from .select import comparator_for as comparator_for
+from .select import joint_suffix_charge as joint_suffix_charge
+from .select import select as select
