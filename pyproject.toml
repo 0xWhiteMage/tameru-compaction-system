@@ -24,7 +24,7 @@ dev = ["pytest>=7", "ruff==0.17.4", "tomli>=2; python_version < '3.11'"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-tameru = ["presets.json", "prices.json", "loss_profiles.json", "calibration.json", "model/schemas/*.json", "model/conformance/canonical-json/*.json", "context_planner/v1/*.json"]
+tameru = ["presets.json", "prices.json", "loss_profiles.json", "calibration.json", "model/schemas/*.json", "model/conformance/canonical-json/*.json", "context_planner/v1/*.json", "transcript/conformance/*.json"]
 
 # Lint baseline: pyflakes plus the pycodestyle error subsets. Existing debt is
 # tracked by per-rule shrink-only counts in CI rather than whole-file ignores
