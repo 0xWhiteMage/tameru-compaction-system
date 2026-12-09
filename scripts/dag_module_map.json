@@ -266,7 +266,8 @@
     "storage": "C12",
     "runtime": "C13",
     "protocol": "C14",
-    "projection.codecs": "C18a"
+    "projection.codecs": "C18a",
+    "observation": "C10"
   },
   "modules": {
     "__init__": "facade",
