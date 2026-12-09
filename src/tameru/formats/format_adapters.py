@@ -46,14 +46,16 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
     """Add the worthy row immediately preceding each selected failure line."""
     # compress_context owns the shared injection/secret/noise screen; the lazy
     # import avoids a module cycle because it already imports these adapters.
-    from ..compress_context import (
+    from ..analysis.logscan import (
         _is_progress_bar,
         _LETTERS_RE,
         _log_fingerprint,
-        _OUTCOME_BAR_RE,
-        _outcome_worthy,
         _PROGRESS_BAR_RE,
         _PROGRESS_WORD_RE,
+    )
+    from ..compress_context import (
+        _OUTCOME_BAR_RE,
+        _outcome_worthy,
     )
 
     def progress_noise(line: str) -> bool:

@@ -21,41 +21,8 @@ from ..foundation.version import ENGINE_VERSION
 from ..trust.secrets import _secret_scan
 from ..agent_formats import _env_is_sensitive, _env_match
 from .classify import _ACCESS_LOG_LINE_RE, _lead_ts_end
+from ..analysis.logscan import _PROGRESS_RE as _PROGRESS_RE, _log_fingerprint as _log_fingerprint, _log_fingerprint_uncached as _log_fingerprint_uncached
 
-_PROGRESS_RE = re.compile(
-    r"^\[?[=#_>\-*\s]{3,}\d{1,3}%[^\n]*$"
-    r"|^Compiling [\w-]+ v[\d.]+"
-    r"|^Downloading\b"
-    r"|^Downloading crates"
-    r"|^Pulling fs layer"
-    r"|^Step \d+/\d+",
-)
-
-def _log_fingerprint_uncached(line: str) -> str | None:
-    """Template form of a log line: volatile fields -> placeholders.
-
-    Returns None for marker lines ([\u00d7N] ...) so re-running preprocessing
-    never re-collapses its own output markers (NTK idempotency invariant).
-    """
-    if line.lstrip().startswith(("[\u00d7", "[last] ")):
-        return None
-    stripped = _PROGRESS_RE.match(line.strip())
-    if stripped:
-        return None
-    # v1.4.0 (E10): volatile fields (ids, ips, timestamps, durations, quoted
-    # strings, paths) are masked before the digits, by the same function the
-    # error fingerprint uses.
-    # Access-log 2xx/3xx fold by method/status class; 4xx/5xx stay verbatim.
-    access = _ACCESS_LOG_LINE_RE.match(line.strip())
-    if access and access.group(2) in "45":
-        return None
-    s = mask_template(line[:_RX_LINE_CAP].lower())
-    if access:
-        s = f"{s[:220]} <{access.group(1)} {access.group(2)}xx>"
-    return s[:240] or None
-
-def _log_fingerprint(line: str) -> str | None:
-    return _scan_line_cached("logfp", line, lambda: _log_fingerprint_uncached(line))
 
 _FACT_OFF: "contextvars.ContextVar[bool]" = contextvars.ContextVar("tameru_fact_off", default=False)
 
