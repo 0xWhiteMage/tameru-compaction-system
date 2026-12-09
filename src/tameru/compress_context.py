@@ -4251,6 +4251,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
             for i, pos, ln, must in pending
             if not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
             and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))
+            and _restore_scope_represented(ln, scope_of, kept)
         ]
     else:
         line_headers = {}
@@ -4262,6 +4263,55 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
         orig_index,
         before_lines,
     )
+
+
+def _restore_scope_represented(ln: str, scope_of, kept_lines) -> bool:
+    """A restore lands bare — or under its INI/TOML header — so a fact nested
+    under YAML bullets/mappings whose nearest ancestor frame is absent from
+    the output would read as the wrong section's setting. Owner ruling:
+    decline the restore rather than misattribute the fact."""
+    bare = re.sub(r"^\s*[-*+]\s+", "", ln).strip()
+    if scope_of is None or _ASSIGN_RE.match(bare) is None:
+        return True
+    entry = scope_of.get(ln)
+    if not entry or len(entry) < 2 or not entry[1]:
+        return True
+    labels = []
+    for parent in entry[1]:
+        label = parent if isinstance(parent, str) else (parent[1] if len(parent) >= 2 else "")
+        if label and not label.startswith("") and not label.startswith("```"):
+            labels.append(label)
+    if not labels:
+        return True
+    want = labels[-1] + ":"
+    if any(kept_ln.strip() == want for kept_ln in kept_lines):
+        return True
+    frame = labels[-1]
+    if not frame.startswith(("fn ", "cls ")):
+        return False
+    # Code scopes carry internal ``fn``/``cls`` labels, not the literal
+    # ``def foo():``/``class Foo:`` line — the frame counts as represented
+    # when a kept declaration normalizes to the same scope label.
+    return any(_code_frame_label(kept_ln) == frame for kept_ln in kept_lines)
+
+
+# Mirrors supersession's ``_FUNC_DEF_RE``: importing it would grow the
+# baselined compress_context -> supersession DAG edge, which may only shrink.
+_CODE_FRAME_DEF_RE = re.compile(
+    r"^\s*(?P<kind>async\s+def|def|function|func|fn|sub|proc|method|defun|class)\s+"
+    r"(?P<fn>[A-Za-z_][A-Za-z0-9_.]*)\s*[({:]"
+)
+
+
+def _code_frame_label(line: str) -> str:
+    """The ``fn``/``cls`` scope label a declaration line mints — the same
+    normalization ``_document_scopes`` applies to code parents."""
+    fm = _CODE_FRAME_DEF_RE.match(line)
+    if fm is None:
+        return ""
+    kw = " ".join(fm.group("kind").split())
+    kind = "cls" if kw == "class" else "fn " + kw
+    return kind + " " + fm.group("fn")
 
 
 def _restore_fact_lines(before: str, after: str) -> str:
@@ -4288,7 +4338,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
-               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))]
+               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
+               and _restore_scope_represented(ln, scope_of, kept)]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
     # E12: protected outcome lines get the same treatment.
@@ -4533,13 +4584,20 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
     hit_terms = tuple(t.casefold() for t in raw_terms)
     marked = _marked_lines(kept)
     # ``line_headers`` is restore metadata, but the floor returns before using
-    # it when nothing is missing. The scope scans exist only for the veto.
+    # it when nothing is missing. ``scopes``/``confirmed_scopes`` feed the
+    # supersession veto; ``scope_of`` also gates bare restores, so it is built
+    # whenever marked lines exist or an assignment-shaped fact is absent.
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(original_text, line_headers) if original_text and marked else None
     confirmed_scopes = (_confirmed_settings_scopes([original_text])
                         if original_text is not None and marked else None)
+    needs_scope = bool(marked) or any(
+        f[3] not in compressed
+        and _ASSIGN_RE.match(re.sub(r"^\s*[-*+]\s+", "", f[3]).strip()) is not None
+        for f in facts
+    )
     scope_of = (_document_scopes(original_text, confirmed_scopes)
-                if original_text is not None and marked else None)
+                if original_text is not None and needs_scope else None)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``
     # that redefines it — gets the same veto a restore would: only original
@@ -4592,6 +4650,7 @@ def _apply_fact_floor(*, compressed: str, facts, query: str, budget_chars: int |
         if f[3] not in compressed and not (marked and _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index))
         and not _fact_variant_present(f[3], kept, tuple(s for s in (f[1], f[2]) if s))
         and not _pair_kept(f)
+        and _restore_scope_represented(f[3], scope_of, kept)
     ]
     if not missing:
         return compressed

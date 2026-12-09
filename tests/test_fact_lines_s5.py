@@ -1668,3 +1668,72 @@ def test_restored_opener_joins_its_surviving_array_entry():
     # A dead entry still restores as its own element.
     out2 = cc._restored_block('w = 2', ['v = """'], lh, oi, before.split("\n"))
     assert tomllib.loads(out2) == {"w": 2, "x": [{"v": "body\n"}]}
+
+
+def test_fact_floor_declines_restore_when_ancestor_chain_not_in_output():
+    from tameru.compress_context import compress_context
+    # `batch_color = green550` lives under the production bullet. When the
+    # extract keeps only the staging frame, restoring it bare frames it as
+    # staging's setting — worse than missing. Owner ruling: decline the
+    # restore when the setting's ancestor chain is not represented.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "purple991", ccr=False, citations=False)
+    assert "batch_color = purple991" in result.compressed_text
+    assert "batch_color = green550" not in result.compressed_text
+
+
+def test_fact_floor_restores_scoped_setting_when_its_chain_survives():
+    from tameru.compress_context import compress_context
+    # Control: when the production frame survives in the extract, the restore
+    # still proceeds.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "production", ccr=False, citations=False)
+    assert "batch_color = green550" in result.compressed_text
+
+
+def test_fact_floor_scope_guard_runs_without_marked_lines():
+    # The extract kept YAML ancestor frames but no assignment/supersession-capable
+    # line, so ``marked`` is empty. The scope map must still be built or the guard
+    # cannot tell that ``production:`` — the fact's own frame — is absent.
+    original = "\n".join([
+        "server_configuration:",
+        "  staging:",
+        "    - batch_color = purple991",
+        "  production:",
+        "    - batch_color = green550",
+    ])
+    compressed = "server_configuration:\n  staging:"
+    facts = [(4, "batch_color", "green550", "    - batch_color = green550")]
+    out = cc._apply_fact_floor(
+        compressed=compressed, facts=facts, query="", budget_chars=None,
+        original_text=original,
+    )
+    assert out == compressed
+
+
+def test_restore_scope_guard_matches_surviving_code_frames():
+    # ``_document_scopes`` labels code parents ``fn def foo``/``cls Foo`` —
+    # internal names, not the literal ``def foo():`` line. The guard must
+    # recognise the surviving declaration, or every fact inside a live
+    # function/class frame is declined even though its chain is present.
+    before = "def load_settings():\n    batch_color = green550\n    return batch_color"
+    scope_of = cc._document_scopes(before)
+    ln = "    batch_color = green550"
+    kept = ["def load_settings():", "    return batch_color"]
+    assert cc._restore_scope_represented(ln, scope_of, kept) is True
+    # The frame genuinely absent still declines.
+    assert cc._restore_scope_represented(ln, scope_of, ["    return batch_color"]) is False
+    before_cls = "class Settings:\n    batch_color = green550"
+    scope_cls = cc._document_scopes(before_cls)
+    assert cc._restore_scope_represented(ln, scope_cls, ["class Settings:", "    pass"]) is True
+    assert cc._restore_scope_represented(ln, scope_cls, ["    pass"]) is False
