@@ -25,7 +25,7 @@ import tameru.trust.secrets as tsec
 from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
-from tameru import supersession as ss
+from tameru.core import supersession as ss
 from tameru.compress_context import compress_context
 from tameru import content_cache as cc_content_cache
 from tameru.content_cache import content_key

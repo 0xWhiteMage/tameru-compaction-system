@@ -17,7 +17,7 @@ from tameru import compress_context as cc
 import tameru.core.fingerprints as cfp
 import tameru.trust.trust_lines as tl
 from tameru.analysis import fingerprints as afp
-from tameru import supersession
+from tameru.core import supersession
 
 SECRET_TEXT = "DB_PASSWORD=correct_horse_battery_staple\n"
 BENIGN_TEXT = "2025-03-14T02:00:01Z INFO worker picked job id=aa1\n" * 3
