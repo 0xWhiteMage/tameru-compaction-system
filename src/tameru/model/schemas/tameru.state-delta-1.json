@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.state-delta/1",
+  "title": "tameru.state-delta/1",
+  "description": "One validated sparse patch against canonical intent state. delta_id makes replay idempotent per branch; operations are closed and ordered.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "delta_id",
+    "branch",
+    "base_seq",
+    "authority",
+    "operations"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.state-delta/1"
+    },
+    "delta_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "base_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "authority": {
+      "type": "string",
+      "enum": [
+        "system",
+        "developer",
+        "user_pin",
+        "user",
+        "assistant",
+        "tool",
+        "observation",
+        "observation_untrusted"
+      ]
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "target"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "add",
+              "update",
+              "complete",
+              "supersede",
+              "retract",
+              "invalidate",
+              "reopen",
+              "block"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "goal",
+              "constraint",
+              "fact",
+              "hypothesis",
+              "task",
+              "decision",
+              "permission"
+            ]
+          },
+          "payload_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 32
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "suite": "tameru.canonical-json-conformance/1",
+  "cases": [
+    {
+      "id": "cj01-sort-keys",
+      "input": "{\"b\": 1, \"a\": 2}",
+      "expect": "canonical",
+      "output": "{\"a\":2,\"b\":1}"
+    },
+    {
+      "id": "cj02-compact",
+      "input": "{ \"a\" : [ 1 , 2 ] }",
+      "expect": "canonical",
+      "output": "{\"a\":[1,2]}"
+    },
+    {
+      "id": "cj03-nested",
+      "input": "{\"z\": {\"y\": [{\"x\": true}]}}",
+      "expect": "canonical",
+      "output": "{\"z\":{\"y\":[{\"x\":true}]}}"
+    },
+    {
+      "id": "cj04-unicode-escaped",
+      "input": "{\"a\": \"\u6f22\u5b57\"}",
+      "expect": "canonical",
+      "output": "{\"a\":\"\\u6f22\\u5b57\"}"
+    },
+    {
+      "id": "cj05-nan-rejected",
+      "input": "{\"a\": NaN}",
+      "expect": "reject",
+      "rule": "non_finite_number"
+    },
+    {
+      "id": "cj06-inf-rejected",
+      "input": "{\"a\": Infinity}",
+      "expect": "reject",
+      "rule": "non_finite_number"
+    },
+    {
+      "id": "cj07-neg-inf-rejected",
+      "input": "{\"a\": -Infinity}",
+      "expect": "reject",
+      "rule": "non_finite_number"
+    },
+    {
+      "id": "cj08-dup-key-rejected",
+      "input": "{\"a\": 1, \"a\": 2}",
+      "expect": "reject",
+      "rule": "duplicate_key"
+    },
+    {
+      "id": "cj09-nested-dup-rejected",
+      "input": "{\"a\": {\"b\": 1, \"b\": 2}}",
+      "expect": "reject",
+      "rule": "duplicate_key"
+    },
+    {
+      "id": "cj10-trailing-rejected",
+      "input": "{\"a\": 1} x",
+      "expect": "reject",
+      "rule": "malformed_json"
+    },
+    {
+      "id": "cj11-int-stable",
+      "input": "{\"big\": 9007199254740993}",
+      "expect": "canonical",
+      "output": "{\"big\":9007199254740993}"
+    },
+    {
+      "id": "cj12-empty-containers",
+      "input": "{\"a\": [], \"b\": {}}",
+      "expect": "canonical",
+      "output": "{\"a\":[],\"b\":{}}"
+    },
+    {
+      "id": "cj13-null-false-zero",
+      "input": "{\"a\": null, \"b\": false, \"c\": 0}",
+      "expect": "canonical",
+      "output": "{\"a\":null,\"b\":false,\"c\":0}"
+    },
+    {
+      "id": "cj14-string-escapes",
+      "input": "{\"a\": \"line\\nbreak\\t\\\\\"}",
+      "expect": "canonical",
+      "output": "{\"a\":\"line\\nbreak\\t\\\\\"}"
+    },
+    {
+      "id": "cj15-float-in-unhashed-ok",
+      "input": "{\"observed_at\": 1.5}",
+      "expect": "canonical",
+      "output": "{\"observed_at\":1.5}",
+      "note": "floats parse \u2014 hashed-field integer rule is separate"
+    }
+  ]
+}
