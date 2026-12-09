@@ -12,6 +12,7 @@ from typing import Any
 from ..analysis.fingerprints import _ERR_LEVEL_RE, _without_zero_counts
 from ..foundation.scan_cache import _RX_LINE_CAP
 from ..foundation.text import _nfkc
+from ..analysis.logscan import _ACCESS_LOG_LINE_RE as _ACCESS_LOG_LINE_RE, _COMPILING_RE as _COMPILING_RE, _LETTERS_RE as _LETTERS_RE, _PROGRESS_BAR_RE as _PROGRESS_BAR_RE, _PROGRESS_WORD_RE as _PROGRESS_WORD_RE, _is_progress_bar as _is_progress_bar
 
 _CL_HEADING_RE = re.compile(r"^#{1,6}\s+")
 
@@ -77,9 +78,6 @@ _SYSLOG_PREFIX_RE = re.compile(
 
 _KLOG_LINE_RE = re.compile(r"^[IWEF]\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ [\w.-]+:\d+\] ")
 
-_ACCESS_LOG_LINE_RE = re.compile(
-    r'^\S+ \S+ \S+ \[\d{1,2}/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4}\] "([A-Z]+) \S+ HTTP/[\d.]+" (\d)\d\d '
-)
 
 _REDIS_LINE_RE = re.compile(r"^\d+:[XCSM] \d{1,2} [A-Z][a-z]{2}(?: \d{4})? \d\d:\d\d:\d\d\.\d{3} ([.*#-]) ")
 
@@ -120,34 +118,6 @@ def classify_line(line: str) -> str:
         return "comment"
     return "text"
 
-_PROGRESS_BAR_RE = re.compile(r"(\[[=#>\-. ]*\]\s*)?\d{1,3}\s*(%|/\s*\d+)")
-
-_COMPILING_RE = re.compile(r"^Compiling [\w-]+ ")
-
-_PROGRESS_WORD_RE = re.compile(
-    r"\b(downloading|uploading|fetching|extracting|receiving|resolving|"
-    r"writing|counting|compressing|copying|processing|progress|"
-    r"pulling|installing|unpacking)\b",
-    re.IGNORECASE,
-)
-
-_LETTERS_RE = re.compile(r"[A-Za-z]")
-
-def _is_progress_bar(line: str) -> bool:
-    t = line.strip()
-    if not t:
-        return False
-    # (the pattern needs a literal "%" or "/": most lines have neither)
-    if ("%" in t or "/" in t) and _PROGRESS_BAR_RE.search(t):
-        has_progress_word = _PROGRESS_WORD_RE.search(t) is not None
-        for m in _PROGRESS_BAR_RE.finditer(t):
-            if "%" in m.group(0) or m.group(1) is not None:
-                return True
-            if has_progress_word:
-                return True
-            if not _LETTERS_RE.search(t.replace(m.group(0), "", 1)):
-                return True
-    return bool(_COMPILING_RE.match(t))
 
 _LEAD_TS_RE = re.compile(
     r"^\s*[\[(]?(?:"
