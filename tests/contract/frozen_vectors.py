@@ -290,13 +290,14 @@ def ccr_persist_attempt(ccr_dir: Path, text: str):
     before any persist, and this ordering is what the vectors pin.
     """
     from tameru import compress_context as cc
+    from tameru.core import legacy_ccr as ccr
 
     writes: list[str] = []
-    real_write = cc._write_private_atomic
-    cc._write_private_atomic = lambda path, content: writes.append(str(path))
+    real_write = ccr._write_private_atomic
+    ccr._write_private_atomic = lambda path, content: writes.append(str(path))
     try:
         result = cc._ccr_store(text, ccr_dir)
     finally:
-        cc._write_private_atomic = real_write
+        ccr._write_private_atomic = real_write
     files = sorted(p.name for p in ccr_dir.glob("*.json")) if ccr_dir.is_dir() else []
     return result, writes, files

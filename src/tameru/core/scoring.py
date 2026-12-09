@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, cast
 
 from ..analysis.fingerprints import (
     _ERR_NEGATED_RE,
