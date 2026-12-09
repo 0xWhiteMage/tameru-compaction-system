@@ -16,7 +16,7 @@
     {
       "from": "formats.format_adapters",
       "to": "compress_context",
-      "sites": 7
+      "sites": 2
     }
   ]
 }
