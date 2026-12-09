@@ -42,7 +42,7 @@ from .agent_formats import (
     _env_is_sensitive,
     _env_match,
 )
-from .contract_gates import (
+from .core.gates import (
     GENERIC_WORDS as GENERIC_WORDS,
     distinctive_query_terms,
     han_units as han_units,
@@ -135,7 +135,7 @@ from .trust.trust_lines import (
 from .foundation.limits import IndustrialLimits, IndustrialResult as IndustrialResult
 from .formats.profiles import industrial_preprocess, profile_input
 from .structured_reports import REPORT_FORMATS, loads_for_rewrite, report_format as report_format
-from .supersession import (
+from .core.supersession import (
     apply_supersession,
     _append_scoped as _append_scoped,
     _assignments,
