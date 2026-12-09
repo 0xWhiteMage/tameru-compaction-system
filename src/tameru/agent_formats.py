@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import csv
 import re
+from .foundation.text import GUTTER_RE as GUTTER_RE
 import statistics
 from dataclasses import asdict, dataclass
 from typing import Callable, Iterator
@@ -122,7 +123,6 @@ def _matcher_for(query: str) -> _Matcher:
 # ---------------------------------------------------------------------------
 
 # `cat -n` ("   12\t..."), Hermes read_file ("12|..."), some readers ("12: ...").
-GUTTER_RE = re.compile(r"^\s*\d+(?:\t|\||:[ \t])")
 _GUTTER_TAB_RE = re.compile(r"^\s*\d+\t")
 _GUTTER_PIPE_RE = re.compile(r"^\s*\d+\|")
 NUMBERED_RATIO = 0.60

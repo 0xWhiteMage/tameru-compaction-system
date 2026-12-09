@@ -24,9 +24,9 @@ from typing import Any, NoReturn
 
 from .structured_reports import loads_for_rewrite
 from .analysis.mask import (
-    _DIGITS_RE as _M_DIGITS,
+    _DIGITS_RE as _M_DIGITS,  # noqa: F401 — surface re-export
     _FIND_DIGIT as _FIND_DIGIT,
-    _HEXRUN_RE as _M_HEX,
+    _HEXRUN_RE as _M_HEX,  # noqa: F401 — surface re-export
     _M_DQ as _M_DQ,
     _M_DUR as _M_DUR,
     _M_IP4 as _M_IP4,
