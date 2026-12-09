@@ -82,7 +82,6 @@ from .supersession import (
     _document_scopes,
     _confirmed_settings_scopes,
     _distinctive_key,
-    _FUNC_DEF_RE,
     _line_scopes,
     _scan_bool_cached,
     _scan_cached,
@@ -4296,10 +4295,18 @@ def _restore_scope_represented(ln: str, scope_of, kept_lines) -> bool:
     return any(_code_frame_label(kept_ln) == frame for kept_ln in kept_lines)
 
 
+# Mirrors supersession's ``_FUNC_DEF_RE``: importing it would grow the
+# baselined compress_context -> supersession DAG edge, which may only shrink.
+_CODE_FRAME_DEF_RE = re.compile(
+    r"^\s*(?P<kind>async\s+def|def|function|func|fn|sub|proc|method|defun|class)\s+"
+    r"(?P<fn>[A-Za-z_][A-Za-z0-9_.]*)\s*[({:]"
+)
+
+
 def _code_frame_label(line: str) -> str:
     """The ``fn``/``cls`` scope label a declaration line mints — the same
     normalization ``_document_scopes`` applies to code parents."""
-    fm = _FUNC_DEF_RE.match(line)
+    fm = _CODE_FRAME_DEF_RE.match(line)
     if fm is None:
         return ""
     kw = " ".join(fm.group("kind").split())
