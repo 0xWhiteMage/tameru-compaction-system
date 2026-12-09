@@ -578,7 +578,9 @@ def describe_provenance(repo_root: Path = REPO_ROOT) -> str | None:
 
 
 def protocol_version(repo_root: Path = REPO_ROOT) -> str | None:
-    return _regex_field(repo_root / "src/tameru/protocol.py", "PROTOCOL_VERSION")
+    schema = repo_root / "src/tameru/protocol/schema.py"
+    path = schema if schema.is_file() else repo_root / "src/tameru/protocol.py"
+    return _regex_field(path, "PROTOCOL_VERSION")
 
 
 def engine_version(repo_root: Path = REPO_ROOT) -> str | None:
