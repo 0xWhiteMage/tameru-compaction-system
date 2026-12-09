@@ -64,7 +64,7 @@ from ..analysis.terms import (
     _extract_entities,
     _extract_terms,
     _is_filler_query,
-    _query_hit_terms,
+    _query_hit_terms as _query_hit_terms,
     _term_test,
     _topic_terms,
 )
@@ -147,7 +147,7 @@ from .fingerprints import (
     _block_fingerprint,
     _dup_fp,
     _fact_lines_uncached,
-    _fact_protected_set,
+    _fact_protected_set as _fact_protected_set,
     _fact_summary_lines,
     _log_fingerprint,
 )

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.auth-context/1",
+  "title": "tameru.auth-context/1",
+  "description": "Scoped authorisation context — first parameter of every StoragePort call. rights is a closed enum; scope binds the grant; epoch fencing makes revocation enforceable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "principal",
+    "rights",
+    "scope",
+    "epoch"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.auth-context/1"
+    },
+    "principal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "rights": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "read",
+          "write",
+          "commit",
+          "export",
+          "import",
+          "restore",
+          "gc",
+          "admin"
+        ]
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "tenant": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "expires_seq": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    }
+  }
+}
