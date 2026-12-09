@@ -6,6 +6,7 @@ These tests define the contract. They do not call SuperCompress.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 
@@ -912,3 +913,530 @@ class WeakQueryFloorTests(unittest.TestCase):
         self.assertGreaterEqual(kept_middle, 5,
                                 f"Only {kept_middle}/10 middle facts kept; "
                                 f"floor cap may be too high")
+
+
+class LineEndingPreservationTests(unittest.TestCase):
+    def test_uniform_crlf_extract_keeps_crlf_endings(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(text, "important", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("alpha important fact\r\n", result.compressed_text)
+        self.assertIn("noise 0\r\n", result.compressed_text)
+        self.assertNotIn("\n", result.compressed_text.replace("\r\n", ""))
+
+    def test_mixed_newline_extract_restores_each_source_ending(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\nomega important fact\n"
+        )
+
+        result = compress_context(text, "important", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("alpha important fact\r\n", result.compressed_text)
+        self.assertIn("omega important fact\n", result.compressed_text)
+        self.assertIn("noise 0\n", result.compressed_text)
+
+    def test_mixed_newline_blank_collapse_keeps_later_duplicate_source_ending(self):
+        duplicate = "    # duplicate fact"
+        lines = ["def intro():", "    pass", "", duplicate, "", "", "." * 60]
+        for index in range(80):
+            lines.extend((f"def noise_{index}():", f"    return {index}", ""))
+        lines.extend(("def needle_function():", duplicate, "    return NeedleContext42", ""))
+        text = "\n".join(lines).replace(
+            duplicate + "\n\n", duplicate + "\r\n\n", 1
+        )
+
+        result = compress_context(text, "NeedleContext42", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn(duplicate + "\n", result.compressed_text)
+        self.assertNotIn(duplicate + "\r\n", result.compressed_text)
+
+    def test_mixed_newline_unterminated_duplicate_does_not_fuse_recovery_pointer(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact"
+        )
+
+        result = compress_context(text, "needle context", ccr=True, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("duplicate fact\n[CC-Retrieve: ", result.compressed_text)
+        self.assertNotIn("duplicate fact[CC-Retrieve: ", result.compressed_text)
+
+    def test_mixed_newline_cache_wrapper_boundaries_are_not_reused_as_source_lines(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact\n"
+        )
+
+        result = compress_context(
+            text, "needle context", ccr=False, citations=False, cache_prefix=True
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("low-value blocks removed. Use it to answer the user.\n\n--- context ---\n", result.compressed_text)
+        self.assertIn("\n--- end context ---\n</compressed_context>\n", result.compressed_text)
+        self.assertIn("duplicate fact\n", result.compressed_text)
+        self.assertNotIn("duplicate fact\r\n", result.compressed_text)
+
+    def test_mixed_newline_kept_duplicate_uses_later_source_ending(self):
+        text = (
+            "intro noise\n\n"
+            "duplicate fact\r\nnoise a\n\n"
+            + "\n".join(f"noise {i}" for i in range(80))
+            + "\n\nneedle context\nduplicate fact\n"
+        )
+
+        result = compress_context(text, "needle context", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("duplicate fact\n", result.compressed_text)
+        self.assertNotIn("duplicate fact\r\n", result.compressed_text)
+
+    def test_uniform_crlf_csv_extract_preserves_record_bytes(self):
+        text = (
+            'id,name,notes\r\n'
+            '1,alpha,"ordinary, record"\r\n'
+            '77,target,"first line\r\nsecond line device-77"\r\n'
+            '120,other,"device-120"\r\n'
+        )
+
+        result = compress_context(text, "device-77", ccr=False, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn('77,target,"first line\r\nsecond line device-77"', result.compressed_text)
+        self.assertTrue(result.compressed_text.startswith('id,name,notes\r\n'))
+        self.assertNotIn("device-120", result.compressed_text)
+
+    def test_uniform_crlf_output_does_not_double_existing_crlf_marker(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(
+            text,
+            "important",
+            ccr=False,
+            citations=False,
+            gap_marker=lambda omitted, total: "MARKER\r\nLINE",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("MARKER\r\nLINE", result.compressed_text)
+        self.assertNotIn("\r\r\n", result.compressed_text)
+
+    def test_multiline_gap_marker_does_not_consume_blank_row_provenance(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "\n\n"
+            + noise
+            + "\n\n```\nneedle payload\n\r\n```\n"
+            + noise
+            + "\n\nend noise\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle payload",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.12,
+            gap_marker=lambda omitted, total: "\n[omitted]\n",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[omitted]", result.compressed_text)
+        self.assertIn("needle payload\n\r\n```\n", result.compressed_text)
+
+    def test_colliding_gap_marker_does_not_inherit_source_row_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nshared\n"
+            + noise
+            + "\nshared\r\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.08,
+            gap_marker=lambda omitted, total: "shared",
+        )
+
+        self.assertFalse(result.fail_open)
+        endings = []
+        pos = 0
+        for match in re.finditer(r"\r\n|\r|\n", result.compressed_text):
+            row = result.compressed_text[pos:match.start()]
+            if row == "shared":
+                endings.append(match.group(0))
+            pos = match.end()
+        self.assertEqual(endings, ["\n", "\r\n"])
+
+    def test_ansi_colliding_gap_marker_does_not_steal_restored_fact_provenance(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+            gap_marker=lambda omitted, total: "\x1b[31mset\x1b[0mting = 1",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("\x1b[31mset\x1b[0mting = 1\n", result.compressed_text)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
+    def test_trailing_cr_gap_marker_does_not_add_a_provenance_row(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nshared\n"
+            + noise
+            + "\nshared\r\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.08,
+            gap_marker=lambda omitted, total: "[omitted]\r",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[omitted]\r\n", result.compressed_text)
+        self.assertIn("shared\r\nneedle target\n", result.compressed_text)
+
+    def test_bare_cr_gap_marker_does_not_shift_following_row_provenance(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(140))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nshared\n"
+            + noise
+            + "\nshared\r\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.08,
+            gap_marker=lambda omitted, total: "\r[omitted]",
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("\r[omitted]\n", result.compressed_text)
+        self.assertIn("shared\r\nneedle target\n", result.compressed_text)
+
+    def test_uniform_crlf_output_does_not_double_crlf_in_cache_query(self):
+        text = (
+            "alpha important fact\r\n"
+            + "\r\n".join(f"noise {i}" for i in range(80))
+            + "\r\nomega important fact\r\n"
+        )
+
+        result = compress_context(
+            text,
+            "important\r\nnow",
+            ccr=False,
+            citations=False,
+            cache_prefix=True,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("Answer the question: important\r\nnow", result.compressed_text)
+        self.assertNotIn("\r\r\n", result.compressed_text)
+
+    def test_recovered_crlf_envelope_keeps_decoded_payload_newline_style(self):
+        payload = (
+            "".join(
+                f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+                for i in range(120)
+            )
+            + "target fact device-77\n"
+            + "".join(
+                f"noise {i} alpha beta gamma delta epsilon zeta eta theta iota\n"
+                for i in range(120, 240)
+            )
+        )
+        envelope = json.dumps({"content": payload, "exit_code": 0}, indent=1).replace("\n", "\r\n")
+        text = "HOST-ARTIFACT\r\n" + envelope + "\r\n"
+
+        result = compress_context(
+            text,
+            "device-77",
+            ccr=False,
+            citations=False,
+            artifact_markers=("HOST-ARTIFACT",),
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("target fact device-77", result.compressed_text)
+        self.assertNotIn("\r", result.compressed_text)
+
+    def test_colored_duplicate_uses_its_own_source_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "\x1b[31mduplicate\x1b[0m\r\nnoise\nduplicate"
+        output = "duplicate\nnoise\n"
+
+        restored = _restore_source_line_endings(output, source, [0, 1])
+
+        self.assertEqual(restored, "duplicate\r\nnoise\n")
+
+    def test_conflicting_duplicate_without_provenance_keeps_renderer_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "shared\r\nDROPPED\nfiller\nshared\nTARGET\n"
+        output = "shared\nTARGET\n"
+
+        restored = _restore_source_line_endings(output, source, None)
+
+        self.assertEqual(restored, output)
+
+    def test_mixed_newline_crlf_survives_before_recovery_pointer(self):
+        text = (
+            "\n".join(f"noise {i}" for i in range(90))
+            + "\nneedle fact\r\n"
+        )
+
+        result = compress_context(text, "needle fact", ccr=True, citations=False)
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("needle fact\r\n[CC-Retrieve: ", result.compressed_text)
+        self.assertNotIn("needle fact\n[CC-Retrieve: ", result.compressed_text)
+
+    def test_unterminated_source_ending_never_fuses_nonfinal_output_lines(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "duplicate"
+        output = "duplicate\nnoise\n"
+
+        restored = _restore_source_line_endings(output, source, [0])
+
+        self.assertEqual(restored, output)
+
+    def test_incomplete_duplicate_provenance_keeps_renderer_ending(self):
+        from tameru.compress_context import _restore_source_line_endings
+
+        source = "shared\r\nnoise\nshared\n"
+        output = "shared\n"
+
+        restored = _restore_source_line_endings(output, source, [0, 2])
+
+        self.assertEqual(restored, output)
+
+    def test_fact_floor_does_not_evict_conflicting_newline_duplicate(self):
+        from tameru.compress_context import _apply_fact_floor
+
+        original = "shared\nshared\nmissing = 1"
+        scored = [
+            {
+                "id": 0,
+                "score": 0.1,
+                "text": "shared\nshared",
+                "entity_hits": 0,
+                "term_hits": 0,
+            }
+        ]
+        facts = [(2, "missing", "1", "missing = 1")]
+
+        out = _apply_fact_floor(
+            compressed="shared\nshared",
+            facts=facts,
+            query="missing",
+            budget_chars=None,
+            scored=scored,
+            kept_ids={0},
+            min_savings_ratio=0.99,
+            original_text=original,
+            non_evictable_lines={"shared"},
+        )
+
+        self.assertEqual(out.count("shared"), 2)
+
+    def test_fence_completion_duplicate_uses_extended_row_provenance(self):
+        from tameru.compress_context import (
+            _kept_source_indices,
+            _render,
+            _render_block_order,
+            _restore_source_line_endings,
+        )
+
+        source = "shared\n```\nneedle code\nshared\r\n```\n"
+        lines = source.split("\n")
+        block = {
+            "id": 0,
+            "start": 0,
+            "end": 2,
+            "type": "text",
+            "text": "\n".join(lines[:3]),
+            "tokens": 4,
+            "score": 1.0,
+        }
+        scored = [block]
+
+        compressed = _render(lines, scored, {0}, citations=False)
+        preferred = _kept_source_indices(
+            lines, source, scored, {0}, _render_block_order(scored, {0}, False)
+        )
+        restored = _restore_source_line_endings(compressed, source, preferred)
+
+        self.assertEqual(block.get("render_end"), 4)
+        self.assertIn("needle code\nshared\r\n```", restored)
+        self.assertTrue(restored.startswith("shared\n```\n"))
+
+    def test_fact_floor_restored_duplicate_uses_its_source_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertEqual(result.compressed_text.count("setting = 1"), 1)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
+    def test_fact_floor_artifact_noise_does_not_shift_source_ending(self):
+        noise = "\n".join(f"noise filler {i}" for i in range(100))
+        more = "\n".join(f"more filler {i}" for i in range(100))
+        tail = "\n".join(f"tail filler {i}" for i in range(100))
+        text = (
+            "[tameru: leaked]\n"
+            + noise
+            + "\nsetting = 1\n"
+            + more
+            + "\nsetting = 1\r\n"
+            + tail
+            + "\nneedle target\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle target",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.05,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertEqual(result.compressed_text.count("setting = 1"), 1)
+        self.assertIn("setting = 1\r\n", result.compressed_text)
+
+    def test_scope_repair_duplicate_header_uses_its_source_ending(self):
+        text = (
+            "[[x]]\nold = 1\n"
+            + "\n".join(f"noise filler {i}" for i in range(150))
+            + "\n[[x]]\r\nneedle_setting = 1\n"
+        )
+
+        result = compress_context(
+            text,
+            "needle_setting",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.1,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("[[x]]\r\nneedle_setting = 1", result.compressed_text)
+
+    def test_inlined_gap_rows_use_their_source_endings(self):
+        from tameru.compress_context import InliningGapMarker
+
+        noise = "\n".join(f"noise filler {i}" for i in range(120))
+        text = (
+            "start needleA\n"
+            + noise
+            + "\nkeep needleM1\nshared\nshared\r\nkeep needleM2\n"
+            + noise
+            + "\nend needleB\n"
+        )
+
+        result = compress_context(
+            text,
+            "needleA needleM1 needleM2 needleB",
+            ccr=False,
+            citations=False,
+            budget_ratio=0.2,
+            gap_marker=InliningGapMarker(
+                lambda omitted, total, kind="lines": "m" * 100
+            ),
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("shared\nshared\r\n", result.compressed_text)
+
+    def test_reorder_best_restores_duplicate_endings_in_emission_order(self):
+        parts = [
+            "shared\r\nneedle0 unique fact\r\n",
+            "noise block 1\nneedle1 unique fact\n",
+            "shared\nalpha beta gamma needle2 unique fact\n",
+        ]
+        parts.extend(
+            f"noise filler {i}\nordinary value {i}\n" for i in range(30)
+        )
+        text = "\n".join(parts)
+
+        result = compress_context(
+            text,
+            "needle0 needle1 alpha beta gamma",
+            ccr=False,
+            citations=False,
+            reorder_best=True,
+        )
+
+        self.assertFalse(result.fail_open)
+        self.assertIn("shared\nalpha beta gamma needle2", result.compressed_text)
+        self.assertIn("shared\r\nneedle0 unique fact", result.compressed_text)

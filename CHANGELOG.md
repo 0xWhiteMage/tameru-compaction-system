@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `scripts/vendor_manifest.py` and the `tameru.vendor-manifest/1` schema (`schemas/tameru.vendor-manifest/1.json`): deterministic generation of a vendored-file inventory keyed by relative path with SHA-256 over LF-normalised bytes, `host-embedded`/`full` export profiles, host-owned `__init__.py`/`VENDORED.json` entries outside digest parity, a versioned module→component map slot, a parseable provenance label, and a recall denylist (`scripts/vendor_denylist.json`). `verify` checks a vendored directory strictly — missing, drifted or extra files, symlinks, unsafe paths, case-colliding or duplicate entries, a doctored digest and denylisted versions are all reported. `check-version` proves `__init__.py`, `compress_context` and `pyproject.toml` state one version and that it round-trips through the release-tag mapping.
 
 ### Fixed
+- Fixed: successful plain-text extraction preserves uniform CRLF output and restores each selected source line's own ending in mixed LF/CRLF input, while exact fail-open output remains unchanged.
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
 ### Performance
