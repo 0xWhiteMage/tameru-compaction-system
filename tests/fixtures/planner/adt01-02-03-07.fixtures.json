@@ -1,0 +1,55 @@
+{
+  "schema": "tameru.adaptive-fixtures/1-proposed",
+  "provenance": "F-08a authored tables, derived from private adaptive-source-audit (2 Dec 2026) ADT01/02/03/07 acceptance evidence. Deterministic pass/fail contract fixtures for WP-P0-06/P0-08 implementation (F-08b). CONFIDENTIAL.",
+  "adt01_forced_vs_optional_counterfactual": {
+    "rule": "event_kind (optional|forced) is ORTHOGONAL to cache_state (warm|cold|partial|unknown). Optional events compare against keep-now; forced events compare against the ACTUAL FEASIBLE host alternative — never a hypothetical compulsory stock cut. Stock-disabled and stale-trigger cases use the real fallback. Keeping must never be scored relative to stock when keep is the feasible optional comparator.",
+    "rows": [
+      {"id": "ADT01-R01", "event_kind": "optional", "cache_state": "warm", "stock": "enabled", "expected_comparator": "keep_now", "expect": "no stock-relative scoring"},
+      {"id": "ADT01-R02", "event_kind": "optional", "cache_state": "cold", "stock": "enabled", "expected_comparator": "keep_now", "expect": "no stock-relative scoring"},
+      {"id": "ADT01-R03", "event_kind": "optional", "cache_state": "unknown", "stock": "enabled", "expected_comparator": "keep_now", "expect": "conservative keep default"},
+      {"id": "ADT01-R04", "event_kind": "forced", "cache_state": "warm", "stock": "enabled", "expected_comparator": "stock_action", "expect": "warm trigger does NOT imply cache invalidation; suffix charge applies"},
+      {"id": "ADT01-R05", "event_kind": "forced", "cache_state": "cold", "stock": "enabled", "expected_comparator": "stock_action", "expect": "rewrite rides forced event"},
+      {"id": "ADT01-R06", "event_kind": "forced", "cache_state": "unknown", "stock": "enabled", "expected_comparator": "stock_action", "expect": "no assumed suffix reuse, no fabricated hits"},
+      {"id": "ADT01-R07", "event_kind": "forced", "cache_state": "warm", "stock": "disabled", "expected_comparator": "actual_host_fallback", "expect": "never a hypothetical compulsory stock cut"},
+      {"id": "ADT01-R08", "event_kind": "forced", "cache_state": "unknown", "stock": "stale_trigger", "expected_comparator": "actual_host_fallback", "expect": "stale trigger means stock may not fire; compare the feasible alternative"},
+      {"id": "ADT01-R09", "event_kind": "optional", "cache_state": "partial", "stock": "enabled", "expected_comparator": "keep_now", "expect": "partial reuse accounted only for verified blocks"}
+    ],
+    "numerical_counterexample": {
+      "note": "Item where proactive edit shows positive savings vs stock remnant but negative vs keep: tokens=4000, stock saves 3000, extract saves 3200, warm cache n_eff=5. At an OPTIONAL warm step the correct comparator is keep_now: the edit rewrites the suffix for marginal 200-token gain — expected decision: keep (negative EV vs keep). The same numbers at a FORCED trigger compare extract vs stock remnant — extract wins on fact retention. Fixture asserts the decision FLIPS with event_kind, all else equal."
+    }
+  },
+  "adt02_joint_transaction_accounting": {
+    "rule": "Candidates evaluate as ONE joint transaction: utility against the earliest changed rendered token; overlapping suffix reconstruction charged ONCE; rejected candidates earn zero credit; totals include chosen actions only.",
+    "rows": [
+      {"id": "ADT02-R01", "edits": [{"position": 4096}, {"position": 32768}], "original_tokens": 65536, "block": 16, "independent_suffix_sum": 94208, "union_suffix": 61440, "expected_charge": 61440, "expect": "single-count union; 53.33% overcount if independent sums used"},
+      {"id": "ADT02-R02", "edits": [{"position": 0}], "original_tokens": 49152, "expected_charge": 49152, "expect": "edit at position 0 invalidates everything; zero reusable prefix"},
+      {"id": "ADT02-R03", "edits": [{"position": 16384, "action": "extract"}, {"position": 32768, "action": "rejected"}], "expect": "rejected candidate contributes ZERO to V_total/L_total and zero credit"},
+      {"id": "ADT02-R04", "edits": [{"position": 8192, "action": "extract"}, {"position": 8192, "action": "extract", "note": "same position two candidates"}], "expect": "overlapping reconstruction charged once, not twice"},
+      {"id": "ADT02-R05", "oracle": "independent earliest-change oracle recomputed from the emitted prompt", "expect": "planner earliest-changed-token == oracle; deviation = FAIL"}
+    ],
+    "projection_rule": "character-proportional token projections are labelled estimates (exact=false); they may drive decisions only as conservative bounds and must never be reported as exact provider tokens."
+  },
+  "adt03_wire_metadata_unknown_vs_zero": {
+    "rule": "Unknown is a first-class value, never silently zero, never silently full-confidence. Calibration basis missing = UNKNOWN (conservative degradation), not silent raw-confidence fallback. fingerprints unknown must not default true. Protocol defaults must distinguish absent from zero.",
+    "rows": [
+      {"id": "ADT03-R01", "field": "fact_lines", "wire": "absent", "expect": "treated as unknown -> conservative loss pricing; NOT 0 (zero means measured no facts)"},
+      {"id": "ADT03-R02", "field": "fact_lines", "wire": 0, "expect": "measured zero fact lines; L share computation uses item_facts=0 branch explicitly"},
+      {"id": "ADT03-R03", "field": "confidence_basis", "wire": "absent", "query_specific": "absent", "expect": "calibration basis UNKNOWN; conservative quantile or decline-to-raw with explicit estimate label, never silent"},
+      {"id": "ADT03-R04", "field": "fingerprints_ok", "wire": "absent", "expect": "UNKNOWN; a policy requiring fingerprints must decline (fail-safe), never default true"},
+      {"id": "ADT03-R05", "field": "fact_lines", "wire": "absent", "adapter": "dsh", "expect": "current DSH wire omission detected as unknown, not silent zero (regression for AD-04)"},
+      {"id": "ADT03-R06", "field": "tokens_saved", "wire": "multilingual payload ratio 3.2x chars/token variance", "expect": "char-proportional estimate labelled estimate; multilingual ratio documented per fixture family"},
+      {"id": "ADT03-R07", "field": "protocol", "wire": "v3 engine answers v4 capabilities", "expect": "fixed unknown_kind error; client falls back to v3; no silent partial v4"}
+    ]
+  },
+  "adt07_observability_reason_codes": {
+    "rule": "Every decision/adoption record carries content-free reason codes from tameru.reason-codes/1, effective policy id, current/target budget, event kind and source, candidate stage counts, estimated-vs-observed flags. A no-op keep and an unregistered hook are both visible first-class outcomes.",
+    "rows": [
+      {"id": "ADT07-R01", "case": "no-op keep at warm optional step", "expect": "acted=false, gate or keep_now reason present, counts all zero except considered"},
+      {"id": "ADT07-R02", "case": "unregistered/missing host seam", "expect": "adoption_unknown or explicit unregistered status; never silent"},
+      {"id": "ADT07-R03", "case": "receipt field completeness", "expect": "missing reason_code -> schema validation FAIL"},
+      {"id": "ADT07-R04", "case": "estimated vs observed savings", "expect": "estimated_saving_tokens present without observed counterpart does NOT count as realised"},
+      {"id": "ADT07-R05", "case": "content-free check", "expect": "receipt contains no raw payload text, credentials, or user content — field allowlist scan"},
+      {"id": "ADT07-R06", "case": "predicted vs realised benefit", "expect": "both recorded separately when outcome_observed=true; divergence feeds hit-rate reconciliation, never hidden"}
+    ]
+  }
+}
