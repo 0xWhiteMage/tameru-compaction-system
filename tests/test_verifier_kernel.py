@@ -24,7 +24,7 @@ def test_clean_delta_passes_all_gates():
     d = _delta([{"op": "add", "target": "t1", "kind": "fact"}])
     prep = prepare(d)
     out = verify(prep)
-    assert out.passed and len(out.gates) == 5
+    assert out.passed and len(out.gates) == 6
     assert all(g.passed for g in out.gates)
 
 
@@ -47,23 +47,33 @@ def test_gate_order_stops_at_first_rejection():
     assert len(out.gates) == 1  # later gates never ran
 
 
-def test_v2_authority_never_rises():
+def test_v6_authority_never_rises_hard_veto():
     d = _delta([{"op": "update", "target": "sysrec"}], authority="user")
     prep = prepare(d, known_targets={"sysrec"}, target_authorities={"sysrec": Authority.SYSTEM})
     out = verify(prep)
-    assert not out.passed and out.rejecting_gate == "V2" and "constraint_loss" in out.reason_codes
+    assert not out.passed and out.rejecting_gate == "V6" and "authority_violation" in out.reason_codes
 
 
-def test_v2_equal_authority_allowed():
+def test_v6_equal_authority_allowed():
     d = _delta([{"op": "update", "target": "urec"}], authority="user")
     prep = prepare(d, known_targets={"urec"}, target_authorities={"urec": Authority.USER})
     assert verify(prep).passed
 
 
-def test_v2_higher_authority_may_mutate_lower():
+def test_v6_higher_authority_may_mutate_lower():
     d = _delta([{"op": "update", "target": "urec"}], authority="system")
     prep = prepare(d, known_targets={"urec"}, target_authorities={"urec": Authority.USER})
     assert verify(prep).passed
+
+
+def test_v2_pin_immutability():
+    d = _delta([{"op": "update", "target": "pin1"}])
+    prep = prepare(d, known_targets={"pin1"}, pinned_targets={"pin1"})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V2" and "constraint_loss" in out.reason_codes
+    d2 = _delta([{"op": "update", "target": "free1"}])
+    prep2 = prepare(d2, known_targets={"free1"}, pinned_targets={"pin1"})
+    assert verify(prep2).passed
 
 
 def test_v3_unresolved_target():
@@ -90,7 +100,7 @@ def test_to_commit_only_on_pass():
     out = verify(prep)
     req = to_commit(prep, out, correlation_id="corr", auth_context_digest=DG)
     assert req["schema"] == "tameru.commit-request/1"
-    assert req["gates_passed"] == ["V0", "V1", "V2", "V3", "V4"]
+    assert req["gates_passed"] == ["V0", "V1", "V2", "V3", "V4", "V6"]
 
 
 def test_to_commit_raises_on_reject():
