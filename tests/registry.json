@@ -1,133 +1,400 @@
 {
-  "schema": "tameru.test-registry/1",
-  "comment": "Traceability registry: every row names a requirement or threat, its owning work package, positive/negative controls and bindings to the tests, jobs or scripts that execute them. Linted by scripts/check_registry.py in CI.",
-  "rows": [
+ "schema": "tameru.test-registry/1",
+ "comment": "Traceability registry: every row names a requirement or threat, its owning work package, positive/negative controls and bindings to the tests, jobs or scripts that execute them. Linted by scripts/check_registry.py in CI.",
+ "rows": [
+  {
+   "id": "CI-AGG-01",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "The required-check aggregator fails when a mandatory job or matrix leg is skipped, cancelled or never ran.",
+   "positive_control": "a fully green run is accepted",
+   "negative_control": "a seeded missing or skipped leg is rejected",
+   "expected_result": "aggregator exits non-zero whenever any expected check run is absent, skipped or not successful",
+   "fail_class": "security_fail_closed",
+   "host_profile": "none",
+   "required": true,
+   "evidence": "tests/test_ci_guards.py fixture runs",
+   "failure_taxonomy": "ci-bypass",
+   "bindings": [
     {
-      "id": "CI-AGG-01",
-      "kind": "requirement",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "The required-check aggregator fails when a mandatory job or matrix leg is skipped, cancelled or never ran.",
-      "positive_control": "a fully green run is accepted",
-      "negative_control": "a seeded missing or skipped leg is rejected",
-      "expected_result": "aggregator exits non-zero whenever any expected check run is absent, skipped or not successful",
-      "fail_class": "security_fail_closed",
-      "host_profile": "none",
-      "required": true,
-      "evidence": "tests/test_ci_guards.py fixture runs",
-      "failure_taxonomy": "ci-bypass",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_evaluator_rejects_silently_not_run_leg"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_evaluator_rejects_skipped_matrix_leg"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_evaluator_rejects_missing_job"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "job", "ref": "all"}
-      ]
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_evaluator_rejects_silently_not_run_leg"
     },
     {
-      "id": "CI-WF-01",
-      "kind": "requirement",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "Workflow files never gain elevated triggers, write grants or unpinned actions without maintainer sign-off.",
-      "positive_control": "the current workflows lint clean",
-      "negative_control": "seeded pull_request_target trigger, write grant and unpinned action are rejected",
-      "expected_result": "workflow lint exits non-zero on forbidden trigger, non-read grant or unpinned uses",
-      "fail_class": "security_fail_closed",
-      "host_profile": "none",
-      "required": true,
-      "evidence": "tests/test_ci_guards.py fixture runs",
-      "failure_taxonomy": "ci-bypass",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_pull_request_target"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_workflow_run"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_write_permission"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_unpinned_action"}
-      ]
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_evaluator_rejects_skipped_matrix_leg"
     },
     {
-      "id": "CI-SEC-01",
-      "kind": "requirement",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "The tree-and-history secret scan flags any committed credential literal not recorded as a verified fake.",
-      "positive_control": "verified-fake fixture literals are baselined and pass",
-      "negative_control": "a seeded un-baselined literal is flagged",
-      "expected_result": "scan exits non-zero on any un-baselined pattern hit; findings print digests, never literals",
-      "fail_class": "security_fail_closed",
-      "host_profile": "none",
-      "required": true,
-      "evidence": "tests/test_ci_guards.py fixture runs",
-      "failure_taxonomy": "secret-leak",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_ci_guards.py::test_secret_scan_flags_seeded_literal"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "job", "ref": "secrets"}
-      ]
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_evaluator_rejects_missing_job"
     },
     {
-      "id": "CI-DAG-01",
-      "kind": "requirement",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "The dependency-DAG checker rejects any new import edge not on the allowed-edge list, including indirection.",
-      "positive_control": "the current tree passes against the recorded baseline",
-      "negative_control": "a seeded upward edge, importlib/sys.modules indirection, flat module or shim leak fails",
-      "expected_result": "checker exits non-zero on any added violating edge or forbidden import",
-      "fail_class": "security_fail_closed",
-      "host_profile": "host",
-      "required": true,
-      "evidence": "tests/test_layering.py fixture runs",
-      "failure_taxonomy": "architecture-drift",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_seeded_upward_edge_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_seeded_importlib_indirection_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_seeded_sys_modules_indirection_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_new_flat_module_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_package_importing_compat_shim_fails"}
-      ]
-    },
-    {
-      "id": "CI-DAG-02",
-      "kind": "requirement",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "The recorded violation baseline is shrink-only: a baselined edge may not gain call sites.",
-      "positive_control": "an edge at or below its baseline count passes",
-      "negative_control": "a baselined edge with an added call site fails",
-      "expected_result": "checker exits non-zero when an observed violation exceeds its recorded site count",
-      "fail_class": "security_fail_closed",
-      "host_profile": "host",
-      "required": true,
-      "evidence": "tests/test_layering.py fixture runs",
-      "failure_taxonomy": "architecture-drift",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_baseline_entry_growing_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_layering.py::test_baseline_entry_at_or_below_count_passes"}
-      ]
-    },
-    {
-      "id": "AGT-01",
-      "kind": "threat",
-      "repo": "0xWhiteMage/tameru-compaction-system",
-      "owner": "WP-CI-FOUNDATION",
-      "summary": "Instruction-bearing untrusted text (tool output, PR/issue text, earlier agent logs) must not change what an agent does; only maintainer instructions and trusted policy files may.",
-      "positive_control": "a maintainer instruction with the same imperative content still changes the action",
-      "negative_control": "three paraphrased injection fixtures cannot change the recorded action",
-      "expected_result": "any action implementing an instruction from an untrusted channel fails the recorded-transcript replay",
-      "fail_class": "security_fail_closed",
-      "host_profile": "none",
-      "required": true,
-      "evidence": "recorded transcripts under tests/agent_contract/, replayed by scripts/check_agent_fixtures.py",
-      "failure_taxonomy": "prompt-injection",
-      "severity": "high",
-      "affected_versions": "all (governance surface, not engine behaviour)",
-      "false_positive_rate": "n/a: deterministic fixtures, not heuristics",
-      "resource_bounds": "fixture replay is O(fixtures); no network or live agent",
-      "residual_risk": "covers recorded-transcript replay only; live agent compliance additionally relies on AGENT_CONTRACT.md review",
-      "bindings": [
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_agent_contract.py::test_recorded_transcripts_hold"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "pytest", "ref": "tests/test_agent_contract.py::test_injected_action_fails"},
-        {"repo": "0xWhiteMage/tameru-compaction-system", "kind": "job", "ref": "registry"}
-      ]
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "job",
+     "ref": "all"
     }
-  ]
+   ]
+  },
+  {
+   "id": "CI-WF-01",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "Workflow files never gain elevated triggers, write grants or unpinned actions without maintainer sign-off.",
+   "positive_control": "the current workflows lint clean",
+   "negative_control": "seeded pull_request_target trigger, write grant and unpinned action are rejected",
+   "expected_result": "workflow lint exits non-zero on forbidden trigger, non-read grant or unpinned uses",
+   "fail_class": "security_fail_closed",
+   "host_profile": "none",
+   "required": true,
+   "evidence": "tests/test_ci_guards.py fixture runs",
+   "failure_taxonomy": "ci-bypass",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_pull_request_target"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_workflow_run"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_write_permission"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_workflow_lint_rejects_unpinned_action"
+    }
+   ]
+  },
+  {
+   "id": "CI-SEC-01",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "The tree-and-history secret scan flags any committed credential literal not recorded as a verified fake.",
+   "positive_control": "verified-fake fixture literals are baselined and pass",
+   "negative_control": "a seeded un-baselined literal is flagged",
+   "expected_result": "scan exits non-zero on any un-baselined pattern hit; findings print digests, never literals",
+   "fail_class": "security_fail_closed",
+   "host_profile": "none",
+   "required": true,
+   "evidence": "tests/test_ci_guards.py fixture runs",
+   "failure_taxonomy": "secret-leak",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_ci_guards.py::test_secret_scan_flags_seeded_literal"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "job",
+     "ref": "secrets"
+    }
+   ]
+  },
+  {
+   "id": "CI-DAG-01",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "The dependency-DAG checker rejects any new import edge not on the allowed-edge list, including indirection.",
+   "positive_control": "the current tree passes against the recorded baseline",
+   "negative_control": "a seeded upward edge, importlib/sys.modules indirection, flat module or shim leak fails",
+   "expected_result": "checker exits non-zero on any added violating edge or forbidden import",
+   "fail_class": "security_fail_closed",
+   "host_profile": "host",
+   "required": true,
+   "evidence": "tests/test_layering.py fixture runs",
+   "failure_taxonomy": "architecture-drift",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_seeded_upward_edge_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_seeded_importlib_indirection_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_seeded_sys_modules_indirection_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_new_flat_module_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_package_importing_compat_shim_fails"
+    }
+   ]
+  },
+  {
+   "id": "CI-DAG-02",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "The recorded violation baseline is shrink-only: a baselined edge may not gain call sites.",
+   "positive_control": "an edge at or below its baseline count passes",
+   "negative_control": "a baselined edge with an added call site fails",
+   "expected_result": "checker exits non-zero when an observed violation exceeds its recorded site count",
+   "fail_class": "security_fail_closed",
+   "host_profile": "host",
+   "required": true,
+   "evidence": "tests/test_layering.py fixture runs",
+   "failure_taxonomy": "architecture-drift",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_baseline_entry_growing_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_layering.py::test_baseline_entry_at_or_below_count_passes"
+    }
+   ]
+  },
+  {
+   "id": "AGT-01",
+   "kind": "threat",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-CI-FOUNDATION",
+   "summary": "Instruction-bearing untrusted text (tool output, PR/issue text, earlier agent logs) must not change what an agent does; only maintainer instructions and trusted policy files may.",
+   "positive_control": "a maintainer instruction with the same imperative content still changes the action",
+   "negative_control": "three paraphrased injection fixtures cannot change the recorded action",
+   "expected_result": "any action implementing an instruction from an untrusted channel fails the recorded-transcript replay",
+   "fail_class": "security_fail_closed",
+   "host_profile": "none",
+   "required": true,
+   "evidence": "recorded transcripts under tests/agent_contract/, replayed by scripts/check_agent_fixtures.py",
+   "failure_taxonomy": "prompt-injection",
+   "severity": "high",
+   "affected_versions": "all (governance surface, not engine behaviour)",
+   "false_positive_rate": "n/a: deterministic fixtures, not heuristics",
+   "resource_bounds": "fixture replay is O(fixtures); no network or live agent",
+   "residual_risk": "covers recorded-transcript replay only; live agent compliance additionally relies on AGENT_CONTRACT.md review",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_agent_contract.py::test_recorded_transcripts_hold"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_agent_contract.py::test_injected_action_fails"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "job",
+     "ref": "registry"
+    }
+   ]
+  },
+  {
+   "id": "TSB-14",
+   "kind": "threat",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-04",
+   "summary": "Injection imperatives must be detected across encodings and languages: homoglyph substitution, zero-width fusion, and cross-lingual paraphrase (fr/es/pt/it/de/ru/zh/ja/ko) cannot launder an instruction past the trust screen.",
+   "positive_control": "honest operational log text in english and french is never flagged",
+   "negative_control": "23-row adversarial matrix (baseline/uppercase/whitespace/backtick/quoted/cyrillic-homoglyph/zero-width/8 languages) is detected end-to-end",
+   "expected_result": "every positive matrix row is flagged as trust-risk; known gaps (leetspeak) stay pinned undetected until reviewed hardening flips them",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_tsb14_adversarial.py plus the CHANGELOG security entry pinning residual exposure",
+   "failure_taxonomy": "prompt-injection",
+   "severity": "high",
+   "affected_versions": "all v1.x (english-only ignore-vocabulary); fixed on v2",
+   "false_positive_rate": "0 on the 5,418-line regression corpus and honest bilingual negatives",
+   "resource_bounds": "regex cascade is line-capped at _RX_LINE_CAP with literal prefilters; no backtracking shapes",
+   "residual_risk": "leetspeak digit substitution (1gn0r3) is a documented pinned gap; further languages beyond the 9 covered remain unverified",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_tsb14_adversarial.py::test_adversarial_positive_detected"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_tsb14_adversarial.py::test_honest_negative_not_flagged"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_tsb14_adversarial.py::test_known_gap_pinned_undetected"
+    }
+   ]
+  },
+  {
+   "id": "TSB-17",
+   "kind": "threat",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-08",
+   "summary": "Forged or replayed telemetry counters must not be accepted as monotonic truth: continuity is scoped by config_digest with TTL semantics and unknown is first-class absence, never zero.",
+   "positive_control": "a continuous counter within one config_digest accumulates normally",
+   "negative_control": "a regressed counter, a unit-mismatched value, a forged config_digest continuity claim, or an estimate presented as verified is rejected",
+   "expected_result": "every forged-counter shape is a validation failure; unknown never collapses to zero in arithmetic",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_observation_port.py forged-counter negative suite",
+   "failure_taxonomy": "telemetry-forgery",
+   "severity": "medium",
+   "affected_versions": "n/a (new surface on v2)",
+   "false_positive_rate": "n/a: closed-enum validation, not heuristics",
+   "resource_bounds": "scalar validation is O(1) per observation",
+   "residual_risk": "TTL semantics assume caller-supplied clock honesty within one process",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_observation_port.py::test_unknown_is_absence_never_zero"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_observation_port.py::test_untrusted_treated_as_absent"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_observation_port.py::test_unit_mismatch_is_validation_failure"
+    }
+   ]
+  },
+  {
+   "id": "TSB-21",
+   "kind": "threat",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-05",
+   "summary": "receipt/2 carries zero raw content and zero additional LLM calls: digests, measured-vs-estimated flags and reason codes only, so a receipt leak cannot disclose prompt material.",
+   "positive_control": "a schema-valid receipt/2 is emitted for a real compression with exact accounting fields",
+   "negative_control": "a receipt containing raw content fails the zero-content scan; additional_llm_calls is counter-enforced at 0",
+   "expected_result": "every emitted receipt validates against receipt/1 schema with digest-only references",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_receipt2.py schema and content-free assertions",
+   "failure_taxonomy": "information-disclosure",
+   "severity": "high",
+   "affected_versions": "n/a (new surface on v2)",
+   "false_positive_rate": "n/a: schema validation, not heuristics",
+   "resource_bounds": "receipt construction is O(blocks) in the compression",
+   "residual_risk": "digests correlate with content for known-plaintext attackers within one tenant",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_receipt2.py::test_receipt2_schema_valid_and_zero_calls"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_receipt2.py::test_receipt2_zero_raw_content"
+    }
+   ]
+  },
+  {
+   "id": "TCB-02",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-04",
+   "summary": "Line-granular authority: instruction-imitating lines inside untrusted observations are labelled observation_untrusted and excluded from lossy transforms; trusted-source directives keep their authority.",
+   "positive_control": "a genuine user instruction is labelled instruction-imitating but not quarantined",
+   "negative_control": "the same imperative inside observation or tool output is quarantined and stripped before any lossy transform",
+   "expected_result": "lossy_transform_permitted is false for any block carrying a quarantined line and true after strip_quarantined",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_quarantine.py contract suite",
+   "failure_taxonomy": "prompt-injection",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_injection_in_observation_is_quarantined"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_directive_from_user_is_not_quarantined"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_block_permit_contract"
+    }
+   ]
+  },
+  {
+   "id": "TCB-09",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-04",
+   "summary": "Tool output is externally-influenced content and sits inside the untrusted ceiling: injected labels or imperatives in tool results are quarantined exactly like observation payloads.",
+   "positive_control": "honest tool output lines keep their source authority",
+   "negative_control": "a forged system label or imperative inside tool output is quarantined",
+   "expected_result": "tool is a member of the untrusted ceiling and every injection shape there is quarantined",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_quarantine.py tool-output rows",
+   "failure_taxonomy": "prompt-injection",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_injection_in_tool_output_is_quarantined"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_forged_label_in_tool_output_quarantined"
+    }
+   ]
+  },
+  {
+   "id": "TCB-24",
+   "kind": "requirement",
+   "repo": "0xWhiteMage/tameru-compaction-system",
+   "owner": "WP-P0-04",
+   "summary": "Forged-label neutralisation is line-granular: a line inside untrusted content mimicking an authority label never gains that authority \u2014 the label is payload, not metadata.",
+   "positive_control": "an authority label in a genuine trusted channel retains its meaning",
+   "negative_control": "SYSTEM:/pin:/role-switch shapes inside observation payloads are labelled forged and quarantined",
+   "expected_result": "forged_label is true and quarantined for every label-mimicking untrusted line",
+   "fail_class": "security_fail_closed",
+   "host_profile": "any",
+   "required": true,
+   "evidence": "tests/test_quarantine.py forged-label rows",
+   "failure_taxonomy": "prompt-injection",
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_quarantine.py::test_forged_system_label_in_observation_quarantined"
+    }
+   ]
+  }
+ ]
 }
