@@ -106,6 +106,35 @@ class SyncCheckTests(unittest.TestCase):
         _run(str(self.target), "--manifest", "../plugin.yaml")
         self.assertTrue(mine.is_file())
 
+    def test_harness_owned_nested_glue_is_not_removed(self):
+        # A harness may keep its own glue in directories upstream does not ship.
+        glue = self.target / "myplugin"
+        glue.mkdir()
+        (glue / "__init__.py").write_text("# host glue\n", encoding="utf-8")
+        (glue / "helper.py").write_text("X = 1\n", encoding="utf-8")
+        self.assertEqual(self._check()[0], 0)
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertTrue((glue / "helper.py").is_file())
+
+    def test_stale_nested_engine_module_is_removed(self):
+        stale = self.target / "foundation" / "removed_upstream.py"
+        stale.write_text("x = 1\n", encoding="utf-8")
+        code, out = self._check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"stale:\s+foundation/removed_upstream\.py")
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertFalse(stale.exists())
+
+    def test_moved_engine_data_is_removed(self):
+        # Engine package data that moved into a subpackage leaves a stale copy behind.
+        old = self.target / "calibration.json"
+        old.write_text("{}\n", encoding="utf-8")
+        code, out = self._check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"stale:\s+calibration\.json")
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertFalse(old.exists())
+
     def test_stale_vendored_module_fails(self):
         (self.target / "removed_upstream.py").write_text("x = 1\n", encoding="utf-8")
         code, out = self._check()
