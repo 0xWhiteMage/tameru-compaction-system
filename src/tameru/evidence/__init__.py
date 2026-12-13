@@ -21,6 +21,18 @@ from .references import EvidenceRef as EvidenceRef
 from .references import ReferenceError as ReferenceError
 from .references import digest_payload as digest_payload
 from .references import make_ref as make_ref
+from .reactivation import (
+    EVENT_KINDS as EVENT_KINDS,
+    MAX_FLIP_COUNT as MAX_FLIP_COUNT,
+    MAX_REPAIR_WORK as MAX_REPAIR_WORK,
+    CheckpointView as CheckpointView,
+    ConflictProposal as ConflictProposal,
+    ReactivationEvent as ReactivationEvent,
+    RecordView as RecordView,
+    RecoveryReadRequest as RecoveryReadRequest,
+    RepairPlan as RepairPlan,
+    evaluate as evaluate,
+)
 
 FLAG_ENV = "TAMERU_TYPED_EVIDENCE"
 
