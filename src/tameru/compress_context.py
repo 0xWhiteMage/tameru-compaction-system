@@ -819,6 +819,11 @@ from .analysis.fingerprints import (
     is_kubectl_status_line as is_kubectl_status_line,
 )
 
+try:  # optional semantic tier — never required
+    from .semantic import resolve_tier as resolve_tier
+except ImportError:  # direct-script use without package context
+    def resolve_tier(tier):
+        return tier
 
 # Public re-export (``from tameru.compress_context import fold_lossless``); naming it here
 # keeps the import from looking unused.
