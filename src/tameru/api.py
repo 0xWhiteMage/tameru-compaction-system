@@ -1,0 +1,60 @@
+"""Public v2 API facade (C14, WP-P1-05).
+
+The in-process trust assumption, stated plainly: ``AuthContext`` and
+``PolicySnapshot`` are constructed by the TRUSTED HOST from its own
+metadata and passed into ``ContextSession``. There is no signed assertion
+in-process — a client-supplied ``AuthContext`` is never accepted anywhere
+in this surface (``IngestEvent.client_auth_context`` is refused outright).
+
+Everything exported here is the stable public contract; internals live in
+the layered packages and are not part of this surface.
+"""
+from __future__ import annotations
+
+from .core.tokenizer import DEFAULT_TOKENIZER as DEFAULT_TOKENIZER
+from .core.tokenizer import TokenizerPort as TokenizerPort
+from .foundation.state_registry import clear_all as _clear_all_state
+from .model.authority import Authority as Authority
+from .model.records import AuthContext as AuthContext
+from .runtime import (
+    ContextSession as ContextSession,
+    IngestEvent as IngestEvent,
+    PolicySnapshot as PolicySnapshot,
+    RuntimeTriple as RuntimeTriple,
+    SessionDecision as SessionDecision,
+    TrustedIngestMeta as TrustedIngestMeta,
+)
+from .storage.memory import MemoryStore as MemoryStore
+from .storage.port import (
+    BlobPolicy as BlobPolicy,
+    BlobRef as BlobRef,
+    Rejected as Rejected,
+    ScopeKey as ScopeKey,
+    StoragePort as StoragePort,
+)
+
+__all__ = [
+    "AuthContext",
+    "Authority",
+    "BlobPolicy",
+    "BlobRef",
+    "ContextSession",
+    "DEFAULT_TOKENIZER",
+    "IngestEvent",
+    "MemoryStore",
+    "PolicySnapshot",
+    "Rejected",
+    "RuntimeTriple",
+    "ScopeKey",
+    "SessionDecision",
+    "StoragePort",
+    "TokenizerPort",
+    "TrustedIngestMeta",
+    "reset_process_state",
+]
+
+
+def reset_process_state() -> int:
+    """Clear every registered piece of engine process state (caches,
+    memos). Returns the number of entries cleared."""
+    return _clear_all_state()
