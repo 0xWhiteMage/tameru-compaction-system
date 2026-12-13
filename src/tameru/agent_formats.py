@@ -1012,7 +1012,8 @@ def adapt_grep_lines(
         )
 
     query_text = query or ""
-    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(query_text)):
+    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
+    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
         reference = match.group("ref")

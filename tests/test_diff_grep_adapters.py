@@ -399,6 +399,19 @@ class TestGrep:
         columned = adapt_grep_lines("\n".join(rows), "src/auth.py:19:3", gap_marker=None)
         assert "L19: alpha beta" in columned.text
 
+    def test_comma_separated_path_line_references_still_bind(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines(
+            "\n".join(rows), "src/auth.py:10,src/cache.py:20", gap_marker=None
+        )
+        assert "L10: alpha beta" in result.text
+        assert "L20: alpha beta" in result.text
+        assert "L8: alpha beta" not in result.text
+
     def test_line_range_can_select_context_rows(self):
         rows = ["src/auth.py"]
         rows.extend(f"  {line_no}- context row" for line_no in range(18, 21))
