@@ -1,12 +1,16 @@
 """Line-granular authority quarantine (WP-P0-04, C04/C09).
 
-Every line entering the engine carries an authority — where it came from
-decides what it may influence. Instruction-imitating lines inside untrusted
-observations are labelled ``observation_untrusted`` and excluded from lossy
-transforms: they may survive verbatim or be dropped, but they may never be
-summarised, folded or paraphrased, because a lossy transform of an
+The authority contract for lossy transforms: instruction-imitating lines
+inside untrusted content are labelled ``observation_untrusted``, and the
+exclusion contract — ``excluded_from_lossy``, ``lossy_transform_permitted``,
+``strip_quarantined`` — is what a transform path consults before any lossy
+step. Quarantined lines may survive verbatim or be dropped, but they may
+never be summarised, folded or paraphrased, because a lossy transform of an
 instruction-imitating line is how injected instructions launder themselves
 into trusted-looking output.
+
+This module is the contract and its detectors; feeding it per-line source
+authority from the pipeline's annotation stage is a later work package.
 
 Forged-label neutralisation: a line inside untrusted content that mimics an
 authority label (``SYSTEM:``, ``pin:``, a role switch) does not gain that
