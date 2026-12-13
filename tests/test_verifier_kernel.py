@@ -72,7 +72,8 @@ def test_v2_pin_immutability():
     out = verify(prep)
     assert not out.passed and out.rejecting_gate == "V2" and "constraint_loss" in out.reason_codes
     d2 = _delta([{"op": "update", "target": "free1"}])
-    prep2 = prepare(d2, known_targets={"free1"}, pinned_targets={"pin1"})
+    prep2 = prepare(d2, known_targets={"free1"}, pinned_targets={"pin1"},
+                    target_authorities={"free1": Authority.USER})
     assert verify(prep2).passed
 
 
@@ -94,6 +95,84 @@ def test_v4_uneconomic_noop():
     assert not out.passed and out.rejecting_gate in ("V3", "V4")
 
 
+def test_v4_rejects_true_noop_after_v0_v3_pass():
+    # update proposing the payload the record already holds: V0-V3 pass,
+    # V4 must be the gate that rejects it
+    d = _delta([{"op": "update", "target": "t1", "payload_digest": DG}])
+    prep = prepare(d, known_targets={"t1"}, current_payloads={"t1": DG},
+                   target_authorities={"t1": Authority.USER})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V4" and "uneconomic" in out.reason_codes
+    assert [g.gate for g in out.gates] == ["V0", "V1", "V2", "V3", "V4"]
+    assert all(g.passed for g in out.gates[:-1])
+
+
+def test_v4_noop_mixed_with_effective_op_passes():
+    d = _delta([
+        {"op": "update", "target": "t1", "payload_digest": DG},
+        {"op": "update", "target": "t2", "payload_digest": "cd" * 32},
+    ])
+    prep = prepare(d, known_targets={"t1", "t2"}, current_payloads={"t1": DG},
+                   target_authorities={"t1": Authority.USER, "t2": Authority.USER})
+    assert verify(prep).passed
+
+
+def test_v4_add_duplicate_same_payload_is_noop():
+    d = _delta([{"op": "add", "target": "t1", "kind": "fact", "payload_digest": DG}])
+    prep = prepare(d, known_targets={"t1"}, current_payloads={"t1": DG},
+                   current_kinds={"t1": "fact"},
+                   target_authorities={"t1": Authority.USER})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V4"
+
+
+def test_v4_kind_mismatch_is_not_a_noop():
+    # same payload but a different kind assertion is a real change: V4 passes
+    d = _delta([{"op": "update", "target": "t1", "kind": "task", "payload_digest": DG}])
+    prep = prepare(d, known_targets={"t1"}, current_payloads={"t1": DG},
+                   current_kinds={"t1": "fact"},
+                   target_authorities={"t1": Authority.USER})
+    assert verify(prep).passed
+
+
+def test_v6_rejects_mutation_without_authority_metadata():
+    d = _delta([{"op": "update", "target": "t1"}])
+    prep = prepare(d, known_targets={"t1"})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V6" and "authority_violation" in out.reason_codes
+
+
+def test_v6_rejects_ambiguous_authority_metadata():
+    d = _delta([{"op": "update", "target": "t1"}])
+    prep = prepare(d, known_targets={"t1"}, target_authorities={"t1": None})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V6"
+
+
+def test_v6_add_on_existing_target_faces_authority_check():
+    d = _delta([{"op": "add", "target": "sysrec", "kind": "fact"}], authority="user")
+    prep = prepare(d, known_targets={"sysrec"},
+                   target_authorities={"sysrec": Authority.SYSTEM})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V6"
+
+
+def test_v6_add_on_existing_target_with_sufficient_authority_passes():
+    # treated as a mutation, not exempted: equal authority may proceed
+    d = _delta([{"op": "add", "target": "urec", "kind": "fact"}], authority="user")
+    prep = prepare(d, known_targets={"urec"},
+                   target_authorities={"urec": Authority.USER})
+    assert verify(prep).passed
+
+
+def test_v6_duplicate_add_in_one_delta_is_mutation():
+    d = _delta([{"op": "add", "target": "t1", "kind": "fact"},
+                {"op": "add", "target": "t1", "kind": "fact"}])
+    prep = prepare(d)  # t1 is new pre-state; the second add mutates the first
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V6"
+
+
 def test_to_commit_only_on_pass():
     d = _delta([{"op": "add", "target": "t1", "kind": "fact"}])
     prep = prepare(d)
@@ -109,6 +188,44 @@ def test_to_commit_raises_on_reject():
     out = verify(prep)
     with pytest.raises(PermissionError):
         to_commit(prep, out, correlation_id="c", auth_context_digest=DG)
+
+
+def test_commit_id_binds_full_delta_not_just_id():
+    # delta_id is branch-scoped: identical ids on different branches, or with
+    # different content, must never share a commit id
+    d = _delta([{"op": "add", "target": "t1", "kind": "fact"}], delta_id="shared-id")
+    prep = prepare(d)
+    r1 = to_commit(prep, verify(prep), correlation_id="c", auth_context_digest=DG)
+
+    p2 = prepare(dict(d, branch="release"))
+    r2 = to_commit(p2, verify(p2), correlation_id="c", auth_context_digest=DG)
+    assert r2["commit_id"] != r1["commit_id"]
+
+    p3 = prepare(_delta([{"op": "add", "target": "t1", "kind": "task"}], delta_id="shared-id"))
+    r3 = to_commit(p3, verify(p3), correlation_id="c", auth_context_digest=DG)
+    assert r3["commit_id"] != r1["commit_id"]
+
+    p4 = prepare(dict(d, authority="system"))
+    r4 = to_commit(p4, verify(p4), correlation_id="c", auth_context_digest=DG)
+    assert r4["commit_id"] != r1["commit_id"]
+
+    # identical decision -> identical commit id (determinism charter)
+    p5 = prepare(d)
+    r5 = to_commit(p5, verify(p5), correlation_id="c", auth_context_digest=DG)
+    assert r5["commit_id"] == r1["commit_id"]
+
+
+def test_commit_id_binds_verification_context():
+    # same delta verified under different frozen contexts or auth digests
+    # is a different decision and must get a different commit id
+    d = _delta([{"op": "add", "target": "t1", "kind": "fact"}], delta_id="ctx")
+    prep_a = prepare(d, pinned_targets={"pin-a"})
+    prep_b = prepare(d, pinned_targets={"pin-b"})
+    r_a = to_commit(prep_a, verify(prep_a), correlation_id="c", auth_context_digest=DG)
+    r_b = to_commit(prep_b, verify(prep_b), correlation_id="c", auth_context_digest=DG)
+    assert r_b["commit_id"] != r_a["commit_id"]
+    r_c = to_commit(prep_a, verify(prep_a), correlation_id="c", auth_context_digest="cd" * 32)
+    assert r_c["commit_id"] != r_a["commit_id"]
 
 
 def test_determinism_identical_verdicts():
