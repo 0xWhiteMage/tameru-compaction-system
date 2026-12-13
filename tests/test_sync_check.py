@@ -135,6 +135,15 @@ class SyncCheckTests(unittest.TestCase):
         _run(str(self.target), "--manifest", "../plugin.yaml")
         self.assertFalse(old.exists())
 
+    def test_host_json_sharing_engine_data_name_is_not_removed(self):
+        # A host-owned JSON inside a vendored subdirectory survives even when
+        # its basename matches engine package data shipped under another path.
+        mine = self.target / "foundation" / "presets.json"
+        mine.write_text("{}\n", encoding="utf-8")
+        self.assertEqual(self._check()[0], 0)
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertTrue(mine.is_file())
+
     def test_stale_vendored_module_fails(self):
         (self.target / "removed_upstream.py").write_text("x = 1\n", encoding="utf-8")
         code, out = self._check()

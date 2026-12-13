@@ -108,11 +108,19 @@ def _sources(stamp_only: bool) -> list[Path]:
     return sorted(out)
 
 
+# Engine package data that moved (the planner JSONs left the package root for
+# context_planner/v1/). Only those known legacy root copies are stale: a
+# basename match inside a vendored subdirectory would delete host-owned JSON
+# that happens to share a name with engine data shipped elsewhere.
+_LEGACY_ROOT_DATA = frozenset(
+    {"calibration.json", "loss_profiles.json", "presets.json", "prices.json"}
+)
+
+
 def _stale(target: Path, stamp_only: bool) -> list[str]:
     """Vendored files in the target that upstream no longer ships (relative POSIX paths)."""
     if stamp_only:
         return []
-    data_names = {f.name for f in _sources(False) if f.suffix in _DATA}
     out: list[str] = []
     for f in sorted(target.rglob("*")):
         if not f.is_file() or "__pycache__" in f.parts:
@@ -127,8 +135,8 @@ def _stale(target: Path, stamp_only: bool) -> list[str]:
             continue
         if f.suffix == ".py" and rel not in _SKIP:
             out.append(rel)
-        elif f.suffix in _DATA and f.name in data_names:
-            # Engine package data that moved (e.g. into a subpackage): the old copy is stale.
+        elif f.suffix in _DATA and rel in _LEGACY_ROOT_DATA:
+            # Old engine data copy at the package root (moved into a subpackage).
             out.append(rel)
     return out
 
