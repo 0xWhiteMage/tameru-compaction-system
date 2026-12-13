@@ -69,7 +69,9 @@ def test_prefix_markers_capture_the_input_derived_remainder():
 
 
 def test_registry_is_pure_data_with_no_extra_imports():
-    src = Path(markers.__file__).read_text(encoding="utf-8")
+    from tameru.trust import markers as owner_markers
+
+    src = Path(owner_markers.__file__).read_text(encoding="utf-8")
     imports = [ln for ln in src.splitlines() if ln.startswith(("import ", "from "))]
     assert imports == ["import re"]
 

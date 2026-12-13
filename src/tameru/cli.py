@@ -114,8 +114,100 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _cli_read(stream) -> str:
+    """Read a text ``stream`` to completion. Text mode keeps the
+    stream's configured encoding (``PYTHONIOENCODING`` on stdin) and
+    its newline conversion, so a CRLF file is measured the way the
+    preflight measures it. The ``max_input_chars`` limit is the
+    engine's call — it may pass oversized input through degraded — so
+    the read never truncates it first."""
+    return stream.read()
+
+
+def _run_cli(args) -> int:
+    import json
+    import sys as _sys
+
+    # the pipeline is imported lazily so argument-parse failures exit before
+    # the engine loads (test_cli_exits_before_loading_engine_or_limits).
+    from .compress_context import _write_private_atomic, compress_context
+    from .foundation.limits import IndustrialLimits
+    if args.context_file == "-":
+        try:
+            ctx = _cli_read(_sys.stdin)
+        except (OSError, UnicodeError) as exc:
+            print(f"tameru-compress: error: cannot read stdin: {exc}",
+                  file=_sys.stderr)
+            return 2
+    else:
+        try:
+            with open(args.context_file, "r", encoding="utf-8-sig") as fh:
+                ctx = _cli_read(fh)
+        except (OSError, UnicodeError) as exc:
+            print(f"tameru-compress: error: cannot read "
+                  f"'{args.context_file}': {exc}", file=_sys.stderr)
+            return 2
+    # Resolve ccr/citations defaults (None = use library default True)
+    ccr_val = True if args.ccr is None else args.ccr
+    citations_val = True if args.citations is None else args.citations
+    limits = IndustrialLimits(
+        max_input_chars=args.max_input_chars,
+        max_lines=args.max_lines,
+        max_records=args.max_records,
+        max_record_chars=args.max_record_chars,
+        max_fields=args.max_fields,
+        max_profile_chars=args.max_profile_chars,
+        max_bidi_controls=args.max_bidi_controls,
+        max_bidi_overrides=args.max_bidi_overrides,
+        max_query_chars=args.max_query_chars,
+        max_blocks=args.max_blocks,
+        max_receipt_ids=args.max_receipt_ids,
+    )
+    # Load decision cache if provided
+    decision_cache = None
+    if args.decision_cache:
+        dc_path = Path(args.decision_cache)
+        if dc_path.is_file():
+            try:
+                decision_cache = json.loads(dc_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, RecursionError):
+                decision_cache = {}
+            if not isinstance(decision_cache, dict):
+                decision_cache = {}
+        else:
+            decision_cache = {}
+    out = compress_context(
+        ctx,
+        args.query,
+        mode=args.mode,
+        budget_ratio=args.budget_ratio,
+        ccr=ccr_val,
+        cache_prefix=args.cache_prefix,
+        citations=citations_val,
+        decision_cache=decision_cache,
+        strategy=args.strategy,
+        pin_recent=args.pin_recent,
+        min_savings_ratio=args.min_savings_ratio,
+        degraded_view=args.degraded_view,
+        derive_query=args.derive_query,
+        limits=limits,
+    )
+    if args.stats:
+        stats = out.to_dict()
+        stats.pop("compressed_text", None)
+        print(json.dumps(stats, indent=2))
+        print("---")
+    print(out.compressed_text)
+    # Persist decision cache if provided
+    if args.decision_cache and decision_cache is not None:
+        dc_path = Path(args.decision_cache)
+        _write_private_atomic(
+            dc_path,
+            json.dumps(decision_cache, ensure_ascii=False),
+        )
+    return 0
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     args = _parse_args(argv)
-    from .compress_context import _run_cli
-
     return _run_cli(args)

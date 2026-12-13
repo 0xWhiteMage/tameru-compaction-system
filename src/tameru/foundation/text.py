@@ -5,7 +5,14 @@ Layer-0 code: stdlib only, no engine imports.
 """
 
 import re
+
 import unicodedata
+
+
+GUTTER_RE = re.compile(r"^\s*\d+(?:\t|\||:[ \t])")
+"""Line-number gutter prefix: ``N	`` (cat -n), ``N|`` (Hermes read_file),
+``N: `` — a text-scanning primitive shared by the format adapters and the
+trust screen (single-sourced in foundation since both layers strip gutters)."""
 
 
 _FAST_ACCOUNTING_PUNCT = frozenset("§…×–—“”‘’")

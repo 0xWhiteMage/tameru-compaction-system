@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable
 
 from ..foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS, content_memo
-from ..foundation.scan_cache import _scan_cached, _scan_line_cached
+from ..foundation.scan_cache import _RX_LINE_CAP as _RX_LINE_CAP, _scan_cached, _scan_line_cached
 from ..foundation.text import _nfkc, _norm_newlines
 from ..foundation.version import ENGINE_VERSION
 from .mask import mask_template
@@ -22,7 +22,6 @@ _BRACKET_DENORM = str.maketrans(
 )
 
 
-_RX_LINE_CAP = 2000
 
 
 _ERR_LEVEL_RE = re.compile(r"\b(?:ERROR|FATAL|CRITICAL|PANIC|FAIL(?:ED|URE)?)(?:_\w+)?\b")

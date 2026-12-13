@@ -20,6 +20,7 @@ import pytest
 
 from tameru import agent_formats as af
 from tameru import compress_context as cc
+import tameru.trust.secrets as tsec
 from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
@@ -113,7 +114,7 @@ def test_retries_reuse_the_analysis_of_the_same_text(monkeypatch):
     logs = Counter(monkeypatch, cc, "preprocess_logs")
     scored = Counter(monkeypatch, cc, "score_blocks")
     segmented = Counter(monkeypatch, cc, "segment_blocks")
-    secrets = SearchCounter(monkeypatch, cc, "_SECRETS_RE")
+    secrets = SearchCounter(monkeypatch, tsec, "_SECRETS_RE")  # owner module
     # a credential keyword, so the screen has to run its regex (the literal
     # prefilter rules out a text without any)
     text = LOG + "\n2026-03-14 12:59:59 INFO web-1 refreshed auth_token ok"
