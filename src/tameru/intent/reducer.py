@@ -18,14 +18,22 @@ conditional scattered through control flow:
 * duplicate ``delta_id`` within the same branch lineage is an idempotent
   no-op returning the state unchanged;
 * bounds are hard caps: operations per delta and changes per apply.
+
+WP-P1-01b adds the trusted-context surface (evidence resolvability,
+``permission_ref`` host grants, derived-proposal policy), explicit
+``fork``/``merge`` branching with union dedup and never-auto-resolved
+conflicts, conflict-cap escalation to ``needs_clarification``, and
+``materialise_handoff`` for portable cross-harness checkpoints.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..model.authority import Authority
 from ..model.records import StateDelta
 from .state import (
+    Conflict,
+    HandoffCheckpoint,
     IntentRecord,
     IntentState,
 )
@@ -35,6 +43,12 @@ OPS = ("add", "update", "complete", "supersede", "retract",
 
 MAX_OPS_PER_DELTA = 64
 MAX_CONFLICTS = 32
+
+# Kinds whose completion may not rest on observation_untrusted evidence alone.
+EVIDENCE_GUARD_KINDS = frozenset({"constraint", "goal", "task"})
+
+# Fields compared when deciding whether two current records conflict on merge.
+_CONFLICT_FIELDS = ("status", "payload_digest", "evidence", "pinned", "authority")
 
 # op × current-status → resulting status, or None = shape-rejected.
 # Uniform across kinds; the sparse kind overrides live in KIND_OVERRIDES.
@@ -75,6 +89,28 @@ class Rejection:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class TrustedContext:
+    """Host/policy context for one ``apply`` — every field deny-by-default.
+
+    ``allowed_evidence_ids=None`` means unrestricted; a provided set makes
+    every ``complete`` evidence ref resolvable-only. ``blocked_evidence_ids``
+    are quarantined/revoked refs; ``untrusted_only_evidence_ids`` are refs
+    archived solely from ``observation_untrusted`` input — they cannot alone
+    satisfy ``complete`` on pinned or constraint/goal/task records.
+    ``host_permission_grant`` is the fresh host-authority ingest that may
+    re-grant a revoked ``permission_ref``. ``allow_derived_proposal`` is the
+    C13 policy relabel permitting C17 ``model_proposal`` deltas to mutate
+    ``derived`` records.
+    """
+
+    allowed_evidence_ids: frozenset[str] | None = None
+    blocked_evidence_ids: frozenset[str] = frozenset()
+    untrusted_only_evidence_ids: frozenset[str] = frozenset()
+    host_permission_grant: bool = False
+    allow_derived_proposal: bool = False
+
+
 def _rank(authority: str) -> int:
     return int(Authority.parse(authority))
 
@@ -82,6 +118,23 @@ def _rank(authority: str) -> int:
 def _may_mutate(delta_authority: Authority, record: IntentRecord) -> bool:
     """The lattice rule: at-least-the-record's authority, never raising."""
     return int(delta_authority) <= _rank(record.authority)
+
+
+def _is_host_authority(authority: Authority) -> bool:
+    """SYSTEM/DEVELOPER — the host planes that alone may touch permissions."""
+    return int(authority) <= int(Authority.DEVELOPER)
+
+
+def _provenance_for(authority: Authority) -> str:
+    """Record provenance assigned at ``add`` from the delta's authority."""
+    if authority == Authority.ASSISTANT:
+        return "model_proposal"
+    if authority in (Authority.USER, Authority.USER_PIN):
+        return "user"
+    if authority in (Authority.TOOL, Authority.OBSERVATION,
+                     Authority.OBSERVATION_UNTRUSTED):
+        return "derived"
+    return "host"
 
 
 def _pin_guard(delta: StateDelta, record: IntentRecord, op: str) -> str | None:
@@ -95,26 +148,79 @@ def _pin_guard(delta: StateDelta, record: IntentRecord, op: str) -> str | None:
     return None
 
 
-def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
-    """Apply one validated delta — pure transition, total function."""
+def _proposal_guard(delta: StateDelta, record: IntentRecord,
+                    trusted_ctx: TrustedContext) -> str | None:
+    """C17 ``model_proposal`` deltas: derived records need the policy grant,
+    user-instruction records are never mutable — returns reason or None."""
+    if delta.authority != Authority.ASSISTANT:
+        return None
+    if record.provenance == "user":
+        return "user-record-immutable"
+    if record.provenance == "derived" and not trusted_ctx.allow_derived_proposal:
+        return "derived-requires-policy-grant"
+    return None
+
+
+def _evidence_guard(op_evidence: tuple[str, ...], record: IntentRecord,
+                    trusted_ctx: TrustedContext) -> str | None:
+    """Completion-evidence resolvability — returns the rejection reason or None."""
+    if trusted_ctx.allowed_evidence_ids is not None and not set(op_evidence) <= trusted_ctx.allowed_evidence_ids:
+        return "evidence-unresolved"
+    if set(op_evidence) & trusted_ctx.blocked_evidence_ids:
+        return "evidence-blocked"
+    if ((record.pinned or record.kind in EVIDENCE_GUARD_KINDS)
+            and all(e in trusted_ctx.untrusted_only_evidence_ids for e in op_evidence)):
+        return "evidence-untrusted-only"
+    return None
+
+
+def apply(state: IntentState, delta: StateDelta,
+          trusted_ctx: TrustedContext | None = None,
+          expected_parent_revision: int | None = None) -> IntentState | Rejection:
+    """Apply one validated delta — pure transition, total function.
+
+    ``trusted_ctx`` carries host/policy grants (all deny-by-default);
+    ``expected_parent_revision`` is the caller's stale-parent claim — when
+    given it must equal ``state.revision``. Duplicate ``delta_id`` dedup runs
+    before the stale-parent check, so a replayed delta stays an idempotent
+    no-op even against a moved revision.
+    """
     if len(delta.operations) > MAX_OPS_PER_DELTA:
         return Rejection(delta.delta_id, "delta-too-large")
     if delta.delta_id in state.applied_delta_ids:
         return state  # idempotent no-op: lineage-keyed dedup
     if delta.branch != state.branch:
         return Rejection(delta.delta_id, "branch-mismatch")
+    if expected_parent_revision is not None and expected_parent_revision != state.revision:
+        return Rejection(delta.delta_id, "stale-parent")
 
+    ctx = trusted_ctx if trusted_ctx is not None else TrustedContext()
     records = list(state.records)
     conflicts = list(state.conflicts)
+    revoked = set(state.revoked_permissions)
 
     for op in delta.operations:
         if op.op not in OPS:
             return Rejection(delta.delta_id, "unknown-op", op.op)
         if op.op == "add":
-            if state.record(op.target) is not None or any(
+            is_permission = op.kind == "permission_ref"
+            resurrecting = is_permission and op.target in revoked
+            if not resurrecting and (state.record(op.target) is not None or any(
                 r.record_id == op.target and r.current for r in records
-            ):
+            )):
                 return Rejection(delta.delta_id, "add-existing", op.target)
+            if is_permission:
+                if not _is_host_authority(delta.authority):
+                    return Rejection(delta.delta_id, "permission-requires-host-authority", op.target)
+                if resurrecting and not ctx.host_permission_grant:
+                    return Rejection(delta.delta_id, "permission-requires-host-grant", op.target)
+            if resurrecting:
+                # re-grant closes the revoked version's open interval, then
+                # opens the fresh grant — one current version per record id.
+                for i, r in enumerate(records):
+                    if r.record_id == op.target and r.current:
+                        records[i] = replace(r, valid_to_revision=state.revision + 1)
+                revoked.discard(op.target)
             records.append(IntentRecord(
                 record_id=op.target,
                 kind=op.kind or "task",
@@ -122,7 +228,7 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
                 authority=delta.authority.name.lower(),
                 payload_digest=op.payload_digest or "",
                 valid_from_revision=state.revision + 1,
-                provenance="model_proposal" if delta.authority == Authority.ASSISTANT else "host",
+                provenance=_provenance_for(delta.authority),
             ))
             continue
 
@@ -145,8 +251,17 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
         pin = _pin_guard(delta, record, op.op)
         if pin is not None:
             return Rejection(delta.delta_id, pin, op.target)
+        proposal = _proposal_guard(delta, record, ctx)
+        if proposal is not None:
+            return Rejection(delta.delta_id, proposal, op.target)
         if op.op == "complete" and not op.evidence:
             return Rejection(delta.delta_id, "complete-requires-evidence", op.target)
+        if op.op == "complete":
+            evidence = _evidence_guard(op.evidence, record, ctx)
+            if evidence is not None:
+                return Rejection(delta.delta_id, evidence, op.target)
+        if record.kind == "permission_ref" and op.op in ("retract", "invalidate"):
+            revoked.add(op.target)
 
         # interval closes on the old version, opens on the successor —
         # removal never happens, history is append-only.
@@ -170,7 +285,8 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
         records[idx] = closed
         records.append(successor)
 
-    if len(conflicts) > MAX_CONFLICTS:
+    needs_clarification = len(conflicts) >= MAX_CONFLICTS
+    if needs_clarification:
         # cap escalation is host-visible, never silent growth (P1-01 merge
         # path adds conflicts; the cap check is post-merge per spec)
         conflicts = conflicts[:MAX_CONFLICTS]
@@ -179,4 +295,161 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
         records=tuple(records),
         conflicts=tuple(conflicts),
         applied=state.applied_delta_ids | {delta.delta_id},
+        needs_clarification=needs_clarification,
+        revoked_permissions=frozenset(revoked),
+    )
+
+
+def _records_conflict(a: IntentRecord, b: IntentRecord) -> bool:
+    """Two current records conflict when a spec field differs — never
+    auto-resolved on merge."""
+    return any(getattr(a, f) != getattr(b, f) for f in _CONFLICT_FIELDS)
+
+
+def fork(state: IntentState, new_branch: str) -> IntentState | Rejection:
+    """Explicit branch point: same ledger, fresh ``revision=0`` lineage."""
+    if not new_branch or new_branch == state.branch or new_branch in state.lineage:
+        return Rejection(f"fork:{new_branch}", "invalid-branch")
+    return IntentState(
+        branch=new_branch, revision=0,
+        records=state.records, conflicts=state.conflicts,
+        applied_delta_ids=state.applied_delta_ids,
+        lineage=state.lineage + (new_branch,),
+        parents=((state.branch, state.revision),),
+        needs_clarification=state.needs_clarification,
+        revoked_permissions=state.revoked_permissions,
+        gc_roots=state.gc_roots,
+    )
+
+
+def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
+    """Explicit merge anchored on ``target.branch`` at ``target.revision + 1``.
+
+    Dedup lineage and revoked permissions are the UNION of both sides, so a
+    ``delta_id`` applied on either lineage is an idempotent no-op afterwards.
+    Records union mechanically; same-``record_id`` currents differing in
+    status, payload_digest, evidence, pinned or authority are never
+    auto-resolved — the target's chain is kept and a ``Conflict`` referencing
+    both lineages is appended. Any conflict touching the source lineage keeps
+    ``source.branch`` as a GC root. The conflicts cap is checked once,
+    post-merge.
+    """
+    if target.branch == source.branch:
+        return Rejection(f"merge:{source.branch}", "same-branch")
+
+    def _by_id(state: IntentState) -> dict[str, list[IntentRecord]]:
+        grouped: dict[str, list[IntentRecord]] = {}
+        for r in state.records:
+            grouped.setdefault(r.record_id, []).append(r)
+        return grouped
+
+    target_versions = _by_id(target)
+    source_versions = _by_id(source)
+
+    conflicts = list(target.conflicts)
+    seen_conflicts = {c.conflict_id for c in conflicts}
+    for c in source.conflicts:
+        if c.conflict_id not in seen_conflicts:
+            conflicts.append(c)
+            seen_conflicts.add(c.conflict_id)
+
+    records: list[IntentRecord] = []
+    merge_conflicts: list[Conflict] = []
+    for record_id in sorted(set(target_versions) | set(source_versions)):
+        t_versions = target_versions.get(record_id, [])
+        s_versions = source_versions.get(record_id, [])
+        t_current = next((r for r in t_versions if r.current), None)
+        s_current = next((r for r in s_versions if r.current), None)
+        if (t_current is not None and s_current is not None
+                and _records_conflict(t_current, s_current)):
+            # divergent current: keep the target's whole chain; the source
+            # chain stays reachable through its lineage (a GC root below).
+            records.extend(t_versions)
+            merge_conflicts.append(Conflict(
+                conflict_id=f"merge:{target.branch}:{source.branch}:{record_id}",
+                record_id=record_id, reason="merge-conflict",
+                lineages=(target.branch, source.branch),
+            ))
+            continue
+        records.extend(t_versions)
+        have = set(t_versions)
+        for r in s_versions:
+            if r in have:
+                continue
+            if r is s_current and t_current is not None:
+                # field-equal currents on both sides: one open interval wins
+                # (the target's); the source's identical current is dropped.
+                continue
+            records.append(r)
+            have.add(r)
+    conflicts.extend(merge_conflicts)
+
+    referenced: set[str] = set()
+    for c in conflicts:
+        referenced.update(c.lineages)
+    gc = set(target.gc_roots) | set(source.gc_roots)
+    if referenced & set(source.lineage):
+        gc.add(source.branch)
+
+    cap_hit = len(conflicts) >= MAX_CONFLICTS
+    if cap_hit:
+        conflicts = conflicts[:MAX_CONFLICTS]
+
+    return IntentState(
+        branch=target.branch, revision=target.revision + 1,
+        records=tuple(records), conflicts=tuple(conflicts),
+        applied_delta_ids=target.applied_delta_ids | source.applied_delta_ids,
+        lineage=target.lineage,
+        parents=((target.branch, target.revision),
+                 (source.branch, source.revision)),
+        needs_clarification=(target.needs_clarification
+                             or source.needs_clarification
+                             or cap_hit),
+        revoked_permissions=(target.revoked_permissions
+                             | source.revoked_permissions),
+        gc_roots=tuple(sorted(gc)),
+    )
+
+
+def record_conflict(state: IntentState, record_id: str, reason: str,
+                    lineages: tuple[str, ...] = ()) -> IntentState:
+    """Append an unresolved conflict entry (e.g. an ambiguous goal change).
+
+    Conflicts are kept, never auto-resolved; reaching ``MAX_CONFLICTS`` caps
+    the list and raises the host-visible ``needs_clarification`` flag.
+    """
+    revision = state.revision + 1
+    conflict = Conflict(
+        conflict_id=f"{state.branch}:{revision}:{record_id}:{reason}:{len(state.conflicts)}",
+        record_id=record_id, reason=reason, lineages=tuple(lineages),
+    )
+    conflicts = state.conflicts + (conflict,)
+    needs_clarification = len(conflicts) >= MAX_CONFLICTS
+    if needs_clarification:
+        conflicts = conflicts[:MAX_CONFLICTS]
+    gc = set(state.gc_roots)
+    gc.update(ln for ln in lineages if ln != state.branch)
+    return IntentState(
+        branch=state.branch, revision=revision,
+        records=state.records, conflicts=conflicts,
+        applied_delta_ids=state.applied_delta_ids, lineage=state.lineage,
+        parents=((state.branch, state.revision),),
+        needs_clarification=state.needs_clarification or needs_clarification,
+        revoked_permissions=state.revoked_permissions,
+        gc_roots=tuple(sorted(gc)),
+    )
+
+
+def materialise_handoff(state: IntentState) -> HandoffCheckpoint:
+    """Materialise the portable hand-off candidate (WP-P1-01b).
+
+    Keeps every current and historical record except ``permission_ref`` —
+    host-local grants, worktree state and provider state never cross
+    harnesses. Conflicts, lineage and parents are preserved verbatim.
+    """
+    return HandoffCheckpoint(
+        branch=state.branch, revision=state.revision,
+        records=tuple(r for r in state.records if r.kind != "permission_ref"),
+        conflicts=state.conflicts, lineage=state.lineage,
+        parents=state.parents,
     )
