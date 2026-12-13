@@ -399,6 +399,29 @@ class TestGrep:
         columned = adapt_grep_lines("\n".join(rows), "src/auth.py:19:3", gap_marker=None)
         assert "L19: alpha beta" in columned.text
 
+    def test_line_range_can_select_context_rows(self):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {line_no}- context row" for line_no in range(18, 21))
+        rows.extend(f"  {line_no}: match row" for line_no in range(22, 26))
+        result = adapt_grep_lines("\n".join(rows), "src/auth.py:18-20", gap_marker=None)
+        assert "L18- context row" in result.text
+        assert "L19- context row" in result.text
+        assert "L20- context row" in result.text
+
+    def test_ambiguous_file_line_comparison_fails_open_to_generic_extraction(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        text = "\n".join(rows)
+        query = "compare src/auth.py line 10 with src/cache.py line 20"
+        assert adapt_grep_lines(text, query, gap_marker=None).text == text
+        result = compress_context(text, query, ccr=False, citations=False)
+        assert result.receipt.get("adapter") is None
+        assert "  10: alpha beta" in result.compressed_text
+        assert "  20: alpha beta" in result.compressed_text
+
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []
         for file_no in range(6):

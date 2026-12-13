@@ -911,7 +911,8 @@ _GREP_DEFINITION_RE = re.compile(
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 _GREP_LINE_REF_CAP = 128
 _GREP_PATH_LINE_REF_RE = re.compile(
-    r"(?P<ref>[^\s'\"`]+?):(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]+?):"
+    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
@@ -1028,6 +1029,8 @@ def adapt_grep_lines(
                 unbound_refs.append((first, last))
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
+        if len(path_hits) > 1:
+            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
         if len(path_hits) == 1:
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
 
@@ -1064,7 +1067,7 @@ def adapt_grep_lines(
             for path, recs in per_file.items():
                 selected: set[int] = set()
                 for i, r in enumerate(recs):
-                    if r.kind == "m" and line_ref_hit(path, r.lineno):
+                    if line_ref_hit(path, r.lineno):
                         selected.add(i)
                 for i, r in enumerate(recs):
                     if (
@@ -1151,9 +1154,9 @@ def adapt_grep_lines(
                     path_hit = not matcher.empty and matcher.hit(path)
                     hits = [
                         i
-                        for i in matches
-                        if matcher.hit(recs[i].text)
-                        or line_ref_hit(path, recs[i].lineno)
+                        for i, r in enumerate(recs)
+                        if (r.kind == "m" and matcher.hit(r.text))
+                        or line_ref_hit(path, r.lineno)
                     ] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
