@@ -10,6 +10,7 @@ reason codes, never payload text.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -52,10 +53,48 @@ class AdoptionReceipt:
         return self.counts.get("host_applied", 0)
 
 
-def proposal_digest_for(candidate_ids: Iterable[str], *, policy_id: str, parent_revision: int) -> str:
-    """Digest binding a proposal to its exact content and provenance."""
-    ids = "\n".join(sorted(candidate_ids))
-    return hashlib.sha256(f"{policy_id}|{parent_revision}|{ids}".encode("utf-8")).hexdigest()
+@dataclass(frozen=True)
+class ProposalCandidate:
+    """One proposed action bound into the proposal digest.
+
+    The digest covers identity AND material content: two proposals that
+    share candidate ids but differ in action, position, content or
+    provenance must never produce the same digest — a host confirmation
+    reconciles against exactly the proposal that was prepared.
+    """
+
+    candidate_id: str
+    action: str            # action type, e.g. extract | keep | restore
+    position: int          # edit position in the rendered prompt
+    content_digest: str    # sha256 hex of the canonical action parameters/content
+    provenance: str        # where the candidate content came from
+
+
+def proposal_digest_for(
+    candidates: Iterable[ProposalCandidate], *, policy_id: str, parent_revision: int
+) -> str:
+    """Digest binding a proposal to its exact content and provenance.
+
+    Canonical encoding: candidates sorted by id, each contributing its id,
+    action, position, content digest and provenance, plus the policy id and
+    parent revision — order-independent, mutation-sensitive.
+    """
+    payload = {
+        "policy_id": policy_id,
+        "parent_revision": parent_revision,
+        "candidates": [
+            {
+                "candidate_id": c.candidate_id,
+                "action": c.action,
+                "position": c.position,
+                "content_digest": c.content_digest,
+                "provenance": c.provenance,
+            }
+            for c in sorted(candidates, key=lambda c: c.candidate_id)
+        ],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def reconcile(

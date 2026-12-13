@@ -101,7 +101,10 @@ def select(
     the joint accounting — but the suffix charge is computed once over the
     union of chosen positions, never per candidate. Rejected candidates earn
     zero credit and zero cost. ``net_utok`` is utility minus cost in integer
-    µtok; positive means acting beats the comparator.
+    µtok; acting requires a strictly positive net over the comparator,
+    otherwise the decision is a first-class no-op: ``chosen`` is empty,
+    ``acted`` is False and every candidate counts as rejected, while the
+    evaluated accounting is still reported.
     """
     cands = tuple(candidates)
     positive = tuple(c for c in cands if c.utility_utok > 0)
@@ -114,14 +117,16 @@ def select(
         reprocessed = suffix
         cost = cost_profile.uncached_cost(reprocessed) + cost_profile.cached_cost(reused_tokens)
     utility = sum(c.utility_utok for c in positive)
+    net = utility - cost
+    acted = bool(positive) and net > 0
     return PlannerDecision(
         comparator=comparator_for(ctx),
-        chosen=positive,
-        rejected_count=rejected,
-        earliest_changed_token=earliest,
+        chosen=positive if acted else (),
+        rejected_count=rejected if acted else len(cands),
+        earliest_changed_token=earliest if acted else None,
         suffix_charge_tokens=suffix,
         cost_utok=cost,
         utility_utok=utility,
-        net_utok=utility - cost,
-        acted=bool(positive),
+        net_utok=net,
+        acted=acted,
     )
