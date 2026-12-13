@@ -310,7 +310,7 @@ def _find_rows(obj: Any) -> tuple[list[dict[str, Any]], str | None, dict[str, An
 def _query_terms(query: str) -> list[str]:
     if not query:
         return []
-    from .pipeline import _query_hit_terms  # lazy: avoids an import cycle
+    from ..analysis.terms import _query_hit_terms  # lazy: avoids an import cycle
 
     return _query_hit_terms(query)
 

@@ -117,6 +117,19 @@ class TierFallbackTests(unittest.TestCase):
         self.assertIn("ALPHA-123", ctx)
         self.assertIsNotNone(out.compressed_text)
 
+    def test_missing_semantic_module_tiers_degrade_to_lexical(self):
+        """Vendor profiles may omit tameru.semantic entirely: a dict or
+        None tier must reach the lexical result instead of raising
+        ModuleNotFoundError inside adaptive selection."""
+        ctx = FILLER + "\n\nNeedle-alpha carries the payload fact ALPHA-123.\n\n" + FILLER
+        expected = compress_context(ctx, "needle-alpha", ccr=False, citations=False)
+        with patch.dict(sys.modules, {"tameru.semantic": None}):
+            for tier in ({}, None):
+                actual = compress_context(
+                    ctx, "needle-alpha", ccr=False, citations=False, semantic_tier=tier
+                )
+                self.assertEqual(actual.to_dict(), expected.to_dict())
+
     def test_none_tier_is_identical_to_v06(self):
         """Default path unchanged: no tier == v0.7 behaviour."""
         ctx = FILLER + "\n\nSelene endpoint is DB-77-Z.\n\n" + FILLER
