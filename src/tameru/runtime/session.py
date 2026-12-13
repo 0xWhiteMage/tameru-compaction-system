@@ -196,6 +196,7 @@ class SessionDecision:
     degraded: bool = False
     unsealed: bool = False
     security_reject: bool = False
+    blob_ref: str | None = None
 
 
 # Rejection reasons that are security rejects, never functional degradation.
@@ -311,6 +312,11 @@ class ContextSession:
             self._last_valid_state = self._state
 
     # ------------------------------------------------------------ read API
+
+    @property
+    def scope(self) -> ScopeKey:
+        """The storage scope this session commits under (read-only)."""
+        return self._scope
 
     def state(self) -> IntentState:
         """The current immutable intent state (read-only, lock-free)."""
@@ -632,7 +638,8 @@ class ContextSession:
         return SessionDecision(
             committed=True, acted=state_changed,
             revision=next_state.revision, receipt=receipt,
-            projection=projection, unsealed=self._unsealed)
+            projection=projection, unsealed=self._unsealed,
+            blob_ref=blob.ref_id)
 
     def _commit_state(
         self,
