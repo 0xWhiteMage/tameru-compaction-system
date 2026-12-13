@@ -328,6 +328,31 @@ class TestGrep:
         assert "handler_7" in result.compressed_text
         assert "handler_8" not in result.compressed_text
 
+    def test_named_grouped_file_line_survives_engine_entry_point(self):
+        rows = []
+        for file_no in range(10):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 21):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "what is in src/m7.py line 19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m7.py  (20 matches)" in result.compressed_text
+        assert "L19: alpha beta" in result.compressed_text
+        assert "L8: alpha beta" not in result.compressed_text
+        assert "src/m8.py  (20 matches)" not in result.compressed_text
+
+    def test_named_grouped_file_line_survives_saturated_selection(self):
+        rows = []
+        for file_no in range(10):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 21):
+                rows.append(f"  {line_no}: needle123 constant")
+        result = compress_context("\n".join(rows), "needle123 in src/m7.py line 19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert result.receipt["adapter"]["reason"].startswith("matches grouped by file; saturated query")
+        assert "src/m7.py  (20 matches)" in result.compressed_text
+        assert "L19: needle123 constant" in result.compressed_text
+
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []
         for file_no in range(6):

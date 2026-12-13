@@ -909,6 +909,9 @@ _GREP_DEFINITION_RE = re.compile(
     r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:class|def|function|func|fn|interface|struct|enum|trait|type|impl|module|const|let|var)\b"
 )
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
+_GREP_QUERY_LINE_REF_RE = re.compile(
+    r"(?i)(?:\bline\s+(\d{1,10})\b|(?<![\w])l(\d{1,10})\b|(?<!\d):(\d{1,10})(?!\d))"
+)
 
 
 def adapt_grep_lines(
@@ -981,6 +984,12 @@ def adapt_grep_lines(
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
+    explicit_line_refs = {
+        int(value)
+        for match in _GREP_QUERY_LINE_REF_RE.finditer(query or "")
+        for value in match.groups()
+        if value is not None
+    }
     protected_bodies = {
         bodies_by_original[line] for line in protected_lines if line in bodies_by_original
     }
@@ -1010,6 +1019,10 @@ def adapt_grep_lines(
             seen_texts: set[str] = set()
             for path, recs in per_file.items():
                 selected: set[int] = set()
+                path_line_refs = explicit_line_refs if matcher.hit(path) else frozenset()
+                for i, r in enumerate(recs):
+                    if r.kind == "m" and r.lineno in path_line_refs:
+                        selected.add(i)
                 for i, r in enumerate(recs):
                     if (
                         r.kind == "m"
@@ -1092,9 +1105,14 @@ def adapt_grep_lines(
                     for i in saturated_keep.get(path, ()):
                         keep[i] = True
                 else:
-                    hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
-                    any_hit[0] = any_hit[0] or bool(hits)
                     path_hit = not matcher.empty and matcher.hit(path)
+                    hits = [
+                        i
+                        for i in matches
+                        if matcher.hit(recs[i].text)
+                        or (path_hit and recs[i].lineno in explicit_line_refs)
+                    ] if not matcher.empty else []
+                    any_hit[0] = any_hit[0] or bool(hits)
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
