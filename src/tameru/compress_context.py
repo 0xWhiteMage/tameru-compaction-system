@@ -431,7 +431,7 @@ from .analysis.fingerprints import (
 )
 
 try:  # optional semantic tier — never required
-    from .semantic import resolve_tier
+    from .semantic import resolve_tier as resolve_tier
 except ImportError:  # direct-script use without package context
     def resolve_tier(tier):
         return tier
