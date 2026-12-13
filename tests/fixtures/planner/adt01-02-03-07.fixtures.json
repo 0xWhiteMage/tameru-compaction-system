@@ -1,6 +1,6 @@
 {
   "schema": "tameru.adaptive-fixtures/1-proposed",
-  "provenance": "F-08a authored tables, derived from private adaptive-source-audit (2 Dec 2026) ADT01/02/03/07 acceptance evidence. Deterministic pass/fail contract fixtures for WP-P0-06/P0-08 implementation (F-08b). CONFIDENTIAL.",
+  "provenance": "Public deterministic contract fixtures for the WP-P0-06/P0-08 planner: ADT01/02/03/07 acceptance rows authored as synthetic pass/fail tables. No confidential source material.",
   "adt01_forced_vs_optional_counterfactual": {
     "rule": "event_kind (optional|forced) is ORTHOGONAL to cache_state (warm|cold|partial|unknown). Optional events compare against keep-now; forced events compare against the ACTUAL FEASIBLE host alternative — never a hypothetical compulsory stock cut. Stock-disabled and stale-trigger cases use the real fallback. Keeping must never be scored relative to stock when keep is the feasible optional comparator.",
     "rows": [
@@ -30,6 +30,8 @@
     "projection_rule": "character-proportional token projections are labelled estimates (exact=false); they may drive decisions only as conservative bounds and must never be reported as exact provider tokens."
   },
   "adt03_wire_metadata_unknown_vs_zero": {
+    "executable": false,
+    "non_exec_reason": "host wire/adapter metadata contract — the v2 kernel exposes no wire surface; coverage belongs to adapter-level tests, not this contract suite",
     "rule": "Unknown is a first-class value, never silently zero, never silently full-confidence. Calibration basis missing = UNKNOWN (conservative degradation), not silent raw-confidence fallback. fingerprints unknown must not default true. Protocol defaults must distinguish absent from zero.",
     "rows": [
       {"id": "ADT03-R01", "field": "fact_lines", "wire": "absent", "expect": "treated as unknown -> conservative loss pricing; NOT 0 (zero means measured no facts)"},
