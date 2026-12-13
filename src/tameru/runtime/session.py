@@ -1,0 +1,1306 @@
+"""Session runtime (C13, WP-P1-05): ``ContextSession``.
+
+One session binds a trusted ``AuthContext``, a ``PolicySnapshot`` and a
+``StoragePort`` into the ingest → verify → reduce → commit → render loop.
+Every outcome — committed, rejected, degraded — mints a ``Receipt``; store
+-level rejects are receipted exactly like functional ones.
+
+Trust discipline:
+
+* ``AuthContext`` and ``PolicySnapshot`` are constructed by the trusted
+  host from its own metadata and passed in — never accepted from clients.
+  ``IngestEvent.client_auth_context`` is refused outright.
+* C04 screening (quarantine labelling + secret redaction) runs BEFORE any
+  L0–L3 write; secrets never reach the blob store.
+* C09 verification gates run before C08 reduction; a V6 authority reject is
+  a security reject — never degraded into an accept.
+* Mutations serialise on ``_mutation_lock``; read-only calls never take it.
+"""
+from __future__ import annotations
+
+import platform
+import threading
+import unicodedata
+from dataclasses import dataclass
+from typing import Any
+
+from ..context_planner.v2.cache import reusable_prefix
+from ..context_planner.v2.cost import CLOUD_CACHED, MICRO
+from ..context_planner.v2.select import (
+    CandidateAction,
+    DecisionContext,
+    select,
+)
+from ..core.pipeline import compress_context
+from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
+from ..foundation.canonical_json import canonical_bytes
+from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
+from ..foundation.version import ENGINE_VERSION
+from ..intent.reducer import (
+    Rejection as ReducerRejection,
+)
+from ..intent.reducer import (
+    TrustedContext,
+    apply,
+    materialise_handoff,
+)
+from ..intent.state import (
+    STATE_KINDS,
+    STATUSES,
+    TERMINAL_STATUSES,
+    IntentRecord,
+    IntentState,
+)
+from ..model.authority import Authority
+from ..model.records import (
+    AuthContext,
+    Checkpoint,
+    DeltaOperation,
+    Receipt,
+    StateDelta,
+    TokenCount,
+)
+from ..model.validate import ValidationFailure, load_schema, validate
+from ..observation import ObservationWindow
+from ..projection import (
+    EvidenceView,
+    PinnedItem,
+    Projection,
+    RenderTarget,
+    StateNote,
+    diff as projection_diff,
+    render as render_projection,
+)
+from ..storage.port import (
+    BlobPolicy,
+    Committed,
+    Rejected,
+    ScopeKey,
+    StoragePort,
+    StoreCommitRequest,
+)
+from ..transcript.envelope import Envelope, Message, Part
+from ..trust.quarantine import (
+    LabelledLine,
+    label_lines,
+    lossy_transform_permitted,
+    strip_quarantined,
+)
+from ..trust.secrets import redact_secrets_in
+from ..trust.trust_lines import contains_secret
+from ..verification import kernel as verification
+
+
+class _FunctionalFailure(RuntimeError):
+    """Internal marker: a functional (non-security) failure in ``step``."""
+
+
+@dataclass(frozen=True)
+class RuntimeTriple:
+    """The (engine, Python, Unicode) triple a projection was rendered under."""
+
+    engine_version: str
+    python_version: str
+    unidata_version: str
+
+    @staticmethod
+    def current() -> "RuntimeTriple":
+        return RuntimeTriple(
+            engine_version=ENGINE_VERSION,
+            python_version=platform.python_version(),
+            unidata_version=unicodedata.unidata_version)
+
+
+@dataclass(frozen=True)
+class PolicySnapshot:
+    """Immutable policy in force — digest-stamped for receipts."""
+
+    strategy: str
+    budget_tokens: int
+    pin_count: int
+    policy_epoch: int = 1
+    typed_retention: bool = True
+    semantic_enabled: bool = False
+    quarantine: bool = True
+    workspace_fingerprint: str = ""
+
+    def digest(self) -> str:
+        return sha256_canonical({
+            "strategy": self.strategy,
+            "budget_tokens": self.budget_tokens,
+            "pin_count": self.pin_count,
+            "policy_epoch": self.policy_epoch,
+            "flags": {
+                "typed_retention": self.typed_retention,
+                "semantic_enabled": self.semantic_enabled,
+                "quarantine": self.quarantine,
+            },
+            "workspace_fingerprint": self.workspace_fingerprint,
+        })
+
+    def to_dict(self) -> dict[str, Any]:
+        """The ``tameru.policy-snapshot/1`` wire shape (schema-validated)."""
+        return {
+            "schema": "tameru.policy-snapshot/1",
+            "policy_digest": self.digest(),
+            "strategy": self.strategy,
+            "budget_tokens": self.budget_tokens,
+            "pin_count": self.pin_count,
+            "flags": {
+                "typed_retention": self.typed_retention,
+                "semantic_enabled": self.semantic_enabled,
+                "quarantine": self.quarantine,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class TrustedIngestMeta:
+    """Trusted-source metadata for one ingest — minted by the host, never
+    by the client payload."""
+
+    source_authority: Authority
+    branch: str
+    tenant: str | None = None
+    workspace_fingerprint: str = ""
+    host_permission_grant: bool = False
+    allow_derived_proposal: bool = False
+
+
+@dataclass(frozen=True)
+class IngestEvent:
+    """One untrusted-ingress payload. ``client_auth_context`` is ALWAYS a
+    forgery attempt — the field exists so the refusal is explicit."""
+
+    event_id: str
+    role: str
+    text: str
+    kind: str = "task"
+    record_id: str | None = None
+    op: str = "add"
+    pinned: bool = False
+    evidence_refs: tuple[str, ...] = ()
+    client_auth_context: AuthContext | None = None
+
+
+@dataclass(frozen=True)
+class SessionDecision:
+    """The outcome of one session call — every field total."""
+
+    committed: bool
+    acted: bool
+    revision: int
+    receipt: Receipt
+    projection: Projection | None
+    reject_reason: str | None = None
+    degraded: bool = False
+    unsealed: bool = False
+    security_reject: bool = False
+
+
+# Rejection reasons that are security rejects, never functional degradation.
+_SECURITY_REJECT_REASONS = frozenset({
+    "authority-insufficient", "pin-requires-user-authority",
+    "pinned-immutable", "permission-requires-host-authority",
+    "permission-requires-host-grant", "user-record-immutable",
+    "evidence-blocked", "unauthorised",
+})
+
+_AUTHORITY_ROLES = {
+    Authority.SYSTEM: ("system", "host_injected"),
+    Authority.DEVELOPER: ("system", "host_injected"),
+    Authority.USER_PIN: ("user", "user_authored"),
+    Authority.USER: ("user", "user_authored"),
+    Authority.ASSISTANT: ("assistant", "model_generated"),
+}
+_UNTRUSTED_ROLES = ("tool", "tool_output")
+
+_MAX_HISTORY_MESSAGES = 512
+_IMPORT_ID_CAP = 16
+
+
+def _record_dict(r: IntentRecord) -> dict[str, Any]:
+    return {
+        "record_id": r.record_id, "kind": r.kind, "status": r.status,
+        "authority": r.authority, "payload_digest": r.payload_digest,
+        "valid_from_revision": r.valid_from_revision,
+        "valid_to_revision": r.valid_to_revision, "pinned": r.pinned,
+        "evidence": list(r.evidence), "provenance": r.provenance,
+    }
+
+
+def _state_digest(state: IntentState) -> str:
+    return sha256_canonical({
+        "branch": state.branch,
+        "revision": state.revision,
+        "records": [_record_dict(r) for r in state.records],
+        "applied": sorted(state.applied_delta_ids),
+    })
+
+
+class ContextSession:
+    """The in-process v2 session: ingest → verify → reduce → commit → render.
+
+    ``storage`` is any ``StoragePort``; ``auth_context`` is the trusted
+    caller context minted by the host. ``scope`` defaults to the auth
+    context's ``(tenant, branch)``.
+    """
+
+    def __init__(
+        self,
+        storage: StoragePort,
+        auth_context: AuthContext,
+        policy: PolicySnapshot,
+        *,
+        tokenizer: TokenizerPort | None = None,
+        observations: ObservationWindow | None = None,
+        scope: ScopeKey | None = None,
+        target: RenderTarget | None = None,
+        system_prompt: str = "",
+        tool_schemas: tuple[str, ...] = (),
+        initial_triple: RuntimeTriple | None = None,
+    ) -> None:
+        self._storage = storage
+        self._auth = auth_context
+        self._policy = policy
+        self._tokenizer = tokenizer if tokenizer is not None else DEFAULT_TOKENIZER
+        self._tokenizer_ref = str(getattr(self._tokenizer, "source", "estimate:v1"))
+        self._observations = observations
+        self._scope = scope if scope is not None else ScopeKey(
+            tenant=auth_context.tenant, branch=auth_context.branch)
+        self._target = target if target is not None else RenderTarget(
+            provider="local", model="stdlib",
+            chat_template_id="tameru-default",
+            tokenizer_id=self._tokenizer_ref)
+        self._system_prompt = system_prompt
+        self._tool_schemas = tool_schemas
+
+        self._state = IntentState(
+            branch=auth_context.branch, revision=0,
+            lineage=(auth_context.branch,))
+        self._head: Checkpoint | None = None
+        self._receipts: list[Receipt] = []
+        self._recent_messages: list[Message] = []
+        self._record_texts: dict[str, str] = {}
+        self._record_rev: dict[str, int] = {}
+        self._session_pins: set[str] = set()
+        self._quarantined_imported_pins: set[str] = set()
+        self._imported_manifest_ids: set[str] = set()
+        self._untrusted_only_refs: set[str] = set()
+        self._blob_refs: dict[str, str] = {}
+        self._consolidated_revision = 0
+        self._commit_revision: int | None = None
+        self._prepared_fingerprint: tuple[object, ...] | None = None
+        self._prepared_candidate: CandidateAction | None = None
+        self._last_valid_projection: Projection | None = None
+        self._last_valid_state: IntentState | None = None
+        self._last_valid_policy_digest = policy.digest()
+        self._last_valid_policy_epoch = policy.policy_epoch
+        self._mutation_lock = threading.Lock()
+        self._retention_epoch = 1  # store RetentionPolicy.policy_epoch default
+        self._step_input: str | None = None
+
+        current = RuntimeTriple.current()
+        self._runtime_triple = current
+        self._unsealed = (
+            initial_triple is not None and initial_triple != current)
+        if self._unsealed:
+            # triple migration: re-render under the current triple; the L1
+            # IntentState is untouched — only the projection is re-sealed.
+            self._last_valid_projection = self._render_current()
+            self._last_valid_state = self._state
+
+    # ------------------------------------------------------------ read API
+
+    def state(self) -> IntentState:
+        """The current immutable intent state (read-only, lock-free)."""
+        return self._state
+
+    def receipts(self) -> tuple[Receipt, ...]:
+        """Every minted receipt, in order (read-only, lock-free)."""
+        return tuple(self._receipts)
+
+    def render_committed(self) -> Projection:
+        """Render the committed state's projection (read-only, lock-free)."""
+        return self._render_current()
+
+    # --------------------------------------------------------- receipts
+
+    def _token_count(self, text: str) -> TokenCount:
+        try:
+            return self._tokenizer.count(text)
+        except Exception:
+            return TokenCount(value=0, exact=False, source="estimate:v1")
+
+    def _mint_receipt(
+        self,
+        *,
+        correlation_id: str,
+        input_digest: str,
+        output_digest: str,
+        tokens_before: int,
+        tokens_after: int,
+        reason_codes: tuple[str, ...] = (),
+        veto: bool = False,
+        risk_summary: str | None = None,
+    ) -> Receipt:
+        seq = len(self._receipts)
+        probe = self._token_count("")
+        source = str(getattr(self._tokenizer, "source", "estimate:v1"))
+        cid = correlation_id[:100]
+        return Receipt(
+            receipt_id=f"rcpt:{cid}:{seq}"[:128],
+            correlation_id=cid[:128],
+            input_digest=input_digest,
+            output_digest=output_digest,
+            tokens_before=TokenCount(
+                value=tokens_before, exact=bool(probe.exact), source=source),
+            tokens_after=TokenCount(
+                value=tokens_after, exact=bool(probe.exact), source=source),
+            reason_codes=reason_codes, veto=veto, risk_summary=risk_summary)
+
+    def _persist_receipt(self, auth: AuthContext, receipt: Receipt) -> None:
+        """Record + best-effort durable receipt. Persistence failure NEVER
+        fails the decision — receipts are evidence, not a gate."""
+        self._receipts.append(receipt)
+        if not auth.permits("blob_write"):
+            return
+        try:
+            self._storage.put_blob(
+                auth, self._scope,
+                canonical_bytes(receipt.to_dict()),
+                BlobPolicy(source_key=f"receipt:{receipt.receipt_id}",
+                           retention_class="receipt"))
+        except Exception:
+            pass  # receipt persistence is best-effort by contract
+
+    def _reject_decision(
+        self,
+        auth: AuthContext,
+        *,
+        correlation_id: str,
+        input_digest: str,
+        reason: str,
+        security: bool = False,
+        tokens_before: int = 0,
+        tokens_after: int = 0,
+        extra_codes: tuple[str, ...] = (),
+    ) -> SessionDecision:
+        receipt = self._mint_receipt(
+            correlation_id=correlation_id, input_digest=input_digest,
+            output_digest=_state_digest(self._state),
+            tokens_before=tokens_before, tokens_after=tokens_after,
+            reason_codes=(reason, *extra_codes), veto=security)
+        self._persist_receipt(auth, receipt)
+        return SessionDecision(
+            committed=False, acted=False, revision=self._state.revision,
+            receipt=receipt, projection=None, reject_reason=reason,
+            unsealed=self._unsealed, security_reject=security)
+
+    # ------------------------------------------------------------ helpers
+
+    @staticmethod
+    def _state_digest(state: IntentState) -> str:
+        return _state_digest(state)
+
+    def _evidence_view(self) -> EvidenceView:
+        pinned: list[PinnedItem] = []
+        notes: list[StateNote] = []
+        for r in self._state.records:
+            if not r.current:
+                continue
+            is_pinned = r.pinned or r.record_id in self._session_pins
+            if is_pinned and r.record_id not in self._quarantined_imported_pins:
+                pinned.append(PinnedItem(
+                    record_id=r.record_id,
+                    text=self._record_texts.get(r.record_id, r.payload_digest),
+                    authority=r.authority))
+                continue
+            rev = self._record_rev.get(r.record_id, 0)
+            text = self._record_texts.get(r.record_id, "")
+            first = text.splitlines()[0] if text else r.payload_digest
+            notes.append(StateNote(
+                record_id=r.record_id, kind=r.kind, status=r.status,
+                summary=first[:120], revision=rev,
+                evidence_refs=r.evidence))
+        pinned.sort(key=lambda p: p.record_id)
+        snapshot = tuple(
+            n for n in notes if n.revision <= self._consolidated_revision)
+        sparse = tuple(
+            n for n in notes if n.revision > self._consolidated_revision)
+        return EvidenceView(
+            pinned=tuple(pinned), active_snapshot=snapshot,
+            sparse_notes=sparse)
+
+    def _envelope(self, extra: tuple[Message, ...] = ()) -> Envelope:
+        history = self._recent_messages[-_MAX_HISTORY_MESSAGES:]
+        return Envelope(
+            messages=tuple(history) + extra,
+            provider=self._target.provider)
+
+    def _render_current(
+        self, extra: tuple[Message, ...] = ()
+    ) -> Projection:
+        target = RenderTarget(
+            provider=self._target.provider, model=self._target.model,
+            chat_template_id=self._target.chat_template_id,
+            tokenizer_id=self._target.tokenizer_id,
+            cache_block_size=self._target.cache_block_size,
+            consolidated_revision=self._consolidated_revision)
+        checkpoint = self._head if self._head is not None else Checkpoint(
+            checkpoint_id="ckpt-genesis", branch=self._state.branch,
+            state_digest=_state_digest(self._state),
+            created_seq=self._state.revision,
+            record_count=sum(1 for r in self._state.records if r.current))
+        return render_projection(
+            checkpoint, self._evidence_view(), self._envelope(extra),
+            target, system_prompt=self._system_prompt,
+            tool_schemas=self._tool_schemas)
+
+    @staticmethod
+    def _record_statuses(state: IntentState) -> dict[str, str]:
+        return {r.record_id: r.status for r in state.records if r.current}
+
+    # ------------------------------------------------------------- ingest
+
+    def ingest(
+        self,
+        event: IngestEvent,
+        trusted_meta: TrustedIngestMeta,
+        *,
+        auth_context: AuthContext | None = None,
+    ) -> SessionDecision:
+        """Screen → store → verify → reduce → commit one ingest event."""
+        auth = auth_context if auth_context is not None else self._auth
+        with self._mutation_lock:
+            return self._ingest_locked(event, trusted_meta, auth)
+
+    def _ingest_locked(
+        self,
+        event: IngestEvent,
+        trusted_meta: TrustedIngestMeta,
+        auth: AuthContext,
+    ) -> SessionDecision:
+        input_digest = sha256_text(event.text)
+        cid = f"ingest:{event.event_id[:96]}"
+
+        # 1. Client-supplied auth is ALWAYS a forgery attempt — fail closed.
+        if event.client_auth_context is not None:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason="client_auth_context_forbidden", security=True,
+                extra_codes=("forgery_attempt",))
+
+        # 1b. The record-kind vocabulary is closed: kinds outside
+        # STATE_KINDS can never reduce (the reducer would raise), so they
+        # are a caller error rejected before any write. Kinds inside
+        # STATE_KINDS but outside the wire schema still fail closed at
+        # C09 prepare as "malformed".
+        if event.kind not in STATE_KINDS:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason="unknown_kind")
+
+        # 2. C04 screen BEFORE any L0–L3 write.
+        source = trusted_meta.source_authority.name.lower()
+        labelled = label_lines(event.text.splitlines(), source_authority=source)
+        screened = event.text
+        if contains_secret(screened):
+            screened = redact_secrets_in(screened)
+        all_quarantined = bool(labelled) and all(
+            line.quarantined for line in labelled)
+
+        # 3. Persist the screened payload (L3) via C12.
+        blob = self._storage.put_blob(
+            auth, self._scope, screened.encode("utf-8"),
+            BlobPolicy(source_key=event.event_id[:200]))
+        if isinstance(blob, Rejected):
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason=blob.reason,
+                security=blob.reason == "unauthorised",
+                extra_codes=((blob.missing_right,)
+                             if blob.missing_right else ()))
+        self._blob_refs[blob.ref_id] = blob.digest
+
+        # 4. Build the delta; downgrade authority when EVERY line quarantined.
+        authority = (Authority.OBSERVATION_UNTRUSTED
+                     if all_quarantined else trusted_meta.source_authority)
+        if event.op != "add" and event.record_id is None:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason="missing_record_id")
+        target_id = (event.record_id
+                     if event.record_id is not None else event.event_id)
+        delta = StateDelta(
+            delta_id=event.event_id[:200], branch=self._state.branch,
+            base_seq=self._state.revision, authority=authority,
+            operations=(DeltaOperation(
+                op=event.op, target=target_id, kind=event.kind,
+                payload_digest=sha256_text(screened),
+                evidence=event.evidence_refs),))
+
+        # 5. C09 verification before C08 reduction.
+        current_records = [r for r in self._state.records if r.current]
+        known_targets = frozenset(r.record_id for r in current_records)
+        known_evidence = frozenset(
+            set(self._blob_refs) | self._untrusted_only_refs
+            | {ev for r in current_records for ev in r.evidence})
+        target_authorities = {
+            r.record_id: Authority.parse(r.authority)
+            for r in current_records}
+        try:
+            prep = verification.prepare(
+                delta.to_dict(), known_targets=known_targets,
+                known_evidence=known_evidence,
+                target_authorities=target_authorities,
+                pinned_targets=frozenset(
+                    self._session_pins
+                    | {r.record_id for r in current_records if r.pinned}))
+        except ValidationFailure:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason="malformed")
+        outcome = verification.verify(prep)
+        if not outcome.passed:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason=(outcome.reason_codes[0]
+                        if outcome.reason_codes else "verification_failed"),
+                security=outcome.rejecting_gate == "V6",
+                extra_codes=outcome.reason_codes)
+
+        # 6. C08 reduction with trusted context.
+        trusted_ctx = TrustedContext(
+            untrusted_only_evidence_ids=frozenset(self._untrusted_only_refs),
+            host_permission_grant=trusted_meta.host_permission_grant,
+            allow_derived_proposal=trusted_meta.allow_derived_proposal)
+        next_state = apply(self._state, delta, trusted_ctx=trusted_ctx)
+        if isinstance(next_state, ReducerRejection):
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason=next_state.reason,
+                security=next_state.reason in _SECURITY_REJECT_REASONS,
+                extra_codes=(next_state.detail,) if next_state.detail else ())
+
+        # 7. C12 fenced commit.
+        state_changed = next_state is not self._state
+        committed = self._commit_state(
+            auth, next_state, idempotency_key=event.event_id[:200],
+            referenced_blobs=(blob.ref_id,), correlation_id=cid,
+            input_digest=input_digest)
+        if isinstance(committed, Rejected):
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason=committed.reason,
+                security=committed.reason == "unauthorised",
+                extra_codes=((committed.missing_right,)
+                             if committed.missing_right else ()))
+
+        # 8. Commit accepted — advance session state.
+        self._state = next_state
+        self._head = committed.checkpoint
+        self._commit_revision = committed.revision
+        role, provenance = _AUTHORITY_ROLES.get(authority, _UNTRUSTED_ROLES)
+        self._recent_messages.append(Message(
+            role=role,
+            parts=(Part.text_part(
+                screened, provenance=provenance,
+                authority=authority.name.lower()),)))
+        self._record_texts[target_id] = screened
+        self._record_rev[target_id] = next_state.revision
+        if authority == Authority.OBSERVATION_UNTRUSTED:
+            self._untrusted_only_refs.add(blob.ref_id)
+            self._untrusted_only_refs.update(event.evidence_refs)
+        if event.pinned and authority in (Authority.USER, Authority.USER_PIN):
+            self._session_pins.add(target_id)
+        # a USER/USER_PIN re-authorization clears a quarantined import pin
+        if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
+            self._quarantined_imported_pins.discard(target_id)
+
+        tokens_after = sum(
+            self._token_count(m.text).value for m in self._recent_messages)
+        receipt = self._mint_receipt(
+            correlation_id=cid, input_digest=input_digest,
+            output_digest=committed.checkpoint.state_digest,
+            tokens_before=0, tokens_after=tokens_after,
+            reason_codes=("committed",))
+        self._persist_receipt(auth, receipt)
+        projection = self._render_current()
+        self._last_valid_projection = projection
+        self._last_valid_state = self._state
+        return SessionDecision(
+            committed=True, acted=state_changed,
+            revision=next_state.revision, receipt=receipt,
+            projection=projection, unsealed=self._unsealed)
+
+    def _commit_state(
+        self,
+        auth: AuthContext,
+        state: IntentState,
+        *,
+        idempotency_key: str,
+        referenced_blobs: tuple[str, ...],
+        correlation_id: str,
+        input_digest: str,
+    ) -> Committed | Rejected:
+        """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
+        caller advances ``self._state`` only on ``Committed``."""
+        lease = self._storage.acquire_lease(auth, self._scope)
+        if isinstance(lease, Rejected):
+            return lease
+        state_digest = _state_digest(state)
+        checkpoint = Checkpoint(
+            checkpoint_id=f"ckpt-{state_digest[:40]}",
+            branch=state.branch, state_digest=state_digest,
+            created_seq=state.revision,
+            record_count=sum(1 for r in state.records if r.current),
+            parent=(self._head.checkpoint_id
+                    if self._head is not None else None))
+        payload_digest = sha256_bytes(canonical_bytes(checkpoint.to_dict()))
+        req = StoreCommitRequest(
+            commit_id=(
+                f"commit-{sha256_text(idempotency_key + state_digest)[:40]}"),
+            idempotency_key=idempotency_key, scope=self._scope,
+            branch=state.branch,
+            parent_revision=self._commit_revision,
+            parent_digest=(self._head.state_digest
+                           if self._head is not None else None),
+            checkpoint=checkpoint, payload_digest=payload_digest,
+            lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
+            referenced_blobs=referenced_blobs)
+        return self._storage.commit(auth, req)
+
+    # ---------------------------------------------------------------- step
+
+    def step(
+        self,
+        *,
+        event_kind: str = "optional",
+        cache_state: str = "unknown",
+        auth_context: AuthContext | None = None,
+        lossy_compress: bool = False,
+        original_input: str | None = None,
+        query: str = "",
+        _inject_functional_failure: bool = False,
+    ) -> SessionDecision:
+        """One planner step: render → diff → select → decide.
+
+        Functional failures degrade to the last verified projection after
+        re-validation; security rejects never reach this path's fallback.
+        """
+        auth = auth_context if auth_context is not None else self._auth
+        with self._mutation_lock:
+            try:
+                if _inject_functional_failure:
+                    raise _FunctionalFailure("injected functional failure")
+                return self._step_locked(
+                    auth, event_kind=event_kind, cache_state=cache_state,
+                    lossy_compress=lossy_compress,
+                    original_input=original_input, query=query)
+            except _FunctionalFailure:
+                return self._functional_fallback(
+                    auth, original_input=original_input, query=query)
+            except RuntimeError:
+                return self._functional_fallback(
+                    auth, original_input=original_input, query=query)
+
+    def _step_locked(
+        self,
+        auth: AuthContext,
+        *,
+        event_kind: str,
+        cache_state: str,
+        lossy_compress: bool,
+        original_input: str | None,
+        query: str,
+    ) -> SessionDecision:
+        cid = f"step:{len(self._receipts)}"
+        input_digest = sha256_text(original_input or "")
+
+        # tokenizer drift → conservative diff (full invalidation)
+        probe = self._token_count("probe")
+        tokenizer_exact = bool(probe.exact) and (
+            self._tokenizer_ref == self._target.tokenizer_id)
+
+        # stable-mode recoverability: lossy compaction is refused fail-open
+        # when any evidence ref it could drop does not resolve.
+        extra: tuple[Message, ...] = ()
+        if lossy_compress and original_input is not None:
+            compressed = self._lossy_compress(auth, original_input, query)
+            if compressed is None:
+                receipt = self._mint_receipt(
+                    correlation_id=cid, input_digest=input_digest,
+                    output_digest=_state_digest(self._state),
+                    tokens_before=0, tokens_after=0,
+                    reason_codes=("evidence_unresolvable_fail_open",))
+                self._persist_receipt(auth, receipt)
+                return SessionDecision(
+                    committed=False, acted=False,
+                    revision=self._state.revision, receipt=receipt,
+                    projection=None, reject_reason="lossy_refused_fail_open",
+                    unsealed=self._unsealed)
+            self._step_input = compressed
+            extra = (Message("user", (Part.text_part(
+                compressed, provenance="user_authored",
+                authority="user"),)),)
+
+        # candidate invalidation: any drift in the prepared fingerprint
+        # forces re-preparation — never serve a stale candidate.
+        fingerprint = (
+            self._state.revision, auth.epoch, self._policy.digest(),
+            self._policy.policy_epoch, self._policy.workspace_fingerprint,
+            self._consolidated_revision)
+        if self._prepared_fingerprint != fingerprint:
+            self._prepared_fingerprint = fingerprint
+            self._prepared_candidate = self._prepare_candidate()
+
+        prev_projection = self._last_valid_projection
+        projection = self._render_current(extra)
+        total_tokens = sum(
+            self._token_count(m.text).value for m in projection.messages)
+
+        # diff + reusable prefix + joint select
+        change = projection_diff(
+            prev_projection if prev_projection is not None else projection,
+            projection,
+            tokenizer_exact=tokenizer_exact,
+            tokenizer_ref=self._tokenizer_ref,
+            verified_cache_blocks=False,
+            count_tokens=lambda t: self._token_count(t).value)
+        block = max(1, self._target.cache_block_size)
+        reuse = reusable_prefix(
+            total_tokens=total_tokens,
+            earliest_changed_token=change.index,
+            cache_block_size=block,
+            identity_matches=(self._tokenizer_ref == self._target.tokenizer_id))
+        ctx = DecisionContext(
+            event_kind=event_kind, cache_state=cache_state,
+            stock_state="disabled", total_tokens=total_tokens,
+            block_size=block)
+        candidates = ((self._prepared_candidate,)
+                      if self._prepared_candidate is not None else ())
+        decision = select(
+            candidates, ctx, CLOUD_CACHED,
+            reused_tokens=reuse.eligible_tokens)
+
+        acted = decision.acted
+        if acted and self._prepared_candidate is not None \
+                and self._prepared_candidate.kind == "consolidate-state-notes":
+            # paying the consolidation rewrite folds sparse notes into the
+            # stable prefix — the snapshot boundary advances.
+            self._consolidated_revision = self._state.revision
+
+        tokens_before = (
+            sum(self._token_count(m.text).value
+                for m in prev_projection.messages)
+            if prev_projection is not None else 0)
+        receipt = self._mint_receipt(
+            correlation_id=cid, input_digest=input_digest,
+            output_digest=projection.digest,
+            tokens_before=tokens_before, tokens_after=total_tokens,
+            reason_codes=(
+                ("planner-act",) if acted else ("keep-now",))
+            + (change.reason,))
+        self._persist_receipt(auth, receipt)
+        self._last_valid_projection = projection
+        self._last_valid_state = self._state
+        return SessionDecision(
+            committed=False, acted=acted, revision=self._state.revision,
+            receipt=receipt, projection=projection, unsealed=self._unsealed)
+
+    def _prepare_candidate(self) -> CandidateAction | None:
+        """The one candidate this session knows: consolidate sparse notes
+        into the stable prefix when any exist past the snapshot boundary."""
+        view = self._evidence_view()
+        if not view.sparse_notes:
+            return None
+        sparse_tokens = sum(
+            self._token_count(n.summary).value for n in view.sparse_notes)
+        if sparse_tokens <= 0:
+            return None
+        # utility = sparse tokens re-sent every turn over an 8-turn horizon,
+        # priced in micro-token-equivalents like the cost profile
+        return CandidateAction(
+            position=self._sparse_start_token(),
+            kind="consolidate-state-notes",
+            utility_utok=sparse_tokens * MICRO * 8)
+
+    def _sparse_start_token(self) -> int:
+        projection = self._render_current()
+        sparse = next(
+            (s for s in projection.layout_map
+             if s.name == "sparse_state_notes"), None)
+        if sparse is None or sparse.start_message >= len(projection.messages):
+            return sum(self._token_count(m.text).value
+                       for m in projection.messages)
+        return sum(
+            self._token_count(m.text).value
+            for m in projection.messages[:sparse.start_message])
+
+    def _lossy_compress(
+        self, auth: AuthContext, text: str, query: str
+    ) -> str | None:
+        """Fail-open lossy compaction. Returns the compressed text, or
+        ``None`` when any evidence ref it could drop does not resolve —
+        the caller then keeps the original untouched."""
+        # every evidence ref the state cites must resolve before anything
+        # derived from it may be dropped
+        refs = {ev for r in self._state.records for ev in r.evidence}
+        refs |= set(self._blob_refs)
+        for ref in refs:
+            res = self._storage.read_range(auth, ref, 0, 1)
+            if isinstance(res, Rejected):
+                return None
+        labelled = label_lines(text.splitlines(), source_authority="user")
+        if lossy_transform_permitted(labelled):
+            result = compress_context(text, query or "", ccr=False)
+            return result.compressed_text
+        # quarantined lines survive verbatim; only permitted lines compress
+        safe = "\n".join(line.text for line in strip_quarantined(labelled))
+        held = [line.text for line in labelled if line.quarantined]
+        result = compress_context(safe, query or "", ccr=False)
+        return result.compressed_text + (
+            "\n" + "\n".join(held) if held else "")
+
+    # ------------------------------------------------------------- fallback
+
+    def _projection_records_valid(self) -> bool:
+        """No record rendered into the last valid projection was revoked or
+        invalidated since — a stale projection is never served."""
+        if self._last_valid_state is None:
+            return False
+        before = self._record_statuses(self._last_valid_state)
+        now = self._record_statuses(self._state)
+        for rid, status in before.items():
+            if now.get(rid) != status:
+                return False
+        return True
+
+    def _functional_fallback(
+        self,
+        auth: AuthContext,
+        *,
+        original_input: str | None,
+        query: str,
+    ) -> SessionDecision:
+        """Degrade to last verified state — NEVER a security accept.
+
+        Re-validates auth (revocation, epoch, scope), policy drift and
+        projection freshness before serving anything cached.
+        """
+        cid = f"fallback:{len(self._receipts)}"
+        input_digest = sha256_text(original_input or "")
+        usage = self._storage.usage(auth, self._scope)
+        if isinstance(usage, Rejected):
+            receipt = self._mint_receipt(
+                correlation_id=cid, input_digest=input_digest,
+                output_digest=_state_digest(self._state),
+                tokens_before=0, tokens_after=0,
+                reason_codes=("unauthorised", "functional_fallback_denied"),
+                veto=True)
+            self._persist_receipt(auth, receipt)
+            return SessionDecision(
+                committed=False, acted=False,
+                revision=self._state.revision, receipt=receipt,
+                projection=None, reject_reason="unauthorised",
+                degraded=True, unsealed=self._unsealed,
+                security_reject=True)
+
+        policy_ok = (
+            self._policy.digest() == self._last_valid_policy_digest
+            and self._policy.policy_epoch == self._last_valid_policy_epoch)
+        if policy_ok and self._last_valid_projection is not None \
+                and self._projection_records_valid():
+            receipt = self._mint_receipt(
+                correlation_id=cid, input_digest=input_digest,
+                output_digest=self._last_valid_projection.digest,
+                tokens_before=0,
+                tokens_after=sum(
+                    self._token_count(m.text).value
+                    for m in self._last_valid_projection.messages),
+                reason_codes=("functional_fallback_cached",))
+            self._persist_receipt(auth, receipt)
+            return SessionDecision(
+                committed=False, acted=False,
+                revision=self._state.revision, receipt=receipt,
+                projection=self._last_valid_projection, degraded=True,
+                reject_reason="functional_fallback_cached",
+                unsealed=self._unsealed)
+
+        # policy drifted or projection stale: the unchanged original input
+        # is the honest fallback when it fits the declared budget.
+        fallback_input = original_input if original_input is not None \
+            else self._step_input
+        if fallback_input is not None:
+            fits = (self._token_count(fallback_input).value
+                    <= self._policy.budget_tokens)
+            if fits:
+                env = Envelope(
+                    messages=(Message("user", (Part.text_part(
+                        fallback_input, provenance="user_authored",
+                        authority="user"),)),),
+                    provider=self._target.provider)
+                target = RenderTarget(
+                    provider=self._target.provider, model=self._target.model,
+                    chat_template_id=self._target.chat_template_id,
+                    tokenizer_id=self._target.tokenizer_id,
+                    cache_block_size=self._target.cache_block_size,
+                    consolidated_revision=self._consolidated_revision)
+                checkpoint = Checkpoint(
+                    checkpoint_id="ckpt-fallback",
+                    branch=self._state.branch,
+                    state_digest=_state_digest(self._state),
+                    created_seq=self._state.revision, record_count=0)
+                projection = render_projection(
+                    checkpoint, EvidenceView(), env, target,
+                    system_prompt=self._system_prompt,
+                    tool_schemas=self._tool_schemas)
+                receipt = self._mint_receipt(
+                    correlation_id=cid, input_digest=input_digest,
+                    output_digest=projection.digest,
+                    tokens_before=0,
+                    tokens_after=self._token_count(fallback_input).value,
+                    reason_codes=("functional_fallback_original",))
+                self._persist_receipt(auth, receipt)
+                return SessionDecision(
+                    committed=False, acted=False,
+                    revision=self._state.revision, receipt=receipt,
+                    projection=projection, degraded=True,
+                    reject_reason="functional_fallback_original",
+                    unsealed=self._unsealed)
+
+        receipt = self._mint_receipt(
+            correlation_id=cid, input_digest=input_digest,
+            output_digest=_state_digest(self._state),
+            tokens_before=0, tokens_after=0,
+            reason_codes=("functional_fallback_failed",))
+        self._persist_receipt(auth, receipt)
+        return SessionDecision(
+            committed=False, acted=False, revision=self._state.revision,
+            receipt=receipt, projection=None, degraded=True,
+            reject_reason="functional_fallback_failed", unsealed=self._unsealed)
+
+    # ------------------------------------------------------------- restore
+
+    def restore(
+        self,
+        ref_id: str,
+        start: int = 0,
+        end: int | None = None,
+        *,
+        auth_context: AuthContext | None = None,
+    ) -> tuple[bytes, tuple[LabelledLine, ...]] | Rejected:
+        """Read-only restore: raw bytes plus C04 re-screened lines.
+
+        Restored content is NEVER trusted — every line is re-labelled as
+        ``observation``-sourced so instruction-imitating payloads stay
+        quarantined.
+        """
+        auth = auth_context if auth_context is not None else self._auth
+        data = self._storage.read_range(auth, ref_id, start, end)
+        if isinstance(data, Rejected):
+            return data
+        labelled = tuple(label_lines(
+            data.decode("utf-8", errors="replace").splitlines(),
+            source_authority="observation"))
+        return data, labelled
+
+    # -------------------------------------------------------------- export
+
+    def export_manifest(
+        self, auth_context: AuthContext
+    ) -> dict[str, Any] | Rejected:
+        """Export the committed state as a ``context-manifest/1`` bundle.
+
+        ``permission_ref`` records never cross harnesses — the handoff
+        materialisation excludes them by construction.
+        """
+        if not auth_context.permits("export"):
+            return Rejected("unauthorised", missing_right="export")
+        export_id = self._storage.begin_export(auth_context, self._scope)
+        if isinstance(export_id, Rejected):
+            return export_id
+        refs: list[dict[str, str]] = []
+        seen_refs: set[str] = set()
+        cursor = 0
+        try:
+            while True:
+                page = self._storage.read_export_page(
+                    auth_context, export_id, cursor)
+                if isinstance(page, Rejected):
+                    return page
+                for br in page.blob_refs:
+                    if br.ref_id not in seen_refs:
+                        seen_refs.add(br.ref_id)
+                        refs.append({"ref_id": br.ref_id, "digest": br.digest})
+                if page.done or page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+        finally:
+            self._storage.close_export(auth_context, export_id)
+
+        handoff = materialise_handoff(self._state)
+        head = self._head
+        manifest = {
+            "schema": "tameru.context-manifest/1",
+            "manifest_id": (
+                f"manifest-{_state_digest(self._state)[:32]}"),
+            "checkpoint": (
+                head.checkpoint_id if head is not None else "ckpt-genesis"),
+            "branch": self._state.branch,
+            "state_digest": _state_digest(self._state),
+            "policy_digest": self._policy.digest(),
+            "engine_version": self._runtime_triple.engine_version,
+            "python_requires": self._runtime_triple.python_version,
+            "unidata_version": self._runtime_triple.unidata_version,
+            "downgrade": "observation_untrusted",
+        }
+        validate(manifest, load_schema("context-manifest/1"))
+        records = [_record_dict(r) for r in handoff.records]
+        lineage = list(self._state.lineage)
+        parents = [list(p) for p in self._state.parents]
+        payload = {
+            "manifest": manifest, "records": records, "refs": refs,
+            "lineage": lineage, "parents": parents,
+            "workspace_fingerprint": self._policy.workspace_fingerprint,
+            "source_tenant": auth_context.tenant,
+            "source_branch": auth_context.branch,
+        }
+        return {
+            "manifest": manifest,
+            "integrity_digest": sha256_canonical(payload),
+            "workspace_fingerprint": self._policy.workspace_fingerprint,
+            "source_tenant": auth_context.tenant,
+            "source_branch": auth_context.branch,
+            "lineage": lineage,
+            "parents": parents,
+            "records": records,
+            "refs": refs,
+        }
+
+    # ------------------------------------------------------------- import
+
+    def import_manifest(
+        self,
+        auth_context: AuthContext,
+        bundle: dict[str, Any],
+        *,
+        expected_workspace: str = "",
+    ) -> SessionDecision:
+        """Five-check fail-closed manifest import with mandatory downgrade."""
+        with self._mutation_lock:
+            return self._import_locked(
+                auth_context, bundle, expected_workspace=expected_workspace)
+
+    def _import_locked(
+        self,
+        auth: AuthContext,
+        bundle: dict[str, Any],
+        *,
+        expected_workspace: str,
+    ) -> SessionDecision:
+        if not isinstance(bundle, dict):
+            bundle = {}
+
+        def fail(reason: str, manifest_id: str = "") -> SessionDecision:
+            cid = f"import:{manifest_id[:96] or 'unknown'}"
+            receipt = self._mint_receipt(
+                correlation_id=cid,
+                input_digest=sha256_canonical({
+                    k: bundle.get(k) for k in (
+                        "manifest", "records", "refs", "lineage",
+                        "parents", "workspace_fingerprint",
+                        "source_tenant", "source_branch")}),
+                output_digest=_state_digest(self._state),
+                tokens_before=0, tokens_after=0,
+                reason_codes=(reason,), veto=True)
+            self._persist_receipt(auth, receipt)
+            return SessionDecision(
+                committed=False, acted=False,
+                revision=self._state.revision, receipt=receipt,
+                projection=None, reject_reason=reason,
+                unsealed=self._unsealed, security_reject=True)
+
+        # 1. integrity: recompute over the canonical payload fields
+        try:
+            payload = {
+                "manifest": bundle["manifest"],
+                "records": bundle["records"],
+                "refs": bundle["refs"],
+                "lineage": bundle["lineage"],
+                "parents": bundle["parents"],
+                "workspace_fingerprint": bundle["workspace_fingerprint"],
+                "source_tenant": bundle["source_tenant"],
+                "source_branch": bundle["source_branch"],
+            }
+        except (KeyError, TypeError):
+            return fail("manifest_integrity_failed")
+        if sha256_canonical(payload) != bundle.get("integrity_digest"):
+            return fail("manifest_integrity_failed")
+
+        # 2. schema
+        try:
+            manifest = bundle["manifest"]
+            validate(manifest, load_schema("context-manifest/1"))
+        except (ValidationFailure, KeyError, TypeError):
+            return fail("manifest_schema_invalid")
+        manifest_id = str(manifest.get("manifest_id", ""))
+
+        # 3. provenance / replay
+        if not manifest_id:
+            return fail("manifest_provenance_invalid")
+        if manifest_id in self._imported_manifest_ids:
+            return fail("manifest_replay", manifest_id)
+        if manifest.get("downgrade") != "observation_untrusted":
+            return fail("manifest_provenance_invalid", manifest_id)
+
+        # 4. destination authority + scope binding
+        if not auth.permits("import"):
+            return fail("unauthorised", manifest_id)
+        if bundle.get("source_tenant") != auth.tenant \
+                or bundle.get("source_branch") != auth.branch:
+            return fail("foreign_scope_import", manifest_id)
+        resolved_refs: list[str] = []
+        raw_refs = bundle.get("refs", ())
+        if not isinstance(raw_refs, (list, tuple)):
+            return fail("foreign_scope_import", manifest_id)
+        for ref in raw_refs:
+            ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
+            ref_digest = ref.get("digest") if isinstance(ref, dict) else None
+            if not isinstance(ref_id, str) or not ref_id:
+                return fail("foreign_scope_import", manifest_id)
+            data = self._storage.read_range(auth, ref_id)
+            if isinstance(data, Rejected):
+                # unknown to this store or bound to a foreign scope —
+                # either way it does not belong to the destination.
+                return fail(
+                    "unauthorised" if data.reason == "unauthorised"
+                    else "foreign_scope_import", manifest_id)
+            if (isinstance(ref_digest, str) and len(ref_digest) == 64
+                    and sha256_bytes(data) != ref_digest):
+                return fail("foreign_scope_import", manifest_id)
+            resolved_refs.append(ref_id)
+
+        # 5. workspace match
+        expected = expected_workspace or self._policy.workspace_fingerprint
+        if expected and bundle.get("workspace_fingerprint") != expected:
+            return fail("workspace_mismatch", manifest_id)
+
+        # ---- success path: mandatory downgrade import ----
+        try:
+            imported, quarantined, untrusted_evidence = self._downgrade_records(
+                bundle.get("records", ()), manifest_id)
+            raw_lineage = bundle.get("lineage", ())
+            if isinstance(raw_lineage, str):
+                raw_lineage = (raw_lineage,)
+            lineage = tuple(self._state.lineage) + tuple(
+                str(entry) for entry in raw_lineage
+                if str(entry) not in self._state.lineage)
+            parents = tuple(self._state.parents) + tuple(
+                (str(p[0]), int(p[1]))
+                for p in bundle.get("parents", ())
+                if isinstance(p, (list, tuple)) and len(p) >= 2
+                and (str(p[0]), int(p[1])) not in self._state.parents)
+        except (ValueError, KeyError, TypeError, IndexError):
+            return fail("manifest_schema_invalid", manifest_id)
+
+        new_rev = self._state.revision + 1
+        next_state = IntentState(
+            branch=self._state.branch, revision=new_rev,
+            records=self._state.records + tuple(imported),
+            conflicts=self._state.conflicts,
+            applied_delta_ids=(self._state.applied_delta_ids
+                               | {f"import:{manifest_id[:80]}"}),
+            lineage=lineage, parents=parents,
+            needs_clarification=self._state.needs_clarification,
+            revoked_permissions=self._state.revoked_permissions,
+            gc_roots=self._state.gc_roots)
+
+        committed = self._commit_state(
+            auth, next_state, idempotency_key=f"import:{manifest_id[:180]}",
+            referenced_blobs=tuple(resolved_refs),
+            correlation_id=f"import:{manifest_id[:96]}",
+            input_digest=sha256_text(manifest_id))
+        if isinstance(committed, Rejected):
+            return fail(committed.reason, manifest_id)
+
+        self._state = next_state
+        self._head = committed.checkpoint
+        self._commit_revision = committed.revision
+        self._quarantined_imported_pins.update(quarantined)
+        self._imported_manifest_ids.add(manifest_id)
+        self._untrusted_only_refs.update(untrusted_evidence)
+        for rec in imported:
+            self._record_texts[rec.record_id] = ""
+            self._record_rev[rec.record_id] = new_rev
+        receipt = self._mint_receipt(
+            correlation_id=f"import:{manifest_id[:96]}",
+            input_digest=sha256_text(manifest_id),
+            output_digest=committed.checkpoint.state_digest,
+            tokens_before=0, tokens_after=0,
+            reason_codes=("imported", f"records:{len(imported)}"))
+        self._persist_receipt(auth, receipt)
+        projection = self._render_current()
+        self._last_valid_projection = projection
+        self._last_valid_state = self._state
+        return SessionDecision(
+            committed=True, acted=bool(imported),
+            revision=next_state.revision, receipt=receipt,
+            projection=projection, unsealed=self._unsealed)
+
+    def _downgrade_records(
+        self,
+        raw_records: Any,
+        manifest_id: str,
+    ) -> tuple[list[IntentRecord], list[str], set[str]]:
+        """Bundle records → downgraded ``observation_untrusted`` imports.
+
+        ``permission_ref`` never crosses; ``pinned`` strips to quarantine;
+        ``complete``/terminal statuses arrive ``active`` — an unverified
+        import never claims completion it did not earn under this engine.
+        Only CURRENT records (``valid_to_revision`` unset) import: history
+        intervals cannot be re-anchored onto this revision honestly.
+        """
+        if not isinstance(raw_records, (list, tuple)):
+            raise TypeError("records must be a list")
+        imported: list[IntentRecord] = []
+        quarantined: list[str] = []
+        untrusted_evidence: set[str] = set()
+        seen_ids = {r.record_id for r in self._state.records}
+        new_rev = self._state.revision + 1
+        for rec in raw_records:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("kind") == "permission_ref":
+                continue
+            if rec.get("valid_to_revision") is not None:
+                continue  # historical interval — not re-anchored
+            rid = rec.get("record_id")
+            kind = rec.get("kind")
+            status = rec.get("status")
+            if not isinstance(rid, str) or not rid \
+                    or not isinstance(kind, str) \
+                    or not isinstance(status, str):
+                raise TypeError("malformed record")
+            evidence_raw = rec.get("evidence", ())
+            if not isinstance(evidence_raw, (list, tuple)):
+                raise TypeError("malformed evidence")
+            evidence = tuple(str(e) for e in evidence_raw)
+            final_id = (rid if rid not in seen_ids
+                        else f"{rid}@{manifest_id[:_IMPORT_ID_CAP]}")
+            seen_ids.add(final_id)
+            was_pinned = bool(rec.get("pinned", False))
+            final_status = ("active" if status in TERMINAL_STATUSES
+                            or status not in STATUSES or status == "complete"
+                            else status)
+            imported.append(IntentRecord(
+                record_id=final_id, kind=kind, status=final_status,
+                authority="observation_untrusted",
+                payload_digest=str(rec.get("payload_digest", "")),
+                valid_from_revision=new_rev, valid_to_revision=None,
+                pinned=False, evidence=evidence, provenance="derived"))
+            if was_pinned:
+                quarantined.append(final_id)
+            untrusted_evidence.update(evidence)
+        return imported, quarantined, untrusted_evidence
