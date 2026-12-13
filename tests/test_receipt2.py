@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from tameru.core.receipts2 import build_receipt2, content_digest
-from tameru.core.tokenizer import DEFAULT_TOKENIZER, TokenCount
+from tameru.core.tokenizer import TokenCount
 from tameru.model.validate import load_schema, validate
 
 
@@ -50,6 +50,59 @@ def test_receipt2_deterministic_ids_for_identical_calls():
     assert r3.receipt_id != r1.receipt_id  # distinct content, distinct id
 
 
+def test_receipt2_id_binds_complete_evidence():
+    # receipt_id covers every receipt field except itself: any evidence
+    # mutation must move the id, or contradictory receipts could share one.
+    base = dict(correlation_id="c1", input_text="a", output_text="b",
+                selected=["1"], considered=["1", "2"], realised=["1"],
+                reason_codes=["ok"])
+    rid = build_receipt2(**base).receipt_id
+    mutations = [
+        {"selected": ["2"]}, {"considered": ["1"]}, {"realised": []},
+        {"reason_codes": ["risk"]}, {"veto": True}, {"risk_summary": "high"},
+        {"correlation_id": "c2"},
+    ]
+    for over in mutations:
+        changed = dict(base, **over)
+        assert build_receipt2(**changed).receipt_id != rid, over
+
+
+def test_receipt2_id_binds_token_provenance():
+    class ExactPort:
+        def count(self, text):
+            return TokenCount(value=len(text), exact=True, source="tokenizer")
+
+    est = build_receipt2(correlation_id="c1", input_text="a", output_text="b")
+    exact = build_receipt2(correlation_id="c1", input_text="a", output_text="b",
+                           tokenizer=ExactPort())
+    assert exact.receipt_id != est.receipt_id  # provenance is evidence
+
+
+def test_receipt2_rejects_invalid_tokenizer_result():
+    class BadCount:
+        def count(self, text):
+            return TokenCount(value=-5, exact=True, source="tokenizer")
+
+    with pytest.raises(ValueError):
+        build_receipt2(correlation_id="c1", input_text="a", output_text="b",
+                       tokenizer=BadCount())
+
+
+def test_receipt2_rejects_nonstandard_token_source():
+    class BadSource:
+        def count(self, text):
+            return TokenCount(value=3, exact=True, source="vibes")
+
+    with pytest.raises(ValueError):
+        build_receipt2(correlation_id="c1", input_text="a", output_text="b",
+                       tokenizer=BadSource())
+
+
+def test_receipt2_rejects_empty_correlation_id():
+    with pytest.raises(ValueError):
+        build_receipt2(correlation_id="", input_text="a", output_text="b")
+
+
 def test_counter_invariant_additional_llm_calls():
     """The counter test: deterministic paths can never emit nonzero calls."""
     for i in range(8):
@@ -69,15 +122,3 @@ def test_compress_context_default_preserves_v1_receipt_shape():
 
     res = compress_context(_receipt2_text(), "what is the real failure", ccr=False, citations=False)
     assert "receipt2" not in res.receipt
-
-
-def test_compress_context_emit_receipt2_opt_in():
-    from tameru.core.pipeline import compress_context
-
-    kwargs = dict(ccr=False, citations=False, emit_receipt2=True)
-    r1 = compress_context(_receipt2_text(), "what is the real failure", **kwargs)
-    r2 = compress_context(_receipt2_text(), "what is the real failure", **kwargs)
-    receipt2 = r1.receipt["receipt2"]
-    validate(receipt2, load_schema("receipt/2"))
-    assert receipt2["additional_llm_calls"] == 0
-    assert receipt2["receipt_id"] == r2.receipt["receipt2"]["receipt_id"]

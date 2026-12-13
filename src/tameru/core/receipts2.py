@@ -13,9 +13,11 @@ contracts enforced here rather than by convention:
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Iterable
 
-from ..model.records import Receipt, TokenCount
+from ..foundation.canonical_json import canonical_dumps
+from ..model.records import Receipt
 from .tokenizer import DEFAULT_TOKENIZER, TokenizerPort
 
 def content_digest(text: str) -> str:
@@ -40,16 +42,12 @@ def build_receipt2(
 
     The tokenizer port decides exactness: with the default port both counts
     are estimates; a host-injected exact tokenizer flips the flags without
-    any change here.
+    any change here. The assembled record is round-tripped through the
+    schema-validating constructor before returning, so a buggy or hostile
+    counter cannot smuggle an invalid receipt out under a valid claim.
     """
-    # receipt_id is content-derived, never sequenced: identical calls produce
-    # identical receipts (the engine determinism charter); distinct content
-    # yields distinct ids with digest strength.
-    stable = hashlib.sha256(
-        (correlation_id + "|" + content_digest(input_text) + "|" + content_digest(output_text)).encode("utf-8")
-    ).hexdigest()
-    return Receipt(
-        receipt_id="r" + stable[:24],
+    receipt = Receipt(
+        receipt_id="r-pending",
         correlation_id=correlation_id,
         input_digest=content_digest(input_text),
         output_digest=content_digest(output_text),
@@ -62,3 +60,12 @@ def build_receipt2(
         risk_summary=risk_summary,
         veto=veto,
     )
+    # receipt_id binds the complete receipt evidence: a canonical encoding
+    # of every field except the id itself — ids, reason codes, token
+    # provenance, risk and veto all move the digest, so two contradictory
+    # receipts can never share an id. Deterministic: identical calls
+    # produce identical receipts (the engine determinism charter).
+    body = receipt.to_dict()
+    body.pop("receipt_id")
+    stable = hashlib.sha256(canonical_dumps(body).encode("utf-8")).hexdigest()
+    return Receipt.from_dict(replace(receipt, receipt_id="r" + stable[:24]).to_dict())
