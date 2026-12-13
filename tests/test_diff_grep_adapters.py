@@ -353,6 +353,52 @@ class TestGrep:
         assert "src/m7.py  (20 matches)" in result.compressed_text
         assert "L19: needle123 constant" in result.compressed_text
 
+    def test_line_reference_stays_with_its_named_file(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines(
+            "\n".join(rows), "compare src/auth.py with src/cache.py:19", gap_marker=None
+        )
+        auth_section, cache_section = result.text.split("src/cache.py  (24 matches)", 1)
+        assert "L1: alpha beta" in auth_section
+        assert "L19: alpha beta" not in auth_section
+        assert "L19: alpha beta" in cache_section
+
+    def test_filename_token_is_not_a_line_reference(self):
+        rows = []
+        for path in ("src/lessons/l19.py", "src/other.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines("\n".join(rows), "what is in src/lessons/l19.py", gap_marker=None)
+        assert "L1: alpha beta" in result.text
+        assert "L8: alpha beta" in result.text
+        assert "L19: alpha beta" not in result.text
+
+    def test_uppercase_l_reference_selects_the_requested_row(self):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {line_no}: alpha beta" for line_no in range(1, 25))
+        result = adapt_grep_lines("\n".join(rows), "what is in src/auth.py L19", gap_marker=None)
+        assert "L19: alpha beta" in result.text
+        assert "L8: alpha beta" not in result.text
+
+    def test_path_line_range_keeps_each_requested_row(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines("\n".join(rows), "src/auth.py:19-21", gap_marker=None)
+        assert "L19: alpha beta" in result.text
+        assert "L20: alpha beta" in result.text
+        assert "L21: alpha beta" in result.text
+        assert "src/cache.py  (24 matches)\n  L19" not in result.text
+        columned = adapt_grep_lines("\n".join(rows), "src/auth.py:19:3", gap_marker=None)
+        assert "L19: alpha beta" in columned.text
+
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []
         for file_no in range(6):
