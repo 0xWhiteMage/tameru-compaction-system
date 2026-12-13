@@ -89,6 +89,7 @@ from ..trust.quarantine import (
 from ..trust.secrets import redact_secrets_in
 from ..trust.trust_lines import contains_secret
 from ..verification import kernel as verification
+from ..verification.gates import ResourceBudget, ResourceUsage
 
 
 class _FunctionalFailure(RuntimeError):
@@ -562,7 +563,13 @@ class ContextSession:
                 target_authorities=target_authorities,
                 pinned_targets=frozenset(
                     self._session_pins
-                    | {r.record_id for r in current_records if r.pinned}))
+                    | {r.record_id for r in current_records if r.pinned}),
+                auth_context=auth,
+                expected_scope=(self._scope.tenant, self._scope.branch),
+                resource_budget=ResourceBudget(),
+                resource_usage=ResourceUsage(
+                    payload_bytes=len(screened.encode("utf-8"))),
+                policy_digest=self._policy.digest())
         except ValidationFailure:
             return self._reject_decision(
                 auth, correlation_id=cid, input_digest=input_digest,
@@ -573,7 +580,7 @@ class ContextSession:
                 auth, correlation_id=cid, input_digest=input_digest,
                 reason=(outcome.reason_codes[0]
                         if outcome.reason_codes else "verification_failed"),
-                security=outcome.rejecting_gate == "V6",
+                security=outcome.security_reject,
                 extra_codes=outcome.reason_codes)
 
         # 6. C08 reduction with trusted context.
