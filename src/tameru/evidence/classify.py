@@ -57,23 +57,18 @@ def classify_line(line: str, *, detectors: "LineDetectors") -> str:
 
 
 def _default_is_credential(line: str) -> bool:
-    # kernel-side composition (C07 may not import C04 trust): secret literals
-    # plus the env-secret key shape — the detection basis the trust plane uses.
-    from ..analysis.directives import (
-        _ENV_SECRET_KEY_RE,
-        _SECRET_LITERALS_CASEFOLDED,
-        _env_is_sensitive,
-    )
-    folded = line.lower()
-    if any(lit in folded for lit in _SECRET_LITERALS_CASEFOLDED):
+    # kernel-side composition (C07 may not import C04 trust): the same
+    # credential screen the C01b outcome path applies — literals are a
+    # pre-filter, never proof; env assignments parse through _env_match.
+    import unicodedata
+
+    from ..analysis.directives import _env_is_sensitive, _env_match
+    from ..analysis.outcome import _OUTCOME_CRED_RE, _outcome_secret_hit
+    probe = line if line.isascii() else unicodedata.normalize("NFKC", line)
+    if _outcome_secret_hit(probe) or _OUTCOME_CRED_RE.search(probe):
         return True
-    match = _ENV_SECRET_KEY_RE.search(line)
-    if match is not None:
-        try:
-            return _env_is_sensitive(match.group(1), match.group(2))
-        except (IndexError, TypeError):
-            return True
-    return False
+    em = _env_match(probe)
+    return em is not None and _env_is_sensitive(em.group(1), em.group(2))
 
 
 def _default_is_instruction(line: str) -> bool:
@@ -97,8 +92,11 @@ def _default_is_decision(line: str) -> bool:
 
 
 def _default_is_fact(line: str) -> bool:
+    from ..analysis.outcome import _is_sink_noise
     stripped = line.strip()
     if not stripped or len(stripped) < 4:
+        return False
+    if _is_sink_noise(line):
         return False
     return not all(ch in "-=|{}[]()<>#*~ " for ch in stripped)
 
