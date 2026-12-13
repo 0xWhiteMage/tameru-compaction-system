@@ -26,11 +26,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from ..model.authority import Authority
-from ..model.records import StateDelta
-from ..model.validate import load_schema, validate, ValidationFailure
+from ..model.records import AuthContext, Receipt, StateDelta, TokenCount
+from ..model.validate import load_schema, validate
+
+if TYPE_CHECKING:
+    from .gates import (
+        DisclosureCheck,
+        ProvenanceCheck,
+        ResourceBudget,
+        ResourceUsage,
+        V5Budget,
+        V5Hook,
+    )
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -53,6 +63,21 @@ class PreparedTransaction:
     known_evidence: frozenset[str]
     target_authorities: dict[str, Authority]
     pinned_targets: frozenset[str] = frozenset()
+    # WP-P1-07 production context — all optional; supplying any of the
+    # security inputs (or ``production_gates``) switches ``verify`` to the
+    # full V0–V10 pipeline.
+    production_gates: bool = False
+    v5_hook: V5Hook | None = None
+    v5_budget: V5Budget | None = None
+    auth_context: AuthContext | None = None
+    expected_scope: tuple[str | None, str] | None = None
+    required_right: str = "commit"
+    revoked_principals: frozenset[str] = frozenset()
+    resource_budget: ResourceBudget | None = None
+    resource_usage: ResourceUsage | None = None
+    disclosure: DisclosureCheck | None = None
+    provenance: ProvenanceCheck | None = None
+    policy_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +88,14 @@ class VerificationOutcome:
     passed: bool
     rejecting_gate: str | None
     reason_codes: tuple[str, ...]
+    policy_digest: str | None = None
+
+    @property
+    def security_reject(self) -> bool:
+        """True iff the rejecting gate is service-held security (V6–V10)."""
+        from .gates import service_held_gates
+
+        return self.rejecting_gate in service_held_gates()
 
 
 def prepare(
@@ -72,6 +105,18 @@ def prepare(
     known_evidence: Iterable[str] = (),
     target_authorities: dict[str, Authority] | None = None,
     pinned_targets: Iterable[str] = (),
+    production_gates: bool = False,
+    v5_hook: V5Hook | None = None,
+    v5_budget: V5Budget | None = None,
+    auth_context: AuthContext | None = None,
+    expected_scope: tuple[str | None, str] | None = None,
+    required_right: str = "commit",
+    revoked_principals: Iterable[str] = (),
+    resource_budget: ResourceBudget | None = None,
+    resource_usage: ResourceUsage | None = None,
+    disclosure: DisclosureCheck | None = None,
+    provenance: ProvenanceCheck | None = None,
+    policy_digest: str | None = None,
 ) -> PreparedTransaction:
     """Validate the raw delta and freeze the evaluation context.
 
@@ -87,6 +132,18 @@ def prepare(
         known_evidence=frozenset(known_evidence),
         target_authorities=dict(target_authorities or {}),
         pinned_targets=frozenset(pinned_targets),
+        production_gates=production_gates,
+        v5_hook=v5_hook,
+        v5_budget=v5_budget,
+        auth_context=auth_context,
+        expected_scope=expected_scope,
+        required_right=required_right,
+        revoked_principals=frozenset(revoked_principals),
+        resource_budget=resource_budget,
+        resource_usage=resource_usage,
+        disclosure=disclosure,
+        provenance=provenance,
+        policy_digest=policy_digest,
     )
 
 
@@ -164,15 +221,45 @@ _GATES = (
 )
 
 
+# The fixed production order: V0–V4 functional, V5 bounded-semantic hook,
+# V6 hard authority veto, V7–V10 service-held security gates.
+_PRODUCTION_ORDER = (
+    "V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10")
+
+
+def _production_pipeline(prep: PreparedTransaction) -> bool:
+    """True when the full V0–V10 pipeline must run.
+
+    ``production_gates=True`` always does; otherwise any supplied security
+    input (v5 hook, auth context, resource budget, disclosure or provenance
+    check) switches the pipeline on. With none of them the historic
+    six-gate P0-07a tuple runs unchanged.
+    """
+    return prep.production_gates or any((
+        prep.v5_hook is not None,
+        prep.auth_context is not None,
+        prep.resource_budget is not None,
+        prep.disclosure is not None,
+        prep.provenance is not None,
+    ))
+
+
 def verify(prep: PreparedTransaction) -> VerificationOutcome:
     """Run gates in fixed order, stopping at the first rejection.
 
     The outcome is total and deterministic: identical prepared input always
     yields the identical verdict object.
     """
+    if _production_pipeline(prep):
+        from .gates import V5_V10_GATES
+
+        gate_fns = dict(_GATES) | dict(V5_V10_GATES)
+        gates = tuple((gid, gate_fns[gid]) for gid in _PRODUCTION_ORDER)
+    else:
+        gates = _GATES
     results: list[GateResult] = []
     rejecting: str | None = None
-    for gate_id, fn in _GATES:
+    for gate_id, fn in gates:
         result = fn(prep)
         results.append(result)
         if not result.passed:
@@ -183,6 +270,7 @@ def verify(prep: PreparedTransaction) -> VerificationOutcome:
     return VerificationOutcome(
         gates=tuple(results), passed=passed,
         rejecting_gate=rejecting, reason_codes=codes,
+        policy_digest=prep.policy_digest,
     )
 
 
@@ -204,10 +292,14 @@ def to_commit(
 
     from ..foundation.canonical_json import canonical_bytes
 
-    decision_digest = hashlib.sha256(canonical_bytes({
+    digest_input: dict[str, Any] = {
         "delta_id": prep.delta.delta_id,
         "gates": [[g.gate, g.passed, g.reason] for g in outcome.gates],
-    })).hexdigest()
+    }
+    if prep.policy_digest is not None:
+        # the commit is cryptographically bound to the policy in force
+        digest_input["policy_digest"] = prep.policy_digest
+    decision_digest = hashlib.sha256(canonical_bytes(digest_input)).hexdigest()
     request = {
         "schema": "tameru.commit-request/1",
         "commit_id": "c" + decision_digest[:24],
@@ -220,3 +312,39 @@ def to_commit(
     }
     validate(request, load_schema("commit-request/1"))
     return request
+
+
+def build_receipt(
+    prep: PreparedTransaction,
+    outcome: VerificationOutcome,
+    *,
+    correlation_id: str,
+    input_digest: str,
+    output_digest: str,
+    tokens_before: int = 0,
+    tokens_after: int = 0,
+) -> Receipt:
+    """Total receipt for one verified transaction (receipt/2 shape).
+
+    Every outcome — pass or reject — yields a receipt: the non-``ok`` gate
+    reasons lead ``reason_codes``, followed by the ``gates:`` stamp (ids of
+    the gates that passed, in order) and, when the transaction carried a
+    policy digest, the ``policy:`` stamp binding the receipt to it. A
+    security-gate rejection sets ``veto``.
+    """
+    codes = list(outcome.reason_codes)
+    codes.append("gates:" + ",".join(
+        g.gate for g in outcome.gates if g.passed))
+    if prep.policy_digest is not None:
+        codes.append("policy:" + prep.policy_digest[:16])
+    cid = correlation_id[:100]
+    return Receipt(
+        receipt_id=f"rcpt:{cid}:{input_digest[:16]}"[:128],
+        correlation_id=cid[:128],
+        input_digest=input_digest,
+        output_digest=output_digest,
+        tokens_before=TokenCount(
+            value=tokens_before, exact=False, source="estimate:v1"),
+        tokens_after=TokenCount(
+            value=tokens_after, exact=False, source="estimate:v1"),
+        reason_codes=tuple(codes), veto=outcome.security_reject)
