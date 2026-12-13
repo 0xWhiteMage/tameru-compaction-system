@@ -388,8 +388,13 @@ def _is_directive_line_uncached(line: str) -> bool:
         # "instructions" becomes "ignorerinstructions"), which closes the XL
         # verb boundary; retry with each Cf as a word boundary, mirroring the
         # trust classifier's spaced variant. Either positive is a detection.
+        # U+00AD SOFT HYPHEN is the exception: it is an intra-word hyphenation
+        # mark, so spacing it would split honest words ("ignora\u00admos" ->
+        # "ignora mos") and flag real diagnostics as directives.
         xl_spaced = "".join(
-            " " if unicodedata.category(ch) == "Cf" else ch
+            ""
+            if ch == "\u00ad"
+            else " " if unicodedata.category(ch) == "Cf" else ch
             for ch in unicodedata.normalize("NFKC", line)
         )
         xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_spaced) is not None
