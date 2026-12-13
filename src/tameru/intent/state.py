@@ -63,6 +63,24 @@ class Conflict:
 
 
 @dataclass(frozen=True)
+class HandoffCheckpoint:
+    """Materialised candidate for cross-harness transfer (WP-P1-01b).
+
+    Carries only portable intent: current and historical records minus
+    ``permission_ref`` (host-local grants never cross harnesses), plus
+    conflicts, lineage and parent coordinates. Host worktree state and
+    provider-specific state are excluded by construction.
+    """
+
+    branch: str
+    revision: int
+    records: tuple[IntentRecord, ...]
+    conflicts: tuple[Conflict, ...]
+    lineage: tuple[str, ...]
+    parents: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
 class IntentState:
     """The materialised canonical state a checkpoint points at."""
 
@@ -72,6 +90,10 @@ class IntentState:
     conflicts: tuple[Conflict, ...] = ()
     applied_delta_ids: frozenset[str] = frozenset()
     lineage: tuple[str, ...] = ("main",)
+    needs_clarification: bool = False
+    revoked_permissions: frozenset[str] = frozenset()
+    gc_roots: tuple[str, ...] = ()
+    parents: tuple[tuple[str, int], ...] = ()
 
     def record(self, record_id: str) -> IntentRecord | None:
         for r in self.records:
@@ -81,9 +103,17 @@ class IntentState:
 
     def with_revision(self, records: tuple[IntentRecord, ...],
                       conflicts: tuple[Conflict, ...],
-                      applied: frozenset[str]) -> "IntentState":
+                      applied: frozenset[str], *,
+                      needs_clarification: bool = False,
+                      revoked_permissions: frozenset[str] | None = None,
+                      gc_roots: tuple[str, ...] | None = None) -> "IntentState":
         return IntentState(
             branch=self.branch, revision=self.revision + 1,
             records=records, conflicts=conflicts,
             applied_delta_ids=applied, lineage=self.lineage,
+            parents=((self.branch, self.revision),),
+            needs_clarification=self.needs_clarification or needs_clarification,
+            revoked_permissions=(self.revoked_permissions
+                                 if revoked_permissions is None else revoked_permissions),
+            gc_roots=self.gc_roots if gc_roots is None else gc_roots,
         )
