@@ -29,10 +29,16 @@
           "read",
           "write",
           "commit",
+          "blob_write",
+          "lease",
+          "delete",
+          "journal_compact",
+          "retention_apply",
+          "gc",
           "export",
           "import",
           "restore",
-          "gc",
+          "journal",
           "admin"
         ]
       }
