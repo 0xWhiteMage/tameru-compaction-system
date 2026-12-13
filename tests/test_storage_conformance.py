@@ -1,0 +1,360 @@
+"""WP-P1-02 conformance runner: replays the language-neutral storage vectors.
+
+``src/tameru/storage/conformance/vectors.json`` is the single source of truth
+other harnesses (Hermes host route, DSH TypeScript, tameru-store Rust) replay
+through their own runners. This file interprets the versioned step notation:
+
+* ``principals`` mint ``AuthContext``s via ``tests/support/auth.py`` (or an
+  inline ``auth`` object per step);
+* ``"$name"`` / ``"$name.field"`` references previously saved step results;
+* ``"sha256:<text>"`` expands to the hex SHA-256 of ``<text>`` (UTF-8) so
+  digests stay compact and deterministic in every language;
+* ``expect`` asserts the closed outcome vocabulary — ``rejected`` with a
+  ``reason`` (plus optional ``detail``/``missing_right``), ``committed``,
+  ``blob``, ``bytes``, ``lease``, ``checkpoint``, ``heads``, ``journal_page``,
+  ``snapshot_handle``, ``export_id``, ``export_page``, ``usage``,
+  ``gc_report``, ``retention``, ``bool``, ``int`` or ``ok``.
+"""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import tameru.storage
+from support.auth import mint_auth
+from support.durable_store import InjectedCrash, SimulatedDurableStore
+from tameru.foundation.digest import sha256_canonical, sha256_text
+from tameru.model.records import Checkpoint
+from tameru.storage import (
+    BlobPolicy,
+    Committed,
+    JournalPage,
+    Lease,
+    Rejected,
+    RetentionPolicy,
+    ScopeKey,
+    SnapshotHandle,
+    StoreCommitRequest,
+)
+from tameru.storage.memory import MemoryStore
+
+VECTORS_PATH = (
+    Path(tameru.storage.__file__).with_name("conformance") / "vectors.json"
+)
+
+_FULL_RIGHTS = [
+    "read", "write", "commit", "blob_write", "lease", "delete",
+    "journal_compact", "retention_apply", "gc", "export", "import",
+    "restore", "journal", "admin",
+]
+
+
+def _vectors() -> list[dict[str, Any]]:
+    doc = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+    assert doc["schema"] == "tameru.storage-conformance/1"
+    return list(doc["vectors"])
+
+
+def _resolve(value: Any, vars_: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        if value.startswith("$"):
+            parts = value[1:].split(".")
+            obj: Any = vars_[parts[0]]
+            for part in parts[1:]:
+                obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
+            return obj
+        if value.startswith("sha256:"):
+            return sha256_text(value[len("sha256:"):])
+        return value
+    if isinstance(value, dict):
+        return {k: _resolve(v, vars_) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve(v, vars_) for v in value]
+    return value
+
+
+def _scope(d: dict[str, Any]) -> ScopeKey:
+    return ScopeKey(
+        tenant=d.get("tenant"), branch=d["branch"],
+        session=d.get("session", "default"),
+    )
+
+
+def _auth(step: dict[str, Any], principals: dict[str, Any]) -> Any:
+    spec = step.get("auth", "full")
+    if isinstance(spec, str):
+        spec = principals.get(spec, {"principal": spec, "rights": _FULL_RIGHTS,
+                                     "branch": "main"})
+    return mint_auth(
+        principal=spec["principal"], rights=spec.get("rights", _FULL_RIGHTS),
+        branch=spec.get("branch", "main"), tenant=spec.get("tenant"),
+        epoch=spec.get("epoch", 1),
+    )
+
+
+def _bytes_of(value: Any) -> bytes:
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if isinstance(value, dict):
+        if "hex" in value:
+            return bytes.fromhex(value["hex"])
+        if "b64" in value:
+            return base64.b64decode(value["b64"])
+    raise AssertionError(f"bad bytes literal: {value!r}")
+
+
+def _commit_request(d: dict[str, Any]) -> StoreCommitRequest:
+    cp_d = dict(d["checkpoint"])
+    cp_d.setdefault("schema", "tameru.checkpoint/1")
+    cp = Checkpoint.from_dict(cp_d)
+    payload = d.get("payload_digest_override")
+    if payload is None:
+        payload = sha256_canonical(cp.to_dict())
+    return StoreCommitRequest(
+        commit_id=d["commit_id"], idempotency_key=d["idempotency_key"],
+        scope=_scope(d["scope"]), branch=d["branch"],
+        parent_revision=d.get("parent_revision"),
+        parent_digest=d.get("parent_digest"), checkpoint=cp,
+        payload_digest=payload, lease_epoch=d["lease_epoch"],
+        policy_epoch=d["policy_epoch"],
+        referenced_blobs=tuple(d.get("referenced_blobs", ())),
+        is_fork=d.get("is_fork", False),
+        fork_parent_branch=d.get("fork_parent_branch"),
+        merged_branches=tuple(d.get("merged_branches", ())),
+    )
+
+
+def _expect(result: Any, expect: dict[str, Any]) -> None:
+    kind = expect["type"]
+    if kind == "rejected":
+        assert isinstance(result, Rejected), f"expected Rejected, got {result!r}"
+        assert result.reason == expect["reason"], (
+            f"reason {result.reason!r} != {expect['reason']!r} ({result.detail})")
+        if "detail" in expect:
+            assert result.detail == expect["detail"], (
+                f"detail {result.detail!r} != {expect['detail']!r}")
+        if "missing_right" in expect:
+            assert result.missing_right == expect["missing_right"]
+        return
+    assert not isinstance(result, Rejected), f"unexpected Rejected: {result!r}"
+    if kind == "committed":
+        assert isinstance(result, Committed)
+        if "revision" in expect:
+            assert result.revision == expect["revision"]
+        if "deduplicated" in expect:
+            assert result.deduplicated is expect["deduplicated"]
+        if "journal_seq" in expect:
+            assert result.journal_seq == expect["journal_seq"]
+    elif kind == "blob":
+        from tameru.storage import BlobRef
+
+        assert isinstance(result, BlobRef)
+        if "size_bytes" in expect:
+            assert result.size_bytes == expect["size_bytes"]
+        if "ref_id" in expect:
+            assert result.ref_id == expect["ref_id"]
+    elif kind == "bytes":
+        assert isinstance(result, bytes)
+        assert result == _bytes_of(expect["data"])
+    elif kind == "lease":
+        assert isinstance(result, Lease)
+        if "epoch" in expect:
+            assert result.epoch == expect["epoch"]
+        if "holder" in expect:
+            assert result.holder == expect["holder"]
+    elif kind == "checkpoint":
+        assert isinstance(result, Checkpoint)
+        if "state_digest" in expect:
+            assert result.state_digest == expect["state_digest"]
+        if "checkpoint_id" in expect:
+            assert result.checkpoint_id == expect["checkpoint_id"]
+    elif kind == "heads":
+        assert isinstance(result, dict)
+        assert sorted(result) == expect["branches"]
+        for branch, digest in expect.get("state_digests", {}).items():
+            assert result[branch].state_digest == digest
+    elif kind == "journal_page":
+        assert isinstance(result, JournalPage)
+        assert len(result.entries) == expect["count"]
+        if "next_since" in expect:
+            assert result.next_since == expect["next_since"]
+    elif kind == "snapshot_handle":
+        assert isinstance(result, SnapshotHandle)
+    elif kind == "export_id":
+        assert isinstance(result, str) and result
+    elif kind == "export_page":
+        from tameru.storage import ExportPage
+
+        assert isinstance(result, ExportPage)
+        if "count" in expect:
+            assert len(result.checkpoints) == expect["count"]
+        if "done" in expect:
+            assert result.done is expect["done"]
+        if "next_cursor" in expect:
+            assert result.next_cursor == expect["next_cursor"]
+    elif kind == "usage":
+        from tameru.storage import Usage
+
+        assert isinstance(result, Usage)
+        for field_name in ("bytes_used", "bytes_quota", "blob_count",
+                           "checkpoint_count", "open_snapshots",
+                           "open_exports"):
+            if field_name in expect:
+                assert getattr(result, field_name) == expect[field_name]
+    elif kind == "gc_report":
+        from tameru.storage import GCReport
+
+        assert isinstance(result, GCReport)
+        for field_name in ("reclaimed_blobs", "reclaimed_bytes",
+                           "retained_roots"):
+            if field_name in expect:
+                assert getattr(result, field_name) == expect[field_name]
+    elif kind == "retention":
+        assert isinstance(result, RetentionPolicy)
+        if "policy_epoch" in expect:
+            assert result.policy_epoch == expect["policy_epoch"]
+    elif kind == "bool":
+        assert result is expect["value"]
+    elif kind == "int":
+        assert result == expect["value"]
+    elif kind == "ok":
+        pass
+    else:
+        raise AssertionError(f"unknown expect type: {kind!r}")
+
+
+def _run_step(store: Any, step: dict[str, Any], ctx: dict[str, Any]) -> None:
+    resolved = _resolve(step, ctx["vars"])
+    op = resolved["op"]
+    auth = _auth(resolved, ctx["principals"])
+    expect = resolved.get("expect", {"type": "ok"})
+
+    def call() -> Any:
+        if op == "put_blob":
+            policy = resolved.get("policy")
+            return store.put_blob(
+                auth, _scope(resolved["scope"]), _bytes_of(resolved["data"]),
+                BlobPolicy(**policy) if policy else None)
+        if op == "read_range":
+            return store.read_range(
+                auth, resolved["ref"], resolved.get("start", 0),
+                resolved.get("end"),
+                pin_parent_digest=resolved.get("pin_parent_digest"))
+        if op == "commit":
+            return store.commit(auth, _commit_request(resolved["request"]))
+        if op == "get_checkpoint":
+            return store.get_checkpoint(
+                auth, _scope(resolved["scope"]), resolved.get("rev"),
+                pin_parent_digest=resolved.get("pin_parent_digest"))
+        if op == "journal":
+            return store.journal(
+                auth, _scope(resolved["scope"]), resolved.get("since", 0),
+                resolved.get("page_limit", 50))
+        if op == "journal_compact":
+            return store.journal_compact(
+                auth, _scope(resolved["scope"]),
+                resolved["through_revision"])
+        if op == "acquire_lease":
+            return store.acquire_lease(
+                auth, _scope(resolved["scope"]),
+                resolved.get("ttl_seconds", 30.0))
+        if op == "renew_lease":
+            return store.renew_lease(
+                auth, _scope(resolved["scope"]), resolved["epoch"],
+                resolved.get("ttl_seconds", 30.0))
+        if op == "release_lease":
+            return store.release_lease(
+                auth, _scope(resolved["scope"]), resolved["epoch"])
+        if op == "delete":
+            return store.delete(auth, resolved["ref"])
+        if op == "gc":
+            return store.gc(
+                auth, _scope(resolved["scope"]),
+                frozenset(resolved.get("live_refs", ())))
+        if op == "snapshot":
+            return store.snapshot(auth, _scope(resolved["scope"]))
+        if op == "close_snapshot":
+            return store.close_snapshot(auth, resolved["snapshot_id"])
+        if op == "heads":
+            return store.heads(auth, _scope(resolved["scope"]))
+        if op == "usage":
+            return store.usage(auth, _scope(resolved["scope"]))
+        if op == "begin_export":
+            return store.begin_export(auth, _scope(resolved["scope"]))
+        if op == "read_export_page":
+            return store.read_export_page(
+                auth, resolved["export_id"], resolved.get("cursor", 0),
+                resolved.get("page_limit", 50))
+        if op == "close_export":
+            return store.close_export(auth, resolved["export_id"])
+        if op == "apply_retention":
+            return store.apply_retention(
+                auth, _scope(resolved["scope"]),
+                RetentionPolicy(**resolved["policy"]))
+        if op == "advance_clock":
+            ctx["clock"][0] += resolved["seconds"]
+            return True
+        if op == "revoke_principal":
+            store.revoke_principal(resolved["principal"])
+            return True
+        if op == "inject_fault":
+            store.fail_next_at = resolved["at"]
+            return True
+        if op == "restart":
+            ctx["store"] = store.restart()
+            return True
+        if op == "corrupt_blob":
+            blob = store._blobs[resolved["ref"]]
+            data = bytearray(blob.data)
+            data[0] ^= 0xFF
+            blob.data = bytes(data)
+            return True
+        raise AssertionError(f"unknown op: {op!r}")
+
+    if expect.get("type") == "crash":
+        with pytest.raises(InjectedCrash):
+            call()
+    else:
+        result = call()
+        _expect(result, expect)
+        if "save" in resolved:
+            ctx["vars"][resolved["save"]] = result
+
+
+def _make_store(profile: str, clock: list[float],
+                cfg: dict[str, Any]) -> Any:
+    kwargs = dict(cfg.get("store", {}))
+    if profile == "volatile":
+        return MemoryStore(clock=lambda: clock[0], **kwargs)
+    if profile == "durable_fenced":
+        return SimulatedDurableStore(
+            bytearray(), clock=lambda: clock[0], **kwargs)
+    raise AssertionError(f"no runner for profile {profile!r}")
+
+
+_CASES = [
+    (v, p)
+    for v in _vectors()
+    for p in v["profiles"]
+]
+
+
+@pytest.mark.parametrize(
+    "vector,profile", _CASES,
+    ids=[f"{v['id']}[{p}]" for v, p in _CASES],
+)
+def test_storage_conformance_vector(vector: dict[str, Any],
+                                    profile: str) -> None:
+    clock = [0.0]
+    ctx: dict[str, Any] = {
+        "clock": clock,
+        "store": _make_store(profile, clock, vector),
+        "vars": {},
+        "principals": vector.get("principals", {}),
+    }
+    for step in vector["steps"]:
+        _run_step(ctx["store"], step, ctx)
