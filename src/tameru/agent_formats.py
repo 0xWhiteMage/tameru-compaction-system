@@ -1098,6 +1098,8 @@ def adapt_grep_lines(
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
+                    if path_hit and orient:
+                        any_hit[0] = True
                 for i, r in enumerate(recs):
                     if r.text in protected_bodies:
                         keep[i] = True

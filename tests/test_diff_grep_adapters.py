@@ -317,6 +317,17 @@ class TestGrep:
         assert "handler_7" in result.text
         assert "handler_8" not in result.text
 
+    def test_named_grouped_file_survives_engine_entry_point(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = compress_context("\n".join(rows), "what is in src/m7.py", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m7.py  (1 match)" in result.compressed_text
+        assert "handler_7" in result.compressed_text
+        assert "handler_8" not in result.compressed_text
+
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []
         for file_no in range(6):
