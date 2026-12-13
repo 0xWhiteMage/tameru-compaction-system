@@ -31,3 +31,22 @@ def test_import_surface_matches_baseline():
 def test_baseline_is_sorted_deterministic_json():
     text = BASELINE.read_text(encoding="utf-8")
     assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
+
+
+def test_assert_identical_fails_on_layered_root_drift(tmp_path):
+    """Negative harness check: a layered root that existed in the flat
+    baseline keeps its name-set contract — dropping a recorded name from
+    tameru.transcript's baseline entry must fail the comparison, proving
+    the root is not skipped as layered growth."""
+    baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
+    public = baseline["modules"]["tameru.transcript"]["public"]
+    victim = public[0]
+    baseline["modules"]["tameru.transcript"]["public"] = [n for n in public if n != victim]
+    doctored = tmp_path / "baseline.json"
+    doctored.write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--assert-identical", str(doctored)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "tameru.transcript" in proc.stderr and victim in proc.stderr

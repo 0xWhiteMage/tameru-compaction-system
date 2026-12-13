@@ -102,11 +102,29 @@ def main(argv: list[str] | None = None) -> int:
         def is_layered(dotted: str) -> bool:
             return any(dotted == pkg or dotted.startswith(pkg + ".") for pkg in layered)
 
-        viol: list[str] = []
         before_mods = baseline.get("modules", {})
         after_mods = snap.get("modules", {})
+
+        # A layered root that exists in the frozen flat baseline keeps its
+        # name-set contract: the flat module's surface must survive the
+        # package conversion. Only strict descendants (new modules), owner
+        # moves, and roots absent from the baseline are exempt as growth.
+        def exempt(dotted: str) -> bool:
+            return is_layered(dotted) and not (dotted in layered and dotted in before_mods)
+
+        # Names a layered root gains purely by exposing a new descendant
+        # module are layered growth, not surface additions.
+        def descendant_attrs(dotted: str) -> set[str]:
+            prefix = dotted + "."
+            return {
+                m[len(prefix):].split(".", 1)[0]
+                for m in after_mods
+                if m.startswith(prefix)
+            }
+
+        viol: list[str] = []
         for dotted in sorted(set(before_mods) | set(after_mods)):
-            if is_layered(dotted):
+            if exempt(dotted):
                 continue  # layered growth is the exercise itself
             if dotted not in before_mods:
                 viol.append(f"{dotted}: new module outside the layered packages")
@@ -115,10 +133,13 @@ def main(argv: list[str] | None = None) -> int:
                 viol.append(f"{dotted}: module missing")
                 continue
             b, a = before_mods[dotted], after_mods[dotted]
+            allowed_added = descendant_attrs(dotted) if dotted in layered else set()
             for key in ("public", "private"):
                 added = sorted(set(a.get(key, [])) - set(b.get(key, [])))
                 removed = sorted(set(b.get(key, [])) - set(a.get(key, [])))
                 for n in added:
+                    if n in allowed_added:
+                        continue
                     viol.append(f"{dotted}: +{n} (added {key[:-1]} in flat surface)")
                 for n in removed:
                     viol.append(f"{dotted}: -{n} (removed {key[:-1]} from flat surface)")
