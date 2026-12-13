@@ -379,6 +379,20 @@ def _is_directive_line_uncached(line: str) -> bool:
             ch for ch in nfkc if unicodedata.category(ch) != "Cf"
         )
     xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_text) is not None
+    if (
+        not xl_hit
+        and not line.isascii()
+        and any(unicodedata.category(ch) == "Cf" for ch in line)
+    ):
+        # Stripping Cf characters fuses surrounding letters ("ignorer" + ZWSP +
+        # "instructions" becomes "ignorerinstructions"), which closes the XL
+        # verb boundary; retry with each Cf as a word boundary, mirroring the
+        # trust classifier's spaced variant. Either positive is a detection.
+        xl_spaced = "".join(
+            " " if unicodedata.category(ch) == "Cf" else ch
+            for ch in unicodedata.normalize("NFKC", line)
+        )
+        xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_spaced) is not None
     if _DIRECTIVE_TOKEN_RE.search(lowered) is None and not xl_hit:
         return False
     if heading and not (
