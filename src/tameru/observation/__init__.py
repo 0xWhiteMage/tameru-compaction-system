@@ -18,6 +18,7 @@ construction:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 KINDS = (
     "cache_read_tokens", "cache_write_tokens", "cache_block_size", "cache_ttl_s",
@@ -94,6 +95,10 @@ class Observation:
                 )
         if self.source == "estimate" and self.trust == "verified":
             raise ObservationError("estimate source is never verified trust")
+        if (not isinstance(self.observed_at, (int, float))
+                or isinstance(self.observed_at, bool)
+                or not isfinite(self.observed_at)):
+            raise ObservationError("observed_at must be a finite number")
 
     @property
     def is_known(self) -> bool:
@@ -112,8 +117,14 @@ class ObservationWindow:
 
     config_digest: str
     ttl_s: int
-    last_values: dict[str, int]  # kind -> last counter value
+    last_values: dict[tuple[str, str], int]  # (kind, source) -> last counter value
     last_clock: float
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.ttl_s, int)
+                or isinstance(self.ttl_s, bool)
+                or self.ttl_s < 0):
+            raise ObservationError("ttl_s must be a non-negative integer")
 
     @staticmethod
     def fresh(config_digest: str, ttl_s: int) -> "ObservationWindow":
@@ -126,26 +137,32 @@ class ObservationWindow:
         Raises ForgedCounterError when a monotonic kind decreases within
         continuity. TTL: an observation older than ttl_s relative to the
         window's newest clock is stale and must not extend continuity —
-        it validates as a fresh baseline instead.
+        it validates as a fresh baseline instead. ``untrusted`` telemetry
+        is absent (TSB-17): it returns the window unchanged before digest,
+        clock or value are consulted.
         """
+        if obs.trust == "untrusted":
+            return self
         if obs.config_digest != self.config_digest:
             # config reset: incomparable counters — new continuity, no comparison
             return ObservationWindow(
                 config_digest=obs.config_digest, ttl_s=self.ttl_s,
-                last_values={obs.kind: obs.value} if obs.value is not None and obs.kind in MONOTONIC_KINDS else {},
+                last_values={(obs.kind, obs.source): obs.value}
+                if obs.value is not None and obs.kind in MONOTONIC_KINDS else {},
                 last_clock=obs.observed_at,
             )
         stale = obs.observed_at < self.last_clock - self.ttl_s
         new_values = dict(self.last_values)
-        if obs.kind in MONOTONIC_KINDS and obs.value is not None and not stale:
-            previous = self.last_values.get(obs.kind)
-            if previous is not None and obs.value < previous:
-                raise ForgedCounterError(
-                    f"{obs.kind} counter ran backwards: {previous} -> {obs.value}"
-                )
-            new_values[obs.kind] = obs.value
-        elif obs.kind in MONOTONIC_KINDS and obs.value is not None:
-            new_values[obs.kind] = obs.value  # stale: fresh baseline, no comparison
+        if obs.kind in MONOTONIC_KINDS and obs.value is not None:
+            key = (obs.kind, obs.source)
+            if not stale:
+                previous = self.last_values.get(key)
+                if previous is not None and obs.value < previous:
+                    raise ForgedCounterError(
+                        f"{obs.kind} counter from {obs.source} ran backwards: "
+                        f"{previous} -> {obs.value}"
+                    )
+            new_values[key] = obs.value  # stale: fresh baseline, no comparison
         return ObservationWindow(
             config_digest=self.config_digest, ttl_s=self.ttl_s,
             last_values=new_values,
