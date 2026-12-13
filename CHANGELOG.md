@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Added `scripts/vendor_manifest.py` and the `tameru.vendor-manifest/1` schema (`schemas/tameru.vendor-manifest/1.json`): deterministic generation of a vendored-file inventory keyed by relative path with SHA-256 over LF-normalised bytes, `host-embedded`/`full` export profiles, host-owned `__init__.py`/`VENDORED.json` entries outside digest parity, a versioned module→component map slot, a parseable provenance label, and a recall denylist (`scripts/vendor_denylist.json`). `verify` checks a vendored directory strictly — missing, drifted or extra files, symlinks, unsafe paths, case-colliding or duplicate entries, a doctored digest and denylisted versions are all reported. `check-version` proves `__init__.py`, `compress_context` and `pyproject.toml` state one version and that it round-trips through the release-tag mapping.
+
 ### Fixed
 - Fixed: failure lines whose value merely starts with `null` or `false` (such as `WARNING: null value encountered`) kept their error classification instead of being stripped as inert zero-count fields, so genuine warnings and errors survive log and table compaction with their context.
 
@@ -54,6 +57,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fix: uppercase severity boolean lines outside YAML mappings, such as `DEBUG: false`, are treated as ambiguous log boundaries, so they cannot enable supersession deletion of independent readings, while indented scalar keys inside YAML mappings remain configuration evidence, per-event telemetry fields cannot independently prove or corroborate a settings scope, fenced examples cannot create outer-scope log boundaries, and fence markers followed by text do not close the fence.
 - Fix: YAML block-scalar contents remain data rather than settings evidence, an opening scalar cannot corrupt later mapping state, scalar text keeps an otherwise superseded block alive, and a telemetry-named block-scalar header under a bracketed log/INI heading cannot confirm ambiguous spaced readings as configuration.
 - Fix: Preserve independent YAML list and block-scalar values through final reassignment filtering, and do not use generic log scalar headers to confirm settings.
+- Fix: uppercase `DEBUG: true`/`false` scalar settings no longer close configuration scope.
+- Fix: a forecast step with no eligible demotions stays a no-op instead of recording an action that could reset host hysteresis.
 - Fix: YAML supersession tracks full mapping paths plus occurrence identity, preventing a stale header from being restored inside a same-named mapping in another branch.
 - Fix: comment-only unset settings such as `key = ; note` are no longer candidates for line-level supersession deletion, preserving operator notes that never assigned a value.
 - Fix: bracketed hexadecimal log tags with same-line message text no longer count as malformed JSON array rows, while closed or comma-continued malformed hexadecimal arrays still preserve fail-open evidence, including forms with spaces or tabs before array punctuation or a missing separator inside the brackets; carriage returns remain line boundaries there and in numeric/nonfinite array classifiers, the log-tag exception inspects only the same physical line, and the exhausted-budget lookahead checks later line-leading array candidates lexically across CR, LF, and CRLF boundaries with the same leading-whitespace handling as the shared suffix classifier, so malformed arrays cannot be hidden by following lines or an intervening log tag.
@@ -139,6 +144,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Refactored
 - Refactor: compression-scoped supersession scans share cached results, format detection uses one non-runner registry, and dead TOML replay helpers are removed; output is byte-identical on the golden corpus.
+- Perf: repeated pure line analyses are shared within each compression, runner and template scans are memoised, restore/floor document analyses are deferred until needed, and lowercase blocks skip entity extraction; golden-corpus output remains byte-identical.
+- Fix: directive screening recognises role-switch and authority vocabulary embedded after source returns, and recognised test runner detection is memoised across compressions.
 - Cleanup: share one compiled WARN/WARNING token pattern across evidence, weak-failure and isolated-warning detection without changing matching behavior.
 - Cleanup: remove unused gutter and summary-count helpers, an unused host-prefix constant and a redundant import; public package exports are unchanged.
 - Refactor: table outlier selection reuses each column for categorical and numeric analysis, counts low-cardinality values once, and reuses static table, scoring, bridge-name and transcript-word regexes without changing output.

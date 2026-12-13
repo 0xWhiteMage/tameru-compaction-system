@@ -234,10 +234,12 @@ def content_key(version: str, name: str, text: str, extra: tuple = ()) -> str:
 CACHE = ContentCache(stable_weight=True)
 
 
-def content_memo(name: str, *, max_chars: int | None = None, version: Any = ""):
+def content_memo(name: str, *, max_chars: int | None = None, version: Any = "", cache_strings: bool = False):
     """Decorator: cache ``fn(text, *extra)`` in ``CACHE`` under a ``content_key`` digest.
 
     Texts longer than ``max_chars`` bypass the cache (same bound the old memos had).
+    String results are not cached by default because some analyses return large text;
+    ``cache_strings`` is for small immutable results such as classifier names.
     ``version`` may be a string or a zero-arg callable (for lazy ``ENGINE_VERSION`` lookups
     in modules ``compress_context`` itself imports). The wrapper's ``cache_clear``
     clears the whole shared ``CACHE``, not just this analysis."""
@@ -252,7 +254,7 @@ def content_memo(name: str, *, max_chars: int | None = None, version: Any = ""):
             hit = CACHE.get(key)
             if hit is _MISS:
                 hit = fn(text, *extra)
-                if not isinstance(hit, str):
+                if cache_strings or not isinstance(hit, str):
                     CACHE.set(key, hit)
             return hit
 

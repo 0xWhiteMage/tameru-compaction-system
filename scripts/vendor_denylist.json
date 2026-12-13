@@ -1,0 +1,5 @@
+{
+  "schema": "tameru.vendor-denylist/1",
+  "comment": "Recalled engine versions. An entry here fails vendor manifest verification and makes sync_to_harness.py refuse to sync. kind: version | provenance_label | commit.",
+  "entries": []
+}

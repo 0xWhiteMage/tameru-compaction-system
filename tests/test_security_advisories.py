@@ -3,7 +3,6 @@ GHSA-rx84, GHSA-g6pw, GHSA-q4j2). Each test names the report it pins."""
 
 import json
 import os
-import pathlib
 import stat
 import time
 
@@ -37,7 +36,7 @@ def test_env_password_with_crlf_is_screened(tmp_path):
         text = nl.join(env) + nl
         assert contains_secret(text), nl
         ccr = tmp_path / ("c_lf" if nl == "\n" else "c_crlf")
-        r = compress_context(text, "what is DB_HOST?", ccr_dir=ccr)
+        compress_context(text, "what is DB_HOST?", ccr_dir=ccr)
         stored = ccr.exists() and any(
             "correct_horse" in f.read_text() for f in ccr.glob("*.json")
         )

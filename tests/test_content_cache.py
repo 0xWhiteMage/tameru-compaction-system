@@ -497,7 +497,7 @@ def test_huge_error_sample_respects_record_block_limit():
     # the byte budget full of them must not turn the sample into a block-limit
     # fail-open, even though thousands still fit.
     from tameru.compress_context import (
-        _HUGE_EDGE_CHARS, _HUGE_ERR_CHARS, _huge_sample, segment_blocks,
+        _HUGE_EDGE_CHARS, _huge_sample, segment_blocks,
     )
     from tameru.industrial import IndustrialLimits
 
@@ -589,7 +589,7 @@ def test_huge_grouped_errors_are_not_thinned_when_they_fit():
 
 
 def test_huge_uneven_edges_share_the_line_budget():
-    from tameru.compress_context import _HUGE_CHARS, _HUGE_EDGE_CHARS, _huge_sample, _line_count
+    from tameru.compress_context import _HUGE_CHARS, _HUGE_EDGE_CHARS, _huge_sample
 
     edge_line = "edge=" + "e" * 140
     edge_unit = edge_line + "\n"

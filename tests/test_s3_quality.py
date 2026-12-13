@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
+from types import SimpleNamespace
 
 from benchmarks.engine_bench import s3_quality as s3
 

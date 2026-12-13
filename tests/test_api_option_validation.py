@@ -273,7 +273,7 @@ def test_plan_item_rejects_negative_sizes():
     negative — the remnant reads as more saved than exists and predicted
     totals go negative instead of failing loudly."""
     from tameru.plan import PlanItem, Candidate
-    cand = Candidate(compressed_chars=10, tokens_saved=90, confidence=0.9,
+    Candidate(compressed_chars=10, tokens_saved=90, confidence=0.9,
                      fail_open=False, risk="low", fingerprints_ok=True)
     with pytest.raises(ValueError, match="nonnegative"):
         PlanItem(id="i", position=0, tokens=-1, chars=100)

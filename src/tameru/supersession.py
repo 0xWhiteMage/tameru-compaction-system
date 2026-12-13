@@ -997,6 +997,28 @@ def _scan_cached(kind: str, key, compute):
     return cache[cache_key]
 
 
+_BOOL_SCAN_BITS = {
+    "directive": (1, 2),
+    "trust": (4, 8),
+    "error": (16, 32),
+}
+
+
+def _scan_bool_cached(kind: str, key: str, compute):
+    cache = _SCAN_CACHE.get()
+    if cache is None:
+        return compute()
+    present, truthy = _BOOL_SCAN_BITS[kind]
+    entry = cache.get(key, 0)
+    if entry & present:
+        return bool(entry & truthy)
+    result = compute()
+    # Generic scan entries use tuple keys, so the raw line cannot collide
+    # with them. One integer per line holds all three boolean classifiers.
+    cache[key] = entry | present | (truthy if result else 0)
+    return result
+
+
 def _confirmed_settings_scopes_uncached(texts) -> set[tuple]:
     """Contiguous scopes containing independent, unambiguous settings."""
     texts = list(texts)
@@ -1179,13 +1201,18 @@ def _assignments_tracked(text: str, state: list, minted: list | None = None,
     return out
 
 
-def _assignments(text: str) -> dict[str, str]:
+def _assignments_uncached(text: str) -> dict[str, str]:
     """``key|indent → value`` for each distinctive assignment line in
     ``text`` (the last assignment within the text wins). Indent is part of
     the key so a nested YAML/INI setting never collides with a same-named
     one at another level (``email.on_failure`` vs ``irc.on_failure``)."""
     return _assignments_tracked(text, ["", [], {}])
 
+
+def _assignments(text: str) -> dict[str, str]:
+    if len(text) <= 512:
+        return dict(_scan_cached("assignments", text, lambda: _assignments_uncached(text)))
+    return _assignments_uncached(text)
 
 def _scope_state(scope) -> list:
     """A fresh ``[section, parents, arrays, fence, opener]`` walk from a
@@ -1907,6 +1934,29 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
         if isinstance(i, int) and 0 <= i < len(scored) and i not in kept_set
     }
     if not kept_set and not extra_provenance_ids:
+        return kept
+    # Plain code/prose cannot supersede or orphan a config section. Avoid the
+    # document-wide reassignment walk unless some line can actually participate
+    # in those semantics.
+    has_work = False
+    for block in scored:
+        text = block.get("text", "")
+        if not isinstance(text, str):
+            continue
+        lowered = text.casefold()
+        if any(marker in lowered for marker in _SUPERSESSION_MARKERS):
+            has_work = True
+            break
+        for line in text.split("\n"):
+            m = _ASSIGN_RE.match(line)
+            if ((m is not None and not _comment_only_value(m) and _distinctive_key(m["key"], m["op"]))
+                    or _PARENT_RE.match(line[:_MAX_HEADER_LINE]) is not None
+                    or re.match(r"\s*-(?:\s|$)", line) is not None):
+                has_work = True
+                break
+        if has_work:
+            break
+    if not has_work:
         return kept
     analysis_ids = sorted(kept_set | frozen_dropped)
     dependency_ids = sorted(kept_set | extra_provenance_ids)

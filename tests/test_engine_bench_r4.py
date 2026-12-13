@@ -105,7 +105,8 @@ def test_query_conditions_present(r4_cases):
         assert {"task_specific", "task_vague", "tool_call", "generic", "build_specific", "build_vague"} <= set(q)
         assert ("zh_user" in q) == (c["language"] in ("zh", "mixed"))
         import unicodedata
-        nfkc = lambda s: unicodedata.normalize("NFKC", s)  # build_query emits the engine's NFKC view
+        def nfkc(s):  # build_query emits the engine's NFKC view
+            return unicodedata.normalize("NFKC", s)
         assert nfkc(q["tool_call"]) in nfkc(q["build_specific"]) and nfkc(q["tool_call"]) in nfkc(q["build_vague"])
         assert nfkc(q["task_specific"]) in nfkc(q["build_specific"]) and nfkc(q["task_vague"]) in nfkc(q["build_vague"])
 

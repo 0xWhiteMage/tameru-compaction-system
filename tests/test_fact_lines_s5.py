@@ -692,7 +692,7 @@ def test_restored_multiline_opener_brings_its_body():
     lh = {}
     cc._line_scopes(before, lh)
     out = cc._restored_block('[[x]]\nw = 2', ['v = """'], lh, oi)
-    tomllib = pytest.importorskip("tomllib")  # 3.11+; CI also runs 3.10
+    pytest.importorskip("tomllib")  # 3.11+; CI also runs 3.10
     doc = tomllib.loads(out)
     y = doc["x"][0]["y"]
     assert "[x.w]" in y["v"] and "fake" in y["v"]
@@ -1272,7 +1272,7 @@ def test_comment_tail_quotes_do_not_count_as_delimiters_in_repair():
     closes is text — the repair must not mint a literal closer for it."""
     parts = ['doc = """', 'body', 'end"""  # use \'\'\' for literals', '[real]', 'x = 1']
     out = cc._toml_string_repair(parts, {"[real]"})
-    assert not any(l.strip() == "'''" for l in out)
+    assert not any(line.strip() == "'''" for line in out)
     doc = tomllib.loads("\n".join(out))
     assert doc["real"]["x"] == 1
 
@@ -1280,7 +1280,7 @@ def test_comment_tail_quotes_do_not_count_as_delimiters_in_repair():
 def test_repair_still_closes_a_genuinely_dropped_closer():
     parts = ['doc = """', 'body text', 'tail end', '[real]', 'x = 1']
     out = cc._toml_string_repair(parts, {"[real]"})
-    assert '"""' in [l.strip() for l in out]
+    assert '"""' in [line.strip() for line in out]
     doc = tomllib.loads("\n".join(out))
     assert doc["real"]["x"] == 1
 
@@ -1366,8 +1366,8 @@ def test_citation_lines_are_not_scanned_for_delimiters():
     out = cc.compress_context(doc, query="body", budget_ratio=0.05)
     txt = out.compressed_text.split("[CC-Retrieve")[0]
     cleaned = "\n".join(
-        l for l in txt.split("\n")
-        if not l.startswith(("[§", "[…", "[×", "[last"))
+        line for line in txt.split("\n")
+        if not line.startswith(("[§", "[…", "[×", "[last"))
     )
     tomllib.loads(cleaned)  # must parse — no stray minted closers
 
@@ -1381,7 +1381,7 @@ def test_citation_at_a_mid_string_drop_triggers_the_close():
     parts = ['ml4 = """', '[§3049a1ba] "body text"…"""""', "[sec2]", "key = 1"]
     out = cc._toml_string_repair(parts, set())
     assert out.index('"""') == 1  # minted right before the citation
-    body = "\n".join(l for l in out if not l.strip().startswith("[§"))
+    body = "\n".join(line for line in out if not line.strip().startswith("[§"))
     parsed = tomllib.loads(body)
     assert parsed["sec2"]["key"] == 1
 
@@ -1463,7 +1463,7 @@ def test_segmentation_keeps_a_multiline_string_span_in_one_block():
     swallows the rest of the extract, and bare body lines are not valid TOML
     statements. Blank lines and shape changes inside the span must not split
     the block — the same contract fences already have."""
-    tomllib = pytest.importorskip("tomllib")  # 3.11+; CI also runs 3.10
+    pytest.importorskip("tomllib")  # 3.11+; CI also runs 3.10
     lines = (
         'ml = """\nbody alpha filler\n\nbody beta with blank line above\n'
         '"""\n[sec1]\nkey2 = "value2 filler filler filler"'

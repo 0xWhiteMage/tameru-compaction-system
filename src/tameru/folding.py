@@ -24,6 +24,7 @@ from typing import Any, NoReturn
 
 from ._fingerprint_patterns import _DIGITS_RE as _M_DIGITS, _HEXRUN_RE as _M_HEX, _UUID_RE as _M_UUID
 from .structured_reports import loads_for_rewrite
+from .supersession import _scan_cached
 
 __all__ = ["fold_lossless", "json_brief", "mask_template"]
 
@@ -233,7 +234,7 @@ def _volatile(placeholder: str):
 _FIND_DIGIT = re.compile(r"\d").search
 
 
-def mask_template(s: str) -> str:
+def mask_template_uncached(s: str) -> str:
     """Mask the volatile fields of one (already lowercased) log line.
 
     Quoted strings holding a digit -> ``"<str>"``, ISO-8601 timestamps and ``HH:MM:SS(.fff)``
@@ -281,6 +282,12 @@ def mask_template(s: str) -> str:
     s = _M_HEX.sub("<hex>", s)
     s = _M_DIGITS.sub("#", s)
     return " ".join(s.split())
+
+
+def mask_template(s: str) -> str:
+    if len(s) <= 512:
+        return _scan_cached("mask-template", s, lambda: mask_template_uncached(s))
+    return mask_template_uncached(s)
 
 
 # --------------------------------------------------------------------------

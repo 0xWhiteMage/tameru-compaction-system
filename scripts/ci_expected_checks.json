@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "comment": "Required CI surface evaluated by scripts/check_required_checks.py from the 'all' aggregator job. 'events' lists the github.event_name values on which the job must run and pass; 'check_runs' lists the exact check-run names (including every matrix leg) that must exist and conclude 'success' on the candidate commit. Adding or removing a required leg requires maintainer sign-off (CODEOWNERS).",
+  "jobs": {
+    "tests": {
+      "events": ["pull_request", "push"],
+      "check_runs": [
+        "tests (ubuntu-latest, Python 3.10)",
+        "tests (ubuntu-latest, Python 3.12)",
+        "tests (ubuntu-latest, Python 3.13)",
+        "tests (windows-latest, Python 3.10)",
+        "tests (windows-latest, Python 3.12)",
+        "tests (windows-latest, Python 3.13)"
+      ]
+    },
+    "host-restrictions": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["host restrictions (docs/HOST-RESTRICTIONS.md)"]
+    },
+    "attribution": {
+      "events": ["pull_request"],
+      "check_runs": ["contributor attribution"]
+    },
+    "lint": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["lint (ruff debt baseline)"]
+    },
+    "typecheck": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["type check (mypy --strict)"]
+    },
+    "deps": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["dependency audit (pip-audit)"]
+    },
+    "secrets": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["secret scan (tree + history)"]
+    },
+    "dag": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["dependency DAG (scripts/check_dag.py)"]
+    },
+    "registry": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["registry + agent-contract lint"]
+    },
+    "workflow-lint": {
+      "events": ["pull_request", "push"],
+      "check_runs": ["workflow security lint"]
+    }
+  }
+}

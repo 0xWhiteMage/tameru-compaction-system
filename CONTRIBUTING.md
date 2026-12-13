@@ -85,7 +85,11 @@ cd tameru-compaction-system
 python -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
+git config core.hooksPath scripts/git-hooks   # installs the pre-push hook
 ```
+
+The `pre-push` hook refuses to push `backup/*` branches — local backup refs are private
+safety copies and must never reach the remote.
 
 The optional `semantic` extra (`pip install -e ".[semantic]"`) is not needed for the engine or for the default tests.
 

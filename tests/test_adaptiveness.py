@@ -1,7 +1,6 @@
 """Adaptiveness invariants: the engine's keep behaviour must scale with
 document size, respond to query specificity, and bound itself under
 saturation — the properties the adaptive pipeline promises."""
-import pytest
 
 from tameru.compress_context import compress_context
 

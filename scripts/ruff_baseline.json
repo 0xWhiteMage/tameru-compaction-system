@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "comment": "Recorded ruff debt on the commit that introduced the lint gate (per-rule finding counts for `ruff check --select E4,E7,E9,F`). Shrink-only: counts may only decrease. Maintainer sign-off required to change (CODEOWNERS).",
+  "rules": {
+    "E402": 10,
+    "E702": 10,
+    "E731": 4,
+    "E741": 30,
+    "F401": 21,
+    "F541": 4,
+    "F821": 2,
+    "F841": 9
+  }
+}
