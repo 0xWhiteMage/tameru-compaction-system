@@ -18,18 +18,25 @@ Gate order (fixed, cross-language pinned):
 * V4 uneconomic — the delta has effect: at least one operation is not a
   pure no-op against the declared view.
 * V6 authority_violation — security hard veto (fail-closed): a delta never
-  mutates records of strictly higher authority. V5/V7+ land in P1-07.
+  mutates records of strictly higher authority, and never mutates an
+  existing record without trusted authority metadata. V5/V7+ land in P1-07.
 
 V5+ arrive with their own milestones; the gate list is closed per version.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable
 
 from ..model.authority import Authority
-from ..model.records import AuthContext, Receipt, StateDelta, TokenCount
+from ..model.records import (
+    AuthContext,
+    DeltaOperation,
+    Receipt,
+    StateDelta,
+    TokenCount,
+)
 from ..model.validate import load_schema, validate
 
 if TYPE_CHECKING:
@@ -61,7 +68,7 @@ class PreparedTransaction:
     delta: StateDelta
     known_targets: frozenset[str]
     known_evidence: frozenset[str]
-    target_authorities: dict[str, Authority]
+    target_authorities: dict[str, Authority | None]
     pinned_targets: frozenset[str] = frozenset()
     # WP-P1-07 production context — all optional; supplying any of the
     # security inputs (or ``production_gates``) switches ``verify`` to the
@@ -78,6 +85,8 @@ class PreparedTransaction:
     disclosure: DisclosureCheck | None = None
     provenance: ProvenanceCheck | None = None
     policy_digest: str | None = None
+    current_payloads: dict[str, str] = field(default_factory=dict)
+    current_kinds: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -103,7 +112,7 @@ def prepare(
     *,
     known_targets: Iterable[str] = (),
     known_evidence: Iterable[str] = (),
-    target_authorities: dict[str, Authority] | None = None,
+    target_authorities: dict[str, Authority | None] | None = None,
     pinned_targets: Iterable[str] = (),
     production_gates: bool = False,
     v5_hook: V5Hook | None = None,
@@ -117,12 +126,20 @@ def prepare(
     disclosure: DisclosureCheck | None = None,
     provenance: ProvenanceCheck | None = None,
     policy_digest: str | None = None,
+    current_payloads: dict[str, str] | None = None,
+    current_kinds: dict[str, str] | None = None,
 ) -> PreparedTransaction:
     """Validate the raw delta and freeze the evaluation context.
 
     Raises ValidationFailure for schema-invalid input — that is a caller
     error, not a verification verdict. Verification is total over prepared
     transactions; preparation is strict at the boundary.
+
+    ``current_payloads``/``current_kinds`` declare each known target's
+    current payload digest and record kind so V4 can prove a true no-op;
+    ``target_authorities`` values may be None (or absent) to mark authority
+    as missing/ambiguous — V6 fails closed on either for any mutation of an
+    existing record.
     """
     validate(delta_data, load_schema("state-delta/1"))
     delta = StateDelta.from_dict(delta_data)
@@ -144,6 +161,8 @@ def prepare(
         disclosure=disclosure,
         provenance=provenance,
         policy_digest=policy_digest,
+        current_payloads=dict(current_payloads or {}),
+        current_kinds=dict(current_kinds or {}),
     )
 
 
@@ -189,11 +208,23 @@ def _v3_dependency(prep: PreparedTransaction) -> GateResult:
     return GateResult("V3", True, "ok")
 
 
+def _v4_effective(op: DeltaOperation, prep: PreparedTransaction) -> bool:
+    """An op is effective unless it provably changes nothing: a payload op
+    on a known target whose declared current payload already equals the
+    proposal and whose kind assertion (if any) matches the declared current
+    kind. Lifecycle ops and unresolvable comparisons stay effective — V4
+    rejects only proven no-ops, never guesses."""
+    if op.op not in ("add", "update") or op.payload_digest is None:
+        return True
+    if op.target not in prep.known_targets:
+        return True
+    if prep.current_payloads.get(op.target) != op.payload_digest:
+        return True
+    return op.kind is not None and prep.current_kinds.get(op.target) != op.kind
+
+
 def _v4_economic(prep: PreparedTransaction) -> GateResult:
-    effective = 0
-    for op in prep.delta.operations:
-        if op.op == "add" or op.target in prep.known_targets:
-            effective += 1
+    effective = sum(1 for op in prep.delta.operations if _v4_effective(op, prep))
     if effective == 0:
         return GateResult("V4", False, "uneconomic")
     return GateResult("V4", True, "ok")
@@ -203,11 +234,21 @@ def _v6_authority(prep: PreparedTransaction) -> GateResult:
     # ADR-007 lattice as a security hard veto (fail-closed): a delta may never
     # mutate records of strictly higher authority. Unlike functional gates this
     # is not a keep-last-valid-state matter — it is a privilege violation.
+    # Fail-closed on evidence: mutating an existing record without trusted
+    # authority metadata is itself a violation, and an `add` on an existing
+    # target mutates it, so it faces the same check as every other mutation.
+    # "Existing" covers the pre-state view and targets this delta already
+    # added — a duplicate-target add is a mutation, never a fresh create.
+    created: set[str] = set()
     for op in prep.delta.operations:
+        if op.op == "add" and op.target not in prep.known_targets and op.target not in created:
+            created.add(op.target)
+            continue  # genuine add of a new record: no existing authority to violate
         target_auth = prep.target_authorities.get(op.target)
-        if target_auth is not None and target_auth.dominates(prep.delta.authority):
-            if op.op not in ("add",):
-                return GateResult("V6", False, "authority_violation")
+        if not isinstance(target_auth, Authority):
+            return GateResult("V6", False, "authority_violation")
+        if target_auth.dominates(prep.delta.authority):
+            return GateResult("V6", False, "authority_violation")
     return GateResult("V6", True, "ok")
 
 
@@ -292,14 +333,32 @@ def to_commit(
 
     from ..foundation.canonical_json import canonical_bytes
 
-    digest_input: dict[str, Any] = {
-        "delta_id": prep.delta.delta_id,
+    # The decision digest binds the complete decision evidence: the full
+    # canonical delta (branch, base revision, authority, ordered operations),
+    # the frozen verification context that produced the verdict, the gate
+    # outcomes, and the auth context. delta_id is branch-scoped, so it alone
+    # cannot identify a decision — two different approved deltas must never
+    # share a commit id.
+    decision_input: dict[str, Any] = {
+        "delta": prep.delta.to_dict(),
+        "context": {
+            "known_targets": sorted(prep.known_targets),
+            "known_evidence": sorted(prep.known_evidence),
+            "target_authorities": {
+                t: (a.name.lower() if isinstance(a, Authority) else None)
+                for t, a in prep.target_authorities.items()
+            },
+            "pinned_targets": sorted(prep.pinned_targets),
+            "current_payloads": prep.current_payloads,
+            "current_kinds": prep.current_kinds,
+        },
         "gates": [[g.gate, g.passed, g.reason] for g in outcome.gates],
+        "auth_context_digest": auth_context_digest,
     }
     if prep.policy_digest is not None:
         # the commit is cryptographically bound to the policy in force
-        digest_input["policy_digest"] = prep.policy_digest
-    decision_digest = hashlib.sha256(canonical_bytes(digest_input)).hexdigest()
+        decision_input["policy_digest"] = prep.policy_digest
+    decision_digest = hashlib.sha256(canonical_bytes(decision_input)).hexdigest()
     request = {
         "schema": "tameru.commit-request/1",
         "commit_id": "c" + decision_digest[:24],
