@@ -45,13 +45,18 @@ def closure(
     if bound <= 0:
         raise ValueError("bound must be positive")
     seen: set[EvidenceRef] = set()
-    queue: deque[EvidenceRef] = deque(seeds)
+    queue: deque[EvidenceRef] = deque()
+
+    def offer(refs: Iterable[EvidenceRef]) -> None:
+        for ref in refs:
+            if ref in seen:
+                continue
+            seen.add(ref)
+            queue.append(ref)
+            if len(seen) > bound:
+                raise Overflow(bound, len(seen))
+
+    offer(seeds)
     while queue:
-        node = queue.popleft()
-        if node in seen:
-            continue
-        seen.add(node)
-        if len(seen) > bound:
-            raise Overflow(bound, len(seen))
-        queue.extend(n for n in neighbours(node) if n not in seen)
+        offer(neighbours(queue.popleft()))
     return frozenset(seen)

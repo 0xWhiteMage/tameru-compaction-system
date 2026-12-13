@@ -1,6 +1,7 @@
 """WP-P0-03: evidence classification, references, closure, golden vectors."""
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 
@@ -73,6 +74,79 @@ def test_closure_cycle_safe():
     r2 = make_ref("r2", b"b", "fact", 0, 1, "user")
     graph = {r1: [r2], r2: [r1]}
     assert len(closure([r1], lambda r: graph.get(r, []))) == 2
+
+
+def test_classifier_credential_matches_outcome_path():
+    d = LineDetectors()
+    # a loose literal hit is only a screen, not proof: "sk" inside "task"
+    # must not label ordinary work as credential material
+    assert classify_line("task completed", detectors=d) != "credential_redacted"
+    # a sensitive neutral-key assignment is still credential material:
+    # the env path parses KEY=VALUE before judging sensitivity
+    assert classify_line("SESSION=abcdefghijklmnopqrst", detectors=d) == "credential_redacted"
+    # the existing inline-password positive is preserved
+    assert classify_line("password=hunter2", detectors=d) == "credential_redacted"
+
+
+def test_classifier_canonical_filler_is_noise():
+    d = LineDetectors()
+    assert classify_line("# filler", detectors=d) == "noise"
+    assert classify_line("-- filler", detectors=d) == "noise"
+    assert classify_line("the build passed all checks", detectors=d) == "fact"
+
+
+def test_closure_seed_expansion_is_lazy_and_bounded():
+    produced = []
+
+    def seeds():
+        for i in itertools.count():
+            produced.append(i)
+            yield make_ref(f"r{i}", f"p{i}".encode(), "fact", 0, 1, "user")
+
+    with pytest.raises(Overflow):
+        closure(seeds(), lambda ref: (), bound=5)
+    assert len(produced) <= 6
+
+
+def test_closure_neighbour_expansion_is_lazy_and_bounded():
+    seed = make_ref("seed", b"s", "fact", 0, 1, "user")
+    pulled = []
+
+    def neighbours(_ref):
+        for i in itertools.count():
+            pulled.append(i)
+            yield make_ref(f"n{i}", f"p{i}".encode(), "fact", 0, 1, "user")
+
+    with pytest.raises(Overflow):
+        closure([seed], neighbours, bound=5)
+    assert len(pulled) <= 6
+
+
+def test_closure_duplicate_fan_in_enqueued_once():
+    a = make_ref("a", b"a", "fact", 0, 1, "user")
+    b = make_ref("b", b"b", "fact", 0, 1, "user")
+    calls = []
+
+    def neighbours(ref):
+        calls.append(ref.ref_id)
+        return [b, b, b] if ref.ref_id == "a" else []
+
+    assert closure([a, b], neighbours, bound=10) == frozenset({a, b})
+    assert calls == ["a", "b"]
+
+
+def test_closure_duplicate_fan_in_still_bounded():
+    seed = make_ref("s", b"s", "fact", 0, 1, "user")
+
+    def neighbours(_ref):
+        i = 0
+        while True:
+            yield seed
+            i += 1
+            yield make_ref(f"u{i}", b"u", "fact", 0, 1, "user")
+
+    with pytest.raises(Overflow):
+        closure([seed], neighbours, bound=4)
 
 
 def test_closure_overflow_never_silent():
