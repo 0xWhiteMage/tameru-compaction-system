@@ -45,3 +45,9 @@ from .select import PlannerDecision as PlannerDecision
 from .select import comparator_for as comparator_for
 from .select import joint_suffix_charge as joint_suffix_charge
 from .select import select as select
+from .timing import TIMING_OPERATIONS as TIMING_OPERATIONS
+from .timing import ConfigKey as ConfigKey
+from .timing import PassiveTimingStore as PassiveTimingStore
+from .timing import TimingPrior as TimingPrior
+from .timing import TimingSample as TimingSample
+from .timing import TimingSummary as TimingSummary
