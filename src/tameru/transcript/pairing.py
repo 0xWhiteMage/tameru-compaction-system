@@ -8,7 +8,9 @@ completion.
 
 Parallel calls are first-class: one assistant turn may issue several calls,
 and their results may arrive in any order across subsequent tool turns —
-pairing is by id, never by position.
+pairing matches by id, never by result order. Legitimacy is still
+position-bound: a result only counts inside the tool-turn run that follows
+its call.
 
 Malformed structure fails open: ``pair`` never raises on transcript shape,
 it reports. Mappers consult the report and return the input unchanged when
@@ -50,6 +52,8 @@ class PairingReport:
         still be delivering tool results. Once a user, assistant, system or
         developer message continues the conversation, an unanswered call is
         abandoned, not pending, and the structure is corruption. A result
+        is legitimate only inside the tool-turn run after its call: one
+        that arrives later, or before the call, is an orphan. A result
         with no call, or a duplicated call id, is never legitimate.
         """
         return (
@@ -70,6 +74,24 @@ def _collect(envelope: Envelope, kind: str) -> list[ToolCallRef]:
                     ToolCallRef(call_id=part.call_id, message_index=mi, part_index=pi)
                 )
     return refs
+
+
+def _result_within_tool_turn(
+    envelope: Envelope, call: ToolCallRef, result: ToolCallRef
+) -> bool:
+    """A result answers its call only inside the tool-turn run that follows.
+
+    Every message between the call and its result must still be a tool
+    turn; the first user, assistant, system or developer message closes the
+    window, so a later result is an orphan and an earlier one precedes its
+    call — neither can answer it.
+    """
+    if result.message_index <= call.message_index:
+        return False
+    return all(
+        message.role == "tool"
+        for message in envelope.messages[call.message_index + 1 : result.message_index]
+    )
 
 
 def pair(envelope: Envelope) -> PairingReport:
@@ -102,8 +124,15 @@ def pair(envelope: Envelope) -> PairingReport:
         match = result_by_id.get(ref.call_id)
         if match is None:
             open_calls.append(ref)
-        else:
+        elif _result_within_tool_turn(envelope, ref, match):
             pairs.append((ref, match))
+        else:
+            # The result sits outside the tool-turn window: it cannot
+            # answer this call. The call stays open — the abandonment scan
+            # below decides pending vs abandoned — and the result is an
+            # orphan: positionally it has no call.
+            open_calls.append(ref)
+            orphan_results.append(match)
 
     # Trailing-prefix rule: an open call stays legitimate only while every
     # later message is still a tool turn delivering results. The first

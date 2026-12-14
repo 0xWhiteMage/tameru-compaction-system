@@ -186,6 +186,9 @@ class Envelope:
         provenance, call ids, media data, part digests and the session
         provider/model all bind identity. An ``OpaquePart`` contributes its
         provider and digest (the blob's sha256 handle), never the blob.
+        Strings pass through ``_injective_strings`` first: canonical JSON's
+        ``ensure_ascii`` escapes a non-BMP character and a literal surrogate
+        pair identically, which would let two different texts share a digest.
         """
         doc = {
             "provider": self.provider,
@@ -217,4 +220,26 @@ class Envelope:
                 for message in self.messages
             ],
         }
-        return hashlib.sha256(canonical_dumps(doc).encode("utf-8")).hexdigest()
+        return hashlib.sha256(
+            canonical_dumps(_injective_strings(doc)).encode("utf-8")
+        ).hexdigest()
+
+
+def _injective_strings(node: object) -> object:
+    """Rewrite every string so distinct values cannot share a digest.
+
+    UTF-8 with ``surrogatepass`` keeps real characters and lone surrogate
+    code units apart — characters take their UTF-8 form, surrogate units
+    their reserved three-byte form — and hex makes each string a plain
+    canonical-JSON value.
+    """
+    if isinstance(node, str):
+        return node.encode("utf-8", "surrogatepass").hex()
+    if isinstance(node, dict):
+        return {
+            _injective_strings(key): _injective_strings(value)
+            for key, value in node.items()
+        }
+    if isinstance(node, (list, tuple)):
+        return [_injective_strings(value) for value in node]
+    return node
