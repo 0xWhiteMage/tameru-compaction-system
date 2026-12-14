@@ -557,6 +557,19 @@ def test_record_conflict_below_cap_no_flag() -> None:
     assert s.parents == (("main", 1),)
 
 
+def test_record_conflict_replay_dedups_identical_entry() -> None:
+    s = _task_state()
+    once = record_conflict(s, "t1", "ambiguous-goal", ("main",))
+    assert once.revision == s.revision + 1
+    # identical unresolved content is the same open issue — replay is a
+    # no-op, not a second entry and not a revision bump
+    assert record_conflict(once, "t1", "ambiguous-goal", ("main",)) is once
+    # a different reason, record or lineage set is a distinct conflict
+    assert record_conflict(once, "t1", "other", ("main",)) is not once
+    assert record_conflict(once, "t2", "ambiguous-goal", ("main",)) is not once
+    assert record_conflict(once, "t1", "ambiguous-goal", ("dev",)) is not once
+
+
 # ----------------------------------------------------------------- fork
 
 def test_fork_creates_lineage_and_isolates_branch() -> None:

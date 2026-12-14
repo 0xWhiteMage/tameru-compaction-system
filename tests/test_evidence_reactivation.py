@@ -353,6 +353,24 @@ def test_reopen_strip_conflict_leaves_record_closed() -> None:
                for c in new_state.conflicts)
 
 
+def test_reopen_strip_conflict_replay_is_idempotent() -> None:
+    # replaying the same plan must not duplicate the conflict or advance
+    # the ledger revision — deltas dedup by delta_id, conflicts dedup by
+    # identical (record_id, reason, lineages) content
+    task = _irec("t1", "task", "complete", evidence=("ev-revoked",))
+    cp = _checkpoint((_view(task),),
+                     revoked_refs=frozenset({"ev-revoked"}))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",), event_id="re-1"),
+        cp, _auth())
+    state = _state_with((task,))
+    once = _apply_plan(state, plan)
+    twice = _apply_plan(once, plan)
+    assert twice == once
+    assert len(twice.conflicts) == 1
+    assert twice.conflicts[0].reason == "reopen-strips-all-evidence"
+
+
 # ------------------------------------------------------- poisoned / revoked
 
 
