@@ -647,20 +647,38 @@ def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
     assert "  L5: needle rotation" in res.text
     assert "L2026-" not in res.text
 
-def test_rotated_matches_with_evidence_on_both_readings_stay_rotated():
+def test_rotated_matches_with_evidence_on_both_readings_stay_verbatim():
     # `logs/api.log:2025:` sits inside the evidence window of year 2026 AND
-    # the dated path has sibling matches — both readings carry independent
-    # evidence, so the rows must stay matches of the rotated file rather
-    # than become `logs/api.log` `L2026-` context.
-    text = "\n".join([
+    # the dated path has sibling matches in the same `--` group — both
+    # readings carry independent evidence, so the rows are genuinely
+    # ambiguous and the adapter preserves the input verbatim rather than
+    # inventing a source location.
+    rows = [
         "logs/api.log:2025:needle original",
         "logs/api.log-2026-11-22:5:needle rotation",
         "logs/api.log-2026-11-22:6:rotation tail",
+    ]
+    rows += [f"logs/api.log:{n}:ordinary value {n}" for n in range(100, 130)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert res.reason == "unparsed lines; unchanged"
+    assert res.text == text
+
+def test_cross_group_base_match_does_not_veto_rotated_reading():
+    # The base-file match that would evidence the context reading sits in a
+    # different `--` group — a separate search — so the same-group rotated
+    # siblings keep the rotated-file interpretation.
+    text = "\n".join([
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+        "--",
+        "logs/api.log:2025:needle original",
     ])
     res = adapt_grep_lines(text, "needle", gap_marker=None)
     assert res is not None
-    assert "logs/api.log  (1 match)" in res.text
     assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "  L5: needle rotation" in res.text
     assert "L2026-" not in res.text
 
 def test_rotated_log_ambiguity_scan_does_not_rescan_all_rows():
