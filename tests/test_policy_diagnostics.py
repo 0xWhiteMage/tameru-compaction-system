@@ -21,7 +21,7 @@ from tameru.api import (
     derive_diagnostics,
     validate_on_held_out,
 )
-from tameru.context_planner.v2 import assert_content_free
+from tameru.context_planner.v2 import assert_content_free_scan
 from tameru.context_planner.v2.diagnostics import _classify_action
 from tameru.model.records import Receipt, TokenCount
 
@@ -115,7 +115,7 @@ def test_derive_rules_and_candidates_from_tuning_split() -> None:
         assert rule.source_split_id == "tune-1"
         assert rule.source_split_digest == "a" * 16
         assert len(rule.rule_id) == 24
-        assert_content_free(rule.to_dict())
+        assert_content_free_scan(rule.to_dict())
 
     cand_codes = {c.reason_code for c in candidates}
     # every failure code yields a candidate, even single-hit ones
@@ -237,7 +237,7 @@ def test_held_out_validation_exact_counts() -> None:
     assert report.held_out_split_id == "hold-1"
     assert report.held_out_digest == "b" * 16
     assert report.tuning_split_ids == ("tune-1",)
-    assert_content_free(report.to_dict())
+    assert_content_free_scan(report.to_dict())
     # input rules were not mutated
     assert rules == rules_before
 

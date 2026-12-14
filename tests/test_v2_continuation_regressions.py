@@ -54,16 +54,19 @@ from support.auth import mint_auth
 
 ALL_RIGHTS = (
     "read",
+    "write",
     "commit",
     "blob_write",
     "lease",
     "delete",
-    "journal",
     "journal_compact",
     "retention_apply",
     "gc",
     "export",
     "import",
+    "restore",
+    "journal",
+    "admin",
 )
 
 
@@ -100,10 +103,10 @@ def _session(
         st,
         auth,
         policy,
-        scope=ScopeKey(tenant=tenant, branch=branch),
         target=target,
         system_prompt=system_prompt,
         tool_schemas=tool_schemas,
+        session_id="sess-v2-continuation",
     )
     return st, sess, auth
 
@@ -474,7 +477,7 @@ def test_continuation_08_unicode_and_encoding_no_silent_normalisation() -> None:
 
 def test_continuation_13_evidence_reactivation_selective_repair() -> None:
     auth = mint_auth(
-        principal="host-1", tenant="acme", branch="main", rights=("commit", "read")
+        principal="host-1", tenant="acme", branch="main", rights=("commit", "read", "write")
     )
     # ev-2 transitively depends on ev-1: task-dep cites ev-2, pin-const
     # cites ev-1 directly, task-unrelated cites ev-99 (outside the closure).
@@ -678,7 +681,9 @@ def test_continuation_16_branch_merge_conflicts_and_clarification_cap() -> None:
     )
     assert isinstance(l_div, IntentState) and isinstance(r_div, IntentState)
     merged_div = merge(l_div, r_div)
-    assert len(merged_div.conflicts) == MAX_CONFLICTS
+    # conflicts are never truncated: every divergent record is retained
+    # and the cap only raises the host-visible clarification flag
+    assert len(merged_div.conflicts) == MAX_CONFLICTS + 2
     assert merged_div.needs_clarification is True
     assert all(
         "branch-a" in c.lineages and "branch-b" in c.lineages
@@ -719,12 +724,12 @@ def test_continuation_18_stable_prefix_reuse_vs_invalidation() -> None:
     )
     view1 = EvidenceView(
         pinned=(PinnedItem("p1", "alpha beta gamma delta epsilon zeta"),),
-        sparse_notes=(StateNote("n1", "task", "active", "step one", 2),),
+        sparse_notes=(StateNote("n1", "task", "active", "step one", 2, "user"),),
     )
     view2 = EvidenceView(
         pinned=view1.pinned,
         sparse_notes=view1.sparse_notes
-        + (StateNote("n2", "task", "active", "step two", 3),),
+        + (StateNote("n2", "task", "active", "step two", 3, "user"),),
     )
 
     p1 = render_projection(
@@ -734,18 +739,26 @@ def test_continuation_18_stable_prefix_reuse_vs_invalidation() -> None:
         ckpt, view2, env, target, system_prompt="sys prompt words here", tool_schemas=("tA", "tB")
     )
 
-    # Positive control: appending sparse note yields exact block-aligned reuse > 0
+    def _stream(proj: object) -> list[int]:
+        ids: list[int] = []
+        for m in proj.messages:  # type: ignore[attr-defined]
+            base = int.from_bytes(
+                hashlib.sha256(m.text.encode("utf-8")).digest()[:4], "big")
+            ids.extend([base] * max(1, len(m.text) // 4))
+        return ids
+
+    # Positive control: appending sparse note yields an exact provider-token
+    # diff strictly inside the shared prefix (block flooring is the
+    # consumer's job, not the diff's)
     chg_pos = projection_diff(
         p1,
         p2,
-        tokenizer_exact=True,
         tokenizer_ref="exact-tok",
-        verified_cache_blocks=True,
-        count_tokens=lambda s: len(s.split()),
+        provider_tokens=(_stream(p1), _stream(p2)),
     )
     assert chg_pos.exact is True
     assert chg_pos.index > 0
-    assert chg_pos.index % 4 == 0
+    assert chg_pos.index == len(_stream(p1))
 
     # Negative control: reordering tool_schemas invalidates entire prefix (index 0)
     p_reordered = render_projection(
@@ -754,10 +767,8 @@ def test_continuation_18_stable_prefix_reuse_vs_invalidation() -> None:
     chg_neg = projection_diff(
         p1,
         p_reordered,
-        tokenizer_exact=True,
         tokenizer_ref="exact-tok",
-        verified_cache_blocks=True,
-        count_tokens=lambda s: len(s.split()),
+        provider_tokens=(_stream(p1), _stream(p_reordered)),
     )
     assert chg_neg.index == 0
     assert chg_neg.reason == "tool-schema-changed"
@@ -801,7 +812,7 @@ def test_continuation_24_multi_turn_and_manifest_handoff() -> None:
 
     # Positive control: manifest imports cleanly with mandatory downgrade &
     # pin quarantine on the receiving session
-    imp = sess.import_manifest(auth, bundle, expected_workspace="ws-01")
+    imp = sess.import_manifest(auth, bundle)
     assert imp.committed
     imported_records = [r for r in sess.state().records if "@manifest-" in r.record_id]
     assert imported_records
@@ -809,7 +820,7 @@ def test_continuation_24_multi_turn_and_manifest_handoff() -> None:
     assert all(r.pinned is False for r in imported_records)
 
     # Negative control: replaying the same manifest_id fails closed
-    replay = sess.import_manifest(auth, bundle, expected_workspace="ws-01")
+    replay = sess.import_manifest(auth, bundle)
     assert not replay.committed
     assert replay.security_reject
     assert replay.reject_reason == "manifest_replay"

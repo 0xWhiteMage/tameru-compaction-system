@@ -392,7 +392,13 @@ class ContextSession:
             return Rejected("unauthorised")
         probe = self._storage.heads(auth, self._scope)
         if isinstance(probe, Rejected):
-            return probe
+            # ``heads`` fences caller/epoch/scope before its own data right;
+            # a ``missing_right`` rejection therefore means fencing passed
+            # and only heads' "read" tier failed — journal-tier callers
+            # legitimately hold no "read", so only fencing failures
+            # (``missing_right`` unset) propagate.
+            if probe.missing_right is None:
+                return probe
         return None
 
     # --------------------------------------------------------- receipts
@@ -657,7 +663,7 @@ class ContextSession:
         known_evidence = frozenset(
             set(self._blob_refs) | self._untrusted_only_refs
             | {ev for r in current_records for ev in r.evidence})
-        target_authorities = {
+        target_authorities: dict[str, Authority | None] = {
             r.record_id: Authority.parse(r.authority)
             for r in current_records}
         try:

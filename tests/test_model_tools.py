@@ -76,6 +76,7 @@ def _session(
     policy: PolicySnapshot | None = None,
     **kw: object,
 ) -> ContextSession:
+    kw.setdefault("session_id", "sess-model-tools")
     return ContextSession(
         store if store is not None else MemoryStore(),
         auth if auth is not None else _auth(),
@@ -424,7 +425,7 @@ def test_update_intent_rejects_bad_arguments() -> None:
     cases = (
         {"op": "frobnicate", "target_id": "x", "kind": "task", "content": "c"},
         {"op": "add", "target_id": "", "kind": "task", "content": "c"},
-        {"op": "add", "target_id": "x", "kind": "fact", "content": "c"},
+        {"op": "add", "target_id": "x", "kind": "not_a_kind", "content": "c"},
         {"op": "add", "target_id": "x", "kind": "task", "content": "c" * 9},
         {"op": "add", "target_id": "x", "kind": "task", "content": 5},
         {"op": "add", "target_id": "x", "kind": "task", "content": "c",

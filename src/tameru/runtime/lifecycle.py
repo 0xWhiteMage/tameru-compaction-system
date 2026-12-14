@@ -314,7 +314,14 @@ class LifecycleAdapter:
 
         policy_id = self._session.policy.digest()[:16]
         proposal_digest = _adoption.proposal_digest_for(
-            (event.event_id,), policy_id=policy_id,
+            (_adoption.ProposalCandidate(
+                candidate_id=event.event_id,
+                action=step_event_kind,
+                position=decision.revision,
+                content_digest=decision.receipt.output_digest,
+                provenance=f"lifecycle:{event.event_type}:{event.provenance}",
+            ),),
+            policy_id=policy_id,
             parent_revision=decision.revision)
         self._pending_proposals.add(proposal_digest)
 
@@ -323,7 +330,7 @@ class LifecycleAdapter:
             correlation_id=sha256_text(event.event_id),
             policy_id=policy_id,
             reason_code=(
-                decision.receipt.reason_codes[0]
+                decision.receipt.reason_codes[0].replace("-", "_")
                 if decision.receipt.reason_codes else "ok"),
             event_kind=step_event_kind,
             event_source=event.event_type,

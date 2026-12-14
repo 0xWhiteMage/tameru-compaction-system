@@ -60,7 +60,7 @@ def _ev(event_id: str, text: str) -> IngestEvent:
 def _session(store: StoragePort | None = None) -> ContextSession:
     return ContextSession(
         store if store is not None else MemoryStore(),
-        _auth(), _policy())
+        _auth(), _policy(), session_id="sess-lifecycle")
 
 
 def _generation(**kw: object) -> LifecycleGeneration:
@@ -203,7 +203,7 @@ def test_acteds_step_is_reflected_in_record_and_digest() -> None:
     record = outcome.decision_record
     assert record is not None
     assert record.acted is True and record.candidates_chosen == 1
-    assert record.reason_code == "planner-act"
+    assert record.reason_code == "planner_act"
     # a second identical event is a distinct proposal, not a replay
     again = adapter.handle_event(_event("request_preparation", "ev-2"))
     assert again.proposal_digest != outcome.proposal_digest

@@ -82,6 +82,7 @@ def _session(
     policy: PolicySnapshot | None = None,
     **kw: object,
 ) -> ContextSession:
+    kw.setdefault("session_id", "sess-handoff")
     return ContextSession(
         store if store is not None else MemoryStore(),
         auth if auth is not None else _auth(),
@@ -196,7 +197,7 @@ def test_receiver_continuation_matches_source_lineage() -> None:
     perm = IntentRecord(
         record_id="perm1", kind="permission_ref", status="active",
         authority="system", payload_digest="ab" * 32,
-        valid_from_revision=1, provenance="host")
+        valid_from_revision=1, branch=src._state.branch, provenance="host")
     src._state = replace(  # type: ignore[attr-defined]
         src._state, records=src._state.records + (perm,))
 
@@ -291,10 +292,12 @@ def test_receiver_continuation_matches_source_lineage() -> None:
     assert bad2.reason == "handoff_integrity_failed"
 
     # workspace fingerprint mismatch -> manifest import rejects
-    # (refs resolve on the shared store; the check fires before commit)
-    r4 = _session(store=store)
-    ws = import_handoff_bundle(
-        r4, _auth(), bundle, expected_workspace="other-workspace")
+    # (refs resolve on the shared store; the check fires before commit).
+    # The check is receiver-bound: r4's configured fingerprint differs
+    # from the donor bundle's declared one.
+    r4 = _session(
+        store=store, policy=_policy(workspace_fingerprint="other-workspace"))
+    ws = import_handoff_bundle(r4, _auth(), bundle)
     assert ws.accepted is False
     assert ws.reason == "manifest_import_rejected"
     assert ws.session_decision is not None
@@ -458,6 +461,11 @@ def test_handoff_frequency_subject_to_hysteresis() -> None:
     _ingest(src, "e1", "payload")
     bundle = export_handoff_bundle(src, _auth())
     assert isinstance(bundle, dict)
+    # a second, distinct manifest: re-importing the identical manifest_id
+    # into the same session scope is now a durable replay and must reject
+    _ingest(src, "e2", "payload-2")
+    bundle2 = export_handoff_bundle(src, _auth())
+    assert isinstance(bundle2, dict)
     policy = HandoffPolicy(min_handoff_interval_turns=2)
 
     # declined attempts never reach the import — plain receivers suffice
@@ -472,10 +480,10 @@ def test_handoff_frequency_subject_to_hysteresis() -> None:
 
     # accepted attempts must commit — chain receivers on the moving head
     head = src
-    for turns in (2, None):
+    for handoff, turns in ((bundle, 2), (bundle2, None)):
         rcv = _synced_receiver(head, store)
         out = import_handoff_bundle(
-            rcv, _auth(), bundle, policy=policy,
+            rcv, _auth(), handoff, policy=policy,
             turns_since_last_handoff=turns)
         assert out.accepted is True
         head = rcv  # its commit advanced the shared branch head

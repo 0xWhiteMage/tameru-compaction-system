@@ -19,7 +19,7 @@ from tameru.api import (
     TimingSample,
     TimingSummary,
 )
-from tameru.context_planner.v2 import assert_content_free
+from tameru.context_planner.v2 import assert_content_free_scan
 
 
 def _key(**kw: object) -> ConfigKey:
@@ -282,11 +282,11 @@ def test_summary_to_dict_is_content_free() -> None:
     s = store.summarize(key, "render")
     assert s.using_prior is True
     d = s.to_dict()
-    assert_content_free(d)
+    assert_content_free_scan(d)
     assert d["authoritative"] is False
     assert d["operation"] == "render"
     empirical = store.summarize(key, "compress")
-    assert_content_free(empirical.to_dict())
+    assert_content_free_scan(empirical.to_dict())
 
 
 def test_summarize_validates_operation_and_config() -> None:

@@ -205,20 +205,34 @@ def from_wire(
     reinterpret; the caller fails open on the original.
     """
     out: list[Message] = []
+    pending_calls: list[Part] = []
+
+    def flush_calls() -> None:
+        if pending_calls:
+            out.append(Message(role="assistant", parts=tuple(pending_calls)))
+            pending_calls.clear()
+
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("wire items are objects")
         item_type = item.get("type")
-        if item_type == "message" or (item_type is None and "role" in item):
+        if item_type == "function_call":
+            # consecutive call items are ONE assistant turn issuing parallel
+            # calls — grouping keeps every result inside the tool-turn run
+            # that follows the call message (position-bound pairing).
+            pending_calls.append(_function_call_item(item).parts[0])
+        elif item_type == "message" or (item_type is None and "role" in item):
+            flush_calls()
             out.append(_message_item(item))
-        elif item_type == "function_call":
-            out.append(_function_call_item(item))
         elif item_type == "function_call_output":
+            flush_calls()
             out.append(_function_call_output_item(item))
         elif item_type in _OPAQUE_ITEM_TYPES:
+            flush_calls()
             out.append(_opaque_item(item))
         else:
             raise ValueError(f"unmapped item type: {item_type!r}")
+    flush_calls()
     return Envelope(messages=tuple(out), provider=PROVIDER, model=model)
 
 

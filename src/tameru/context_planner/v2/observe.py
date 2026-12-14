@@ -168,6 +168,36 @@ def assert_content_free(record: dict[str, object]) -> None:
     json.dumps(record)
 
 
+def assert_content_free_scan(record: dict[str, object]) -> None:
+    """Generic content-free scan for non-DecisionRecord shapes.
+
+    Values must be int/bool/str/None/dict/list of the same; strings longer
+    than a digest that are not closed-enum-shaped are rejected as potential
+    content leakage. Serialisability is part of content-freedom: no
+    non-JSON shapes. DecisionRecord dicts get the stricter schema check in
+    :func:`assert_content_free`.
+    """
+    def scan(value: object, path: str) -> None:
+        if value is None or isinstance(value, (bool, int)):
+            return
+        if isinstance(value, str):
+            if len(value) > 64:
+                raise ValueError(f"content-free violation at {path}: oversized string")
+            return
+        if isinstance(value, dict):
+            for key, val in value.items():
+                scan(val, f"{path}.{key}")
+            return
+        if isinstance(value, (list, tuple)):
+            for i, val in enumerate(value):
+                scan(val, f"{path}[{i}]")
+            return
+        raise ValueError(f"content-free violation at {path}: {type(value).__name__}")
+
+    scan(record, "$")
+    json.dumps(record)
+
+
 def no_op_keep_record(
     *,
     correlation_id: str,

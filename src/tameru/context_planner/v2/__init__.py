@@ -40,6 +40,7 @@ from .observe import ADOPTION_STATUSES as ADOPTION_STATUSES
 from .observe import KEEP_REASONS as KEEP_REASONS
 from .observe import DecisionRecord as DecisionRecord
 from .observe import assert_content_free as assert_content_free
+from .observe import assert_content_free_scan as assert_content_free_scan
 from .observe import no_op_keep_record as no_op_keep_record
 from .reconcile import HysteresisGate as HysteresisGate
 from .reconcile import ReconciliationState as ReconciliationState

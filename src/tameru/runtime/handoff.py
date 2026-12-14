@@ -160,7 +160,6 @@ def import_handoff_bundle(
     auth_context: AuthContext,
     bundle: dict[str, Any],
     *,
-    expected_workspace: str = "",
     host_capabilities: frozenset[str] = frozenset(),
     required_capabilities: frozenset[str] = frozenset(),
     effect_receipts: tuple[EffectReceipt, ...] = (),
@@ -251,9 +250,9 @@ def import_handoff_bundle(
             "unknown_pending_effect",
             blocked=tuple(blocked), needs_clarification=True)
 
-    # 6. WP-P1-05 five-check manifest import.
-    decision = receiver.import_manifest(
-        auth_context, bundle, expected_workspace=expected_workspace)
+    # 6. WP-P1-05 five-check manifest import — the workspace check is
+    # receiver-bound inside import_manifest; no caller expectation exists.
+    decision = receiver.import_manifest(auth_context, bundle)
     if not decision.committed:
         return fail("manifest_import_rejected", decision=decision)
 
