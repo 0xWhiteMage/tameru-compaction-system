@@ -360,8 +360,15 @@ def fork(state: IntentState, new_branch: str) -> IntentState | Rejection:
     interval before its start. Closed versions keep their original
     branch coordinates verbatim; parent history stays reachable through
     ``parents``/``lineage``.
+
+    The name must be unused as a record coordinate: a merge keeps only
+    the target's ``lineage`` while imported closed intervals retain
+    their source ``branch`` tags, so a reused name would give one
+    ``(branch, revision)`` lookup two versions of the same record.
     """
-    if not new_branch or new_branch == state.branch or new_branch in state.lineage:
+    if (not new_branch or new_branch == state.branch
+            or new_branch in state.lineage
+            or any(r.branch == new_branch for r in state.records)):
         return Rejection(f"fork:{new_branch}", "invalid-branch")
     return IntentState(
         branch=new_branch, revision=0,

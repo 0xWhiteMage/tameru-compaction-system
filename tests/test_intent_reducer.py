@@ -615,6 +615,43 @@ def test_fork_first_update_never_closes_backward_interval() -> None:
     assert closed[0].valid_from_revision == 0 and closed[0].valid_to_revision == 1
 
 
+def test_fork_rejects_name_retained_by_merged_history() -> None:
+    # dev's closed intervals keep their branch coordinate after the merge
+    # drops 'dev' from lineage; reusing the name would give dev@1 two
+    # different versions of the same record
+    target = _applied(_state(), _delta(_state(), "m1", Authority.USER,
+                                       _add("g1", kind="goal", digest="g")))
+    source = fork(target, "dev")
+    assert not isinstance(source, Rejection)
+    source = _applied(source, _delta_on(source, "dev", "d1", Authority.USER,
+                                        _add("t1", digest="A")))
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="B")))
+    merged = merge(target, source)
+    assert not isinstance(merged, Rejection)
+    assert "dev" not in merged.lineage
+    assert any(r.branch == "dev" for r in merged.records)
+    out = fork(merged, "dev")
+    assert isinstance(out, Rejection) and out.reason == "invalid-branch"
+    # an unused name still forks normally
+    ok = fork(merged, "dev2")
+    assert not isinstance(ok, Rejection)
+
+
+def test_fork_allows_name_when_merge_retained_no_intervals() -> None:
+    # a fork that never wrote anything merges back leaving no dev-tagged
+    # intervals behind, so the name is free for a genuinely new branch
+    base = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    source = fork(base, "dev")
+    assert not isinstance(source, Rejection)
+    merged = merge(base, source)
+    assert not isinstance(merged, Rejection)
+    assert not any(r.branch == "dev" for r in merged.records)
+    out = fork(merged, "dev")
+    assert not isinstance(out, Rejection)
+
+
 # ----------------------------------------------------------------- merge
 
 def _fork_pair() -> tuple[IntentState, IntentState]:
