@@ -506,8 +506,16 @@ def record_conflict(state: IntentState, record_id: str, reason: str,
     Conflicts are kept, never auto-resolved and never truncated;
     reaching ``MAX_CONFLICTS`` raises the host-visible
     ``needs_clarification`` flag while every entry stays available for
-    clarification or recovery.
+    clarification or recovery. Recording is idempotent: an identical
+    unresolved ``(record_id, reason, lineages)`` entry already carries the
+    same open issue, so a replayed proposal returns the state unchanged
+    instead of duplicating the entry and advancing the revision — the
+    same discipline ``apply`` gives delta ids.
     """
+    key = (record_id, reason, tuple(lineages))
+    if any((c.record_id, c.reason, c.lineages) == key
+           for c in state.conflicts):
+        return state
     revision = state.revision + 1
     conflict = Conflict(
         conflict_id=f"{state.branch}:{revision}:{record_id}:{reason}:{len(state.conflicts)}",
