@@ -381,6 +381,42 @@ def test_permission_ref_invalidate_also_revokes() -> None:
     assert "perm.shell" in s2.revoked_permissions
 
 
+@pytest.mark.parametrize("revoke_op", ["retract", "invalidate"])
+def test_permission_ref_reopen_of_revoked_requires_fresh_grant(revoke_op: str) -> None:
+    """Reopening a revoked permission is a re-grant: it needs the same
+    fresh host grant as the add-resurrection path, never a silent reopen."""
+    s = _perm_state()
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
+                            DeltaOperation(op=revoke_op, target="perm.shell")))
+    assert "perm.shell" in s2.revoked_permissions
+    out = apply(s2, _delta(s2, "d3", Authority.SYSTEM,
+                           DeltaOperation(op="reopen", target="perm.shell")),
+                TrustedContext())
+    assert isinstance(out, Rejection)
+    assert out.reason == "permission-requires-host-grant"
+    ok = apply(s2, _delta(s2, "d3", Authority.SYSTEM,
+                          DeltaOperation(op="reopen", target="perm.shell")),
+               TrustedContext(host_permission_grant=True))
+    assert not isinstance(ok, Rejection)
+    assert "perm.shell" not in ok.revoked_permissions
+    rec = ok.record("perm.shell")
+    assert rec is not None and rec.status == "active"
+
+
+def test_permission_ref_reopen_of_unrevoked_needs_no_grant() -> None:
+    """A blocked (never revoked) permission reopens without any grant."""
+    s = _perm_state()
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
+                            DeltaOperation(op="block", target="perm.shell")))
+    assert "perm.shell" not in s2.revoked_permissions
+    out = apply(s2, _delta(s2, "d3", Authority.SYSTEM,
+                           DeltaOperation(op="reopen", target="perm.shell")))
+    assert not isinstance(out, Rejection)
+    assert "perm.shell" not in out.revoked_permissions
+    rec = out.record("perm.shell")
+    assert rec is not None and rec.status == "active"
+
+
 def test_permission_ref_update_does_not_revoke() -> None:
     s = _perm_state()
     s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
@@ -686,22 +722,60 @@ def test_merge_dedup_lineage_union() -> None:
 
 
 def test_merge_revoked_permissions_union() -> None:
-    base = _applied(_state(), _delta(_state(), 
+    """Revoked ids union across lineages: target-side revocations carry
+    over, and a permission granted-then-revoked entirely on the source
+    branch imports already fail-closed."""
+    base = _applied(_state(), _delta(_state(),
         "d1", Authority.SYSTEM,
         DeltaOperation(op="add", target="perm.a", kind="permission")))
-    base = _applied(base, _delta(base, 
+    target = _applied(base, _delta(base,
         "d2", Authority.SYSTEM,
-        DeltaOperation(op="add", target="perm.b", kind="permission")))
-    target = base
+        DeltaOperation(op="retract", target="perm.a")))
     source = fork(base, "dev")
     assert not isinstance(source, Rejection)
-    target = _applied(target, _delta(target, "d3", Authority.SYSTEM,
-                                     DeltaOperation(op="retract", target="perm.a")))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.SYSTEM,
+        DeltaOperation(op="add", target="perm.b", kind="permission")))
     source = _applied(source, _delta_on(source, "dev", "d4", Authority.SYSTEM,
-                                        DeltaOperation(op="retract", target="perm.b")))
+        DeltaOperation(op="retract", target="perm.b")))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
     assert out.revoked_permissions == {"perm.a", "perm.b"}
+    # perm.b's merged current is the source's retracted version — nothing grants
+    rec = out.record("perm.b")
+    assert rec is not None and rec.status == "retracted"
+
+
+def test_merge_active_target_vs_retracted_source_permission_fails_closed() -> None:
+    """Target keeps the grant active while source retracts it: the merged
+    revoked-union would leave an active permission marked revoked, so the
+    merge rejects and both parents stay available for clarification."""
+    base = _perm_state()
+    target = base
+    source = fork(base, "dev")
+    assert not isinstance(source, Rejection)
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.SYSTEM,
+                                        DeltaOperation(op="retract",
+                                                       target="perm.shell")))
+    out = merge(target, source)
+    assert isinstance(out, Rejection)
+    assert out.reason == "permission-revocation-conflict"
+
+
+def test_merge_retracted_target_vs_active_source_permission_stays_revoked() -> None:
+    """The mirror case merges safely: the target's retracted chain wins the
+    conflict, the id stays in the revoked union, and nothing grants."""
+    base = _perm_state()
+    target = _applied(base, _delta(base, "d2", Authority.SYSTEM,
+                                   DeltaOperation(op="retract",
+                                                  target="perm.shell")))
+    source = fork(base, "dev")
+    assert not isinstance(source, Rejection)
+    out = merge(target, source)
+    assert not isinstance(out, Rejection)
+    assert "perm.shell" in out.revoked_permissions
+    assert len(out.conflicts) == 1
+    rec = out.record("perm.shell")
+    assert rec is not None and rec.status == "retracted"
 
 
 def test_merge_imported_current_opens_at_merge_revision() -> None:

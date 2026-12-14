@@ -291,8 +291,17 @@ def apply(state: IntentState, delta: StateDelta,
             evidence = _evidence_guard(op.evidence, record, ctx)
             if evidence is not None:
                 return Rejection(delta.delta_id, evidence, op.target)
-        if record.kind == "permission_ref" and op.op in ("retract", "invalidate"):
-            revoked.add(op.target)
+        if record.kind == "permission_ref":
+            if op.op in ("retract", "invalidate"):
+                revoked.add(op.target)
+            elif op.op == "reopen" and op.target in revoked:
+                # re-opening a revoked grant is a re-grant: it passes the
+                # same fresh host-grant gate as the add-resurrection path
+                if not _is_host_authority(delta.authority):
+                    return Rejection(delta.delta_id, "permission-requires-host-authority", op.target)
+                if not ctx.host_permission_grant:
+                    return Rejection(delta.delta_id, "permission-requires-host-grant", op.target)
+                revoked.discard(op.target)
 
         # interval closes on the old version, opens on the successor —
         # removal never happens, history is append-only.
@@ -319,6 +328,12 @@ def apply(state: IntentState, delta: StateDelta,
         records.append(successor)
 
     needs_clarification = len(conflicts) >= MAX_CONFLICTS
+
+    # invariant: no granting current permission_ref may have its id in
+    # revoked_permissions — fail closed rather than emit an inconsistent state
+    if any(r.kind == "permission_ref" and r.current and r.status == "active"
+           and r.record_id in revoked for r in records):
+        return Rejection(delta.delta_id, "permission-revocation-conflict")
 
     return state.with_revision(
         records=tuple(records),
@@ -381,6 +396,10 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
     Any conflict touching the source lineage keeps ``source.branch`` as a
     GC root. Reaching ``MAX_CONFLICTS`` raises
     ``needs_clarification`` once, post-merge; every conflict is retained.
+    A merge that would leave a granting current ``permission_ref`` whose
+    id sits in ``revoked_permissions`` rejects
+    ``permission-revocation-conflict`` — revocation stays fail-closed
+    until the divergence is clarified on a parent.
     """
     if target.branch == source.branch:
         return Rejection(f"merge:{source.branch}", "same-branch")
@@ -450,6 +469,14 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
 
     cap_hit = len(conflicts) >= MAX_CONFLICTS
 
+    merged_revoked = target.revoked_permissions | source.revoked_permissions
+    # invariant: no granting current permission_ref may have its id in
+    # revoked_permissions — a merge that would produce one fails closed
+    # and leaves both parents untouched for clarification
+    if any(r.kind == "permission_ref" and r.current and r.status == "active"
+           and r.record_id in merged_revoked for r in records):
+        return Rejection(f"merge:{source.branch}", "permission-revocation-conflict")
+
     return IntentState(
         branch=target.branch, revision=target.revision + 1,
         records=tuple(records), conflicts=tuple(conflicts),
@@ -460,8 +487,7 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
         needs_clarification=(target.needs_clarification
                              or source.needs_clarification
                              or cap_hit),
-        revoked_permissions=(target.revoked_permissions
-                             | source.revoked_permissions),
+        revoked_permissions=merged_revoked,
         gc_roots=tuple(sorted(gc)),
     )
 
