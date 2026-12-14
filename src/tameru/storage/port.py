@@ -265,6 +265,10 @@ class StoragePort(Protocol):
         self, auth_context: AuthContext, scope: ScopeKey,
     ) -> Usage | Rejected: ...
 
+    def retention_policy(
+        self, auth_context: AuthContext, scope: ScopeKey,
+    ) -> RetentionPolicy | Rejected: ...
+
     def apply_retention(
         self, auth_context: AuthContext, scope: ScopeKey,
         policy: RetentionPolicy,

@@ -238,8 +238,10 @@ class SimulatedDurableStore(MemoryStore):
         prior = self._blobs.get(rec.ref_id)
         if prior is not None:
             # a rewritten blob frame (e.g. a pin upgrade) must not drop
-            # the commit references earlier frames established
+            # the commit references earlier frames established — and a
+            # tombstone frame is never undone by a later blob frame
             rec.referenced_by.update(prior.referenced_by)
+            rec.tombstoned = prior.tombstoned
         self._blobs[rec.ref_id] = rec
         if rec.source_key is not None:
             scope = self._scope_state_for_id(
