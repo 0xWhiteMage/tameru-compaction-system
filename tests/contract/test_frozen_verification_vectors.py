@@ -14,9 +14,11 @@ import pytest
 
 import frozen_vectors as fv
 from tameru import compress_context as cc
+import tameru.core.fingerprints as cfp
 import tameru.trust.trust_lines as tl
 from tameru.analysis import fingerprints as afp
-from tameru import supersession
+import tameru.core.legacy_ccr as ccr
+from tameru.core import supersession
 
 SECRET_TEXT = "DB_PASSWORD=correct_horse_battery_staple\n"
 BENIGN_TEXT = "2025-03-14T02:00:01Z INFO worker picked job id=aa1\n" * 3
@@ -64,7 +66,7 @@ def test_a_clean_text_still_persists(tmp_path) -> None:
 def test_a_removed_ccr_secret_screen_is_detected(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Seeded mutation: with the screen weakened to always-pass, the
     # screen-before-persist check above must fail (a write is attempted).
-    monkeypatch.setattr(cc, "_contains_secret", lambda text: False)  # harness looks up cc.<name> at call time
+    monkeypatch.setattr(ccr, "_contains_secret", lambda text: False)  # owner module: internal callers resolve here
     result, writes, files = fv.ccr_persist_attempt(tmp_path / "ccr", SECRET_TEXT)
     assert not (result is None and not writes and not files)
 
@@ -83,7 +85,7 @@ def test_a_weakened_error_line_detector_is_detected(
 def test_a_weakened_protected_fact_shape_is_detected(
     stored: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cc, "_fact_parts", lambda line: None)
+    monkeypatch.setattr(cfp, "_fact_parts", lambda line: None)  # owner module: internal callers resolve here
     cc._CONTENT.clear()  # the fact summary is memoised across calls
     mismatches = fv.check_verification_vectors(stored)
     assert any(m.startswith("protected_facts[") for m in mismatches), mismatches

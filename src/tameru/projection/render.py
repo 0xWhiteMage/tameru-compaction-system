@@ -1,0 +1,353 @@
+"""Stable-prefix projection renderer (C11, WP-P1-04).
+
+``render`` produces the canonical message list a host/model actually sees,
+in a fixed three-section layout so prefix caches survive append-only state
+growth:
+
+1. ``stable_prefix`` — system prompt, tool-schema declaration (verbatim
+   order), pinned constraints (byte-exact, caller order) and the active
+   state snapshot frozen at the last consolidation;
+2. ``history_window`` — the recent-turns envelope validated through C05
+   pairing (tool_call/tool_result never split, multimodal parts untouched,
+   ``reasoning_opaque`` re-checked against the target provider so
+   cross-provider transfer declines) plus attached evidence snippets;
+3. ``sparse_state_notes`` — append-only tail: adding a note leaves the
+   entire stable prefix AND history window byte-identical.
+
+``layout_map`` records per-section message/char bounds and SHA-256 digests;
+``Projection.digest`` binds prefix inputs plus every message (opaque parts
+by digest handle — the blob itself never enters the digest).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..evidence.references import EvidenceRef
+from ..foundation.digest import sha256_canonical
+from ..model.authority import Authority
+from ..model.records import Checkpoint
+from ..transcript import envelope as _envelope
+from ..transcript import pairing as _pairing
+
+_MESSAGE = _envelope.Message
+_PART = _envelope.Part
+
+
+@dataclass(frozen=True)
+class PrefixInputs:
+    """The declared prefix inputs — any change is a full invalidation."""
+
+    system_prompt: str
+    tool_schemas: tuple[str, ...]
+    chat_template_id: str
+    tokenizer_id: str
+
+    def digest(self) -> str:
+        return sha256_canonical({
+            "system_prompt": self.system_prompt,
+            "tool_schemas": list(self.tool_schemas),
+            "chat_template_id": self.chat_template_id,
+            "tokenizer_id": self.tokenizer_id,
+        })
+
+
+@dataclass(frozen=True)
+class RenderTarget:
+    """The host/model/template/tokenizer this projection renders for."""
+
+    provider: str
+    model: str
+    chat_template_id: str
+    tokenizer_id: str
+    cache_block_size: int = 16
+    consolidated_revision: int | None = None
+
+
+@dataclass(frozen=True)
+class PinnedItem:
+    """Protected content rendered byte-exact — never normalised."""
+
+    record_id: str
+    text: str
+    authority: str = "user_pin"
+
+
+@dataclass(frozen=True)
+class StateNote:
+    """A sparse state note; consolidated into the prefix only on rebuild.
+
+    ``authority`` is the note source's ADR-007 lattice label — the renderer
+    never promotes a note above it.
+    """
+
+    record_id: str
+    kind: str
+    status: str
+    summary: str
+    revision: int
+    authority: str
+    evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        Authority.parse(self.authority)
+
+
+@dataclass(frozen=True)
+class EvidenceSnippet:
+    """A structured C07 evidence view attached as reference context."""
+
+    ref: EvidenceRef
+    text: str
+    minimal_value: str | None = None
+
+
+@dataclass(frozen=True)
+class EvidenceView:
+    """Everything projection needs from the evidence/state planes."""
+
+    pinned: tuple[PinnedItem, ...] = ()
+    active_snapshot: tuple[StateNote, ...] = ()
+    sparse_notes: tuple[StateNote, ...] = ()
+    snippets: tuple[EvidenceSnippet, ...] = ()
+
+
+@dataclass(frozen=True)
+class LayoutSection:
+    """One layout-map entry: message bounds, char bounds, section digest."""
+
+    name: str
+    start_message: int
+    end_message: int
+    start_char: int
+    end_char: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class Projection:
+    """The rendered projection: messages, digest, layout, declared inputs."""
+
+    messages: tuple[_envelope.Message, ...]
+    digest: str
+    layout_map: tuple[LayoutSection, ...]
+    prefix_inputs: PrefixInputs
+    target: RenderTarget
+    checkpoint_id: str
+    branch: str
+    consolidated_revision: int
+
+
+def _system_text(text: str) -> _envelope.Message:
+    return _MESSAGE(
+        role="system",
+        parts=(_PART.text_part(
+            text, provenance="host_injected", authority="system"),))
+
+
+def _authority_render(authority: str) -> tuple[str, str]:
+    """``(role, provenance)`` for standalone state/evidence content.
+
+    The rendered role never exceeds the declared authority: system and
+    developer state keep their roles, the user plane stays ``user``, and
+    assistant stays ``assistant``. Content below ``user`` — ``tool``,
+    ``observation``, ``observation_untrusted`` — has NO honest standalone
+    role: every provider wire maps roles to authority ceilings and drops
+    the part's own label, so rendering it as ``user`` would promote
+    untrusted output into user authority. Standalone snippets have no
+    provider tool pairing to carry them, so they DECLINE — the caller
+    fails open rather than launder the authority.
+    """
+    if authority == "system":
+        return "system", "host_injected"
+    if authority == "developer":
+        return "developer", "host_injected"
+    if authority in ("user_pin", "user"):
+        return "user", "user_authored"
+    if authority == "assistant":
+        return "assistant", "model_generated"
+    raise ValueError(
+        f"standalone content at {authority!r} authority has no honest "
+        "provider role — decline rather than promote to user")
+
+
+def _note_line(note: StateNote) -> str:
+    return "|".join((
+        note.record_id, note.kind, note.status, f"r{note.revision}",
+        note.summary, ",".join(note.evidence_refs), note.authority))
+
+
+def _snippet_text(snippet: EvidenceSnippet) -> str:
+    ref = snippet.ref
+    lines = [
+        f"evidence:{ref.ref_id}|{ref.cls}|{ref.authority}"
+        f"|{ref.evidence_digest}|{ref.span_start}-{ref.span_end}",
+        snippet.text,
+    ]
+    if snippet.minimal_value is not None:
+        lines.append(f"minimal:{snippet.minimal_value}")
+    return "\n".join(lines)
+
+
+def _snippet_message(snippet: EvidenceSnippet) -> _envelope.Message:
+    """Render an evidence snippet at NO higher role than its declared
+    authority — evidence is NEVER elevated to system. Standalone snippets
+    have no provider tool pairing; content below ``user`` authority
+    declines (see ``_authority_render``) rather than riding the ``user``
+    role the wire cannot distinguish from real user input."""
+    authority = snippet.ref.authority
+    role, provenance = _authority_render(authority)
+    return _MESSAGE(role=role, parts=(_PART.text_part(
+        _snippet_text(snippet), provenance=provenance,
+        authority=authority),))
+
+
+def _note_message(note: StateNote) -> _envelope.Message:
+    role, provenance = _authority_render(note.authority)
+    return _MESSAGE(role=role, parts=(_PART.text_part(
+        _note_line(note), provenance=provenance,
+        authority=note.authority),))
+
+
+def _message_doc(message: _envelope.Message) -> dict[str, Any]:
+    """Canonical serialisable form — opaque parts contribute their digest
+    handle and provider, never the blob."""
+    return {
+        "role": message.role,
+        "parts": [
+            {
+                "kind": p.kind,
+                "text": p.text,
+                "provenance": p.provenance,
+                "authority": p.authority,
+                "media_type": p.media_type,
+                "call_id": p.call_id,
+                "digest": p.digest,
+                "opaque_digest": p.opaque.digest if p.opaque is not None else None,
+                "opaque_provider": (
+                    p.opaque.provider if p.opaque is not None else None),
+            }
+            for p in message.parts
+        ],
+    }
+
+
+def _section_digest(messages: tuple[_envelope.Message, ...]) -> str:
+    return sha256_canonical([_message_doc(m) for m in messages])
+
+
+def _validated_history(
+    recent_turns: _envelope.Envelope, target: RenderTarget
+) -> tuple[_envelope.Message, ...]:
+    """Pairing + provider checks — the history window is never mutated,
+    only validated. Orphan results or duplicate call ids are corruption:
+    rendering them would teach a history that never happened."""
+    report = _pairing.pair(recent_turns)
+    if report.results_without_call or report.duplicate_call_ids:
+        raise ValueError(
+            "tool_call/tool_result pairing violated: "
+            f"{len(report.results_without_call)} orphan result(s), "
+            f"{len(report.duplicate_call_ids)} duplicate call id(s)")
+    for message in recent_turns.messages:
+        for part in message.parts:
+            if part.kind == "reasoning_opaque" and part.opaque is not None:
+                # the single transfer checkpoint: same provider or decline
+                part.opaque.for_provider(target.provider)
+    return recent_turns.messages
+
+
+def render(
+    checkpoint: Checkpoint,
+    evidence_view: EvidenceView,
+    recent_turns: _envelope.Envelope,
+    target: RenderTarget,
+    *,
+    system_prompt: str = "",
+    tool_schemas: tuple[str, ...] = (),
+) -> Projection:
+    """Render the three-section projection for ``target``.
+
+    ``checkpoint`` supplies identity (``checkpoint_id``, ``branch``) and the
+    fallback ``consolidated_revision``; ``target.consolidated_revision``
+    overrides it when the planner names the consolidation point.
+    """
+    prefix_inputs = PrefixInputs(
+        system_prompt=system_prompt, tool_schemas=tool_schemas,
+        chat_template_id=target.chat_template_id,
+        tokenizer_id=target.tokenizer_id)
+
+    stable: list[_envelope.Message] = []
+    if system_prompt:
+        stable.append(_system_text(system_prompt))
+    if tool_schemas:
+        stable.append(_MESSAGE(
+            role="system",
+            parts=tuple(_PART.text_part(
+                schema, provenance="host_injected", authority="system")
+                for schema in tool_schemas)))
+    for item in evidence_view.pinned:
+        # byte-exact protected content, caller order preserved
+        stable.append(_MESSAGE(
+            role="user",
+            parts=(_PART.text_part(
+                item.text, provenance="user_authored",
+                authority=item.authority),)))
+    if evidence_view.active_snapshot:
+        grouped: dict[str, list[str]] = {}
+        for n in evidence_view.active_snapshot:
+            grouped.setdefault(n.authority, []).append(_note_line(n))
+        for authority in sorted(
+                grouped, key=lambda a: int(Authority.parse(a))):
+            role, provenance = _authority_render(authority)
+            stable.append(_MESSAGE(
+                role=role,
+                parts=(_PART.text_part(
+                    "\n".join(sorted(grouped[authority])),
+                    provenance=provenance, authority=authority),)))
+    stable_tuple = tuple(stable)
+
+    history_list = list(_validated_history(recent_turns, target))
+    history_list.extend(
+        _snippet_message(s) for s in evidence_view.snippets)
+    history_tuple = tuple(history_list)
+
+    sparse_tuple = tuple(
+        _note_message(n) for n in evidence_view.sparse_notes)
+
+    messages = stable_tuple + history_tuple + sparse_tuple
+    bounds = (
+        ("stable_prefix", 0, len(stable_tuple)),
+        ("history_window", len(stable_tuple),
+         len(stable_tuple) + len(history_tuple)),
+        ("sparse_state_notes", len(stable_tuple) + len(history_tuple),
+         len(messages)),
+    )
+
+    # char offsets into the concatenated message text stream (text parts)
+    char_cursor = 0
+    char_starts: list[int] = []
+    for m in messages:
+        char_starts.append(char_cursor)
+        char_cursor += len(m.text)
+    layout_map: list[LayoutSection] = []
+    for name, start_m, end_m in bounds:
+        start_char = char_starts[start_m] if start_m < len(messages) else char_cursor
+        end_char = (char_starts[end_m] if end_m < len(messages)
+                    else char_cursor)
+        layout_map.append(LayoutSection(
+            name=name, start_message=start_m, end_message=end_m,
+            start_char=start_char, end_char=end_char,
+            digest=_section_digest(messages[start_m:end_m])))
+
+    digest = sha256_canonical({
+        "prefix_inputs": prefix_inputs.digest(),
+        "messages": [_message_doc(m) for m in messages],
+    })
+    consolidated = (target.consolidated_revision
+                    if target.consolidated_revision is not None
+                    else checkpoint.created_seq)
+    return Projection(
+        messages=messages, digest=digest, layout_map=tuple(layout_map),
+        prefix_inputs=prefix_inputs, target=target,
+        checkpoint_id=checkpoint.checkpoint_id, branch=checkpoint.branch,
+        consolidated_revision=consolidated)

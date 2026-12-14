@@ -1000,7 +1000,7 @@ class CcrSemanticTests(unittest.TestCase):
             + ["Database host is db-prod-01 and port is 5432."]
         )
         with patch(
-            "tameru.compress_context._ccr_store",
+            "tameru.core.legacy_ccr._ccr_store",  # owner module: internal callers resolve here
             side_effect=OSError("read-only cache"),
         ):
             result = compress_context(
@@ -1169,7 +1169,7 @@ class HermesAdapterReliabilityTests(unittest.TestCase):
             fail_open=False,
         )
         with patch(
-            "tameru.transcript.compress_context",
+            "tameru.transcript.prune.compress_context",
             return_value=fake,
         ) as mocked_compress:
             out, changed = apply_extractive_tool_prune(messages)

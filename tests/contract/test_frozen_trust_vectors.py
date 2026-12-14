@@ -14,7 +14,7 @@ import pytest
 import frozen_vectors as fv
 from tameru import compress_context as cc
 import tameru.trust.trust_lines as tl
-import tameru.trust.secrets as ts
+import tameru.analysis.secrets as ts
 from tameru import markers
 
 

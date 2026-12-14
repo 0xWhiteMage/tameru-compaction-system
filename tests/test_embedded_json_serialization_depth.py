@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 import tameru.compress_context as cc
+import tameru.core.preprocess.json as preprocess_json_impl
 
 
 @pytest.mark.parametrize("fail_on_output", [False, True])
@@ -20,5 +21,5 @@ def test_embedded_json_keeps_envelope_when_serializer_hits_depth_limit(
             raise RecursionError("encoder recursion limit")
         return json.dumps(value, **kwargs)
 
-    monkeypatch.setattr(cc, "json", SimpleNamespace(dumps=dumps))
+    monkeypatch.setattr(preprocess_json_impl, "json", SimpleNamespace(dumps=dumps))
     assert cc._crush_embedded_json(text, "artifact-release") == text

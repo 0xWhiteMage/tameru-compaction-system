@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.capabilities/1",
+  "title": "tameru.capabilities/1",
+  "description": "Capabilities negotiation reply: the protocol versions, operation names and runtime triple a worker speaks, plus wire-feature flags. Sent as the first exchange of protocol v4 negotiation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "protocol_versions",
+    "supported_ops",
+    "engine_version",
+    "python_version",
+    "unidata_version",
+    "supports_raw_json_surrogates",
+    "supports_idempotency"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.capabilities/1"
+    },
+    "protocol_versions": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 1
+    },
+    "supported_ops": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "python_version": {
+      "type": "string"
+    },
+    "unidata_version": {
+      "type": "string"
+    },
+    "supports_raw_json_surrogates": {
+      "type": "boolean"
+    },
+    "supports_idempotency": {
+      "type": "boolean"
+    }
+  }
+}

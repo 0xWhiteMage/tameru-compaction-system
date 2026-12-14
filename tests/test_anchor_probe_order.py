@@ -1,4 +1,5 @@
 import tameru.compress_context as cc
+from tameru.core import pipeline as cpipe
 
 
 def _build_log() -> str:
@@ -37,7 +38,7 @@ def test_anchor_probe_order(monkeypatch):
         calls.append(query_arg)
         return real(text_arg, query_arg, **kw)
 
-    monkeypatch.setattr(cc, "compress_context", spy)
+    monkeypatch.setattr(cpipe, "compress_context", spy)
     result = real(text, query, anchor_errors=True)
 
     compressed = result.compressed_text

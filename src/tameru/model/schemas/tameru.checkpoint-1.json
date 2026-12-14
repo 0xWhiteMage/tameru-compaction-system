@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.checkpoint/1",
+  "title": "tameru.checkpoint/1",
+  "description": "Canonical reference to a materialised intent-state checkpoint: digest-addressed, branch-scoped, never embedding raw content.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "checkpoint_id",
+    "branch",
+    "state_digest",
+    "created_seq",
+    "record_count"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.checkpoint/1"
+    },
+    "checkpoint_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "parent": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "created_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "authority_floor": {
+      "type": "string",
+      "enum": [
+        "system",
+        "developer",
+        "user_pin",
+        "user",
+        "assistant",
+        "tool",
+        "observation",
+        "observation_untrusted"
+      ]
+    },
+    "record_count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

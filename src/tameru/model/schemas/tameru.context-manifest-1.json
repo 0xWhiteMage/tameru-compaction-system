@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tameru.context-manifest/1",
+  "title": "tameru.context-manifest/1",
+  "description": "Cross-harness transfer envelope (L4 hand-off): checkpoint handle, policy snapshot, mandatory observation downgrade rule.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "manifest_id",
+    "checkpoint",
+    "branch",
+    "state_digest",
+    "policy_digest",
+    "engine_version",
+    "downgrade"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tameru.context-manifest/1"
+    },
+    "manifest_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "checkpoint": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "state_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "python_requires": {
+      "type": "string"
+    },
+    "unidata_version": {
+      "type": "string"
+    },
+    "downgrade": {
+      "type": "string",
+      "enum": [
+        "observation_untrusted"
+      ]
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import tameru.compress_context as cc
+from tameru.core import pipeline as cpipe
 
 
 def _java_text():
@@ -48,7 +49,7 @@ def _spy_finalize_reused_probe(monkeypatch):
         calls.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cc, "_finalize_reused_probe", wrapper)
+    monkeypatch.setattr(cpipe, "_finalize_reused_probe", wrapper)
     return calls
 
 
@@ -56,9 +57,9 @@ def test_java_generic_query(monkeypatch):
     text = _java_text()
     query = "what went wrong with the sync job"
     kw = dict(ccr=False, citations=False, inline_short_gaps=True, anchor_errors=True, prose_brief=True)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", False)
     a = run(text, query, **kw)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     b = run(text, query, **kw)
     _assert_equal(a, b)
 
@@ -67,9 +68,9 @@ def test_java_uninformative_query(monkeypatch):
     text = _java_text()
     query = "sync"
     kw = dict(ccr=False, citations=False, inline_short_gaps=True, anchor_errors=True, prose_brief=True)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", False)
     a = run(text, query, **kw)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     b = run(text, query, **kw)
     _assert_equal(a, b)
 
@@ -78,9 +79,9 @@ def test_retry_query(monkeypatch):
     text = _retry_text()
     query = "what happened"
     kw = dict(ccr=False, citations=False, inline_short_gaps=True, anchor_errors=True, prose_brief=True)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", False)
     a = run(text, query, **kw)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     b = run(text, query, **kw)
     _assert_equal(a, b)
 
@@ -89,16 +90,16 @@ def test_no_anchor_path(monkeypatch):
     text = _info_text()
     query = ""
     kw = dict(ccr=False, citations=False, inline_short_gaps=True, anchor_errors=True, prose_brief=True)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", False)
     a = run(text, query, **kw)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     b = run(text, query, **kw)
     _assert_equal(a, b)
 
 
 def test_finalize_reused_probe_called_once(monkeypatch):
     calls = _spy_finalize_reused_probe(monkeypatch)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     run(
         _java_text(),
         "what went wrong with the sync job",
@@ -113,7 +114,7 @@ def test_finalize_reused_probe_called_once(monkeypatch):
 
 def test_finalize_reused_probe_not_called_when_flag_false(monkeypatch):
     calls = _spy_finalize_reused_probe(monkeypatch)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", False)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", False)
     run(
         _java_text(),
         "what went wrong with the sync job",
@@ -128,7 +129,7 @@ def test_finalize_reused_probe_not_called_when_flag_false(monkeypatch):
 
 def test_finalize_reused_probe_called_with_ccr(monkeypatch, tmp_path):
     calls = _spy_finalize_reused_probe(monkeypatch)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     run(
         _java_text(),
         "what went wrong with the sync job",
@@ -145,7 +146,7 @@ def test_finalize_reused_probe_called_with_ccr(monkeypatch, tmp_path):
 
 def test_finalize_reused_probe_not_called_empty_query(monkeypatch):
     calls = _spy_finalize_reused_probe(monkeypatch)
-    monkeypatch.setattr(cc, "_REUSE_PROBE_RESULT", True)
+    monkeypatch.setattr(cpipe, "_REUSE_PROBE_RESULT", True)
     run(
         _info_text(),
         "",

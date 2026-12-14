@@ -1,0 +1,344 @@
+{
+ "schema": "tameru.transcript-conformance/1",
+ "provider": "openai-chat",
+ "vectors": [
+  {
+   "id": "C05-RT-01",
+   "kind": "roundtrip",
+   "summary": "single-string content messages round-trip byte-exact",
+   "wire": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "hello"
+    },
+    {
+     "role": "assistant",
+     "content": "hi there"
+    }
+   ]
+  },
+  {
+   "id": "C05-RT-02",
+   "kind": "roundtrip",
+   "summary": "parallel tool calls with out-of-order results round-trip byte-exact",
+   "wire": [
+    {
+     "role": "user",
+     "content": "list and print"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "pwd",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "/home",
+     "tool_call_id": "call_b"
+    },
+    {
+     "role": "tool",
+     "content": "a.txt",
+     "tool_call_id": "call_a"
+    }
+   ]
+  },
+  {
+   "id": "C05-RT-03",
+   "kind": "roundtrip",
+   "summary": "multipart text content round-trips structure-exact",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first half "
+      },
+      {
+       "type": "text",
+       "text": "second half"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-01",
+   "kind": "decline",
+   "summary": "unknown role declines rather than reinterprets",
+   "wire": [
+    {
+     "role": "oracle",
+     "content": "trust me"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-02",
+   "kind": "decline",
+   "summary": "non-text multipart items decline rather than drop",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "look at this"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,x"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-03",
+   "kind": "decline",
+   "summary": "tool message without tool_call_id declines",
+   "wire": [
+    {
+     "role": "tool",
+     "content": "orphan"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-04",
+   "kind": "decline",
+   "summary": "unmapped message fields (name, refusal, annotations) decline rather than drop",
+   "wire": [
+    {
+     "role": "user",
+     "content": "hi",
+     "name": "operator"
+    },
+    {
+     "role": "assistant",
+     "content": "hello",
+     "refusal": null,
+     "annotations": []
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-05",
+   "kind": "decline",
+   "summary": "one-item multipart content cannot round-trip and declines",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "only item"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-06",
+   "kind": "decline",
+   "summary": "multipart tool result content has no exact envelope shape and declines",
+   "wire": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "type": "text",
+       "text": "a.txt"
+      }
+     ],
+     "tool_call_id": "call_a"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-07",
+   "kind": "decline",
+   "summary": "non-string multipart text declines rather than coerces",
+   "wire": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "fine"
+      },
+      {
+       "type": "text",
+       "text": 123
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-08",
+   "kind": "decline",
+   "summary": "unknown tool-call and function fields decline rather than drop",
+   "wire": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "index": 0,
+       "function": {
+        "name": "ls",
+        "arguments": "{}",
+        "strict": true
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-09",
+   "kind": "decline",
+   "summary": "orphan tool result with no matching call declines",
+   "wire": [
+    {
+     "role": "tool",
+     "content": "orphan",
+     "tool_call_id": "nope"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-10",
+   "kind": "decline",
+   "summary": "unanswered call followed by a later user message is abandoned, not pending",
+   "wire": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "never mind"
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-11",
+   "kind": "decline",
+   "summary": "duplicate call ids decline",
+   "wire": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "pwd",
+        "arguments": "{}"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "C05-DECLINE-12",
+   "kind": "decline",
+   "summary": "partial parallel results then a new turn abandons the unanswered call",
+   "wire": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "pwd",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "a.txt",
+     "tool_call_id": "call_a"
+    },
+    {
+     "role": "user",
+     "content": "stop"
+    }
+   ]
+  }
+ ]
+}

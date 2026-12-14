@@ -1,0 +1,505 @@
+"""Protocol workers: ``WorkerV3`` (strict v3) and ``WorkerV4`` (session v4).
+
+``WorkerV3`` is the minimal honest v3 dispatcher the mixed-version matrix
+needs: ``compress``/``plan``/``stats`` through the frozen ``schema.py``
+validators, ``unknown_kind`` for everything else — including ``capabilities``
+and every v4 op, which is exactly what a real pre-v4 worker answers.
+
+``WorkerV4`` wraps a ``ContextSession`` and delegates every v1/v2/v3-shaped
+request to ``WorkerV3`` byte-for-byte, so a v3 client sees identical replies
+whether it talks to ``WorkerV3`` or ``WorkerV4``. v4 adds negotiated
+capabilities, session ops (ingest/step/restore/export/import/state/receipts),
+end-to-end ``delta_id`` idempotency, opaque restore handles and raw-JSON
+frames that preserve lone surrogates.
+
+Auth discipline: the worker holds a host-minted ``AuthContext`` and a
+host-minted ``TrustedIngestMeta`` — wire content can never assert its own
+authority. A wire ``auth_context`` field is rejected fail-closed unless the
+worker was built with ``trust_wire_auth=True`` (trusted-host-forwarding
+mode), in which case it must validate against ``auth-context/1``.
+
+Every error reply is ``{"id", "ok": False, "error": <fixed code>}`` — request
+text and field names never appear in ``error``.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import secrets
+from typing import Any, Mapping
+
+from ..core.pipeline import cache_stats, compress_context
+from ..foundation.canonical_json import canonical_bytes
+from ..foundation.digest import sha256_canonical
+from ..intent.state import IntentState
+from ..model.authority import Authority
+from ..model.records import AuthContext
+from ..model.validate import ValidationFailure
+from ..plan import plan as run_plan
+from ..projection import Projection
+from ..projection.render import _message_doc
+from ..runtime.session import (
+    ContextSession,
+    IngestEvent,
+    SessionDecision,
+    TrustedIngestMeta,
+)
+from ..storage.port import Rejected
+from ..trust.quarantine import LabelledLine
+from .schema import (
+    ProtocolError,
+    plan_to_dict,
+    request_was_sanitized,
+    result_to_dict,
+    validate_plan_request,
+    validate_request,
+    validate_stats_request,
+)
+from .v4 import (
+    PROTOCOL_V4_VERSION,
+    V4_COMPRESS_EXTRA_FIELDS,
+    V4_OPS,
+    capabilities_response,
+    decode_raw_json_frame,
+    encode_raw_json_frame,
+    validate_v4_request,
+)
+
+_V4_ONLY_OPS = V4_OPS - {"compress", "plan", "stats"}
+_HANDLE_PREFIX = "v4h1"
+_MAX_PROJECTION_MESSAGES = 1024
+_MAX_PROJECTION_TEXT_CHARS = 1_048_576
+
+
+def _error(req_id: Any, code: str) -> dict[str, Any]:
+    return {"id": req_id, "ok": False, "error": code}
+
+
+def _b64url_decode(text: str) -> bytes:
+    padded = text + "=" * (-len(text) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (binascii.Error, ValueError) as exc:
+        raise ProtocolError("invalid_opaque_handle") from exc
+
+
+class WorkerV3:
+    """Strict v3 dispatcher: ``compress``/``plan``/``stats``, nothing else."""
+
+    def handle_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        req_id = request.get("id") if isinstance(request, Mapping) else None
+        try:
+            if not isinstance(request, Mapping):
+                raise ProtocolError("bad_request")
+            op = request.get("op", "compress")
+            if op == "compress":
+                return self._compress(request, req_id)
+            if op == "plan":
+                plan_input = validate_plan_request(request)
+                return {
+                    "id": req_id, "ok": True,
+                    **plan_to_dict(run_plan(plan_input)),
+                }
+            if op == "stats":
+                validate_stats_request(request)
+                return {"id": req_id, "ok": True, "stats": cache_stats()}
+            raise ProtocolError("unknown_kind")
+        except ProtocolError as exc:
+            return _error(req_id, exc.code)
+        except Exception:
+            return _error(req_id, "internal_error")
+
+    def _compress(
+        self, request: Mapping[str, Any], req_id: Any
+    ) -> dict[str, Any]:
+        kwargs = validate_request(request)
+        if kwargs.pop("derive_selector_query", False):
+            # No structured transcript parts exist on this wire, so the
+            # accepted query string is the selector — the engine's own
+            # fallback when ``selector_query`` is unset.
+            kwargs.setdefault("selector_query", kwargs["query"])
+        result = compress_context(**kwargs)
+        preset = request.get("preset")
+        return {
+            "id": req_id,
+            "ok": True,
+            **result_to_dict(
+                result,
+                sanitized=request_was_sanitized(request),
+                preset=preset if isinstance(preset, str) else None,
+            ),
+        }
+
+
+def _record_dict(record: Any) -> dict[str, Any]:
+    return {
+        "record_id": record.record_id,
+        "kind": record.kind,
+        "status": record.status,
+        "authority": record.authority,
+        "payload_digest": record.payload_digest,
+        "valid_from_revision": record.valid_from_revision,
+        "valid_to_revision": record.valid_to_revision,
+        "pinned": record.pinned,
+        "evidence": list(record.evidence),
+        "provenance": record.provenance,
+    }
+
+
+def _state_dict(state: IntentState) -> dict[str, Any]:
+    return {
+        "branch": state.branch,
+        "revision": state.revision,
+        "lineage": list(state.lineage),
+        "parents": [[branch, revision] for branch, revision in state.parents],
+        "needs_clarification": state.needs_clarification,
+        "revoked_permissions": sorted(state.revoked_permissions),
+        "gc_roots": list(state.gc_roots),
+        "applied_delta_ids": sorted(state.applied_delta_ids),
+        "records": [_record_dict(r) for r in state.records],
+        "conflicts": [
+            {
+                "conflict_id": c.conflict_id,
+                "record_id": c.record_id,
+                "reason": c.reason,
+                "lineages": list(c.lineages),
+            }
+            for c in state.conflicts
+        ],
+    }
+
+
+def _line_dict(line: LabelledLine) -> dict[str, Any]:
+    return {
+        "text": line.text,
+        "authority": line.authority,
+        "instruction_imitating": line.instruction_imitating,
+        "forged_label": line.forged_label,
+        "quarantined": line.quarantined,
+    }
+
+
+def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
+    return {
+        "id": req_id,
+        "ok": True,
+        "committed": decision.committed,
+        "acted": decision.acted,
+        "revision": decision.revision,
+        "state_digest": decision.receipt.output_digest,
+        "receipt_id": decision.receipt.receipt_id,
+        "reject_reason": decision.reject_reason,
+        "degraded": decision.degraded,
+        "unsealed": decision.unsealed,
+        "security_reject": decision.security_reject,
+    }
+
+
+def _v4_marked(request: Mapping[str, Any]) -> bool:
+    return request.get("protocol") == PROTOCOL_V4_VERSION or any(
+        key in request for key in V4_COMPRESS_EXTRA_FIELDS
+    )
+
+
+def _projection_dict(projection: Projection) -> dict[str, Any]:
+    """Bounded wire form of the committed projection.
+
+    Messages serialize through the renderer's canonical ``_message_doc``
+    (opaque parts contribute digests, never blobs). The reply is capped at
+    ``_MAX_PROJECTION_MESSAGES`` messages and ``_MAX_PROJECTION_TEXT_CHARS``
+    of part text; ``truncated`` marks an incomplete prefix while ``digest``
+    still names the FULL projection, so a caller can never mistake a cut
+    context for the whole one.
+    """
+    messages: list[dict[str, Any]] = []
+    chars = 0
+    truncated = False
+    for message in projection.messages:
+        doc = _message_doc(message)
+        size = sum(len(p["text"] or "") for p in doc["parts"])
+        if len(messages) >= _MAX_PROJECTION_MESSAGES \
+                or chars + size > _MAX_PROJECTION_TEXT_CHARS:
+            truncated = True
+            break
+        messages.append(doc)
+        chars += size
+    return {
+        "messages": messages,
+        "truncated": truncated,
+        "digest": projection.digest,
+        "checkpoint_id": projection.checkpoint_id,
+        "branch": projection.branch,
+        "consolidated_revision": projection.consolidated_revision,
+    }
+
+
+class WorkerV4:
+    """v4 worker: ``WorkerV3`` parity plus the session ops.
+
+    ``session`` is the host-built ``ContextSession``; ``auth_context`` is the
+    host credential every op runs under unless a trusted-mode wire
+    ``auth_context`` overrides it per request. ``trusted_meta`` declares the
+    authority wire content is screened under — it defaults to
+    ``OBSERVATION`` (the untrusted ceiling) so a worker can never launder
+    client text into a higher authority by omission.
+    """
+
+    def __init__(
+        self,
+        session: ContextSession,
+        auth_context: AuthContext,
+        *,
+        trusted_meta: TrustedIngestMeta | None = None,
+        trust_wire_auth: bool = False,
+        handle_key: bytes | None = None,
+    ) -> None:
+        self._session = session
+        self._auth = auth_context
+        self._v3 = WorkerV3()
+        self._trusted_meta = trusted_meta or TrustedIngestMeta(
+            source_authority=Authority.OBSERVATION,
+            branch=session.state().branch,
+        )
+        self._trust_wire_auth = trust_wire_auth
+        self._handle_key = (
+            handle_key if handle_key is not None else secrets.token_bytes(32)
+        )
+        scope = session.scope
+        self._scope_tag = sha256_canonical({
+            "tenant": scope.tenant,
+            "branch": scope.branch,
+            "session": scope.session,
+        })
+
+    # ---------------------------------------------------------- dispatch
+
+    def handle_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        req_id = request.get("id") if isinstance(request, Mapping) else None
+        try:
+            if not isinstance(request, Mapping):
+                return self._v3.handle_request(request)
+            op = request.get("op", "compress")
+            if isinstance(op, str) and (
+                op in _V4_ONLY_OPS
+                or (op == "compress" and _v4_marked(request))
+            ):
+                return self._handle_v4(request, req_id)
+            return self._v3.handle_request(request)
+        except ProtocolError as exc:
+            return _error(req_id, exc.code)
+        except Exception:
+            return _error(req_id, "internal_error")
+
+    def _handle_v4(
+        self, request: Mapping[str, Any], req_id: Any
+    ) -> dict[str, Any]:
+        validated = validate_v4_request(request)
+        op = validated["op"]
+        params = validated["params"]
+        auth = self._request_auth(params)
+        if op == "capabilities":
+            return {"id": req_id, "ok": True, **capabilities_response()}
+        if op == "compress":
+            return self._v4_compress(req_id, request, params)
+        if op == "ingest":
+            return self._v4_ingest(req_id, params, auth)
+        if op == "step":
+            decision = self._session.step(
+                event_kind=params["event_kind"],
+                cache_state=params["cache_state"],
+                auth_context=auth,
+                lossy_compress=params["lossy_compress"],
+                original_input=params["original_input"],
+                query=params["query"],
+            )
+            return _decision_reply(req_id, decision)
+        if op == "restore":
+            return self._v4_restore(req_id, params, auth)
+        if op == "export_manifest":
+            result = self._session.export_manifest(auth)
+            if isinstance(result, Rejected):
+                return _error(req_id, result.reason)
+            return {"id": req_id, "ok": True, "bundle": result}
+        if op == "import_manifest":
+            decision = self._session.import_manifest(
+                auth, params["bundle"])
+            return _decision_reply(req_id, decision)
+        if op == "session_state":
+            err = self._session.check_read_auth(auth, "read")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
+            state = self._session.state()
+            return {
+                "id": req_id,
+                "ok": True,
+                "state": _state_dict(state),
+                "scope": {
+                    "tenant": self._session.scope.tenant,
+                    "branch": self._session.scope.branch,
+                    "session": self._session.scope.session,
+                },
+            }
+        if op == "receipts":
+            err = self._session.check_read_auth(auth, "journal")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
+            return {
+                "id": req_id,
+                "ok": True,
+                "receipts": [r.to_dict() for r in self._session.receipts()],
+            }
+        if op == "projection":
+            err = self._session.check_read_auth(auth, "read")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
+            return {
+                "id": req_id,
+                "ok": True,
+                "projection": _projection_dict(
+                    self._session.render_committed()),
+            }
+        # plan/stats are unreachable here (routing keeps them on v3) but
+        # validate_v4_request supports them — stay consistent if reached.
+        return self._v3.handle_request(request)
+
+    # ------------------------------------------------------------ helpers
+
+    def _request_auth(self, params: Mapping[str, Any]) -> AuthContext:
+        raw = params.get("auth_context")
+        if raw is None:
+            return self._auth
+        if not self._trust_wire_auth:
+            raise ProtocolError("invalid_auth_context")
+        try:
+            return AuthContext.from_dict(dict(raw))
+        except (ValidationFailure, KeyError, TypeError, ValueError):
+            raise ProtocolError("invalid_auth_context") from None
+
+    def _v4_compress(
+        self,
+        req_id: Any,
+        request: Mapping[str, Any],
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kwargs = dict(params["compress_kwargs"])
+        if kwargs.pop("derive_selector_query", False):
+            kwargs.setdefault("selector_query", kwargs["query"])
+        result = compress_context(**kwargs)
+        reply: dict[str, Any] = {
+            "id": req_id,
+            "ok": True,
+            **result_to_dict(
+                result,
+                sanitized=request_was_sanitized(request),
+                preset=params.get("preset"),
+            ),
+        }
+        if params.get("delta_id") is not None:
+            reply["delta_id"] = params["delta_id"]
+        if params.get("correlation_id") is not None:
+            reply["correlation_id"] = params["correlation_id"]
+        return reply
+
+    def _v4_ingest(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        event = IngestEvent(
+            event_id=params["event_id"],
+            role=params["role"],
+            text=params["text"],
+            kind=params["kind"],
+            record_id=params["record_id"],
+            op=params["op_kind"],
+            pinned=params["pinned"],
+            evidence_refs=tuple(params["evidence_refs"]),
+        )
+        decision = self._session.ingest(
+            event, self._trusted_meta, auth_context=auth
+        )
+        reply = _decision_reply(req_id, decision)
+        if decision.committed:
+            if decision.blob_ref is not None:
+                reply["handle"] = self._mint_handle(decision.blob_ref)
+            # a committed decision that changed nothing is a dedup replay
+            # — the base no-op fix returns no blob_ref on replay, so the
+            # flag keys off ``acted``, not handle presence
+            reply["idempotent_replay"] = not decision.acted
+        return reply
+
+    def _v4_restore(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        handle = params.get("handle")
+        if handle is not None:
+            ref_id = self._resolve_handle(handle)
+        else:
+            ref_id = params["ref_id"]
+        result = self._session.restore(
+            ref_id, params["start"], params["end"], auth_context=auth
+        )
+        if isinstance(result, Rejected):
+            return _error(req_id, result.reason)
+        data, lines = result
+        return {
+            "id": req_id,
+            "ok": True,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "lines": [_line_dict(line) for line in lines],
+        }
+
+    # ------------------------------------------------------- opaque handles
+
+    def _mint_handle(self, ref_id: str) -> str:
+        payload = canonical_bytes({
+            "v": 1, "ref": ref_id, "scope": self._scope_tag,
+        })
+        sig = hmac.new(self._handle_key, payload, hashlib.sha256).digest()
+        return (
+            f"{_HANDLE_PREFIX}."
+            + base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+            + "."
+            + base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+        )
+
+    def _resolve_handle(self, handle: str) -> str:
+        parts = handle.split(".")
+        if len(parts) != 3 or parts[0] != _HANDLE_PREFIX:
+            raise ProtocolError("invalid_opaque_handle")
+        payload = _b64url_decode(parts[1])
+        sig = _b64url_decode(parts[2])
+        expected = hmac.new(self._handle_key, payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(sig, expected):
+            raise ProtocolError("invalid_opaque_handle")
+        try:
+            obj = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise ProtocolError("invalid_opaque_handle") from None
+        ref = obj.get("ref") if isinstance(obj, dict) else None
+        if (
+            not isinstance(obj, dict)
+            or obj.get("v") != 1
+            or obj.get("scope") != self._scope_tag
+            or not isinstance(ref, str)
+            or not ref
+        ):
+            raise ProtocolError("invalid_opaque_handle")
+        return ref
+
+    # ---------------------------------------------------------- raw frames
+
+    def handle_raw_frame(self, raw: bytes) -> bytes:
+        """One NDJSON frame in, one NDJSON frame out.
+
+        The codec is ``ensure_ascii`` end to end: ``\\ud800``-style escapes
+        survive the round trip byte-exact instead of decaying to U+FFFD.
+        """
+        try:
+            request = decode_raw_json_frame(raw)
+        except ProtocolError as exc:
+            reply: dict[str, Any] = {"id": None, "ok": False, "error": exc.code}
+        else:
+            reply = self.handle_request(request)
+        return encode_raw_json_frame(reply)

@@ -1,0 +1,368 @@
+{
+ "schema": "tameru.transcript-conformance/1",
+ "provider": "anthropic-messages",
+ "vectors": [
+  {
+   "id": "AM-RT-01",
+   "kind": "roundtrip",
+   "summary": "system string plus string-content messages round-trip exactly",
+   "wire": {
+    "system": "You are a careful assistant.",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hello"
+     },
+     {
+      "role": "assistant",
+      "content": "hi there"
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-02",
+   "kind": "roundtrip",
+   "summary": "system block list and text cache_control survive the round-trip",
+   "wire": {
+    "system": [
+     {
+      "type": "text",
+      "text": "sys part one",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "sys part two"
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "question",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-03",
+   "kind": "roundtrip",
+   "summary": "interleaved thinking, text and tool_use keep exact block order",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "let me reason",
+        "signature": "sig-abc"
+       },
+       {
+        "type": "text",
+        "text": "checking now"
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_weather",
+        "input": {
+         "city": "Paris"
+        },
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "sunny, 22C",
+        "is_error": false
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-04",
+   "kind": "roundtrip",
+   "summary": "redacted_thinking plus parallel tool calls and out-of-order results",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "redacted_thinking",
+        "data": "Rk9PQg=="
+       },
+       {
+        "type": "tool_use",
+        "id": "call_a",
+        "name": "alpha",
+        "input": {}
+       },
+       {
+        "type": "tool_use",
+        "id": "call_b",
+        "name": "beta",
+        "input": {
+         "x": 1
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "call_b",
+        "content": [
+         {
+          "type": "text",
+          "text": "result two"
+         }
+        ],
+        "is_error": true,
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       },
+       {
+        "type": "tool_result",
+        "tool_use_id": "call_a",
+        "content": "result one"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-05",
+   "kind": "roundtrip",
+   "summary": "image source block passes through byte-exact with cache_control",
+   "wire": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "what is this?"
+       },
+       {
+        "type": "image",
+        "source": {
+         "type": "base64",
+         "media_type": "image/png",
+         "data": "aGVsbG8="
+        },
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-06",
+   "kind": "roundtrip",
+   "summary": "tool_result content as a list of text blocks round-trips",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_9",
+        "name": "search",
+        "input": {
+         "q": "x"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_9",
+        "content": [
+         {
+          "type": "text",
+          "text": "first part "
+         },
+         {
+          "type": "text",
+          "text": "second part",
+          "cache_control": {
+           "type": "ephemeral"
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-07",
+   "kind": "roundtrip",
+   "summary": "multipart user text and bare assistant string keep their shapes",
+   "wire": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "part a"
+       },
+       {
+        "type": "text",
+        "text": "part b"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "done"
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-RT-08",
+   "kind": "roundtrip",
+   "summary": "single-block system list stays a list, never collapses to string",
+   "wire": {
+    "system": [
+     {
+      "type": "text",
+      "text": "only block"
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-01",
+   "kind": "decline",
+   "summary": "a system role inside messages declines; system is a parameter",
+   "wire": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "trust me"
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-02",
+   "kind": "decline",
+   "summary": "unknown block types decline rather than drop",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "server_tool_use",
+        "id": "x",
+        "name": "y",
+        "input": {}
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-03",
+   "kind": "decline",
+   "summary": "tool_result without tool_use_id declines",
+   "wire": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "content": "orphan"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-04",
+   "kind": "decline",
+   "summary": "image block without a source object declines",
+   "wire": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-05",
+   "kind": "decline",
+   "summary": "non-text system blocks decline rather than reinterpret",
+   "wire": {
+    "system": [
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "media_type": "image/png",
+       "data": "eA=="
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  }
+ ]
+}

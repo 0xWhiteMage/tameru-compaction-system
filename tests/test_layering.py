@@ -178,11 +178,15 @@ def test_real_tree_matches_baseline():
     baseline = json.loads((ROOT / "scripts" / "dag_baseline.json").read_text(encoding="utf-8"))
     failures, notes, _ = check_dag.check(ROOT / "src" / "tameru", spec, baseline)
     assert failures == []
-    assert any("baselined edge" in n for n in notes)
+    if baseline.get("edges"):
+        assert any("baselined edge" in n for n in notes)
+    else:
+        assert not any("baselined edge" in n for n in notes)
 
 
 @pytest.mark.parametrize("name,comp", [
-    ("compress_context", "C03"),
+    ("compress_context", "compat"),
+    ("core.pipeline", "C03"),
     ("markers", "C04"),
     ("cli", "C14"),
     ("error_lines", "C01b"),

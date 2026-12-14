@@ -1043,6 +1043,7 @@ def test_pin_mapping_follows_line_spans_when_neutralization_shifts_blocks(monkey
     to an unrelated same-id block after neutralization changes segmentation."""
     import re
     from tameru import compress_context as cc
+    from tameru.core import pins as cpins
 
     original_lines = ["intro", "[tameru: status] pinned", "noise one", "noise two"]
     neutral_lines = ["intro", "［tameru: status］ pinned", "noise one", "noise two"]
@@ -1059,7 +1060,7 @@ def test_pin_mapping_follows_line_spans_when_neutralization_shifts_blocks(monkey
             {"id": 2, "start": 2, "end": 3, "type": "text", "text": "\n".join(lines[2:]), "tokens": 1},
         ]
 
-    monkeypatch.setattr(cc, "_segment_blocks_memo", blocks)
+    monkeypatch.setattr(cpins, "_segment_blocks_memo", blocks)
     got = cc._source_pin_texts(
         "\n".join(neutral_lines), [re.escape("[tameru: status]")], 0,
         match_text="\n".join(original_lines),
@@ -1072,6 +1073,7 @@ def test_a_pin_inside_one_caller_block_pins_overlapping_protected_blocks(monkeyp
     conservatively pins every protected block overlapping that source block."""
     import re
     from tameru import compress_context as cc
+    from tameru.core import pins as cpins
 
     original_lines = ["intro", "[tameru: status] pinned", "noise one", "noise two"]
     neutral_lines = ["intro", "［tameru: status］ pinned", "noise one", "noise two"]
@@ -1087,7 +1089,7 @@ def test_a_pin_inside_one_caller_block_pins_overlapping_protected_blocks(monkeyp
             {"id": 1, "start": 3, "end": 3, "type": "text", "text": lines[3], "tokens": 1},
         ]
 
-    monkeypatch.setattr(cc, "_segment_blocks_memo", blocks)
+    monkeypatch.setattr(cpins, "_segment_blocks_memo", blocks)
     got = cc._source_pin_texts(
         "\n".join(neutral_lines), [re.escape("[tameru: status] pinned\nnoise one")], 0,
         match_text="\n".join(original_lines),
@@ -1116,6 +1118,7 @@ def test_wrapped_payload_pins_are_normalized_to_the_rendered_line_endings(monkey
     import json
     import re
     from tameru import compress_context as cc
+    from tameru.core import pipeline as cpipe
 
     inner = "café important evidence\r\n" + "routine noise\r\n" * 3
     envelope = json.dumps({"content": inner})
@@ -1127,7 +1130,7 @@ def test_wrapped_payload_pins_are_normalized_to_the_rendered_line_endings(monkey
         seen.update(kwargs)
         return real(text, patterns, recent, **kwargs)
 
-    monkeypatch.setattr(cc, "_source_pin_texts", capture)
+    monkeypatch.setattr(cpipe, "_source_pin_texts", capture)
     cc.compress_context(envelope, "routine", pin_patterns=[re.escape("café important evidence")], ccr=False, citations=False)
     assert "\r" not in seen["text"]
 
@@ -1168,6 +1171,7 @@ def test_json_payload_pins_match_the_decoded_caller_text(monkeypatch):
     import json
     import re
     from tameru import compress_context as cc
+    from tameru.core import pipeline as cpipe
 
     inner = "café important evidence [tameru:note abc]\n" + "routine noise\n" * 20
     envelope = json.dumps({"content": inner, "exit_code": 0})
@@ -1179,7 +1183,7 @@ def test_json_payload_pins_match_the_decoded_caller_text(monkeypatch):
         seen.update(kwargs)
         return real(text, patterns, recent, **kwargs)
 
-    monkeypatch.setattr(cc, "_source_pin_texts", capture)
+    monkeypatch.setattr(cpipe, "_source_pin_texts", capture)
     cc.compress_context(
         envelope, "routine", pin_patterns=[re.escape("café important evidence")],
         ccr=False, citations=False,
@@ -1382,6 +1386,7 @@ def test_ansi_reset_inside_crlf_keeps_visible_pins_aligned():
 def test_plain_payload_protection_normalizes_after_ansi_stripping(monkeypatch):
     import re
     from tameru import compress_context as cc
+    from tameru.core import pipeline as cpipe
 
     pin = "ERROR pinned"
     raw = (
@@ -1395,7 +1400,7 @@ def test_plain_payload_protection_normalizes_after_ansi_stripping(monkeypatch):
         seen["text"] = text
         return real(text, patterns, recent, **kwargs)
 
-    monkeypatch.setattr(cc, "_source_pin_texts", capture)
+    monkeypatch.setattr(cpipe, "_source_pin_texts", capture)
     cc.compress_context(
         raw, "noise", pin_patterns=[re.escape(pin)], ccr=False, citations=False
     )
@@ -1442,6 +1447,7 @@ def test_empty_ansi_free_wrapped_payload_preserves_the_envelope():
 def test_plain_crlf_payload_pins_match_the_raw_caller_text(monkeypatch):
     import re
     from tameru import compress_context as cc
+    from tameru.core import pipeline as cpipe
 
     raw = "pin one\r\npin two\r\n" + "noise line with ordinary words\r\n" * 80
     seen = {}
@@ -1451,7 +1457,7 @@ def test_plain_crlf_payload_pins_match_the_raw_caller_text(monkeypatch):
         seen.update(kwargs)
         return real(text, patterns, recent, **kwargs)
 
-    monkeypatch.setattr(cc, "_source_pin_texts", capture)
+    monkeypatch.setattr(cpipe, "_source_pin_texts", capture)
     cc.compress_context(
         raw, "noise", pin_patterns=[re.escape("pin one\r\npin two")], ccr=False, citations=False
     )

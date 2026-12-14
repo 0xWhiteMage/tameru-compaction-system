@@ -45,7 +45,7 @@ def test_all_package_exports_resolve():
 
 def test_unicode_query_patterns_wait_for_non_ascii_input():
     _run_probe("""
-        from tameru import contract_gates as gates
+        from tameru.core import gates  # owner module: laziness contract lives here post-S5
 
         pattern_names = {"HAN_RUN_RE", "NON_LATIN_RE"}
         assert pattern_names <= set(dir(gates))
@@ -57,6 +57,6 @@ def test_unicode_query_patterns_wait_for_non_ascii_input():
         assert gates.distinctive_query_terms("öffne") == ["script:ö"]
         assert pattern_names <= vars(gates).keys()
         namespace = {}
-        exec("from tameru.contract_gates import *", namespace)
+        exec("from tameru.core.gates import *", namespace)
         assert all(namespace[name] is vars(gates)[name] for name in pattern_names)
     """)
