@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from tameru.context_planner.v2.adoption import (
-    CandidateOutcome, proposal_digest_for, reconcile,
+    CandidateOutcome, ProposalCandidate, proposal_digest_for, reconcile,
 )
 
 KW = dict(session_scope="s", branch="b", parent_revision=1,
@@ -58,11 +58,38 @@ def test_reconciliation_labels():
     assert partial.reconciliation == "partial"
 
 
+def _cand(cid: str, **over) -> ProposalCandidate:
+    base = dict(candidate_id=cid, action="extract", position=1024,
+                content_digest="ab" * 32, provenance="planner-v2")
+    base.update(over)
+    return ProposalCandidate(**base)
+
+
 def test_proposal_digest_binds_content_and_provenance():
-    d1 = proposal_digest_for(["a", "b"], policy_id="p", parent_revision=1)
-    d2 = proposal_digest_for(["b", "a"], policy_id="p", parent_revision=1)
+    ab = [_cand("a"), _cand("b")]
+    d1 = proposal_digest_for(ab, policy_id="p", parent_revision=1)
+    d2 = proposal_digest_for(list(reversed(ab)), policy_id="p", parent_revision=1)
     assert d1 == d2  # order-independent — same set, same proposal
-    d3 = proposal_digest_for(["a", "b"], policy_id="p", parent_revision=2)
+    d3 = proposal_digest_for(ab, policy_id="p", parent_revision=2)
     assert d1 != d3  # revision-bound: replays are distinguishable
-    d4 = proposal_digest_for(["a"], policy_id="p", parent_revision=1)
+    d4 = proposal_digest_for([_cand("a")], policy_id="p", parent_revision=1)
     assert d1 != d4
+    d5 = proposal_digest_for(ab, policy_id="q", parent_revision=1)
+    assert d1 != d5  # policy-bound
+
+
+def test_proposal_digest_mutation_regression():
+    # Same candidate ids, materially different proposals: every bound field
+    # must change the digest, or a host confirmation could reconcile
+    # against a different proposal than the one prepared.
+    base = [_cand("a"), _cand("b")]
+    d1 = proposal_digest_for(base, policy_id="p", parent_revision=1)
+    mutations = [
+        [_cand("a", action="keep"), _cand("b")],
+        [_cand("a", position=2048), _cand("b")],
+        [_cand("a", content_digest="cd" * 32), _cand("b")],
+        [_cand("a", provenance="host-supplied"), _cand("b")],
+        [_cand("a"), _cand("b", action="restore")],
+    ]
+    for mutated in mutations:
+        assert proposal_digest_for(mutated, policy_id="p", parent_revision=1) != d1
