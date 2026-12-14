@@ -398,6 +398,29 @@ class GenerateAttributionTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(json.loads(out)["schema"], "tameru.vendor-manifest/1")
 
+    def test_ignored_unicode_cache_path_does_not_block(self):
+        # core.quotePath quotes non-ASCII paths in ls-files output; the
+        # ignored-input scan must read raw -z paths so a unicode __pycache__
+        # entry is still recognised as non-exportable.
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
+            (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
+            (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "meta"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "core.quotePath", "true"],
+                           check=True, capture_output=True)
+            (repo / "src" / "tameru" / "__pycache__").mkdir()
+            (repo / "src" / "tameru" / "__pycache__" / "café.cpython-312.pyc").write_bytes(b"pk")
+            code, out, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["schema"], "tameru.vendor-manifest/1")
+
     def test_dirty_denylist_refuses_generation(self):
         # The recall list is stamped into the manifest, so a dirty in-repo
         # denylist is a generation-affecting input and must be clean too.

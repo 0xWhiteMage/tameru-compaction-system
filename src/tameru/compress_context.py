@@ -16411,6 +16411,11 @@ def _compress_context_impl(
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
+    if not fail_open and result_text.rsplit("\n", 1)[-1].startswith("\x1e"):
+        # RFC 7464 terminates every JSON text sequence record with LF,
+        # including the last retained one; line rendering drops it, and
+        # `jq --seq` would read a final top-level number as truncated.
+        result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.

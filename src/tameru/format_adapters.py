@@ -605,10 +605,16 @@ def _adapt_ndjson(
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))
     out_lines = kept if gap_marker is None else _with_gaps(lines, flags, "\n", gap_marker, len(text))
+    separator = _line_separator(text)
+    # RFC 7464 frames every record with a trailing LF — including the last —
+    # so `jq --seq` does not read a final top-level number as truncated.
+    rendered = separator.join(out_lines)
+    if any(line.startswith("\x1e") for line in lines):
+        rendered += separator
     return FormatResult(
         format="ndjson",
         applied=True,
-        text=_line_separator(text).join(out_lines),
+        text=rendered,
         total_records=len(lines),
         kept_records=len(kept),
         reason="exact matching NDJSON records",
@@ -639,9 +645,11 @@ def _adapt_delimited(
     ]
     # Field boundaries are the value terminators: a CSV column `failures=false`
     # is a complete inert field even though a comma follows it in the raw row,
-    # so error classification runs per parsed field, not on the raw line.
+    # so error classification runs per parsed field, not on the raw line. A
+    # comma inside a parsed field is literal cell text (`"failures=false,
+    # retrying"`), never a column boundary.
     error_flags = [
-        any(_outcome_is_error_line(field) for field in (row or ()))
+        any(_outcome_is_error_line(field, literal_commas=True) for field in (row or ()))
         for row in parsed[1:]
     ]
     flags = _include_error_context(records[1:], flags, error_flags=error_flags)

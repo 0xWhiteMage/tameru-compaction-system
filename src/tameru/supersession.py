@@ -4,6 +4,7 @@ compress_context (which consumes this module), so no import cycles.
 """
 from __future__ import annotations
 
+import ast
 import bisect
 import contextvars
 import copy
@@ -1012,12 +1013,29 @@ def _unclosed_multiline_string_start(value: str) -> bool:
     return False
 
 
+_PY_EVAL_RHS_MAX = 256
+
+
+def _python_eval_rhs(value: str) -> bool:
+    """The value parses as one complete Python expression — a plausible
+    assignment RHS (``None``, ``r"verbose"``, ``logging.DEBUG``). Bounded
+    and never evaluated; multi-word log prose is not an expression."""
+    if not value or len(value) > _PY_EVAL_RHS_MAX:
+        return False
+    try:
+        ast.parse(value, mode="eval")
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    return True
+
+
 def _typed_equals_value(value: str, validate_escapes: bool = True,
                         python_strings: bool = False) -> bool:
     """A scalar shape configuration or Python code can express directly."""
     if python_strings:
         return (_whole_python_quoted_scalar(value)
-                or _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None)
+                or _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None
+                or _python_eval_rhs(value))
     if _whole_quoted_scalar(value, validate_escapes):
         return True
     return _TYPED_EQUALS_VALUE_RE.fullmatch(value) is not None

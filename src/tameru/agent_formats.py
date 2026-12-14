@@ -21,6 +21,7 @@ gets a plain ``[… N hunks omitted …]`` style marker.
 """
 from __future__ import annotations
 
+import bisect
 import csv
 import re
 import statistics
@@ -474,6 +475,17 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
         group_of.append(group)
         if line == "--":
             group += 1
+    # Index the provisional match rows once: line numbers by (group, path)
+    # for O(log n) proximity checks and counts by path, so each ambiguous
+    # row does not rescan the whole parse list.
+    match_lines: dict[tuple[int, str], list[int]] = {}
+    match_counts: dict[str, int] = {}
+    for k, p in enumerate(parsed):
+        if p is not None and p[0] == "m":
+            match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
+            match_counts[p[1]] = match_counts.get(p[1], 0) + 1
+    for positions in match_lines.values():
+        positions.sort()
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
@@ -496,17 +508,25 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
                     rotated = parsed[index][1] if parsed[index] is not None else None
-                    adjacent = any(
-                        p is not None and p[0] == "m" and p[1] == base
-                        and abs(p[2] - ctx_lineno) <= _GREP_CTX_EVIDENCE_WINDOW
-                        and group_of[k] == group_of[index]
-                        for k, p in enumerate(parsed)
+                    positions = match_lines.get((group_of[index], base), [])
+                    at = bisect.bisect_left(
+                        positions, ctx_lineno - _GREP_CTX_EVIDENCE_WINDOW
                     )
+                    adjacent = (
+                        at < len(positions)
+                        and positions[at] <= ctx_lineno + _GREP_CTX_EVIDENCE_WINDOW
+                    )
+                    supported = (
+                        rotated is not None and match_counts.get(rotated, 0) > 1
+                    )
+                    if adjacent and supported:
+                        # Both readings carry independent evidence — a base-file
+                        # match near the year AND sibling rows of the rotated
+                        # path — so the row is genuinely ambiguous. Keep the
+                        # rotated-file match rather than refile it as base-file
+                        # context at a bogus line.
+                        break
                     if not adjacent:
-                        supported = any(
-                            k != index and p is not None and p[0] == "m" and p[1] == rotated
-                            for k, p in enumerate(parsed)
-                        )
                         if supported:
                             break
                         parsed[index] = None
@@ -1060,14 +1080,27 @@ def adapt_grep_lines(
             or ref.endswith("\\" + candidate)
         )
 
+    def line_ref_paths(reference: str) -> list[str]:
+        # Exact path equality settles the reference before any alias guess:
+        # `src/auth.py` is `src/auth.py` even when `nested/src/auth.py` is
+        # also present. Suffix/normalized aliases count only when they
+        # identify a single file — several candidates are ambiguous, not a
+        # reason to hand the line request to the wrong file.
+        ref = reference.strip("'\"`(),;[]<>")
+        exact = [path for path in per_file if path == ref]
+        if exact:
+            return exact
+        aliased = [path for path in per_file if path_alias_matches(reference, path)]
+        return aliased if len(aliased) == 1 else []
+
     query_text = query or ""
     reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
     for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
         reference = match.group("ref")
-        matched_paths = [path for path in per_file if path_alias_matches(reference, path)]
-        if len(matched_paths) == 1:
+        matched_paths = line_ref_paths(reference)
+        if matched_paths:
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
 
     unbound_refs: list[tuple[int, int]] = []
@@ -1244,6 +1277,23 @@ def adapt_grep_lines(
                 r.kind == "m" and matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                # A no-hit group shorter than its omission marker costs less
+                # verbatim — keep it inline rather than aggregating it away.
+                n_match = sum(1 for r in recs if r.kind == "m")
+                group_lines = [line_of(r) for r in recs]
+                marker = "  " + _marker(
+                    gap_marker,
+                    len("\n".join(r.raw for r in recs)),
+                    len(text),
+                    f"[… {_plural(n_match, 'match')} omitted …]",
+                    "matches",
+                )
+                if _inlines(gap_marker, marker, "\n".join(group_lines)):
+                    flush_cross()
+                    out.append(f"{path}  ({_plural(len(matches), 'match')})")
+                    out.extend(group_lines)
+                    kept_total += n_match
+                    continue
                 if compact_cross and compact_insert_at is None:
                     compact_insert_at = len(out)
                 cross.extend(recs)
