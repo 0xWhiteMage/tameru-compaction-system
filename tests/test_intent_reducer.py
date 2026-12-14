@@ -530,7 +530,12 @@ def test_fork_creates_lineage_and_isolates_branch() -> None:
     assert dev.branch == "dev" and dev.revision == 0
     assert dev.lineage == ("main", "dev")
     assert dev.parents == (("main", base.revision),)
-    assert dev.records == base.records
+    # inherited currents re-anchor to the child's revision-0 baseline;
+    # closed versions keep their parent-lineage coordinates verbatim
+    assert dev.records == tuple(
+        replace(r, valid_from_revision=0) if r.current else r
+        for r in base.records
+    )
     # a main-branch delta does not apply on the fork
     out = apply(dev, _delta(dev, "d2", Authority.USER,
                             DeltaOperation(op="update", target="t1",
@@ -552,6 +557,25 @@ def test_fork_rejects_invalid_branch(name: str) -> None:
     assert not isinstance(dev, Rejection)
     out = fork(dev if name == "dev" else s, name)
     assert isinstance(out, Rejection) and out.reason == "invalid-branch"
+
+
+def test_fork_first_update_never_closes_backward_interval() -> None:
+    # a record created after parent revision 1 must not get an end before
+    # its start when the child's first delta mutates it
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    s = _applied(s, _delta(s, "d2", Authority.USER, _add("t2")))
+    dev = fork(s, "dev")
+    assert not isinstance(dev, Rejection)
+    dev2 = _applied(dev, _delta_on(dev, "dev", "d3", Authority.USER,
+                                   DeltaOperation(op="update", target="t2",
+                                                  payload_digest="z")))
+    versions = [r for r in dev2.records if r.record_id == "t2"]
+    assert all(r.valid_to_revision is None
+               or r.valid_from_revision < r.valid_to_revision
+               for r in versions)
+    closed = [r for r in versions if not r.current]
+    assert len(closed) == 1
+    assert closed[0].valid_from_revision == 0 and closed[0].valid_to_revision == 1
 
 
 # ----------------------------------------------------------------- merge
@@ -677,6 +701,47 @@ def test_merge_revoked_permissions_union() -> None:
     out = merge(target, source)
     assert not isinstance(out, Rejection)
     assert out.revoked_permissions == {"perm.a", "perm.b"}
+
+
+def test_merge_imported_current_opens_at_merge_revision() -> None:
+    target, source = _fork_pair()
+    for i in range(3):
+        source = _applied(source, _delta_on(
+            source, "dev", f"d{i + 2}", Authority.USER, _add(f"s{i + 1}")))
+    # source head is revision 3; the target stays at revision 1, so the
+    # merge lands on target revision 2
+    out = merge(target, source)
+    assert not isinstance(out, Rejection)
+    assert out.revision == 2
+    imported = out.record("s3")
+    assert imported is not None and imported.valid_from_revision == 2
+    # a later target update closes a valid interval, never a backward one
+    out2 = _applied(out, _delta(out, "d9", Authority.USER,
+                                DeltaOperation(op="update", target="s3",
+                                               payload_digest="z")))
+    versions = [r for r in out2.records if r.record_id == "s3"]
+    assert all(r.valid_to_revision is None
+               or r.valid_from_revision < r.valid_to_revision
+               for r in versions)
+
+
+def test_merge_same_id_different_kind_is_a_conflict() -> None:
+    # same record id added as different kinds on each branch: kinds are
+    # distinct record kinds, so the divergence must surface as a conflict
+    # instead of silently dropping the source record
+    target = _applied(_state(), _delta(_state(), "d1", Authority.USER,
+                                       _add("release", kind="task")))
+    source = fork(_state(), "dev")
+    assert not isinstance(source, Rejection)
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.USER,
+                                        _add("release", kind="goal")))
+    out = merge(target, source)
+    assert not isinstance(out, Rejection)
+    assert len(out.conflicts) == 1
+    assert out.conflicts[0].record_id == "release"
+    rec = out.record("release")
+    assert rec is not None and rec.kind == "task"
+    assert "dev" in out.gc_roots
 
 
 def test_merge_conflicts_cap_escalates() -> None:

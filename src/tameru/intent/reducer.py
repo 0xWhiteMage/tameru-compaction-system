@@ -68,7 +68,7 @@ KIND_MAP = {
 EVIDENCE_GUARD_KINDS = frozenset({"constraint", "goal", "task"})
 
 # Fields compared when deciding whether two current records conflict on merge.
-_CONFLICT_FIELDS = ("status", "payload_digest", "evidence", "pinned", "authority")
+_CONFLICT_FIELDS = ("kind", "status", "payload_digest", "evidence", "pinned", "authority")
 
 # op × current-status → resulting status, or None = shape-rejected.
 # Uniform across kinds; the sparse kind overrides live in KIND_OVERRIDES.
@@ -333,12 +333,24 @@ def _records_conflict(a: IntentRecord, b: IntentRecord) -> bool:
 
 
 def fork(state: IntentState, new_branch: str) -> IntentState | Rejection:
-    """Explicit branch point: same ledger, fresh ``revision=0`` lineage."""
+    """Explicit branch point: same ledger, fresh ``revision=0`` lineage.
+
+    Inherited current versions re-anchor ``valid_from_revision`` to the
+    child's baseline (0): every interval the child lineage writes is stamped
+    in its own revision sequence, so the first child mutation can never
+    close an interval before its start. Closed versions keep their
+    parent-lineage coordinates; parent history stays reachable through
+    ``parents``/``lineage``.
+    """
     if not new_branch or new_branch == state.branch or new_branch in state.lineage:
         return Rejection(f"fork:{new_branch}", "invalid-branch")
     return IntentState(
         branch=new_branch, revision=0,
-        records=state.records, conflicts=state.conflicts,
+        records=tuple(
+            replace(r, valid_from_revision=0) if r.current else r
+            for r in state.records
+        ),
+        conflicts=state.conflicts,
         applied_delta_ids=state.applied_delta_ids,
         lineage=state.lineage + (new_branch,),
         parents=((state.branch, state.revision),),
@@ -354,10 +366,12 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
     Dedup lineage and revoked permissions are the UNION of both sides, so a
     ``delta_id`` applied on either lineage stays deduped afterwards.
     Records union mechanically; same-``record_id`` currents differing in
-    status, payload_digest, evidence, pinned or authority are never
+    kind, status, payload_digest, evidence, pinned or authority are never
     auto-resolved — the target's chain is kept and a ``Conflict`` referencing
-    both lineages is appended. Any conflict touching the source lineage keeps
-    ``source.branch`` as a GC root. Reaching ``MAX_CONFLICTS`` raises
+    both lineages is appended. An imported source-only current opens at the
+    merge revision so target intervals stay in the target's own sequence.
+    Any conflict touching the source lineage keeps ``source.branch`` as a
+    GC root. Reaching ``MAX_CONFLICTS`` raises
     ``needs_clarification`` once, post-merge; every conflict is retained.
     """
     if target.branch == source.branch:
@@ -406,6 +420,11 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
                 # field-equal currents on both sides: one open interval wins
                 # (the target's); the source's identical current is dropped.
                 continue
+            if r is s_current:
+                # imported current opens at the merge revision on the
+                # target lineage — source coordinates never stamp target
+                # intervals, so a later update closes a valid interval.
+                r = replace(r, valid_from_revision=target.revision + 1)
             records.append(r)
             have.add(r)
     conflicts.extend(merge_conflicts)
