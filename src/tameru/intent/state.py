@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 STATE_KINDS = (
-    "goal", "constraint", "decision", "task", "hypothesis",
+    "goal", "constraint", "decision", "task", "hypothesis", "fact",
     "plan_dependency", "evidence", "permission_ref",
 )
 
@@ -28,7 +28,12 @@ TERMINAL_STATUSES = frozenset({"complete", "superseded", "retracted", "invalidat
 
 @dataclass(frozen=True)
 class IntentRecord:
-    """One canonical intent record version."""
+    """One canonical intent record version.
+
+    ``branch`` names the branch whose revision sequence bounds this
+    version's interval. After ``fork``/``merge`` one record chain can mix
+    coordinate spaces, so historical lookup and dedup must read it.
+    """
 
     record_id: str
     kind: str
@@ -36,6 +41,7 @@ class IntentRecord:
     authority: str  # ADR-007 wire spelling; mutation rules consult the lattice
     payload_digest: str
     valid_from_revision: int
+    branch: str
     valid_to_revision: int | None = None  # None = open (current)
     pinned: bool = False
     evidence: tuple[str, ...] = ()
@@ -46,6 +52,8 @@ class IntentRecord:
             raise ValueError(f"unknown state kind: {self.kind!r}")
         if self.status not in STATUSES:
             raise ValueError(f"unknown status: {self.status!r}")
+        if not self.branch:
+            raise ValueError("record version requires a coordinate branch")
 
     @property
     def current(self) -> bool:
@@ -68,7 +76,9 @@ class HandoffCheckpoint:
 
     Carries only portable intent: current and historical records minus
     ``permission_ref`` (host-local grants never cross harnesses), plus
-    conflicts, lineage and parent coordinates. Host worktree state and
+    conflicts, lineage and parent coordinates. Each record version keeps
+    its coordinate ``branch``, so imported history stays interpretable
+    against the right revision sequence. Host worktree state and
     provider-specific state are excluded by construction.
     """
 
