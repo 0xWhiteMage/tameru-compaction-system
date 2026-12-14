@@ -36,9 +36,10 @@ def _state() -> IntentState:
     return IntentState(branch="main", revision=0)
 
 
-def _delta(delta_id: str, authority: Authority, *ops: DeltaOperation) -> StateDelta:
+def _delta(state: IntentState, delta_id: str, authority: Authority,
+           *ops: DeltaOperation) -> StateDelta:
     return StateDelta(
-        delta_id=delta_id, branch="main", base_seq=0,
+        delta_id=delta_id, branch="main", base_seq=state.revision,
         authority=authority, operations=tuple(ops),
     )
 
@@ -47,15 +48,16 @@ def _add(target: str, kind: str = "task", digest: str = "x") -> DeltaOperation:
     return DeltaOperation(op="add", target=target, kind=kind, payload_digest=digest)
 
 
-def _applied(state: IntentState, delta: StateDelta) -> IntentState:
-    out = apply(state, delta)
+def _applied(state: IntentState, delta: StateDelta,
+             trusted_ctx: TrustedContext | None = None) -> IntentState:
+    out = apply(state, delta, trusted_ctx)
     assert not isinstance(out, Rejection), f"unexpected rejection: {out}"
     return out
 
 
 def test_add_then_update_versions_intervals() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    s2 = _applied(s, _delta("d2", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    s2 = _applied(s, _delta(s, "d2", Authority.USER,
                             DeltaOperation(op="update", target="t1", payload_digest="y")))
     old = [r for r in s2.records if r.record_id == "t1" and not r.current]
     new = s2.record("t1")
@@ -64,28 +66,29 @@ def test_add_then_update_versions_intervals() -> None:
 
 
 def test_duplicate_delta_id_is_noop() -> None:
-    d = _delta("d1", Authority.USER, _add("t1"))
+    d = _delta(_state(), "d1", Authority.USER, _add("t1"))
     s = _applied(_state(), d)
     assert apply(s, d) is s
 
 
 def test_unknown_target_rejected() -> None:
-    out = apply(_state(), _delta("d1", Authority.SYSTEM,
+    out = apply(_state(), _delta(_state(), "d1", Authority.SYSTEM,
                                  DeltaOperation(op="update", target="ghost")))
     assert isinstance(out, Rejection) and out.reason == "unknown-target"
 
 
 def test_add_existing_rejected() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    out = apply(s, _delta("d2", Authority.USER, _add("t1")))
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    out = apply(s, _delta(s, "d2", Authority.USER, _add("t1")))
     assert isinstance(out, Rejection) and out.reason == "add-existing"
 
 
 def test_terminal_record_accepts_no_update() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    s2 = _applied(s, _delta("d2", Authority.USER,
-                            DeltaOperation(op="complete", target="t1", evidence=("e",))))
-    out = apply(s2, _delta("d3", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    s2 = _applied(s, _delta(s, "d2", Authority.USER,
+                            DeltaOperation(op="complete", target="t1", evidence=("e",))),
+                  TrustedContext(allowed_evidence_ids=frozenset({"e"})))
+    out = apply(s2, _delta(s2, "d3", Authority.USER,
                            DeltaOperation(op="update", target="t1", payload_digest="z")))
     assert isinstance(out, Rejection) and out.reason == "illegal-transition"
 
@@ -93,27 +96,27 @@ def test_terminal_record_accepts_no_update() -> None:
 @pytest.mark.parametrize("authority", [Authority.TOOL, Authority.OBSERVATION,
                                        Authority.OBSERVATION_UNTRUSTED])
 def test_low_authority_cannot_mutate_user_record(authority: Authority) -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    out = apply(s, _delta("d2", authority, DeltaOperation(op="retract", target="t1")))
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    out = apply(s, _delta(s, "d2", authority, DeltaOperation(op="retract", target="t1")))
     assert isinstance(out, Rejection) and out.reason == "authority-insufficient"
 
 
 def test_system_can_mutate_user_record() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    s2 = _applied(s, _delta("d2", Authority.SYSTEM,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
                             DeltaOperation(op="update", target="t1", payload_digest="z")))
     assert s2.record("t1") is not None
 
 
 def test_complete_requires_evidence() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1")))
-    out = apply(s, _delta("d2", Authority.USER, DeltaOperation(op="complete", target="t1")))
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1")))
+    out = apply(s, _delta(s, "d2", Authority.USER, DeltaOperation(op="complete", target="t1")))
     assert isinstance(out, Rejection) and out.reason == "complete-requires-evidence"
 
 
 def test_pin_blocks_non_supersede() -> None:
     s = IntentState(branch="main", revision=0)
-    s = _applied(s, _delta("d1", Authority.USER, _add("p1", kind="constraint")))
+    s = _applied(s, _delta(s, "d1", Authority.USER, _add("p1", kind="constraint")))
     # pin the record by rebuilding state with a pinned version
     rec = s.record("p1")
     assert rec is not None
@@ -122,13 +125,13 @@ def test_pin_blocks_non_supersede() -> None:
                     records=tuple(pinned if r.record_id == "p1" and r.current else r
                                   for r in s.records),
                     applied_delta_ids=s.applied_delta_ids)
-    out = apply(s, _delta("d2", Authority.USER, DeltaOperation(op="retract", target="p1")))
+    out = apply(s, _delta(s, "d2", Authority.USER, DeltaOperation(op="retract", target="p1")))
     assert isinstance(out, Rejection) and out.reason == "pinned-immutable"
 
 
 def test_pin_supersede_requires_user_or_higher() -> None:
     s = IntentState(branch="main", revision=0)
-    s = _applied(s, _delta("d1", Authority.USER, _add("p1", kind="constraint")))
+    s = _applied(s, _delta(s, "d1", Authority.USER, _add("p1", kind="constraint")))
     rec = s.record("p1")
     assert rec is not None
     pinned = type(rec)(**{**rec.__dict__, "pinned": True})
@@ -137,13 +140,13 @@ def test_pin_supersede_requires_user_or_higher() -> None:
                                   for r in s.records),
                     applied_delta_ids=s.applied_delta_ids)
     # assistant (model_proposal plane) cannot supersede a pin
-    out = apply(s, _delta("d2", Authority.ASSISTANT,
+    out = apply(s, _delta(s, "d2", Authority.ASSISTANT,
                           DeltaOperation(op="supersede", target="p1", payload_digest="z")))
     assert isinstance(out, Rejection) and out.reason in (
         "pin-requires-user-authority", "authority-insufficient",
     )
     # user can
-    ok = apply(s, _delta("d3", Authority.USER,
+    ok = apply(s, _delta(s, "d3", Authority.USER,
                          DeltaOperation(op="supersede", target="p1", payload_digest="z")))
     assert not isinstance(ok, Rejection)
 
@@ -157,20 +160,20 @@ def test_branch_mismatch_rejected() -> None:
 
 def test_ops_cap_enforced() -> None:
     ops = tuple(_add(f"t{i}") for i in range(MAX_OPS_PER_DELTA + 1))
-    out = apply(_state(), _delta("d1", Authority.USER, *ops))
+    out = apply(_state(), _delta(_state(), "d1", Authority.USER, *ops))
     assert isinstance(out, Rejection) and out.reason == "delta-too-large"
 
 
 def test_unknown_op_rejected() -> None:
-    out = apply(_state(), _delta("d1", Authority.USER,
+    out = apply(_state(), _delta(_state(), "d1", Authority.USER,
                                  DeltaOperation(op="nuke", target="t1")))
     assert isinstance(out, Rejection) and out.reason == "unknown-op"
 
 
 def test_invalidate_never_touches_unrelated() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("h1", kind="hypothesis")))
-    s = _applied(s, _delta("d2", Authority.USER, _add("c1", kind="constraint")))
-    s2 = _applied(s, _delta("d3", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("h1", kind="hypothesis")))
+    s = _applied(s, _delta(s, "d2", Authority.USER, _add("c1", kind="constraint")))
+    s2 = _applied(s, _delta(s, "d3", Authority.USER,
                             DeltaOperation(op="invalidate", target="h1")))
     constraint = s2.record("c1")
     assert constraint is not None and constraint.status == "active"
@@ -178,9 +181,10 @@ def test_invalidate_never_touches_unrelated() -> None:
 
 # ---------------------------------------------------------------- WP-P1-01b
 
-def _delta_on(branch: str, delta_id: str, authority: Authority,
-              *ops: DeltaOperation) -> StateDelta:
-    return StateDelta(delta_id=delta_id, branch=branch, base_seq=0,
+def _delta_on(state: IntentState, branch: str, delta_id: str,
+              authority: Authority, *ops: DeltaOperation) -> StateDelta:
+    return StateDelta(delta_id=delta_id, branch=branch,
+                      base_seq=state.revision,
                       authority=authority, operations=tuple(ops))
 
 
@@ -203,9 +207,9 @@ def _mutate_current(state: IntentState, record_id: str, **changes: object) -> In
 
 
 def _perm_state() -> IntentState:
-    return _applied(_state(), _delta(
+    return _applied(_state(), _delta(_state(), 
         "d1", Authority.SYSTEM,
-        DeltaOperation(op="add", target="perm.shell", kind="permission_ref",
+        DeltaOperation(op="add", target="perm.shell", kind="permission",
                        payload_digest="p")))
 
 
@@ -222,16 +226,17 @@ def test_authority_op_matrix(authority: Authority, op: str, pinned: bool) -> Non
     """Every (Authority, op) pair against a user-authored record: low
     authority can never demote, retract, invalidate, block, reopen or
     supersede it; pins tighten further; the outcome vocabulary is closed."""
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("t1", kind="task")))
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1", kind="task")))
     if pinned:
         s = _mutate_current(s, "t1", pinned=True)
     record = s.record("t1")
     assert record is not None
     evidence = ("ev1",) if op == "complete" else ()
-    delta = _delta("d2", authority,
+    delta = _delta(s, "d2", authority,
                    DeltaOperation(op=op, target="t1", payload_digest="z",
                                   evidence=evidence))
-    out = apply(s, delta)
+    out = apply(s, delta,
+                TrustedContext(allowed_evidence_ids=frozenset({"ev1"})))
 
     if op == "add":
         expected = "add-existing"
@@ -262,8 +267,8 @@ def test_authority_op_matrix(authority: Authority, op: str, pinned: bool) -> Non
 def test_model_proposal_cannot_supersede_user_instruction() -> None:
     """Named adversarial case: a C17 model_proposal delta can never
     supersede a user_instruction record."""
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("goal1", kind="goal")))
-    out = apply(s, _delta("d2", Authority.ASSISTANT,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("goal1", kind="goal")))
+    out = apply(s, _delta(s, "d2", Authority.ASSISTANT,
                           DeltaOperation(op="supersede", target="goal1",
                                          payload_digest="z")))
     assert isinstance(out, Rejection)
@@ -273,11 +278,11 @@ def test_model_proposal_cannot_supersede_user_instruction() -> None:
 def test_derived_record_superseded_by_user_instruction() -> None:
     """Positive control: a derived (observation-authored) record may be
     superseded by a USER instruction — higher authority always may."""
-    s = _applied(_state(), _delta(
+    s = _applied(_state(), _delta(_state(), 
         "d1", Authority.OBSERVATION, _add("h1", kind="hypothesis")))
     rec = s.record("h1")
     assert rec is not None and rec.provenance == "derived"
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="supersede", target="h1",
                                          payload_digest="z")))
     assert not isinstance(out, Rejection)
@@ -286,13 +291,13 @@ def test_derived_record_superseded_by_user_instruction() -> None:
 
 
 def test_assistant_mutation_of_derived_needs_policy_grant() -> None:
-    s = _applied(_state(), _delta(
+    s = _applied(_state(), _delta(_state(), 
         "d1", Authority.OBSERVATION, _add("h1", kind="hypothesis")))
     op = DeltaOperation(op="update", target="h1", payload_digest="z")
-    denied = apply(s, _delta("d2", Authority.ASSISTANT, op))
+    denied = apply(s, _delta(s, "d2", Authority.ASSISTANT, op))
     assert isinstance(denied, Rejection)
     assert denied.reason == "derived-requires-policy-grant"
-    granted = apply(s, _delta("d2", Authority.ASSISTANT, op),
+    granted = apply(s, _delta(s, "d2", Authority.ASSISTANT, op),
                     TrustedContext(allow_derived_proposal=True))
     assert not isinstance(granted, Rejection)
 
@@ -300,11 +305,11 @@ def test_assistant_mutation_of_derived_needs_policy_grant() -> None:
 def test_assistant_mutation_of_model_proposal_record_allowed() -> None:
     """Same-plane refinement: an ASSISTANT delta may update a record it
     proposed itself (equal authority, model_proposal provenance)."""
-    s = _applied(_state(), _delta(
+    s = _applied(_state(), _delta(_state(), 
         "d1", Authority.ASSISTANT, _add("p1", kind="task")))
     rec = s.record("p1")
     assert rec is not None and rec.provenance == "model_proposal"
-    out = apply(s, _delta("d2", Authority.ASSISTANT,
+    out = apply(s, _delta(s, "d2", Authority.ASSISTANT,
                           DeltaOperation(op="update", target="p1",
                                          payload_digest="z")))
     assert not isinstance(out, Rejection)
@@ -313,9 +318,9 @@ def test_assistant_mutation_of_model_proposal_record_allowed() -> None:
 def test_user_provenance_record_immutable_to_proposal() -> None:
     """Defense in depth: even a user-provenance record carrying weak
     authority fields can never be mutated by a model proposal."""
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("u1", kind="task")))
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("u1", kind="task")))
     s = _mutate_current(s, "u1", provenance="user", authority="assistant")
-    out = apply(s, _delta("d2", Authority.ASSISTANT,
+    out = apply(s, _delta(s, "d2", Authority.ASSISTANT,
                           DeltaOperation(op="update", target="u1",
                                          payload_digest="z")))
     assert isinstance(out, Rejection)
@@ -336,29 +341,29 @@ def test_permission_ref_host_add_and_provenance() -> None:
     Authority.TOOL, Authority.OBSERVATION, Authority.OBSERVATION_UNTRUSTED,
 ])
 def test_permission_ref_add_requires_host_authority(authority: Authority) -> None:
-    out = apply(_state(), _delta(
+    out = apply(_state(), _delta(_state(), 
         "d1", authority,
-        DeltaOperation(op="add", target="perm.x", kind="permission_ref")))
+        DeltaOperation(op="add", target="perm.x", kind="permission")))
     assert isinstance(out, Rejection)
     assert out.reason == "permission-requires-host-authority"
 
 
 def test_permission_ref_retract_revokes_and_gates_regrant() -> None:
     s = _perm_state()
-    s2 = _applied(s, _delta("d2", Authority.SYSTEM,
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
                             DeltaOperation(op="retract", target="perm.shell")))
     assert "perm.shell" in s2.revoked_permissions
     assert s2.record("perm.shell") is not None
     assert s2.record("perm.shell").status == "retracted"  # type: ignore[union-attr]
 
-    add = DeltaOperation(op="add", target="perm.shell", kind="permission_ref")
-    low = apply(s2, _delta("d3", Authority.USER, add))
+    add = DeltaOperation(op="add", target="perm.shell", kind="permission")
+    low = apply(s2, _delta(s2, "d3", Authority.USER, add))
     assert isinstance(low, Rejection)
     assert low.reason == "permission-requires-host-authority"
-    no_grant = apply(s2, _delta("d4", Authority.SYSTEM, add))
+    no_grant = apply(s2, _delta(s2, "d4", Authority.SYSTEM, add))
     assert isinstance(no_grant, Rejection)
     assert no_grant.reason == "permission-requires-host-grant"
-    regranted = apply(s2, _delta("d5", Authority.SYSTEM, add),
+    regranted = apply(s2, _delta(s2, "d5", Authority.SYSTEM, add),
                       TrustedContext(host_permission_grant=True))
     assert not isinstance(regranted, Rejection)
     assert "perm.shell" not in regranted.revoked_permissions
@@ -371,14 +376,14 @@ def test_permission_ref_retract_revokes_and_gates_regrant() -> None:
 
 def test_permission_ref_invalidate_also_revokes() -> None:
     s = _perm_state()
-    s2 = _applied(s, _delta("d2", Authority.SYSTEM,
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
                             DeltaOperation(op="invalidate", target="perm.shell")))
     assert "perm.shell" in s2.revoked_permissions
 
 
 def test_permission_ref_update_does_not_revoke() -> None:
     s = _perm_state()
-    s2 = _applied(s, _delta("d2", Authority.SYSTEM,
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
                             DeltaOperation(op="update", target="perm.shell",
                                            payload_digest="p2")))
     assert "perm.shell" not in s2.revoked_permissions
@@ -387,9 +392,9 @@ def test_permission_ref_update_does_not_revoke() -> None:
 def test_permission_ref_readd_as_other_kind_still_blocked() -> None:
     """A revoked permission id cannot be smuggled back as a task."""
     s = _perm_state()
-    s2 = _applied(s, _delta("d2", Authority.SYSTEM,
+    s2 = _applied(s, _delta(s, "d2", Authority.SYSTEM,
                             DeltaOperation(op="retract", target="perm.shell")))
-    out = apply(s2, _delta("d3", Authority.SYSTEM,
+    out = apply(s2, _delta(s2, "d3", Authority.SYSTEM,
                            DeltaOperation(op="add", target="perm.shell",
                                           kind="task")))
     assert isinstance(out, Rejection)
@@ -399,12 +404,12 @@ def test_permission_ref_readd_as_other_kind_still_blocked() -> None:
 # --------------------------------------------------- completion evidence
 
 def _task_state() -> IntentState:
-    return _applied(_state(), _delta("d1", Authority.USER, _add("t1", kind="task")))
+    return _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1", kind="task")))
 
 
 def test_complete_evidence_unresolved() -> None:
     s = _task_state()
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="t1",
                                          evidence=("e1",))),
                 TrustedContext(allowed_evidence_ids=frozenset({"e2"})))
@@ -413,7 +418,7 @@ def test_complete_evidence_unresolved() -> None:
 
 def test_complete_evidence_allowed_set_accepts() -> None:
     s = _task_state()
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="t1",
                                          evidence=("e1", "e2"))),
                 TrustedContext(allowed_evidence_ids=frozenset({"e1", "e2"})))
@@ -422,57 +427,63 @@ def test_complete_evidence_allowed_set_accepts() -> None:
 
 def test_complete_evidence_blocked() -> None:
     s = _task_state()
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="t1",
                                          evidence=("e1",))),
-                TrustedContext(blocked_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                               blocked_evidence_ids=frozenset({"e1"})))
     assert isinstance(out, Rejection) and out.reason == "evidence-blocked"
 
 
 def test_complete_untrusted_only_rejected_on_task() -> None:
     s = _task_state()
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="t1",
                                          evidence=("e1",))),
-                TrustedContext(untrusted_only_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                               untrusted_only_evidence_ids=frozenset({"e1"})))
     assert isinstance(out, Rejection) and out.reason == "evidence-untrusted-only"
 
 
 def test_complete_untrusted_only_rejected_on_constraint() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("c1", kind="constraint")))
-    out = apply(s, _delta("d2", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("c1", kind="constraint")))
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="c1",
                                          evidence=("e1",))),
-                TrustedContext(untrusted_only_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                               untrusted_only_evidence_ids=frozenset({"e1"})))
     assert isinstance(out, Rejection) and out.reason == "evidence-untrusted-only"
 
 
 def test_complete_untrusted_only_rejected_on_goal() -> None:
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("g1", kind="goal")))
-    out = apply(s, _delta("d2", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("g1", kind="goal")))
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="g1",
                                          evidence=("e1",))),
-                TrustedContext(untrusted_only_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                               untrusted_only_evidence_ids=frozenset({"e1"})))
     assert isinstance(out, Rejection) and out.reason == "evidence-untrusted-only"
 
 
 def test_complete_untrusted_only_allowed_on_unpinned_hypothesis() -> None:
     """The guard is precise: unpinned non-constraint kinds may complete on
     untrusted-only evidence."""
-    s = _applied(_state(), _delta("d1", Authority.USER, _add("h1", kind="hypothesis")))
-    out = apply(s, _delta("d2", Authority.USER,
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("h1", kind="hypothesis")))
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="h1",
                                          evidence=("e1",))),
-                TrustedContext(untrusted_only_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                               untrusted_only_evidence_ids=frozenset({"e1"})))
     assert not isinstance(out, Rejection)
 
 
 def test_complete_mixed_evidence_not_untrusted_only() -> None:
     s = _task_state()
-    out = apply(s, _delta("d2", Authority.USER,
+    out = apply(s, _delta(s, "d2", Authority.USER,
                           DeltaOperation(op="complete", target="t1",
                                          evidence=("e1", "e2"))),
-                TrustedContext(untrusted_only_evidence_ids=frozenset({"e1"})))
+                TrustedContext(allowed_evidence_ids=frozenset({"e1", "e2"}),
+                               untrusted_only_evidence_ids=frozenset({"e1"})))
     assert not isinstance(out, Rejection)
 
 
@@ -480,7 +491,7 @@ def test_complete_mixed_evidence_not_untrusted_only() -> None:
 
 def test_stale_parent_rejected_and_dedup_wins() -> None:
     s = _task_state()
-    d = _delta("d2", Authority.USER,
+    d = _delta(s, "d2", Authority.USER,
                DeltaOperation(op="update", target="t1", payload_digest="z"))
     out = apply(s, d, expected_parent_revision=99)
     assert isinstance(out, Rejection) and out.reason == "stale-parent"
@@ -495,9 +506,10 @@ def test_stale_parent_rejected_and_dedup_wins() -> None:
 
 def test_record_conflict_escalates_at_cap() -> None:
     s = _task_state()
-    for i in range(MAX_CONFLICTS):
+    for i in range(MAX_CONFLICTS + 3):
         s = record_conflict(s, "t1", f"reason-{i}")
-    assert len(s.conflicts) == MAX_CONFLICTS
+    # the cap escalates, it never truncates: every unresolved entry stays
+    assert len(s.conflicts) == MAX_CONFLICTS + 3
     assert s.needs_clarification is True
 
 
@@ -520,12 +532,12 @@ def test_fork_creates_lineage_and_isolates_branch() -> None:
     assert dev.parents == (("main", base.revision),)
     assert dev.records == base.records
     # a main-branch delta does not apply on the fork
-    out = apply(dev, _delta("d2", Authority.USER,
+    out = apply(dev, _delta(dev, "d2", Authority.USER,
                             DeltaOperation(op="update", target="t1",
                                            payload_digest="z")))
     assert isinstance(out, Rejection) and out.reason == "branch-mismatch"
     # a dev-branch delta applies and leaves main untouched
-    s2 = _applied(dev, _delta_on("dev", "d2", Authority.USER,
+    s2 = _applied(dev, _delta_on(dev, "dev", "d2", Authority.USER,
                                  DeltaOperation(op="update", target="t1",
                                                 payload_digest="z")))
     assert s2.record("t1") is not None
@@ -545,7 +557,7 @@ def test_fork_rejects_invalid_branch(name: str) -> None:
 # ----------------------------------------------------------------- merge
 
 def _fork_pair() -> tuple[IntentState, IntentState]:
-    base = _applied(_state(), _delta("d1", Authority.USER, _add("t1", kind="task")))
+    base = _applied(_state(), _delta(_state(), "d1", Authority.USER, _add("t1", kind="task")))
     target = base
     source = fork(base, "dev")
     assert not isinstance(source, Rejection)
@@ -560,9 +572,9 @@ def test_merge_same_branch_rejected() -> None:
 
 def test_merge_non_conflicting_union() -> None:
     target, source = _fork_pair()
-    source = _applied(source, _delta_on("dev", "d2", Authority.USER,
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.USER,
                                         _add("t2", kind="task")))
-    target = _applied(target, _delta("d3", Authority.USER,
+    target = _applied(target, _delta(target, "d3", Authority.USER,
                                      _add("t3", kind="task")))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
@@ -576,10 +588,11 @@ def test_merge_non_conflicting_union() -> None:
 
 def test_merge_complete_vs_retract_conflicts() -> None:
     target, source = _fork_pair()
-    target = _applied(target, _delta("d2", Authority.USER,
+    target = _applied(target, _delta(target, "d2", Authority.USER,
                                      DeltaOperation(op="complete", target="t1",
-                                                    evidence=("e1",))))
-    source = _applied(source, _delta_on("dev", "d3", Authority.USER,
+                                                    evidence=("e1",))),
+                      TrustedContext(allowed_evidence_ids=frozenset({"e1"})))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
                                         DeltaOperation(op="retract", target="t1")))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
@@ -596,12 +609,14 @@ def test_merge_complete_vs_retract_conflicts() -> None:
 
 def test_merge_complete_different_evidence_conflicts() -> None:
     target, source = _fork_pair()
-    target = _applied(target, _delta("d2", Authority.USER,
+    target = _applied(target, _delta(target, "d2", Authority.USER,
                                      DeltaOperation(op="complete", target="t1",
-                                                    evidence=("e1",))))
-    source = _applied(source, _delta_on("dev", "d3", Authority.USER,
+                                                    evidence=("e1",))),
+                      TrustedContext(allowed_evidence_ids=frozenset({"e1"})))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
                                         DeltaOperation(op="complete", target="t1",
-                                                       evidence=("e2",))))
+                                                       evidence=("e2",))),
+                      TrustedContext(allowed_evidence_ids=frozenset({"e2"})))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
     assert len(out.conflicts) == 1
@@ -612,8 +627,8 @@ def test_merge_complete_different_evidence_conflicts() -> None:
 def test_merge_identical_change_is_not_a_conflict() -> None:
     target, source = _fork_pair()
     op = DeltaOperation(op="update", target="t1", payload_digest="same")
-    target = _applied(target, _delta("d2", Authority.USER, op))
-    source = _applied(source, _delta_on("dev", "d3", Authority.USER, op))
+    target = _applied(target, _delta(target, "d2", Authority.USER, op))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER, op))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
     assert out.conflicts == ()
@@ -623,17 +638,21 @@ def test_merge_identical_change_is_not_a_conflict() -> None:
 
 
 def test_merge_dedup_lineage_union() -> None:
-    """A delta_id applied on either parent is a no-op after the merge."""
+    """A delta_id applied on either parent stays deduped after the merge."""
     target, source = _fork_pair()
-    shared = _delta_on("dev", "shared-d", Authority.USER, _add("t2", kind="task"))
+    shared = _delta_on(source, "dev", "shared-d", Authority.USER, _add("t2", kind="task"))
     source = _applied(source, shared)
     out = merge(target, source)
     assert not isinstance(out, Rejection)
-    # replaying the source-side delta on the merged state is a no-op
+    # the source-side id is in the merged dedup set: replaying the dev
+    # delta itself rejects branch-mismatch (branch scope precedes dedup),
+    # while a main delta reusing the id is an idempotent no-op
     replay = apply(out, shared)
-    assert replay is out
+    assert isinstance(replay, Rejection) and replay.reason == "branch-mismatch"
+    reused = _delta(out, "shared-d", Authority.USER, _add("t9", kind="task"))
+    assert apply(out, reused) is out
     # and a target-side delta id is equally deduped
-    t_delta = _delta("td", Authority.USER,
+    t_delta = _delta(target, "td", Authority.USER,
                      DeltaOperation(op="update", target="t1", payload_digest="q"))
     target2 = _applied(target, t_delta)
     out2 = merge(target2, source)
@@ -642,18 +661,18 @@ def test_merge_dedup_lineage_union() -> None:
 
 
 def test_merge_revoked_permissions_union() -> None:
-    base = _applied(_state(), _delta(
+    base = _applied(_state(), _delta(_state(), 
         "d1", Authority.SYSTEM,
-        DeltaOperation(op="add", target="perm.a", kind="permission_ref")))
-    base = _applied(base, _delta(
+        DeltaOperation(op="add", target="perm.a", kind="permission")))
+    base = _applied(base, _delta(base, 
         "d2", Authority.SYSTEM,
-        DeltaOperation(op="add", target="perm.b", kind="permission_ref")))
+        DeltaOperation(op="add", target="perm.b", kind="permission")))
     target = base
     source = fork(base, "dev")
     assert not isinstance(source, Rejection)
-    target = _applied(target, _delta("d3", Authority.SYSTEM,
+    target = _applied(target, _delta(target, "d3", Authority.SYSTEM,
                                      DeltaOperation(op="retract", target="perm.a")))
-    source = _applied(source, _delta_on("dev", "d4", Authority.SYSTEM,
+    source = _applied(source, _delta_on(source, "dev", "d4", Authority.SYSTEM,
                                         DeltaOperation(op="retract", target="perm.b")))
     out = merge(target, source)
     assert not isinstance(out, Rejection)
@@ -668,7 +687,9 @@ def test_merge_conflicts_cap_escalates() -> None:
         source = record_conflict(source, f"s{i}", "noise")
     out = merge(target, source)
     assert not isinstance(out, Rejection)
-    assert len(out.conflicts) == MAX_CONFLICTS
+    # 31 target + 4 source conflicts all survive the merge — the cap
+    # raises the host-visible flag instead of dropping entries
+    assert len(out.conflicts) == MAX_CONFLICTS + 3
     assert out.needs_clarification is True
 
 
@@ -684,8 +705,8 @@ def test_merge_preserves_existing_gc_roots() -> None:
 
 def test_materialise_handoff_excludes_permissions() -> None:
     s = _perm_state()
-    s = _applied(s, _delta("d2", Authority.USER, _add("t1", kind="task")))
-    s = _applied(s, _delta("d3", Authority.USER, _add("c1", kind="constraint")))
+    s = _applied(s, _delta(s, "d2", Authority.USER, _add("t1", kind="task")))
+    s = _applied(s, _delta(s, "d3", Authority.USER, _add("c1", kind="constraint")))
     s = record_conflict(s, "c1", "ambiguous")
     s = _mutate_current(s, "c1", pinned=True)
     handoff = materialise_handoff(s)
@@ -694,7 +715,7 @@ def test_materialise_handoff_excludes_permissions() -> None:
     assert any(r.record_id == "t1" for r in handoff.records)
     assert any(r.record_id == "c1" and r.pinned for r in handoff.records)
     # historical versions travel too — retract the task, it must persist
-    s2 = _applied(s, _delta("d4", Authority.USER,
+    s2 = _applied(s, _delta(s, "d4", Authority.USER,
                             DeltaOperation(op="retract", target="t1")))
     handoff2 = materialise_handoff(s2)
     assert any(r.record_id == "t1" and not r.current for r in handoff2.records)
@@ -703,10 +724,117 @@ def test_materialise_handoff_excludes_permissions() -> None:
     assert handoff2.parents == s2.parents
 
 
+# ------------------------------------------- review follow-ups
+
+
+@pytest.mark.parametrize("wire_kind,state_kind", [
+    ("goal", "goal"),
+    ("constraint", "constraint"),
+    ("fact", "fact"),
+    ("hypothesis", "hypothesis"),
+    ("task", "task"),
+    ("decision", "decision"),
+    ("permission", "permission_ref"),
+])
+def test_every_schema_kind_maps_to_state_kind(wire_kind: str, state_kind: str) -> None:
+    # through the validating record constructor, exactly as a prepared
+    # transaction arrives — schema-valid input must produce a state,
+    # never an exception. ``permission`` needs host authority.
+    authority = "system" if wire_kind == "permission" else "user"
+    data = {
+        "schema": "tameru.state-delta/1",
+        "delta_id": "d1", "branch": "main", "base_seq": 0,
+        "authority": authority,
+        "operations": [{"op": "add", "target": "r1", "kind": wire_kind}],
+    }
+    delta = StateDelta.from_dict(data)
+    out = apply(_state(), delta)
+    assert not isinstance(out, Rejection), f"{wire_kind} rejected: {out}"
+    record = out.record("r1")
+    assert record is not None and record.kind == state_kind
+
+
+@pytest.mark.parametrize("kind", ["bogus", "plan_dependency", "evidence", "permission_ref"])
+def test_kind_outside_wire_vocabulary_rejected(kind: str) -> None:
+    # state-only kinds and unknown spellings are not wire kinds: typed
+    # rejection, never a ValueError out of the record constructor.
+    d = _delta(_state(), "d1", Authority.USER,
+               DeltaOperation(op="add", target="r1", kind=kind))
+    out = apply(_state(), d)
+    assert isinstance(out, Rejection) and out.reason == "unknown-kind"
+
+
+def test_add_preserves_evidence_refs() -> None:
+    s = _applied(_state(), _delta(_state(), "d1", Authority.USER,
+                                  DeltaOperation(op="add", target="t1", kind="task",
+                                                 evidence=("ev1", "ev2"))))
+    record = s.record("t1")
+    assert record is not None and record.evidence == ("ev1", "ev2")
+
+
+@pytest.mark.parametrize("authority,expected", [
+    (Authority.USER, "user"),
+    (Authority.USER_PIN, "user"),
+    (Authority.ASSISTANT, "model_proposal"),
+    (Authority.SYSTEM, "host"),
+    (Authority.DEVELOPER, "host"),
+    (Authority.TOOL, "derived"),
+    (Authority.OBSERVATION, "derived"),
+    (Authority.OBSERVATION_UNTRUSTED, "derived"),
+])
+def test_add_provenance_follows_delta_authority(authority: Authority, expected: str) -> None:
+    s = _applied(_state(), _delta(_state(), "d1", authority, _add("t1")))
+    record = s.record("t1")
+    assert record is not None and record.provenance == expected
+
+
+def test_stale_base_seq_rejected() -> None:
+    s = _task_state()
+    stale = StateDelta(
+        delta_id="d2", branch="main", base_seq=0, authority=Authority.USER,
+        operations=(DeltaOperation(op="update", target="t1", payload_digest="y"),),
+    )
+    out = apply(s, stale)
+    assert isinstance(out, Rejection) and out.reason == "stale-parent"
+
+
+def test_future_base_seq_rejected() -> None:
+    out = apply(_state(), StateDelta(
+        delta_id="d1", branch="main", base_seq=7, authority=Authority.USER,
+        operations=(_add("t1"),),
+    ))
+    assert isinstance(out, Rejection) and out.reason == "stale-parent"
+
+
+def test_wrong_branch_reused_id_rejected_not_deduped() -> None:
+    d = _delta(_state(), "d1", Authority.USER, _add("t1"))
+    s = _applied(_state(), d)
+    # same delta_id on another branch must reject, not no-op silently —
+    # branch scope is checked before replay dedup.
+    cross = StateDelta(
+        delta_id="d1", branch="other", base_seq=0,
+        authority=Authority.USER, operations=d.operations,
+    )
+    out = apply(s, cross)
+    assert isinstance(out, Rejection) and out.reason == "branch-mismatch"
+
+
+def test_complete_without_context_is_deny_by_default() -> None:
+    s = _task_state()
+    delta = _delta(s, "d2", Authority.USER,
+                   DeltaOperation(op="complete", target="t1", evidence=("e1",)))
+    for ctx in (None, TrustedContext(),
+                TrustedContext(allowed_evidence_ids=None),
+                TrustedContext(allowed_evidence_ids=frozenset())):
+        out = apply(s, delta, ctx)
+        assert isinstance(out, Rejection) and out.reason == "evidence-unresolved"
+
+
 # --------------------------------------------------------- properties
 
 def _random_delta(rng: random.Random, delta_id: str, branch: str,
-                  authority: Authority, record_ids: list[str]) -> StateDelta:
+                  authority: Authority, record_ids: list[str],
+                  base_seq: int) -> StateDelta:
     ops: list[DeltaOperation] = []
     for _ in range(rng.randint(1, 4)):
         choice = rng.random()
@@ -724,8 +852,14 @@ def _random_delta(rng: random.Random, delta_id: str, branch: str,
         else:
             ops.append(DeltaOperation(op=op, target=target,
                                       payload_digest=f"p{rng.randint(0, 9)}"))
-    return StateDelta(delta_id=delta_id, branch=branch, base_seq=0,
+    return StateDelta(delta_id=delta_id, branch=branch, base_seq=base_seq,
                       authority=authority, operations=tuple(ops))
+
+
+# every evidence id the generator can mint — the allow-list that keeps
+# completion coverage under deny-by-default evidence resolution
+_PROP_EVIDENCE = frozenset({f"e{i}" for i in range(6)})
+_PROP_CTX = TrustedContext(allowed_evidence_ids=_PROP_EVIDENCE)
 
 
 def _random_sequence(seed: int, ndeltas: int) -> tuple[IntentState, list[StateDelta]]:
@@ -737,11 +871,11 @@ def _random_sequence(seed: int, ndeltas: int) -> tuple[IntentState, list[StateDe
     ids: list[str] = []
     for i in range(ndeltas):
         d = _random_delta(rng, f"d{i}", "main",
-                          rng.choice(authorities), ids)
+                          rng.choice(authorities), ids, state.revision)
         for op in d.operations:
             if op.op == "add" and op.target not in ids:
                 ids.append(op.target)
-        out = apply(state, d)
+        out = apply(state, d, _PROP_CTX)
         if not isinstance(out, Rejection):
             state = out
         deltas.append(d)
@@ -775,7 +909,7 @@ def test_reapply_cycles_preserve_authoritative_records() -> None:
     applied = [d for d in deltas if d.delta_id in applied_ids]
     for _ in range(20):
         for d in applied:
-            out = apply(state, d)
+            out = apply(state, d, _PROP_CTX)
             assert out is state  # every replayed applied delta is a dedup no-op
     for rid in authoritative:
         assert state.record(rid) is not None
@@ -788,14 +922,14 @@ def test_duplicate_interleaved_replay_identical_state() -> None:
     clean = IntentState(branch="main", revision=0)
     applied: list[StateDelta] = []
     for d in deltas:
-        out = apply(clean, d)
+        out = apply(clean, d, _PROP_CTX)
         if not isinstance(out, Rejection):
             clean = out
             applied.append(d)
     messy = IntentState(branch="main", revision=0)
     for d in applied:
         for _ in range(2):  # every delta twice, back to back
-            out = apply(messy, d)
+            out = apply(messy, d, _PROP_CTX)
             if not isinstance(out, Rejection):
                 messy = out
     assert messy == clean
