@@ -8,7 +8,7 @@ import pytest
 
 from tameru.foundation.canonical_json import canonical_dumps
 from tameru.model.canonical import CanonicalJSONError, strict_loads
-from tameru.model.validate import load_schema, validate, ValidationFailure
+from tameru.model.validate import SchemaError, load_schema, validate, ValidationFailure
 
 
 def _vectors():
@@ -64,3 +64,52 @@ def test_auth_context_rights_enum_closed():
     base["rights"] = ["read", "transmute"]
     with pytest.raises(ValidationFailure):
         validate(base, s)
+
+
+def _vendor_manifest(files):
+    return {
+        "schema": "tameru.vendor-manifest/1",
+        "engine": {
+            "repository": "0xWhiteMage/tameru-compaction-system",
+            "commit": "0" * 40,
+            "version": "0.0.0",
+            "protocol_version": "1",
+            "export_profile": "full",
+            "provenance_label": "test",
+            "manifest_digest": "0" * 64,
+        },
+        "files": files,
+    }
+
+
+def test_vendor_manifest_engine_file_requires_hash_and_size():
+    s = load_schema("vendor-manifest/1")
+    entry = {"path": "a.py", "owner": "engine", "sha256": "0" * 64, "size": 3}
+    validate(_vendor_manifest([entry]), s)
+    for missing in ("sha256", "size"):
+        bad = _vendor_manifest([dict(entry)])
+        del bad["files"][0][missing]
+        with pytest.raises(ValidationFailure):
+            validate(bad, s)
+
+
+def test_vendor_manifest_host_file_needs_no_hash_or_size():
+    s = load_schema("vendor-manifest/1")
+    manifest = _vendor_manifest([{"path": "host_plugin.py", "owner": "host"}])
+    validate(manifest, s)
+    manifest["files"][0]["owner"] = "engine"
+    with pytest.raises(ValidationFailure):
+        validate(manifest, s)
+
+
+def test_validate_rejects_unsupported_keywords():
+    with pytest.raises(SchemaError):
+        validate({}, {"type": "object", "patternProperties": {"^x": {}}})
+    with pytest.raises(SchemaError):
+        validate({}, {"type": "object", "additionalProperties": True})
+    with pytest.raises(SchemaError):
+        validate({}, {"then": {"required": ["a"]}})
+    with pytest.raises(SchemaError):
+        validate({}, {"$ref": "#/$defs/thing"})
+    with pytest.raises(SchemaError):
+        validate({}, {"items": True})
