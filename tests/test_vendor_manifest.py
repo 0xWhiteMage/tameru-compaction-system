@@ -169,6 +169,17 @@ class VerifyTests(unittest.TestCase):
         problems = vm.verify_tree(self.target, self.manifest)
         self.assertTrue(any("missing:" in p and "presets.json" in p for p in problems), problems)
 
+    def test_missing_host_owned_file(self):
+        # Recorded host-owned files are part of the vendored-directory contract:
+        # they must exist as regular files even though contents stay out of parity.
+        (self.target / "__init__.py").unlink()
+        problems = vm.verify_tree(self.target, self.manifest)
+        self.assertTrue(any("missing:" in p and "__init__.py" in p for p in problems), problems)
+        (self.target / "__init__.py").write_text("# harness glue\n", encoding="utf-8")
+        (self.target / "VENDORED.json").unlink()
+        problems = vm.verify_tree(self.target, self.manifest)
+        self.assertTrue(any("missing:" in p and "VENDORED.json" in p for p in problems), problems)
+
     def test_drifted_file(self):
         p = self.target / "markers.py"
         p.write_bytes(p.read_bytes() + b"\n# edited\n")
@@ -347,6 +358,67 @@ class GenerateAttributionTests(unittest.TestCase):
             code, _, err = _run("generate", "--repo-root", str(repo))
             self.assertEqual(code, 2)
             self.assertIn("uncommitted or untracked", err)
+
+    def test_ignored_exportable_file_refuses_generation(self):
+        # git status never reports ignored paths, but rglob would still hash an
+        # ignored exportable file: the manifest could not be reproduced from
+        # the recorded commit. Generation must fail closed instead.
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / ".gitignore").write_text("ignored_data.json\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "ignore"], check=True, capture_output=True)
+            (repo / "src" / "tameru" / "ignored_data.json").write_text("{}\n", encoding="utf-8")
+            code, _, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 2)
+            self.assertIn("ignored", err)
+            self.assertIn("ignored_data.json", err)
+
+    def test_ignored_non_exportable_file_does_not_block(self):
+        # __pycache__/*.pyc are ignored by definition and never exported, so a
+        # normal developer checkout must still generate.
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
+            (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
+            (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "meta"], check=True, capture_output=True)
+            (repo / "src" / "tameru" / "__pycache__").mkdir()
+            (repo / "src" / "tameru" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"pk")
+            code, out, err = _run("generate", "--repo-root", str(repo))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["schema"], "tameru.vendor-manifest/1")
+
+    def test_dirty_denylist_refuses_generation(self):
+        # The recall list is stamped into the manifest, so a dirty in-repo
+        # denylist is a generation-affecting input and must be clean too.
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            scripts = repo / "scripts"
+            scripts.mkdir()
+            deny = scripts / "vendor_denylist.json"
+            deny.write_text('{"entries": []}\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "denylist"], check=True, capture_output=True)
+            deny.write_text('{"entries": [{"kind": "version", "value": "9.9.9"}]}\n',
+                            encoding="utf-8")
+            code, _, err = _run("generate", "--repo-root", str(repo), "--denylist", str(deny))
+            self.assertEqual(code, 2)
+            self.assertIn("uncommitted or untracked", err)
+            self.assertIn("vendor_denylist.json", err)
 
     def test_head_mismatch_refuses_generation(self):
         import tempfile
