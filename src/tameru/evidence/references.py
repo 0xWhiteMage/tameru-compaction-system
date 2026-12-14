@@ -27,7 +27,15 @@ class ReferenceError(ValueError):
 
 @dataclass(frozen=True)
 class EvidenceRef:
-    """One typed reference from canonical state to evidence."""
+    """One typed reference from canonical state to evidence.
+
+    Construction is shape-only: the digest binds content but the payload
+    length is unknown here, so ``span_end`` is NOT checked against it.
+    Resolver-side invariant: a reference is resolvable only when
+    ``span_end <= len(payload)`` for the payload ``evidence_digest``
+    addresses — dereference paths must enforce that before slicing.
+    :func:`make_ref` enforces it at construction time.
+    """
 
     ref_id: str
     evidence_digest: str
@@ -77,7 +85,16 @@ def make_ref(
     span_end: int,
     authority: str,
 ) -> EvidenceRef:
-    """Construct a reference against the payload's canonical digest."""
+    """Construct a reference against the payload's canonical digest.
+
+    The span must address bytes that exist: ``span_end`` may not exceed
+    ``len(payload)`` (end-exclusive, so ``span_end == len(payload)`` is the
+    last valid bound). Out-of-range spans raise :class:`ReferenceError` —
+    a digest-addressed reference to absent bytes could never resolve.
+    """
+    if span_end > len(payload):
+        raise ReferenceError(
+            f"span_end {span_end} exceeds payload length {len(payload)}")
     return EvidenceRef(
         ref_id=ref_id, evidence_digest=digest_payload(payload),
         cls=cls, span_start=span_start, span_end=span_end, authority=authority,

@@ -14,6 +14,7 @@ from .classify import LineDetectors as LineDetectors
 from .classify import annotate_lines as annotate_lines
 from .classify import classify_line as classify_line
 from .closure import DEFAULT_BOUND as DEFAULT_BOUND
+from .closure import DEFAULT_WORK_BOUND as DEFAULT_WORK_BOUND
 from .closure import Overflow as Overflow
 from .closure import closure as closure
 from .references import AUTHORITIES as AUTHORITIES
