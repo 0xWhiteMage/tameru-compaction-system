@@ -94,10 +94,13 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     # row does not rescan the whole parse list.
     match_lines: dict[tuple[int, str], list[int]] = {}
     match_counts: dict[str, int] = {}
+    match_counts_by_group: dict[tuple[int, str], int] = {}
     for k, p in enumerate(parsed):
         if p is not None and p[0] == "m":
             match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
             match_counts[p[1]] = match_counts.get(p[1], 0) + 1
+            group_key = (group_of[k], p[1])
+            match_counts_by_group[group_key] = match_counts_by_group.get(group_key, 0) + 1
     for positions in match_lines.values():
         positions.sort()
     for index, line in enumerate(lines):
@@ -114,10 +117,13 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # The two readings are genuinely ambiguous when the context
                 # body opens with a timestamp, so independent evidence decides:
                 # a match of the base file adjacent inside the same `--` group
-                # means a real context window; other rows of the rotated path
-                # mean the file was really searched. With neither, the row is
-                # left unparsed rather than given a source location it may not
-                # have — the adapter then preserves the input verbatim.
+                # means a real context window; sibling rows of the rotated path
+                # inside that same group mean the file was really searched —
+                # rotated matches in a different `--` group are a separate
+                # search and cannot veto the local context reading. With
+                # neither, the row is left unparsed rather than given a source
+                # location it may not have — the adapter then preserves the
+                # input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
@@ -134,12 +140,17 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                     supported = (
                         rotated is not None and match_counts.get(rotated, 0) > 1
                     )
-                    if adjacent and supported:
-                        # Both readings carry independent evidence — a base-file
-                        # match near the year AND sibling rows of the rotated
-                        # path — so the row is genuinely ambiguous. Keep the
-                        # rotated-file match rather than refile it as base-file
-                        # context at a bogus line.
+                    same_group_supported = (
+                        rotated is not None
+                        and match_counts_by_group.get((group_of[index], rotated), 0) > 1
+                    )
+                    if adjacent and same_group_supported:
+                        # Both readings carry independent evidence inside this
+                        # `--` group — a base-file match near the year AND
+                        # sibling rows of the rotated path — so the row is
+                        # genuinely ambiguous. Keep the rotated-file match
+                        # rather than refile it as base-file context at a
+                        # bogus line.
                         break
                     if not adjacent:
                         if supported:

@@ -423,6 +423,32 @@ class GenerateAttributionTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(json.loads(out)["schema"], "tameru.vendor-manifest/1")
 
+    def test_explicit_module_map_ignored_path_refuses_generation(self):
+        # An explicitly passed --module-map is a declared generation input:
+        # even when it sits in a dot-directory the suffix rules ignore, its
+        # ignored bytes must refuse generation rather than slip through.
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_repo(repo)
+            (repo / "src" / "tameru" / "__init__.py").write_text('__version__ = "1.10.0"\n', encoding="utf-8")
+            (repo / "src" / "tameru" / "protocol.py").write_text("PROTOCOL_VERSION = 3\n", encoding="utf-8")
+            (repo / ".gitignore").write_text(".local/\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "meta"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "core.quotePath", "true"],
+                           check=True, capture_output=True)
+            local = repo / "src" / "tameru" / ".local"
+            local.mkdir()
+            (local / "café.json").write_text("{}\n", encoding="utf-8")
+            code, _, err = _run("generate", "--repo-root", str(repo),
+                                "--module-map", str(local / "café.json"))
+            self.assertEqual(code, 2)
+            self.assertIn("ignored", err)
+            self.assertIn("café.json", err)
+
     def test_dirty_denylist_refuses_generation(self):
         # The recall list is stamped into the manifest, so a dirty in-repo
         # denylist is a generation-affecting input and must be clean too.

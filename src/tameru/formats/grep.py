@@ -248,6 +248,7 @@ def adapt_grep_lines(
         # but share ONE marker per consecutive run of such files, instead of
         # one marker each. The default ``[… N matches omitted …]`` is unchanged.
         cross: list[_GrepRec] = []
+        cross_groups: list[tuple[str, int, list[str]]] = []
         cross_show_marker = False
 
         def line_of(r: _GrepRec) -> str:
@@ -258,7 +259,8 @@ def adapt_grep_lines(
         compact_chars = 0
 
         def flush_cross() -> None:
-            nonlocal cross, cross_show_marker, cross_emitted, compact_matches, compact_chars
+            nonlocal cross, cross_groups, cross_show_marker, cross_emitted
+            nonlocal compact_matches, compact_chars, kept_total
             n_match = sum(1 for r in cross if r.kind == "m")
             if n_match:
                 omitted = len("\n".join(r.raw for r in cross))
@@ -267,9 +269,27 @@ def adapt_grep_lines(
                     compact_chars += omitted
                 else:
                     default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
-                    out.append("  " + _marker(gap_marker, omitted, len(text), default, "matches"))
-                    cross_emitted = True
+                    marker = "  " + _marker(gap_marker, omitted, len(text), default, "matches")
+                    # The inlining decision belongs to the whole consecutive
+                    # run: one shared marker vs every group's heading plus
+                    # rows verbatim. Per-file checks would inline a tiny
+                    # group even when its siblings make verbatim emission far
+                    # costlier than the single shared marker.
+                    verbatim = "\n".join(
+                        line
+                        for p, n_m, glines in cross_groups
+                        for line in (f"{p}  ({_plural(n_m, 'match')})", *glines)
+                    )
+                    if cross_groups and _inlines(gap_marker, marker, verbatim):
+                        for p, n_m, glines in cross_groups:
+                            out.append(f"{p}  ({_plural(n_m, 'match')})")
+                            out.extend(glines)
+                            kept_total += n_m
+                    else:
+                        out.append(marker)
+                        cross_emitted = True
             cross = []
+            cross_groups = []
             cross_show_marker = False
 
         compact_insert_at: int | None = None
@@ -325,26 +345,12 @@ def adapt_grep_lines(
                 r.kind == "m" and matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
-                # A no-hit group shorter than its omission marker costs less
-                # verbatim — keep it inline rather than aggregating it away.
-                n_match = sum(1 for r in recs if r.kind == "m")
-                group_lines = [line_of(r) for r in recs]
-                marker = "  " + _marker(
-                    gap_marker,
-                    len("\n".join(r.raw for r in recs)),
-                    len(text),
-                    f"[… {_plural(n_match, 'match')} omitted …]",
-                    "matches",
-                )
-                if _inlines(gap_marker, marker, "\n".join(group_lines)):
-                    flush_cross()
-                    out.append(f"{path}  ({_plural(len(matches), 'match')})")
-                    out.extend(group_lines)
-                    kept_total += n_match
-                    continue
                 if compact_cross and compact_insert_at is None:
                     compact_insert_at = len(out)
                 cross.extend(recs)
+                cross_groups.append(
+                    (path, len(matches), [line_of(r) for r in recs])
+                )
                 cross_show_marker = True
                 continue
             if gap_marker is not None and not any(keep):
