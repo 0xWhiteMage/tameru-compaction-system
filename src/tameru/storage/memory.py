@@ -486,15 +486,24 @@ class MemoryStore:
                 if seen_digest != digest:
                     return Rejected(
                         "malformed", detail="source_key_conflict")
-                rec = self._blobs[seen_ref]
-                self._durable_pin_upgrade(rec, pol)
-                return BlobRef(rec.ref_id, rec.scope_id, rec.digest,
-                               rec.size_bytes)
+                rec = self._blobs.get(seen_ref)
+                if rec is not None and rec.tombstoned:
+                    # a deletion tombstone is not upgraded away: retries
+                    # against deleted content refuse until GC collects it
+                    return Rejected("malformed", detail="tombstoned")
+                if rec is not None:
+                    self._durable_pin_upgrade(rec, pol)
+                    return BlobRef(rec.ref_id, rec.scope_id, rec.digest,
+                                   rec.size_bytes)
+                # the index entry outlived its blob (GC) — fall through
+                # and let the fresh write below re-bind the source key
         ref_id = sha256_bytes(
             b"tameru-blob-v1:" + canonical_bytes(
                 [scope.scope_id, digest]))
         existing = self._blobs.get(ref_id)
-        if existing is not None and not existing.tombstoned:
+        if existing is not None and existing.tombstoned:
+            return Rejected("malformed", detail="tombstoned")
+        if existing is not None:
             self._durable_pin_upgrade(existing, pol)
             return BlobRef(existing.ref_id, existing.scope_id,
                            existing.digest, existing.size_bytes)
@@ -1004,6 +1013,20 @@ class MemoryStore:
         return True
 
     # -------------------------------------------------------- retention/gc
+
+    def retention_policy(
+        self,
+        auth_context: AuthContext,
+        scope_key: ScopeKey,
+    ) -> RetentionPolicy | Rejected:
+        """Current retention policy for the scope — the live
+        ``policy_epoch`` fence commits must track."""
+        scope = self._scope_state(scope_key)
+        err = self._check_auth(
+            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+        if err is not None:
+            return err
+        return scope.policy
 
     def apply_retention(
         self,
