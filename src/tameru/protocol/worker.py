@@ -39,6 +39,8 @@ from ..model.authority import Authority
 from ..model.records import AuthContext
 from ..model.validate import ValidationFailure
 from ..plan import plan as run_plan
+from ..projection import Projection
+from ..projection.render import _message_doc
 from ..runtime.session import (
     ContextSession,
     IngestEvent,
@@ -68,6 +70,8 @@ from .v4 import (
 
 _V4_ONLY_OPS = V4_OPS - {"compress", "plan", "stats"}
 _HANDLE_PREFIX = "v4h1"
+_MAX_PROJECTION_MESSAGES = 1024
+_MAX_PROJECTION_TEXT_CHARS = 1_048_576
 
 
 def _error(req_id: Any, code: str) -> dict[str, Any]:
@@ -200,6 +204,38 @@ def _v4_marked(request: Mapping[str, Any]) -> bool:
     )
 
 
+def _projection_dict(projection: Projection) -> dict[str, Any]:
+    """Bounded wire form of the committed projection.
+
+    Messages serialize through the renderer's canonical ``_message_doc``
+    (opaque parts contribute digests, never blobs). The reply is capped at
+    ``_MAX_PROJECTION_MESSAGES`` messages and ``_MAX_PROJECTION_TEXT_CHARS``
+    of part text; ``truncated`` marks an incomplete prefix while ``digest``
+    still names the FULL projection, so a caller can never mistake a cut
+    context for the whole one.
+    """
+    messages: list[dict[str, Any]] = []
+    chars = 0
+    truncated = False
+    for message in projection.messages:
+        doc = _message_doc(message)
+        size = sum(len(p["text"] or "") for p in doc["parts"])
+        if len(messages) >= _MAX_PROJECTION_MESSAGES \
+                or chars + size > _MAX_PROJECTION_TEXT_CHARS:
+            truncated = True
+            break
+        messages.append(doc)
+        chars += size
+    return {
+        "messages": messages,
+        "truncated": truncated,
+        "digest": projection.digest,
+        "checkpoint_id": projection.checkpoint_id,
+        "branch": projection.branch,
+        "consolidated_revision": projection.consolidated_revision,
+    }
+
+
 class WorkerV4:
     """v4 worker: ``WorkerV3`` parity plus the session ops.
 
@@ -289,12 +325,12 @@ class WorkerV4:
             return {"id": req_id, "ok": True, "bundle": result}
         if op == "import_manifest":
             decision = self._session.import_manifest(
-                auth,
-                params["bundle"],
-                expected_workspace=params["expected_workspace"],
-            )
+                auth, params["bundle"])
             return _decision_reply(req_id, decision)
         if op == "session_state":
+            err = self._session.check_read_auth(auth, "read")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
             state = self._session.state()
             return {
                 "id": req_id,
@@ -307,10 +343,23 @@ class WorkerV4:
                 },
             }
         if op == "receipts":
+            err = self._session.check_read_auth(auth, "journal")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
             return {
                 "id": req_id,
                 "ok": True,
                 "receipts": [r.to_dict() for r in self._session.receipts()],
+            }
+        if op == "projection":
+            err = self._session.check_read_auth(auth, "read")
+            if err is not None:
+                return _error(req_id, err.reason or "unauthorised")
+            return {
+                "id": req_id,
+                "ok": True,
+                "projection": _projection_dict(
+                    self._session.render_committed()),
             }
         # plan/stats are unreachable here (routing keeps them on v3) but
         # validate_v4_request supports them — stay consistent if reached.
@@ -371,9 +420,12 @@ class WorkerV4:
             event, self._trusted_meta, auth_context=auth
         )
         reply = _decision_reply(req_id, decision)
-        if decision.committed and decision.blob_ref is not None:
-            reply["handle"] = self._mint_handle(decision.blob_ref)
+        if decision.committed:
+            if decision.blob_ref is not None:
+                reply["handle"] = self._mint_handle(decision.blob_ref)
             # a committed decision that changed nothing is a dedup replay
+            # — the base no-op fix returns no blob_ref on replay, so the
+            # flag keys off ``acted``, not handle presence
             reply["idempotent_replay"] = not decision.acted
         return reply
 

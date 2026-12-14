@@ -368,6 +368,27 @@ class ContextSession:
         """Render the committed state's projection (read-only, lock-free)."""
         return self._render_current()
 
+    def check_read_auth(self, auth: AuthContext, right: str) -> Rejected | None:
+        """Current-authority gate for protected reads.
+
+        ``state()``/``receipts()``/``render_committed()`` stay unconditional
+        for trusted in-process callers; a boundary that exposes them (the
+        v4 wire ops) must call this first. The caller must hold ``right``
+        now, be bound to this session's ``(tenant, branch)``, and pass the
+        store's own caller/epoch/scope fencing — the same check every
+        storage op runs, so a revoked or foreign-scope auth cannot read
+        what it could never commit under.
+        """
+        if not auth.permits(right):
+            return Rejected("unauthorised", missing_right=right)
+        if (auth.tenant != self._scope.tenant
+                or auth.branch != self._scope.branch):
+            return Rejected("unauthorised")
+        probe = self._storage.heads(auth, self._scope)
+        if isinstance(probe, Rejected):
+            return probe
+        return None
+
     # --------------------------------------------------------- receipts
 
     def _token_count(self, text: str) -> TokenCount:
@@ -1234,20 +1255,20 @@ class ContextSession:
         self,
         auth_context: AuthContext,
         bundle: dict[str, Any],
-        *,
-        expected_workspace: str = "",
     ) -> SessionDecision:
-        """Five-check fail-closed manifest import with mandatory downgrade."""
+        """Five-check fail-closed manifest import with mandatory downgrade.
+
+        The workspace check is receiver-bound: the bundle's declared
+        ``workspace_fingerprint`` must equal THIS session's configured
+        policy fingerprint — a caller cannot assert an expectation.
+        """
         with self._mutation_lock:
-            return self._import_locked(
-                auth_context, bundle, expected_workspace=expected_workspace)
+            return self._import_locked(auth_context, bundle)
 
     def _import_locked(
         self,
         auth: AuthContext,
         bundle: dict[str, Any],
-        *,
-        expected_workspace: str,
     ) -> SessionDecision:
         if not isinstance(bundle, dict):
             bundle = {}
@@ -1335,9 +1356,10 @@ class ContextSession:
                 return fail("foreign_scope_import", manifest_id)
             resolved_refs.append(ref_id)
 
-        # 5. workspace match
-        expected = expected_workspace or self._policy.workspace_fingerprint
-        if expected and bundle.get("workspace_fingerprint") != expected:
+        # 5. workspace match — bound to the receiver's configured policy
+        # fingerprint, never to a caller-supplied expectation
+        if (bundle.get("workspace_fingerprint")
+                != self._policy.workspace_fingerprint):
             return fail("workspace_mismatch", manifest_id)
 
         # ---- success path: mandatory downgrade import ----
