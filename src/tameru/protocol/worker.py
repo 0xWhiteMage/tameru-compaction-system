@@ -62,6 +62,9 @@ from .v4 import (
     PROTOCOL_V4_VERSION,
     V4_COMPRESS_EXTRA_FIELDS,
     V4_OPS,
+    _MAX_FRAME_BYTES,
+    _MAX_IMPORT_RECORDS,
+    _MAX_IMPORT_REFS,
     capabilities_response,
     decode_raw_json_frame,
     encode_raw_json_frame,
@@ -72,6 +75,10 @@ _V4_ONLY_OPS = V4_OPS - {"compress", "plan", "stats"}
 _HANDLE_PREFIX = "v4h1"
 _MAX_PROJECTION_MESSAGES = 1024
 _MAX_PROJECTION_TEXT_CHARS = 1_048_576
+# ``ensure_ascii`` expands one char to a 12-byte surrogate pair, so the
+# char cap alone cannot keep the reply inside the frame codec — bound the
+# accumulated wire bytes too, with headroom for the reply envelope.
+_MAX_PROJECTION_WIRE_BYTES = _MAX_FRAME_BYTES - 16 * 1024
 
 
 def _error(req_id: Any, code: str) -> dict[str, Any]:
@@ -183,7 +190,7 @@ def _line_dict(line: LabelledLine) -> dict[str, Any]:
 
 
 def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
-    return {
+    reply: dict[str, Any] = {
         "id": req_id,
         "ok": True,
         "committed": decision.committed,
@@ -196,6 +203,13 @@ def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
         "unsealed": decision.unsealed,
         "security_reject": decision.security_reject,
     }
+    if decision.projection is not None:
+        # a step's rendered result (e.g. lossy-compressed input) exists only
+        # on the decision — without this the compacted text never reaches
+        # the wire. ``_projection_dict`` bounds messages, chars and wire
+        # bytes; ``handle_raw_frame`` fails closed past the frame cap.
+        reply["projection"] = _projection_dict(decision.projection)
+    return reply
 
 
 def _v4_marked(request: Mapping[str, Any]) -> bool:
@@ -209,23 +223,29 @@ def _projection_dict(projection: Projection) -> dict[str, Any]:
 
     Messages serialize through the renderer's canonical ``_message_doc``
     (opaque parts contribute digests, never blobs). The reply is capped at
-    ``_MAX_PROJECTION_MESSAGES`` messages and ``_MAX_PROJECTION_TEXT_CHARS``
-    of part text; ``truncated`` marks an incomplete prefix while ``digest``
+    ``_MAX_PROJECTION_MESSAGES`` messages, ``_MAX_PROJECTION_TEXT_CHARS``
+    of part text and ``_MAX_PROJECTION_WIRE_BYTES`` of ASCII-escaped wire
+    bytes; ``truncated`` marks an incomplete prefix while ``digest``
     still names the FULL projection, so a caller can never mistake a cut
     context for the whole one.
     """
     messages: list[dict[str, Any]] = []
     chars = 0
+    wire_bytes = 0
     truncated = False
     for message in projection.messages:
         doc = _message_doc(message)
         size = sum(len(p["text"] or "") for p in doc["parts"])
+        doc_bytes = len(json.dumps(
+            doc, ensure_ascii=True, separators=(",", ":")))
         if len(messages) >= _MAX_PROJECTION_MESSAGES \
-                or chars + size > _MAX_PROJECTION_TEXT_CHARS:
+                or chars + size > _MAX_PROJECTION_TEXT_CHARS \
+                or wire_bytes + doc_bytes > _MAX_PROJECTION_WIRE_BYTES:
             truncated = True
             break
         messages.append(doc)
         chars += size
+        wire_bytes += doc_bytes
     return {
         "messages": messages,
         "truncated": truncated,
@@ -322,6 +342,11 @@ class WorkerV4:
             result = self._session.export_manifest(auth)
             if isinstance(result, Rejected):
                 return _error(req_id, result.reason)
+            # one size contract: never hand back a successful export the
+            # import validator would reject — oversized bundles fail here.
+            if (len(result["records"]) > _MAX_IMPORT_RECORDS
+                    or len(result["refs"]) > _MAX_IMPORT_REFS):
+                return _error(req_id, "manifest_too_large")
             return {"id": req_id, "ok": True, "bundle": result}
         if op == "import_manifest":
             decision = self._session.import_manifest(
@@ -502,4 +527,15 @@ class WorkerV4:
             reply: dict[str, Any] = {"id": None, "ok": False, "error": exc.code}
         else:
             reply = self.handle_request(request)
-        return encode_raw_json_frame(reply)
+        frame = encode_raw_json_frame(reply)
+        if len(frame) > _MAX_FRAME_BYTES:
+            # a successful reply must never exceed the frame the decoder
+            # enforces — fail closed with an honest error instead. The id
+            # echo is bounded too: an unvalidated request id must not make
+            # the error frame itself undecodable.
+            rid = reply.get("id")
+            reply = _error(
+                rid if isinstance(rid, str) and len(rid) <= 1024 else None,
+                "reply_too_large")
+            frame = encode_raw_json_frame(reply)
+        return frame

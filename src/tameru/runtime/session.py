@@ -1426,9 +1426,11 @@ class ContextSession:
         # payload bytes the bundle's records claim: only refs whose
         # verified content digest matches a record's payload_digest are
         # retained — every other blob is discarded unread.
+        raw_records = bundle.get("records")
         needed_digests = {
             rec["payload_digest"]
-            for rec in (bundle.get("records") or ())
+            for rec in (raw_records
+                        if isinstance(raw_records, (list, tuple)) else ())
             if isinstance(rec, dict)
             and isinstance(rec.get("payload_digest"), str)
             and rec["payload_digest"]}
@@ -1564,12 +1566,17 @@ class ContextSession:
                 text if text is not None else "")
             self._record_rev[rec.record_id] = new_rev
             if text is not None:
-                self._recent_messages.append(Message(
+                msg = Message(
                     role="tool",
                     parts=(Part.text_part(
                         text, provenance="tool_output",
                         authority=Authority.OBSERVATION_UNTRUSTED
-                        .name.lower()),)))
+                        .name.lower()),))
+                # re-importing overlapping content must not stack identical
+                # copies in the history window — the bytes are already
+                # visible, only the record bindings are new.
+                if msg not in self._recent_messages:
+                    self._recent_messages.append(msg)
         receipt = self._mint_receipt(
             correlation_id=f"import:{manifest_id[:96]}",
             input_digest=sha256_text(manifest_id),

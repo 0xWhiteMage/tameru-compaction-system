@@ -236,6 +236,19 @@ def _section_digest(messages: tuple[_envelope.Message, ...]) -> str:
     return sha256_canonical([_message_doc(m) for m in messages])
 
 
+def _wire_representable(message: _envelope.Message) -> bool:
+    """Whether ``message`` has an honest provider-wire form.
+
+    A ``tool`` turn exists to carry one call's result; standalone text
+    parked under the tool role has no provider pairing to ride and every
+    wire mapper declines it. Such content stays in session history and
+    state — the projection omits it rather than fabricate a call.
+    """
+    if message.role != "tool":
+        return True
+    return sum(p.kind == "tool_result" for p in message.parts) == 1
+
+
 def _validated_history(
     recent_turns: _envelope.Envelope, target: RenderTarget
 ) -> tuple[_envelope.Message, ...]:
@@ -253,7 +266,8 @@ def _validated_history(
             if part.kind == "reasoning_opaque" and part.opaque is not None:
                 # the single transfer checkpoint: same provider or decline
                 part.opaque.for_provider(target.provider)
-    return recent_turns.messages
+    return tuple(
+        m for m in recent_turns.messages if _wire_representable(m))
 
 
 def render(
