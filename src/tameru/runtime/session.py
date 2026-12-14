@@ -21,7 +21,7 @@ from __future__ import annotations
 import platform
 import threading
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..context_planner.v2.cache import reusable_prefix
@@ -487,6 +487,20 @@ class ContextSession:
             f"{purpose}:"
             f"{sha256_canonical({'session': self._session_id, 'parts': list(parts)})}")
 
+    def _storage_probe(self, auth: AuthContext) -> Rejected | None:
+        """Live caller/epoch/scope fencing — ``heads`` runs the store's
+        authorisation check with no extra right, so revocation, epoch
+        regress and foreign scope still refuse before anything is served."""
+        probe = self._storage.heads(auth, self._scope)
+        return probe if isinstance(probe, Rejected) else None
+
+    def _check_read_auth(self, auth: AuthContext) -> Rejected | None:
+        """Projection authority: the explicit ``read`` right plus live
+        storage fencing — the one gate every served projection passes."""
+        if not auth.permits("read"):
+            return Rejected("unauthorised", missing_right="read")
+        return self._storage_probe(auth)
+
     def _evidence_view(self) -> EvidenceView:
         pinned: list[PinnedItem] = []
         notes: list[StateNote] = []
@@ -697,6 +711,23 @@ class ContextSession:
         # history/message effects — report it without touching the store.
         state_changed = next_state is not self._state
         if not state_changed:
+            # A replay reports a committed outcome AND serves a projection
+            # without touching the store — the same authority decision the
+            # commit path applies must pass first: commit right for the
+            # committed claim, read right + live fencing for the projection.
+            # A write-only, revoked or foreign-scope caller gets no success.
+            if not auth.permits("commit"):
+                return self._reject_decision(
+                    auth, correlation_id=cid, input_digest=input_digest,
+                    reason="unauthorised", security=True,
+                    extra_codes=("commit",))
+            read_err = self._check_read_auth(auth)
+            if read_err is not None:
+                return self._reject_decision(
+                    auth, correlation_id=cid, input_digest=input_digest,
+                    reason=read_err.reason, security=True,
+                    extra_codes=((read_err.missing_right,)
+                                 if read_err.missing_right else ()))
             tokens_after = sum(
                 self._token_count(m.text).value
                 for m in self._recent_messages)
@@ -799,7 +830,18 @@ class ContextSession:
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
             referenced_blobs=referenced_blobs)
-        return self._storage.commit(auth, req)
+        committed = self._storage.commit(auth, req)
+        if isinstance(committed, Rejected) \
+                and committed.reason == "stale_policy":
+            # retention advanced beneath the session: re-read the live
+            # epoch fence and retry once — a second stale_policy is a
+            # genuine reject, not a refreshable race.
+            pol = self._storage.retention_policy(auth, self._scope)
+            if not isinstance(pol, Rejected):
+                self._retention_epoch = pol.policy_epoch
+                req = replace(req, policy_epoch=self._retention_epoch)
+                committed = self._storage.commit(auth, req)
+        return committed
 
     # ---------------------------------------------------------------- step
 
@@ -848,11 +890,11 @@ class ContextSession:
         cid = f"step:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
 
-        # the recovery/read right is enforced at the runtime boundary too:
-        # a revoked, foreign-scope or under-epoch caller gets no projection
-        # — the same check the functional fallback already performs.
-        usage = self._storage.usage(auth, self._scope)
-        if isinstance(usage, Rejected):
+        # the read right is enforced at the runtime boundary too: a
+        # rightless, revoked, foreign-scope or under-epoch caller gets no
+        # projection — the same gate the functional fallback applies.
+        read_err = self._check_read_auth(auth)
+        if read_err is not None:
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
@@ -870,6 +912,7 @@ class ContextSession:
         # original input itself cannot be persisted as a durable reference.
         extra: tuple[Message, ...] = ()
         original_ref: str | None = None
+        lossy: tuple[str, str] | None = None
         if lossy_compress and original_input is not None:
             compressed = self._lossy_compress(auth, original_input, query)
             if compressed is None:
@@ -884,10 +927,9 @@ class ContextSession:
                     revision=self._state.revision, receipt=receipt,
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
-            compressed_text, original_ref = compressed
-            self._step_input = compressed_text
+            lossy = compressed
             extra = (Message("user", (Part.text_part(
-                compressed_text, provenance="user_authored",
+                lossy[0], provenance="user_authored",
                 authority="user"),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
@@ -916,6 +958,35 @@ class ContextSession:
                 revision=self._state.revision, receipt=receipt,
                 projection=None, reject_reason="budget_exceeded",
                 unsealed=self._unsealed)
+
+        # the screened original is persisted pinned only now that the step
+        # will be served — a rejected step stays storage-neutral: no
+        # unreachable hard-pinned blob and no quota leak. If the pin
+        # cannot be written the lossy result is refused fail-open.
+        if lossy is not None:
+            compressed_text, screened_original = lossy
+            original = self._storage.put_blob(
+                auth, self._scope, screened_original.encode("utf-8"),
+                BlobPolicy(
+                    pinned=True,
+                    source_key=self._scoped_key(
+                        "blob", "lossy-original",
+                        sha256_text(screened_original))))
+            if isinstance(original, Rejected):
+                receipt = self._mint_receipt(
+                    correlation_id=cid, input_digest=input_digest,
+                    output_digest=_state_digest(self._state),
+                    tokens_before=0, tokens_after=0,
+                    reason_codes=("evidence_unresolvable_fail_open",))
+                self._persist_receipt(auth, receipt)
+                return SessionDecision(
+                    committed=False, acted=False,
+                    revision=self._state.revision, receipt=receipt,
+                    projection=None, reject_reason="lossy_refused_fail_open",
+                    unsealed=self._unsealed)
+            self._blob_refs[original.ref_id] = original.digest
+            original_ref = original.ref_id
+            self._step_input = compressed_text
 
         # diff + reusable prefix + joint select — no provider token streams
         # are available in-process, so the diff stays conservative.
@@ -997,13 +1068,14 @@ class ContextSession:
     def _lossy_compress(
         self, auth: AuthContext, text: str, query: str
     ) -> tuple[str, str] | None:
-        """Fail-open lossy compaction → ``(compressed, original_ref)``.
+        """Fail-open lossy compaction → ``(compressed, screened_original)``.
 
-        ``None`` means the caller must keep the original untouched: either
-        an evidence ref the compression could drop does not resolve, or the
-        original input itself cannot be preserved as a durable reference.
-        The original is persisted pinned BEFORE any compressed result may
-        be used — lossy output is never the only copy of its input.
+        ``None`` means the caller must keep the original untouched: an
+        evidence ref the compression could drop does not resolve. The
+        screened original comes back for the caller to persist pinned
+        ONLY if the step is accepted — a rejected step must leave no
+        hard-pinned blob behind. Lossy output is never the only copy of
+        its input once it is served.
         """
         # the pinned original is durable storage: screen credentials
         # exactly like ingest payloads before any bytes reach the store.
@@ -1017,25 +1089,16 @@ class ContextSession:
             res = self._storage.read_range(auth, ref, 0, 1)
             if isinstance(res, Rejected):
                 return None
-        original = self._storage.put_blob(
-            auth, self._scope, text.encode("utf-8"),
-            BlobPolicy(
-                pinned=True,
-                source_key=self._scoped_key(
-                    "blob", "lossy-original", sha256_text(text))))
-        if isinstance(original, Rejected):
-            return None
-        self._blob_refs[original.ref_id] = original.digest
         labelled = label_lines(text.splitlines(), source_authority="user")
         if lossy_transform_permitted(labelled):
             result = compress_context(text, query or "", ccr=False)
-            return result.compressed_text, original.ref_id
+            return result.compressed_text, text
         # quarantined lines survive verbatim; only permitted lines compress
         safe = "\n".join(line.text for line in strip_quarantined(labelled))
         held = [line.text for line in labelled if line.quarantined]
         result = compress_context(safe, query or "", ccr=False)
         return (result.compressed_text + (
-            "\n" + "\n".join(held) if held else ""), original.ref_id)
+            "\n" + "\n".join(held) if held else ""), text)
 
     # ------------------------------------------------------------- fallback
 
@@ -1065,8 +1128,8 @@ class ContextSession:
         """
         cid = f"fallback:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
-        usage = self._storage.usage(auth, self._scope)
-        if isinstance(usage, Rejected):
+        read_err = self._check_read_auth(auth)
+        if read_err is not None:
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
@@ -1356,6 +1419,16 @@ class ContextSession:
         raw_refs = bundle.get("refs", ())
         if not isinstance(raw_refs, (list, tuple)):
             return fail("foreign_scope_import", manifest_id)
+        # payload bytes the bundle's records claim: only refs whose
+        # verified content digest matches a record's payload_digest are
+        # retained — every other blob is discarded unread.
+        needed_digests = {
+            rec["payload_digest"]
+            for rec in (bundle.get("records") or ())
+            if isinstance(rec, dict)
+            and isinstance(rec.get("payload_digest"), str)
+            and rec["payload_digest"]}
+        payload_texts: dict[str, str] = {}
         for ref in raw_refs:
             ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
@@ -1368,9 +1441,13 @@ class ContextSession:
                 return fail(
                     "unauthorised" if data.reason == "unauthorised"
                     else "foreign_scope_import", manifest_id)
+            data_digest = sha256_bytes(data)
             if (isinstance(ref_digest, str) and len(ref_digest) == 64
-                    and sha256_bytes(data) != ref_digest):
+                    and data_digest != ref_digest):
                 return fail("foreign_scope_import", manifest_id)
+            if data_digest in needed_digests:
+                payload_texts[data_digest] = data.decode(
+                    "utf-8", errors="replace")
             resolved_refs.append(ref_id)
 
         # 5. workspace match — bound to the receiver's configured policy
@@ -1475,8 +1552,20 @@ class ContextSession:
         self._imported_manifest_ids.add(manifest_id)
         self._untrusted_only_refs.update(untrusted_evidence)
         for rec in imported:
-            self._record_texts[rec.record_id] = ""
+            # bind verified payload bytes where the bundle carried them:
+            # the record keeps its downgraded authority and the text
+            # enters history as untrusted tool output — never promoted.
+            text = payload_texts.get(rec.payload_digest)
+            self._record_texts[rec.record_id] = (
+                text if text is not None else "")
             self._record_rev[rec.record_id] = new_rev
+            if text is not None:
+                self._recent_messages.append(Message(
+                    role="tool",
+                    parts=(Part.text_part(
+                        text, provenance="tool_output",
+                        authority=Authority.OBSERVATION_UNTRUSTED
+                        .name.lower()),)))
         receipt = self._mint_receipt(
             correlation_id=f"import:{manifest_id[:96]}",
             input_digest=sha256_text(manifest_id),
