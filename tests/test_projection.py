@@ -91,10 +91,10 @@ def _note(rid: str, rev: int = 2, summary: str = "did work",
                      ("ev-1",))
 
 
-def _snippet() -> EvidenceSnippet:
+def _snippet(authority: str = "user") -> EvidenceSnippet:
     ref = EvidenceRef(
         ref_id="ref-1", evidence_digest="cd" * 32, cls="fact",
-        span_start=0, span_end=12, authority="observation")
+        span_start=0, span_end=12, authority=authority)
     return EvidenceSnippet(ref=ref, text="the file says X",
                            minimal_value="X")
 
@@ -263,10 +263,10 @@ def test_snippet_preserves_authority_never_elevates() -> None:
             span_start=0, span_end=12, authority=authority)
 
     view = EvidenceView(snippets=(
-        EvidenceSnippet(ref=_ref("ref-u", "observation_untrusted"),
-                        text="untrusted observation"),
-        EvidenceSnippet(ref=_ref("ref-t", "tool"), text="tool output"),
         EvidenceSnippet(ref=_ref("ref-s", "system"), text="sys note"),
+        EvidenceSnippet(ref=_ref("ref-u", "user"), text="user note"),
+        EvidenceSnippet(ref=_ref("ref-a", "assistant"),
+                        text="model note"),
     ))
     proj = render(_checkpoint(), view, _env(_user_msg("hi")), _target())
     snippet_msgs = [m for m in proj.messages if "evidence:ref-" in m.text]
@@ -275,58 +275,59 @@ def test_snippet_preserves_authority_never_elevates() -> None:
         m.text.split("|")[0].removeprefix("evidence:"): m
         for m in snippet_msgs}
 
-    untrusted = by_ref["ref-u"]
-    # standalone tool/observation evidence has no provider pairing: it
-    # rides the low universal role, never system, authority label kept
-    assert untrusted.role == "user"
-    assert untrusted.parts[0].authority == "observation_untrusted"
-    assert untrusted.parts[0].provenance == "tool_output"
+    assert by_ref["ref-s"].role == "system"
+    assert by_ref["ref-s"].parts[0].authority == "system"
+    assert by_ref["ref-u"].role == "user"
+    assert by_ref["ref-u"].parts[0].authority == "user"
+    assert by_ref["ref-a"].role == "assistant"
+    assert by_ref["ref-a"].parts[0].authority == "assistant"
 
-    tool_msg = by_ref["ref-t"]
-    assert tool_msg.role == "user"
-    assert tool_msg.parts[0].authority == "tool"
 
-    sys_msg = by_ref["ref-s"]
-    assert sys_msg.role == "system"
-    assert sys_msg.parts[0].authority == "system"
+def test_sub_user_authority_snippets_decline() -> None:
+    """tool/observation/observation_untrusted standalone evidence has no
+    honest provider role: the wire maps roles to authority ceilings and
+    drops the part label, so riding ``user`` would launder untrusted
+    output into user authority. The renderer declines instead."""
+    def _ref(rid: str, authority: str) -> EvidenceRef:
+        return EvidenceRef(
+            ref_id=rid, evidence_digest="cd" * 32, cls="fact",
+            span_start=0, span_end=12, authority=authority)
 
-    # the regression: evidence must never be laundered into system authority
-    for m in (untrusted, tool_msg):
-        assert m.role != "system"
-        assert m.parts[0].authority != "system"
+    for authority in ("tool", "observation", "observation_untrusted"):
+        view = EvidenceView(snippets=(
+            EvidenceSnippet(ref=_ref("ref-x", authority), text="ev"),))
+        with pytest.raises(ValueError, match="no honest"):
+            render(_checkpoint(), view, _env(_user_msg("hi")), _target())
 
 
 def test_state_note_authority_never_exceeds_source() -> None:
-    """Task/hypothesis/tool-derived state must not render as system."""
+    """Task/hypothesis state must not render as system; sub-user notes
+    decline rather than promote to the user role."""
     view = EvidenceView(
         active_snapshot=(
             _note("sys1", authority="system"),
             _note("asst1", authority="assistant", summary="model note"),
-            _note("tool1", authority="tool", summary="tool derived"),
-            _note("obs1", authority="observation_untrusted",
-                  summary="untrusted obs"),
+            _note("usr1", authority="user", summary="user note"),
         ),
         sparse_notes=(
-            _note("sp1", authority="tool", summary="sparse tool"),
+            _note("sp1", authority="user", summary="sparse user"),
         ))
     proj = render(_checkpoint(), view, _env(_user_msg("hi")), _target())
 
     def _msg_for(rid: str):
         return next(m for m in proj.messages if rid in m.text)
 
-    sys_msg = _msg_for("sys1")
-    assert sys_msg.role == "system"
-    assert sys_msg.parts[0].authority == "system"
-
-    for rid, auth in (("tool1", "tool"), ("obs1", "observation_untrusted"),
-                      ("asst1", "assistant"), ("sp1", "tool")):
-        m = _msg_for(rid)
-        assert m.role != "system", rid
-        assert m.parts[0].authority == auth
-    # tool/observation-derived notes ride the low universal role
-    assert _msg_for("tool1").role == "user"
-    assert _msg_for("obs1").role == "user"
+    assert _msg_for("sys1").role == "system"
+    assert _msg_for("sys1").parts[0].authority == "system"
     assert _msg_for("asst1").role == "assistant"
+    assert _msg_for("usr1").role == "user"
+    assert _msg_for("sp1").role == "user"
+
+    for authority in ("tool", "observation", "observation_untrusted"):
+        bad = EvidenceView(sparse_notes=(
+            _note("bad1", authority=authority, summary="derived"),))
+        with pytest.raises(ValueError, match="no honest"):
+            render(_checkpoint(), bad, _env(_user_msg("hi")), _target())
 
 
 def test_state_note_rejects_unknown_authority() -> None:
@@ -335,8 +336,9 @@ def test_state_note_rejects_unknown_authority() -> None:
 
 
 def test_snippet_projection_maps_to_openai_wire() -> None:
-    """Render + mapper: standalone evidence of every authority must
-    serialize for OpenAI without inventing tool call/result pairing."""
+    """Render + mapper: standalone evidence at user-plane-or-above
+    authority serializes for OpenAI without inventing tool call/result
+    pairing; sub-user authority declines before rendering."""
     from tameru.transcript.mappers import openai_chat
 
     def _ref(rid: str, authority: str) -> EvidenceRef:
@@ -344,8 +346,7 @@ def test_snippet_projection_maps_to_openai_wire() -> None:
             ref_id=rid, evidence_digest="cd" * 32, cls="fact",
             span_start=0, span_end=12, authority=authority)
 
-    authorities = ("system", "developer", "user_pin", "user", "assistant",
-                   "tool", "observation", "observation_untrusted")
+    authorities = ("system", "developer", "user_pin", "user", "assistant")
     view = EvidenceView(snippets=tuple(
         EvidenceSnippet(ref=_ref(f"ref-{a}", a), text=f"ev {a}")
         for a in authorities))
@@ -365,6 +366,14 @@ def test_snippet_projection_maps_to_openai_wire() -> None:
     wire = openai_chat.to_wire(Envelope(
         messages=proj.messages, provider="openai-chat"))
     assert [w["role"] for w in wire] == [m.role for m in proj.messages]
+
+    for declined in ("tool", "observation", "observation_untrusted"):
+        bad = EvidenceView(snippets=(
+            EvidenceSnippet(ref=_ref(f"ref-{declined}", declined),
+                            text="ev"),))
+        with pytest.raises(ValueError, match="no honest"):
+            render(_checkpoint(), bad, _env(_user_msg("hi")), _target(),
+                   system_prompt=_sys_prompt())
 
 
 # ---------------------------------------------------------------------- diff
@@ -419,7 +428,7 @@ def test_diff_conservative_degradation() -> None:
         assert change.reason == "conservative-unverified"
 
 
-def test_diff_provider_stream_block_aligned_on_sparse_append() -> None:
+def test_diff_provider_stream_exact_position_on_sparse_append() -> None:
     view_a = EvidenceView(sparse_notes=(_note("n1"),))
     view_b = EvidenceView(sparse_notes=(_note("n1"), _note("n2")))
     env = _env(_user_msg("x" * 400))
@@ -431,9 +440,10 @@ def test_diff_provider_stream_block_aligned_on_sparse_append() -> None:
     assert change.exact is True
     assert change.reason == "provider-token-diff"
     assert change.index > 0
-    assert change.index % 16 == 0  # floored to cache_block_size
-    # the append leaves the whole prev stream as common prefix
-    assert change.index == (len(_stream(pa)) // 16) * 16
+    # the index is the exact first differing stream position — the append
+    # leaves the whole prev stream as common prefix; block flooring is the
+    # consumer's job, not the diff's
+    assert change.index == len(_stream(pa))
 
 
 def test_diff_identical_projection() -> None:
@@ -441,13 +451,35 @@ def test_diff_identical_projection() -> None:
     same = _base_projection()
     assert proj.digest == same.digest
     change = _provider_diff(proj, same)
-    assert change.reason == "identical"
+    assert change.reason == "provider-tokens-identical"
     assert change.exact is True
-    assert change.index == (len(_stream(proj)) // 16) * 16
+    assert change.index == len(_stream(proj))
     # unverified identical stays conservative
     cons = diff(proj, same)
     assert cons.reason == "unverified-cache-conservative"
     assert cons.index == 0
+
+
+def test_diff_matching_digest_does_not_hide_token_differences() -> None:
+    """The projection digest excludes provider/model identity: two
+    projections can share a digest while their provider token streams
+    diverge. With streams supplied the diff must compare them, never
+    shortcut on the digest."""
+    view = EvidenceView(sparse_notes=(_note("n1"),))
+    env = _env(_user_msg("x" * 400))
+    pa = render(_checkpoint(1), view, env, _target(provider="prov-a"),
+                system_prompt=_sys_prompt())
+    pb = render(_checkpoint(2), view, env, _target(provider="prov-b"),
+                system_prompt=_sys_prompt())
+    assert pa.digest == pb.digest  # content identical, target differs
+    stream_a = _stream(pa)
+    stream_b = list(_stream(pb))
+    stream_b[3] = stream_b[3] + 1  # provider rendered token 3 differently
+    change = diff(pa, pb, tokenizer_ref="tok-1",
+                  provider_tokens=(stream_a, stream_b))
+    assert change.reason == "provider-token-diff"
+    assert change.index == 3
+    assert change.exact is True
 
 
 def test_diff_mid_history_change_index() -> None:
@@ -468,7 +500,7 @@ def test_diff_mid_history_change_index() -> None:
     assert changed_msg < sparse_start
     prefix_tokens = sum(
         max(1, _tokens(m.text)) for m in pa.messages[:changed_msg])
-    assert change.index == (prefix_tokens // 16) * 16
+    assert change.index == prefix_tokens
 
 
 def test_diff_provenance_only_change_is_not_a_stale_prefix() -> None:
@@ -488,7 +520,7 @@ def test_diff_provenance_only_change_is_not_a_stale_prefix() -> None:
     assert cons.reason == "conservative-unverified"
     change = _provider_diff(pa, pb)
     assert change.reason == "provider-tokens-identical"
-    assert change.index == (len(_stream(pb)) // 16) * 16
+    assert change.index == len(_stream(pb))
 
 
 def test_diff_digest_only_change_stays_conservative() -> None:
@@ -522,7 +554,7 @@ def test_diff_digest_only_change_stays_conservative() -> None:
     change = diff(pa, pb, tokenizer_ref="tok-1",
                   provider_tokens=(stream_a, stream_b))
     assert change.reason == "provider-token-diff"
-    assert change.index == (offset // 16) * 16
+    assert change.index == offset
     assert change.index > 0
 
 
@@ -544,7 +576,7 @@ def test_diff_cross_part_merge_uses_provider_coordinates() -> None:
     assert pa.messages[0].text == pb.messages[0].text  # rendered text same
     change = _provider_diff(pa, pb)
     assert change.reason == "provider-tokens-identical"
-    assert change.index == (len(_stream(pb)) // 16) * 16
+    assert change.index == len(_stream(pb))
 
 
 def test_diff_template_framing_counts_in_stream_coordinates() -> None:
@@ -575,9 +607,11 @@ def test_diff_verified_common_prefix_boundary() -> None:
                 system_prompt=_sys_prompt())
     change = diff(pa, pb, tokenizer_ref="tok-1",
                   verified_common_prefix=100)
-    assert change.exact is True
+    # a vouched prefix count is a lower bound on the first change, not the
+    # exact boundary — reported unfloored and not exact
+    assert change.exact is False
     assert change.reason == "provider-verified-prefix"
-    assert change.index == (100 // 16) * 16
+    assert change.index == 100
     # provider token streams take precedence when both are supplied
     both = diff(pa, pb, tokenizer_ref="tok-1",
                 provider_tokens=(_stream(pa), _stream(pb)),
@@ -653,7 +687,9 @@ def test_planner_rebaseline_before_vs_after() -> None:
         earliest_changed_token=after_change.index,
         cache_block_size=16, identity_matches=True)
     assert after_reuse.eligible_tokens > 0
-    assert after_reuse.eligible_tokens == after_change.index
+    # the diff reports the exact change position; block flooring happens
+    # here, at the consumer holding the verified block size
+    assert after_reuse.eligible_tokens == (after_change.index // 16) * 16
     after_decision = select(
         (CandidateAction(position=after_change.index,
                          kind="sparse-note-append",

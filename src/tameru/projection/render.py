@@ -150,9 +150,13 @@ def _authority_render(authority: str) -> tuple[str, str]:
 
     The rendered role never exceeds the declared authority: system and
     developer state keep their roles, the user plane stays ``user``, and
-    tool/observation-derived content rides ``user`` — the lowest role every
-    provider accepts for standalone text — because it has no provider tool
-    pairing. The part still carries its true ``authority`` label.
+    assistant stays ``assistant``. Content below ``user`` — ``tool``,
+    ``observation``, ``observation_untrusted`` — has NO honest standalone
+    role: every provider wire maps roles to authority ceilings and drops
+    the part's own label, so rendering it as ``user`` would promote
+    untrusted output into user authority. Standalone snippets have no
+    provider tool pairing to carry them, so they DECLINE — the caller
+    fails open rather than launder the authority.
     """
     if authority == "system":
         return "system", "host_injected"
@@ -162,7 +166,9 @@ def _authority_render(authority: str) -> tuple[str, str]:
         return "user", "user_authored"
     if authority == "assistant":
         return "assistant", "model_generated"
-    return "user", "tool_output"
+    raise ValueError(
+        f"standalone content at {authority!r} authority has no honest "
+        "provider role — decline rather than promote to user")
 
 
 def _note_line(note: StateNote) -> str:
@@ -186,8 +192,9 @@ def _snippet_text(snippet: EvidenceSnippet) -> str:
 def _snippet_message(snippet: EvidenceSnippet) -> _envelope.Message:
     """Render an evidence snippet at NO higher role than its declared
     authority — evidence is NEVER elevated to system. Standalone snippets
-    have no provider tool pairing, so tool/observation evidence rides the
-    ``user`` role with its true authority label preserved on the part."""
+    have no provider tool pairing; content below ``user`` authority
+    declines (see ``_authority_render``) rather than riding the ``user``
+    role the wire cannot distinguish from real user input."""
     authority = snippet.ref.authority
     role, provenance = _authority_render(authority)
     return _MESSAGE(role=role, parts=(_PART.text_part(
