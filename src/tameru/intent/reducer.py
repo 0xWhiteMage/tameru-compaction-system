@@ -257,6 +257,7 @@ def apply(state: IntentState, delta: StateDelta,
                 authority=delta.authority.name.lower(),
                 payload_digest=op.payload_digest or "",
                 valid_from_revision=state.revision + 1,
+                branch=state.branch,
                 evidence=op.evidence,
                 provenance=_provenance_for(delta.authority),
             ))
@@ -299,6 +300,7 @@ def apply(state: IntentState, delta: StateDelta,
             record_id=record.record_id, kind=record.kind, status=record.status,
             authority=record.authority, payload_digest=record.payload_digest,
             valid_from_revision=record.valid_from_revision,
+            branch=record.branch,
             valid_to_revision=state.revision + 1,
             pinned=record.pinned, evidence=record.evidence,
             provenance=record.provenance,
@@ -308,6 +310,7 @@ def apply(state: IntentState, delta: StateDelta,
             authority=record.authority,
             payload_digest=op.payload_digest or record.payload_digest,
             valid_from_revision=state.revision + 1,
+            branch=state.branch,
             pinned=record.pinned,
             evidence=op.evidence or record.evidence,
             provenance=record.provenance,
@@ -336,10 +339,11 @@ def fork(state: IntentState, new_branch: str) -> IntentState | Rejection:
     """Explicit branch point: same ledger, fresh ``revision=0`` lineage.
 
     Inherited current versions re-anchor ``valid_from_revision`` to the
-    child's baseline (0): every interval the child lineage writes is stamped
-    in its own revision sequence, so the first child mutation can never
-    close an interval before its start. Closed versions keep their
-    parent-lineage coordinates; parent history stays reachable through
+    child's baseline (0) and take the child's ``branch`` coordinate:
+    every interval the child lineage writes is stamped in its own
+    revision sequence, so the first child mutation can never close an
+    interval before its start. Closed versions keep their original
+    branch coordinates verbatim; parent history stays reachable through
     ``parents``/``lineage``.
     """
     if not new_branch or new_branch == state.branch or new_branch in state.lineage:
@@ -347,7 +351,7 @@ def fork(state: IntentState, new_branch: str) -> IntentState | Rejection:
     return IntentState(
         branch=new_branch, revision=0,
         records=tuple(
-            replace(r, valid_from_revision=0) if r.current else r
+            replace(r, valid_from_revision=0, branch=new_branch) if r.current else r
             for r in state.records
         ),
         conflicts=state.conflicts,
@@ -370,6 +374,10 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
     auto-resolved — the target's chain is kept and a ``Conflict`` referencing
     both lineages is appended. An imported source-only current opens at the
     merge revision so target intervals stay in the target's own sequence.
+    Every version keeps the ``branch`` coordinate its interval is expressed
+    in: imported closed history stays tagged with its source lineage while
+    the re-anchored current takes the target's, so per-branch historical
+    lookup never reads one lineage's interval against another's revisions.
     Any conflict touching the source lineage keeps ``source.branch`` as a
     GC root. Reaching ``MAX_CONFLICTS`` raises
     ``needs_clarification`` once, post-merge; every conflict is retained.
@@ -424,7 +432,11 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
                 # imported current opens at the merge revision on the
                 # target lineage — source coordinates never stamp target
                 # intervals, so a later update closes a valid interval.
-                r = replace(r, valid_from_revision=target.revision + 1)
+                # Its interval is now expressed in target revisions, so
+                # the version takes the target's branch coordinate;
+                # imported closed versions keep their source coordinate.
+                r = replace(r, valid_from_revision=target.revision + 1,
+                            branch=target.branch)
             records.append(r)
             have.add(r)
     conflicts.extend(merge_conflicts)

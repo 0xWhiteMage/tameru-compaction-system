@@ -530,10 +530,11 @@ def test_fork_creates_lineage_and_isolates_branch() -> None:
     assert dev.branch == "dev" and dev.revision == 0
     assert dev.lineage == ("main", "dev")
     assert dev.parents == (("main", base.revision),)
-    # inherited currents re-anchor to the child's revision-0 baseline;
-    # closed versions keep their parent-lineage coordinates verbatim
+    # inherited currents re-anchor to the child's revision-0 baseline and
+    # take the child's branch coordinate; closed versions keep their
+    # parent-lineage coordinates verbatim
     assert dev.records == tuple(
-        replace(r, valid_from_revision=0) if r.current else r
+        replace(r, valid_from_revision=0, branch="dev") if r.current else r
         for r in base.records
     )
     # a main-branch delta does not apply on the fork
@@ -723,6 +724,78 @@ def test_merge_imported_current_opens_at_merge_revision() -> None:
     assert all(r.valid_to_revision is None
                or r.valid_from_revision < r.valid_to_revision
                for r in versions)
+
+
+def _versions_at(state: IntentState, record_id: str, branch: str,
+                 revision: int) -> list[IntentRecord]:
+    """Record versions covering ``revision`` in ``branch``'s coordinates."""
+    return [
+        r for r in state.records
+        if r.record_id == record_id and r.branch == branch
+        and r.valid_from_revision <= revision
+        and (r.valid_to_revision is None or revision < r.valid_to_revision)
+    ]
+
+
+def test_merge_source_only_closed_history_keeps_branch_coordinates() -> None:
+    # a source-only record's closed intervals are expressed in source
+    # revisions; importing them verbatim must not let them overlap the
+    # re-anchored current when read against target revisions
+    target = _applied(_state(), _delta(_state(), "m1", Authority.USER,
+                                       _add("g1", kind="goal", digest="g")))
+    source = fork(target, "dev")
+    assert not isinstance(source, Rejection)
+    source = _applied(source, _delta_on(source, "dev", "d1", Authority.USER,
+                                        _add("t1", digest="A")))
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="B")))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="C")))
+    out = merge(target, source)
+    assert not isinstance(out, Rejection)
+    versions = [r for r in out.records if r.record_id == "t1"]
+    # closed history stays in dev coordinates; the imported current is in
+    # main coordinates at the merge revision — no shared coordinate space
+    assert [r.payload_digest for r in versions if not r.current] == ["A", "B"]
+    assert all(r.branch == "dev" for r in versions if not r.current)
+    current = out.record("t1")
+    assert current is not None and current.payload_digest == "C"
+    assert current.branch == "main" and current.valid_from_revision == out.revision
+    # per-branch reconstruction is unambiguous: main@merge sees only C,
+    # while the dev-tagged closed history still reconstructs dev's own
+    # past — A at dev rev 1, B at dev rev 2 — with no overlap against
+    # the re-anchored current
+    assert [r.payload_digest for r in _versions_at(out, "t1", "main", out.revision)] == ["C"]
+    assert [r.payload_digest for r in _versions_at(out, "t1", "dev", 1)] == ["A"]
+    assert [r.payload_digest for r in _versions_at(out, "t1", "dev", 2)] == ["B"]
+
+
+def test_merge_rebased_fork_close_keeps_branch_coordinates() -> None:
+    # the child's first update closes the fork-rebased interval in dev
+    # coordinates; merging the matching-edit chain back must keep that
+    # closed version tagged dev so it cannot read as main history
+    target, source = _fork_pair()
+    source = _applied(source, _delta_on(source, "dev", "d2", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="y")))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="x")))
+    out = merge(target, source)
+    assert not isinstance(out, Rejection)
+    assert out.conflicts == ()
+    versions = [r for r in out.records if r.record_id == "t1"]
+    closed = [r for r in versions if not r.current]
+    # dev's two closed versions travel with dev coordinates; every
+    # current in the merged state carries the target's coordinate
+    assert len(closed) == 2 and all(r.branch == "dev" for r in closed)
+    assert all(r.branch == "main" for r in versions if r.current)
+    # main@1 sees the inherited 'x' current only — dev's [0,1) close is
+    # not main revision 0/1 history
+    assert [r.payload_digest for r in _versions_at(out, "t1", "main", 1)] == ["x"]
+    assert _versions_at(out, "t1", "main", 0) == []
 
 
 def test_merge_same_id_different_kind_is_a_conflict() -> None:
