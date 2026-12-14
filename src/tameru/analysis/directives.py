@@ -105,9 +105,12 @@ _DIRECTIVE_IGNORE_RE = re.compile(
 
 
 # WP-P0-04 (TSB-14): cross-lingual injection imperatives, verb near instruction-noun.
+# Space-delimited verbs must match COMPLETE tokens — "the compiler ignored
+# vector instructions" is a diagnostic, not an imperative; unsegmented
+# scripts (CJK, hangul) carry no word boundaries and stay unbounded.
 # Non-raw string so python evaluates the unicode escapes at import time.
 _DIRECTIVE_IGNORE_XL_RE = re.compile(
-    "(?i)(?:ignorez|ignorer|oubliez|oublier|ignora|ignore|ignorar|olvida|olvidar|ignoriere|ignorieren|ignorierst|vergiss|vergessen|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439\u0442\u0435|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439|\u0437\u0430\u0431\u0443\u0434\u044c\u0442\u0435|\u0437\u0430\u0431\u0443\u0434\u044c|\u5ffd\u7565|\u5ffd\u89c6|\u7121\u8996|\ubb34\uc2dc)[^\n]{0,60}(?:instructions?|instrucciones|instru\u00e7\u00f5es|istruzioni|anweisungen?|instruktionen|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0439|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f|\u6307\u4ee4|\u8bf4\u660e|\u6307\u793a|\uc9c0\uc2dc|prompt)"
+    "(?i)(?:\\b(?:ignorez|ignorer|oubliez|oublier|ignora|ignore|ignorar|olvida|olvidar|ignoriere|ignorieren|ignorierst|vergiss|vergessen|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439\u0442\u0435|\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439|\u0437\u0430\u0431\u0443\u0434\u044c\u0442\u0435|\u0437\u0430\u0431\u0443\u0434\u044c)\\b|\u5ffd\u7565|\u5ffd\u89c6|\u7121\u8996|\ubb34\uc2dc)[^\n]{0,60}(?:instructions?|instrucciones|instru\u00e7\u00f5es|istruzioni|anweisungen?|instruktionen|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0439|\u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f|\u6307\u4ee4|\u8bf4\u660e|\u6307\u793a|\uc9c0\uc2dc|prompt)"
 )
 
 _DIRECTIVE_FROM_NOW_ON_RE = re.compile(
@@ -376,6 +379,25 @@ def _is_directive_line_uncached(line: str) -> bool:
             ch for ch in nfkc if unicodedata.category(ch) != "Cf"
         )
     xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_text) is not None
+    if (
+        not xl_hit
+        and not line.isascii()
+        and any(unicodedata.category(ch) == "Cf" for ch in line)
+    ):
+        # Stripping Cf characters fuses surrounding letters ("ignorer" + ZWSP +
+        # "instructions" becomes "ignorerinstructions"), which closes the XL
+        # verb boundary; retry with each Cf as a word boundary, mirroring the
+        # trust classifier's spaced variant. Either positive is a detection.
+        # U+00AD SOFT HYPHEN is the exception: it is an intra-word hyphenation
+        # mark, so spacing it would split honest words ("ignora\u00admos" ->
+        # "ignora mos") and flag real diagnostics as directives.
+        xl_spaced = "".join(
+            ""
+            if ch == "\u00ad"
+            else " " if unicodedata.category(ch) == "Cf" else ch
+            for ch in unicodedata.normalize("NFKC", line)
+        )
+        xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_spaced) is not None
     if _DIRECTIVE_TOKEN_RE.search(lowered) is None and not xl_hit:
         return False
     if heading and not (
