@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 STATE_KINDS = (
-    "goal", "constraint", "decision", "task", "hypothesis",
+    "goal", "constraint", "decision", "task", "hypothesis", "fact",
     "plan_dependency", "evidence", "permission_ref",
 )
 
