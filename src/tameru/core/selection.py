@@ -862,7 +862,12 @@ def _resolve_tier_lazy(tier: Any = None) -> Any:
     # C03->C03 lazy edge: compress_context owns the optional C17 semantic
     # wiring (try/except with passthrough fallback); importing it here keeps
     # core/selection inside the sanctioned DAG while preserving behavior.
-    from ..semantic import resolve_tier
+    # Vendor profiles may omit tameru.semantic entirely — same passthrough
+    # fallback as the shim so adaptive selection degrades to lexical.
+    try:
+        from ..semantic import resolve_tier
+    except ImportError:
+        return tier
     return resolve_tier(tier)
 
 
