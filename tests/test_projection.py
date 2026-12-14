@@ -10,6 +10,8 @@ block-aligned reusable prefix.
 """
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from tameru.context_planner.v2.cache import reusable_prefix
@@ -66,14 +68,27 @@ def _tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def _exact_diff(prev, new):
-    return diff(
-        prev, new, tokenizer_exact=True, tokenizer_ref="tok-1",
-        verified_cache_blocks=True, count_tokens=_tokens)
+def _stream(proj) -> list[int]:
+    """Synthetic provider token stream: a stable id repeated ``_tokens``
+    times per message's rendered text — identical text yields identical
+    ids, so first-diff positions behave like real token coordinates."""
+    ids: list[int] = []
+    for m in proj.messages:
+        base = int.from_bytes(
+            hashlib.sha256(m.text.encode("utf-8")).digest()[:4], "big")
+        ids.extend([base] * max(1, _tokens(m.text)))
+    return ids
 
 
-def _note(rid: str, rev: int = 2, summary: str = "did work") -> StateNote:
-    return StateNote(rid, "task", "active", summary, rev, ("ev-1",))
+def _provider_diff(prev, new):
+    return diff(prev, new, tokenizer_ref="tok-1",
+                provider_tokens=(_stream(prev), _stream(new)))
+
+
+def _note(rid: str, rev: int = 2, summary: str = "did work",
+          authority: str = "system") -> StateNote:
+    return StateNote(rid, "task", "active", summary, rev, authority,
+                     ("ev-1",))
 
 
 def _snippet() -> EvidenceSnippet:
@@ -261,12 +276,14 @@ def test_snippet_preserves_authority_never_elevates() -> None:
         for m in snippet_msgs}
 
     untrusted = by_ref["ref-u"]
-    assert untrusted.role == "tool"
+    # standalone tool/observation evidence has no provider pairing: it
+    # rides the low universal role, never system, authority label kept
+    assert untrusted.role == "user"
     assert untrusted.parts[0].authority == "observation_untrusted"
     assert untrusted.parts[0].provenance == "tool_output"
 
     tool_msg = by_ref["ref-t"]
-    assert tool_msg.role == "tool"
+    assert tool_msg.role == "user"
     assert tool_msg.parts[0].authority == "tool"
 
     sys_msg = by_ref["ref-s"]
@@ -277,6 +294,77 @@ def test_snippet_preserves_authority_never_elevates() -> None:
     for m in (untrusted, tool_msg):
         assert m.role != "system"
         assert m.parts[0].authority != "system"
+
+
+def test_state_note_authority_never_exceeds_source() -> None:
+    """Task/hypothesis/tool-derived state must not render as system."""
+    view = EvidenceView(
+        active_snapshot=(
+            _note("sys1", authority="system"),
+            _note("asst1", authority="assistant", summary="model note"),
+            _note("tool1", authority="tool", summary="tool derived"),
+            _note("obs1", authority="observation_untrusted",
+                  summary="untrusted obs"),
+        ),
+        sparse_notes=(
+            _note("sp1", authority="tool", summary="sparse tool"),
+        ))
+    proj = render(_checkpoint(), view, _env(_user_msg("hi")), _target())
+
+    def _msg_for(rid: str):
+        return next(m for m in proj.messages if rid in m.text)
+
+    sys_msg = _msg_for("sys1")
+    assert sys_msg.role == "system"
+    assert sys_msg.parts[0].authority == "system"
+
+    for rid, auth in (("tool1", "tool"), ("obs1", "observation_untrusted"),
+                      ("asst1", "assistant"), ("sp1", "tool")):
+        m = _msg_for(rid)
+        assert m.role != "system", rid
+        assert m.parts[0].authority == auth
+    # tool/observation-derived notes ride the low universal role
+    assert _msg_for("tool1").role == "user"
+    assert _msg_for("obs1").role == "user"
+    assert _msg_for("asst1").role == "assistant"
+
+
+def test_state_note_rejects_unknown_authority() -> None:
+    with pytest.raises(ValueError, match="unknown authority"):
+        StateNote("x", "task", "active", "s", 1, "bogus")
+
+
+def test_snippet_projection_maps_to_openai_wire() -> None:
+    """Render + mapper: standalone evidence of every authority must
+    serialize for OpenAI without inventing tool call/result pairing."""
+    from tameru.transcript.mappers import openai_chat
+
+    def _ref(rid: str, authority: str) -> EvidenceRef:
+        return EvidenceRef(
+            ref_id=rid, evidence_digest="cd" * 32, cls="fact",
+            span_start=0, span_end=12, authority=authority)
+
+    authorities = ("system", "developer", "user_pin", "user", "assistant",
+                   "tool", "observation", "observation_untrusted")
+    view = EvidenceView(snippets=tuple(
+        EvidenceSnippet(ref=_ref(f"ref-{a}", a), text=f"ev {a}")
+        for a in authorities))
+    proj = render(_checkpoint(), view, _env(_user_msg("hi")), _target(),
+                  system_prompt=_sys_prompt())
+
+    snippet_msgs = [m for m in proj.messages if m.text.startswith("evidence:")]
+    assert len(snippet_msgs) == len(authorities)
+    expected_role = {"system": "system", "developer": "developer",
+                     "user_pin": "user", "user": "user",
+                     "assistant": "assistant"}
+    for m in snippet_msgs:
+        auth = m.parts[0].authority
+        assert m.role == expected_role.get(auth, "user"), auth
+        assert m.role != "tool"  # no invented pairing
+
+    wire = openai_chat.to_wire(Envelope(
+        messages=proj.messages, provider="openai-chat"))
+    assert [w["role"] for w in wire] == [m.role for m in proj.messages]
 
 
 # ---------------------------------------------------------------------- diff
@@ -309,7 +397,7 @@ def test_diff_prefix_input_invalidations() -> None:
                         _target(tokenizer_id="tok-2"))),
     ]
     for reason, make in cases:
-        change = _exact_diff(base, make())
+        change = _provider_diff(base, make())
         assert change.index == 0, reason
         assert change.reason == reason, reason
 
@@ -323,22 +411,15 @@ def test_diff_conservative_degradation() -> None:
     pb = render(_checkpoint(2), view_b, env, _target(),
                 system_prompt=_sys_prompt())
     assert pa.digest != pb.digest
-    for kwargs in (
-        dict(tokenizer_exact=False, verified_cache_blocks=True,
-             count_tokens=_tokens),
-        dict(tokenizer_exact=True, verified_cache_blocks=False,
-             count_tokens=_tokens),
-        dict(tokenizer_exact=True, verified_cache_blocks=True,
-             count_tokens=None),
-        dict(),  # all defaults: nothing verified
-    ):
-        change = diff(pa, pb, tokenizer_ref="tok-1", **kwargs)
+    # without provider-rendered coordinates the only honest answer is 0
+    for kwargs in ({}, {"tokenizer_ref": "tok-1"}):
+        change = diff(pa, pb, **kwargs)
         assert change.index == 0
         assert change.exact is False
         assert change.reason == "conservative-unverified"
 
 
-def test_diff_exact_block_aligned_on_sparse_append() -> None:
+def test_diff_provider_stream_block_aligned_on_sparse_append() -> None:
     view_a = EvidenceView(sparse_notes=(_note("n1"),))
     view_b = EvidenceView(sparse_notes=(_note("n1"), _note("n2")))
     env = _env(_user_msg("x" * 400))
@@ -346,26 +427,23 @@ def test_diff_exact_block_aligned_on_sparse_append() -> None:
                 system_prompt=_sys_prompt())
     pb = render(_checkpoint(2), view_b, env, _target(),
                 system_prompt=_sys_prompt())
-    change = _exact_diff(pa, pb)
+    change = _provider_diff(pa, pb)
     assert change.exact is True
-    assert change.reason == "block-aligned-change"
+    assert change.reason == "provider-token-diff"
     assert change.index > 0
     assert change.index % 16 == 0  # floored to cache_block_size
-    # index equals tokens of everything before the appended note,
-    # floored — the whole prior projection is reusable
-    total_prev = sum(_tokens(m.text) for m in pa.messages)
-    assert change.index == (total_prev // 16) * 16
+    # the append leaves the whole prev stream as common prefix
+    assert change.index == (len(_stream(pa)) // 16) * 16
 
 
 def test_diff_identical_projection() -> None:
     proj = _base_projection()
     same = _base_projection()
     assert proj.digest == same.digest
-    change = _exact_diff(proj, same)
+    change = _provider_diff(proj, same)
     assert change.reason == "identical"
     assert change.exact is True
-    total = sum(_tokens(m.text) for m in proj.messages)
-    assert change.index == (total // 16) * 16
+    assert change.index == (len(_stream(proj)) // 16) * 16
     # unverified identical stays conservative
     cons = diff(proj, same)
     assert cons.reason == "unverified-cache-conservative"
@@ -382,16 +460,131 @@ def test_diff_mid_history_change_index() -> None:
                 system_prompt=_sys_prompt())
     pb = render(_checkpoint(2), view, env_b, _target(),
                 system_prompt=_sys_prompt())
-    change = _exact_diff(pa, pb)
-    assert change.reason == "block-aligned-change"
+    change = _provider_diff(pa, pb)
+    assert change.reason == "provider-token-diff"
     # earliest change is inside history, well before the sparse tail
     sparse_start = pa.layout_map[2].start_message
     changed_msg = pa.layout_map[1].start_message + 1
     assert changed_msg < sparse_start
     prefix_tokens = sum(
-        _tokens(m.text)
-        for m in pa.messages[:changed_msg])
+        max(1, _tokens(m.text)) for m in pa.messages[:changed_msg])
     assert change.index == (prefix_tokens // 16) * 16
+
+
+def test_diff_provenance_only_change_is_not_a_stale_prefix() -> None:
+    """provenance is canonical identity but never rendered: without
+    provider coordinates the diff must stay conservative (the old part-key
+    comparison missed it and could report reuse from the wrong position),
+    and with identical provider streams reuse is honestly full."""
+    env_a = _env(Message("user", (Part.text_part(
+        "same text", provenance="user_authored", authority="user"),)))
+    env_b = _env(Message("user", (Part.text_part(
+        "same text", provenance="host_injected", authority="user"),)))
+    pa = render(_checkpoint(1), EvidenceView(), env_a, _target())
+    pb = render(_checkpoint(2), EvidenceView(), env_b, _target())
+    assert pa.digest != pb.digest
+    cons = diff(pa, pb)
+    assert cons.index == 0
+    assert cons.reason == "conservative-unverified"
+    change = _provider_diff(pa, pb)
+    assert change.reason == "provider-tokens-identical"
+    assert change.index == (len(_stream(pb)) // 16) * 16
+
+
+def test_diff_digest_only_change_stays_conservative() -> None:
+    """An image/reference payload swap changes the projection digest while
+    message text stays identical — without provider coordinates the answer
+    must be conservative, and with coordinates it follows the stream."""
+    def _env_with_img(digest: str, lead: str) -> Envelope:
+        img = Part(kind="image", text=None, provenance="user_authored",
+                   authority="user", media_type="image/png", digest=digest)
+        return _env(
+            _user_msg(lead),
+            Message("user", (Part.text_part(
+                "look", provenance="user_authored", authority="user"),
+                img)))
+
+    pa = render(_checkpoint(1), EvidenceView(),
+                _env_with_img("aa" * 32, "stable " * 40), _target())
+    pb = render(_checkpoint(2), EvidenceView(),
+                _env_with_img("bb" * 32, "stable " * 40), _target())
+    assert pa.digest != pb.digest
+    assert pa.messages[1].text == pb.messages[1].text  # text identical
+    cons = diff(pa, pb)
+    assert cons.index == 0
+    assert cons.reason == "conservative-unverified"
+    # the provider saw the payload change inside message 1: flip the first
+    # stream id of that message's token range
+    stream_a = _stream(pa)
+    stream_b = list(_stream(pb))
+    offset = max(1, _tokens(pa.messages[0].text))
+    stream_b[offset] = stream_b[offset] + 1
+    change = diff(pa, pb, tokenizer_ref="tok-1",
+                  provider_tokens=(stream_a, stream_b))
+    assert change.reason == "provider-token-diff"
+    assert change.index == (offset // 16) * 16
+    assert change.index > 0
+
+
+def test_diff_cross_part_merge_uses_provider_coordinates() -> None:
+    """The same rendered text split across two parts vs one part is a
+    digest difference but not a token difference — provider coordinates
+    decide, never per-part fragment counts."""
+    env_a = _env(Message("user", (
+        Part.text_part("alpha beta", provenance="user_authored",
+                       authority="user"),
+        Part.text_part(" gamma", provenance="user_authored",
+                       authority="user"))))
+    env_b = _env(Message("user", (Part.text_part(
+        "alpha beta gamma", provenance="user_authored",
+        authority="user"),)))
+    pa = render(_checkpoint(1), EvidenceView(), env_a, _target())
+    pb = render(_checkpoint(2), EvidenceView(), env_b, _target())
+    assert pa.digest != pb.digest          # part structure differs
+    assert pa.messages[0].text == pb.messages[0].text  # rendered text same
+    change = _provider_diff(pa, pb)
+    assert change.reason == "provider-tokens-identical"
+    assert change.index == (len(_stream(pb)) // 16) * 16
+
+
+def test_diff_template_framing_counts_in_stream_coordinates() -> None:
+    """Template/framing tokens shift every position — the index must be in
+    stream coordinates, not raw message-text counts."""
+    view_a = EvidenceView(sparse_notes=(_note("n1"),))
+    view_b = EvidenceView(sparse_notes=(_note("n1"), _note("n2")))
+    env = _env(_user_msg("x" * 400))
+    pa = render(_checkpoint(1), view_a, env, _target(),
+                system_prompt=_sys_prompt())
+    pb = render(_checkpoint(2), view_b, env, _target(),
+                system_prompt=_sys_prompt())
+    framing = list(range(900_000, 900_016))  # one cache block of framing
+    change = diff(pa, pb, tokenizer_ref="tok-1",
+                  provider_tokens=(framing + _stream(pa),
+                                   framing + _stream(pb)))
+    assert change.reason == "provider-token-diff"
+    assert change.index == _provider_diff(pa, pb).index + 16
+
+
+def test_diff_verified_common_prefix_boundary() -> None:
+    view_a = EvidenceView(sparse_notes=(_note("n1"),))
+    view_b = EvidenceView(sparse_notes=(_note("n1"), _note("n2")))
+    env = _env(_user_msg("x" * 400))
+    pa = render(_checkpoint(1), view_a, env, _target(),
+                system_prompt=_sys_prompt())
+    pb = render(_checkpoint(2), view_b, env, _target(),
+                system_prompt=_sys_prompt())
+    change = diff(pa, pb, tokenizer_ref="tok-1",
+                  verified_common_prefix=100)
+    assert change.exact is True
+    assert change.reason == "provider-verified-prefix"
+    assert change.index == (100 // 16) * 16
+    # provider token streams take precedence when both are supplied
+    both = diff(pa, pb, tokenizer_ref="tok-1",
+                provider_tokens=(_stream(pa), _stream(pb)),
+                verified_common_prefix=8)
+    assert both.reason == "provider-token-diff"
+    with pytest.raises(ValueError, match="non-negative"):
+        diff(pa, pb, verified_common_prefix=-1)
 
 
 # ------------------------------------------------------- planner re-baseline
@@ -451,9 +644,9 @@ def test_planner_rebaseline_before_vs_after() -> None:
         cache_state=before_reuse.state)
 
     # ----------------- AFTER: projection.diff() exact + verified ----------
-    after_change = _exact_diff(prev, new)
+    after_change = _provider_diff(prev, new)
     assert after_change.exact is True
-    assert after_change.reason == "block-aligned-change"
+    assert after_change.reason == "provider-token-diff"
     assert after_change.index > 0
     after_reuse = reusable_prefix(
         total_tokens=total_tokens,
