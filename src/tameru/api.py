@@ -19,7 +19,11 @@ from .model.records import AuthContext as AuthContext
 from .runtime import (
     ContextSession as ContextSession,
     ContextToolHandler as ContextToolHandler,
+    EffectReceipt as EffectReceipt,
+    HandoffDecision as HandoffDecision,
+    HandoffPolicy as HandoffPolicy,
     IngestEvent as IngestEvent,
+    PendingEffect as PendingEffect,
     PinRequest as PinRequest,
     PolicySnapshot as PolicySnapshot,
     RuntimeTriple as RuntimeTriple,
@@ -28,6 +32,9 @@ from .runtime import (
     ToolRequest as ToolRequest,
     ToolResponse as ToolResponse,
     TrustedIngestMeta as TrustedIngestMeta,
+    export_handoff_bundle as export_handoff_bundle,
+    import_handoff_bundle as import_handoff_bundle,
+    merge_handoff_lineage as merge_handoff_lineage,
 )
 from .storage.memory import MemoryStore as MemoryStore
 from .storage.port import (
@@ -46,8 +53,12 @@ __all__ = [
     "ContextSession",
     "ContextToolHandler",
     "DEFAULT_TOKENIZER",
+    "EffectReceipt",
+    "HandoffDecision",
+    "HandoffPolicy",
     "IngestEvent",
     "MemoryStore",
+    "PendingEffect",
     "PinRequest",
     "PolicySnapshot",
     "Rejected",
@@ -60,6 +71,9 @@ __all__ = [
     "ToolRequest",
     "ToolResponse",
     "TrustedIngestMeta",
+    "export_handoff_bundle",
+    "import_handoff_bundle",
+    "merge_handoff_lineage",
     "reset_process_state",
 ]
 

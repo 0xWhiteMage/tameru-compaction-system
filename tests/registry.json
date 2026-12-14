@@ -556,20 +556,30 @@
    "kind": "requirement",
    "repo": "0xWhiteMage/tameru-compaction-system",
    "owner": "WP-P3-02",
-   "summary": "Context hand-off across harness or device boundaries downgrades untrusted pins on import; the full harness/device switch control is deferred to the Phase P3 work package.",
-   "positive_control": "a same-scope manifest import commits with the observation_untrusted downgrade applied",
-   "negative_control": "foreign-scope or tampered manifests are rejected before any state write",
+   "summary": "Context hand-off across harness or device boundaries downgrades untrusted pins on import and preserves receiver-continuation parity.",
+   "positive_control": "a digest-bound hand-off bundle imports with the observation_untrusted downgrade applied, quarantined pins and permission_ref exclusion, then an identical continuation ingest produces the same decision structure on source and receiver",
+   "negative_control": "foreign-scope, tampered-digest, capability-missing, workspace-mismatched or fan-out-exceeding hand-offs are rejected before any state write",
    "expected_result": "import either commits downgraded or rejects fail-closed; it never silently elevates",
    "fail_class": "security_fail_closed",
    "host_profile": "any",
-   "required": false,
-   "evidence": "tests/test_runtime_session.py export/import roundtrip rows",
+   "required": true,
+   "evidence": "tests/test_runtime_session.py export/import roundtrip rows; tests/test_handoff_continuation.py receiver-continuation and merge-lineage rows",
    "failure_taxonomy": "scope-isolation",
    "bindings": [
     {
      "repo": "0xWhiteMage/tameru-compaction-system",
      "kind": "pytest",
      "ref": "tests/test_runtime_session.py::test_export_import_roundtrip_downgrades"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_handoff_continuation.py::test_receiver_continuation_matches_source_lineage"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_handoff_continuation.py::test_import_then_merge_preserves_lineage_union_dedup"
     }
    ]
   },
@@ -940,16 +950,22 @@
    "kind": "requirement",
    "repo": "0xWhiteMage/tameru-compaction-system",
    "owner": "WP-P3-02",
-   "summary": "After a partial hand-off, unknown pending effects block replay and escalate to clarification rather than being retried blindly; deferred to the Phase P3 work package.",
-   "positive_control": "n/a: deferred - the hand-off protocol ships with WP-P3-02 and has no binding yet",
-   "negative_control": "n/a: deferred - no executable control exists until WP-P3-02 lands",
+   "summary": "After a partial hand-off, unknown pending effects block replay and escalate to clarification rather than being retried blindly.",
+   "positive_control": "a pending effect confirmed by a host-minted EffectReceipt resolves and the hand-off proceeds; already-terminal effects pass cleanly",
+   "negative_control": "a pending effect with status unknown and no host receipt blocks the entire hand-off: nothing is imported and the receiver reports needs_clarification",
    "expected_result": "every pending effect is either proven complete or escalated; none replayed unverified",
    "fail_class": "security_fail_closed",
    "host_profile": "any",
-   "required": false,
-   "evidence": "deferred to Phase P3 (WP-P3-02); no executable binding yet",
+   "required": true,
+   "evidence": "tests/test_handoff_continuation.py pending-effect block/escalate and known-status rows",
    "failure_taxonomy": "handoff-safety",
-   "bindings": []
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_handoff_continuation.py::test_unknown_pending_effect_blocks_and_escalates"
+    }
+   ]
   },
   {
    "id": "TCB-25",
