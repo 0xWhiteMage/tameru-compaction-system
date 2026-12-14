@@ -623,9 +623,20 @@ class ContextSession:
             screened = redact_secrets_in(screened)
         any_quarantined = any(line.quarantined for line in labelled)
 
-        # 3. Persist the screened payload (L3) via C12 — the source key is
-        # session-namespaced: blob dedup partitions by (tenant, branch) only,
-        # so two sessions sharing an event id must never share a key.
+        # 3. Preflight size, then persist the screened payload (L3) via
+        #    C12 — the source key is session-namespaced: blob dedup
+        #    partitions by (tenant, branch) only, so two sessions sharing
+        #    an event id must never share a key. An over-limit ingest is
+        #    refused before any durable write so it cannot consume quota,
+        #    claim the event source key, or leave a dangling blob
+        #    reference after verification rejects.
+        payload_bytes = len(screened.encode("utf-8"))
+        resource_budget = ResourceBudget()
+        if payload_bytes > resource_budget.max_payload_bytes:
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason="payload_limit_exceeded", security=True,
+                extra_codes=("payload_limit_exceeded",))
         blob = self._storage.put_blob(
             auth, self._scope, screened.encode("utf-8"),
             BlobPolicy(
@@ -676,9 +687,8 @@ class ContextSession:
                     | {r.record_id for r in current_records if r.pinned}),
                 auth_context=auth,
                 expected_scope=(self._scope.tenant, self._scope.branch),
-                resource_budget=ResourceBudget(),
-                resource_usage=ResourceUsage(
-                    payload_bytes=len(screened.encode("utf-8"))),
+                resource_budget=resource_budget,
+                resource_usage=ResourceUsage(payload_bytes=payload_bytes),
                 policy_digest=self._policy.digest())
         except ValidationFailure:
             return self._reject_decision(
