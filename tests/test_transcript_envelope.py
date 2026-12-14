@@ -128,6 +128,52 @@ def test_open_call_with_only_tool_results_after_stays_pending() -> None:
     assert report.well_formed
 
 
+def test_late_tool_result_cannot_answer_abandoned_call() -> None:
+    # The result id matches, but it lands after the user turn closed the
+    # tool window: orphan result, abandoned call, decline at the boundary.
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"),)),
+        Message(role="user", parts=(Part.text_part(
+            "never mind", provenance="user_authored", authority="user",
+        ),)),
+        Message(role="tool", parts=(_result("c1"),)),
+    )
+    report = pair(envelope)
+    assert len(report.results_without_call) == 1
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c1"]
+    assert not report.well_formed
+    with pytest.raises(ValueError, match="pairing"):
+        to_wire(envelope)
+
+
+def test_result_before_its_call_is_orphan() -> None:
+    envelope = _envelope(
+        Message(role="tool", parts=(_result("c1"),)),
+        Message(role="assistant", parts=(_call("c1"),)),
+    )
+    report = pair(envelope)
+    assert len(report.results_without_call) == 1
+    assert not report.well_formed
+
+
+def test_late_parallel_result_orphans_only_that_pair() -> None:
+    # c1 answered inside the window; c2's result arrives after the user
+    # turn — c1 stays paired, c2's result orphans and c2 is abandoned.
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"), _call("c2"))),
+        Message(role="tool", parts=(_result("c1"),)),
+        Message(role="user", parts=(Part.text_part(
+            "stop", provenance="user_authored", authority="user",
+        ),)),
+        Message(role="tool", parts=(_result("c2"),)),
+    )
+    report = pair(envelope)
+    assert [c.call_id for c, _ in report.pairs] == ["c1"]
+    assert [ref.call_id for ref in report.results_without_call] == ["c2"]
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c2"]
+    assert not report.well_formed
+
+
 def test_to_wire_declines_unpaired_envelope() -> None:
     # An abandoned call must not be emitted as wire from_wire would refuse.
     envelope = _envelope(
@@ -141,9 +187,11 @@ def test_to_wire_declines_unpaired_envelope() -> None:
 
 
 def test_to_wire_declines_parts_under_wrong_role() -> None:
+    # Position-valid (result follows its call with no intervening turn) so
+    # the role-kind check is the boundary that fires, not pairing.
     envelope = _envelope(
-        Message(role="user", parts=(_result("c1"),)),
         Message(role="assistant", parts=(_call("c1"),)),
+        Message(role="user", parts=(_result("c1"),)),
     )
     with pytest.raises(ValueError, match="tool_result parts belong"):
         to_wire(envelope)
@@ -238,6 +286,17 @@ def test_digest_binds_provenance_call_ids_and_provider() -> None:
         messages=env_c.messages, provider="other-provider",
     )
     assert env_c.digest() != other_provider.digest()
+
+
+def test_digest_distinguishes_characters_from_surrogate_pairs() -> None:
+    # ensure_ascii escapes a non-BMP character and a literal surrogate
+    # pair identically; the digest preimage must keep them apart.
+    def env_with(text: str) -> Envelope:
+        return _envelope(Message(role="user", parts=(Part.text_part(
+            text, provenance="user_authored", authority="user",
+        ),)))
+
+    assert env_with("\U0001F600").digest() != env_with("\ud83d\ude00").digest()
 
 
 @pytest.mark.parametrize(
