@@ -37,6 +37,7 @@ from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
 from ..intent.reducer import (
+    MAX_CONFLICTS,
     Rejection as ReducerRejection,
 )
 from ..intent.reducer import (
@@ -48,6 +49,7 @@ from ..intent.state import (
     STATE_KINDS,
     STATUSES,
     TERMINAL_STATUSES,
+    Conflict,
     IntentRecord,
     IntentState,
 )
@@ -220,6 +222,14 @@ _UNTRUSTED_ROLES = ("tool", "tool_output")
 _MAX_HISTORY_MESSAGES = 512
 _IMPORT_ID_CAP = 16
 
+# Authorities the projection can render as standalone state notes — mirrors
+# ``projection.render._authority_render``: content below ``user`` has no
+# honest standalone role and must never be promoted into one. Such records
+# stay in state and in the tool-role history window; they simply have no
+# sparse-note representation.
+_NOTE_AUTHORITIES = frozenset({
+    "system", "developer", "user_pin", "user", "assistant"})
+
 
 def _record_dict(r: IntentRecord) -> dict[str, Any]:
     return {
@@ -240,12 +250,27 @@ def _state_digest(state: IntentState) -> str:
     })
 
 
+def _import_diverges(a: IntentRecord, b: IntentRecord) -> bool:
+    """Content-level divergence between an existing record and an
+    imported one. Authority/pinned are excluded on purpose: the mandatory
+    downgrade rewrites them mechanically, so comparing them would flag
+    every benign re-import. Kind, lifecycle status, payload and evidence
+    are what the bundle actually claims."""
+    return any(
+        getattr(a, f) != getattr(b, f)
+        for f in ("kind", "status", "payload_digest", "evidence"))
+
+
 class ContextSession:
     """The in-process v2 session: ingest → verify → reduce → commit → render.
 
     ``storage`` is any ``StoragePort``; ``auth_context`` is the trusted
-    caller context minted by the host. ``scope`` defaults to the auth
-    context's ``(tenant, branch)``.
+    caller context minted by the host. ``session_id`` is the host-supplied
+    unique session identity: blob source keys and commit idempotency keys
+    are namespaced by it, so two sessions sharing a ``(tenant, branch)``
+    scope can never collide on or replay each other's event ids. ``scope``
+    defaults to the auth context's ``(tenant, branch)`` bound to
+    ``session_id``; an explicit scope must carry the same session.
     """
 
     def __init__(
@@ -254,6 +279,7 @@ class ContextSession:
         auth_context: AuthContext,
         policy: PolicySnapshot,
         *,
+        session_id: str,
         tokenizer: TokenizerPort | None = None,
         observations: ObservationWindow | None = None,
         scope: ScopeKey | None = None,
@@ -262,14 +288,20 @@ class ContextSession:
         tool_schemas: tuple[str, ...] = (),
         initial_triple: RuntimeTriple | None = None,
     ) -> None:
+        if not session_id or not session_id.strip():
+            raise ValueError("session_id must be a non-empty host identity")
+        if scope is not None and scope.session != session_id:
+            raise ValueError("scope.session must equal session_id")
         self._storage = storage
         self._auth = auth_context
         self._policy = policy
         self._tokenizer = tokenizer if tokenizer is not None else DEFAULT_TOKENIZER
         self._tokenizer_ref = str(getattr(self._tokenizer, "source", "estimate:v1"))
         self._observations = observations
+        self._session_id = session_id
         self._scope = scope if scope is not None else ScopeKey(
-            tenant=auth_context.tenant, branch=auth_context.branch)
+            tenant=auth_context.tenant, branch=auth_context.branch,
+            session=session_id)
         self._target = target if target is not None else RenderTarget(
             provider="local", model="stdlib",
             chat_template_id="tameru-default",
@@ -355,6 +387,7 @@ class ContextSession:
         reason_codes: tuple[str, ...] = (),
         veto: bool = False,
         risk_summary: str | None = None,
+        selected: tuple[str, ...] = (),
     ) -> Receipt:
         seq = len(self._receipts)
         probe = self._token_count("")
@@ -369,6 +402,7 @@ class ContextSession:
                 value=tokens_before, exact=bool(probe.exact), source=source),
             tokens_after=TokenCount(
                 value=tokens_after, exact=bool(probe.exact), source=source),
+            selected=selected,
             reason_codes=reason_codes, veto=veto, risk_summary=risk_summary)
 
     def _persist_receipt(self, auth: AuthContext, receipt: Receipt) -> None:
@@ -381,8 +415,11 @@ class ContextSession:
             self._storage.put_blob(
                 auth, self._scope,
                 canonical_bytes(receipt.to_dict()),
-                BlobPolicy(source_key=f"receipt:{receipt.receipt_id}",
-                           retention_class="receipt"))
+                BlobPolicy(
+                    source_key=(
+                        f"{self._session_id}:receipt:{receipt.receipt_id}"
+                    )[:200],
+                    retention_class="receipt"))
         except Exception:
             pass  # receipt persistence is best-effort by contract
 
@@ -428,12 +465,14 @@ class ContextSession:
                     text=self._record_texts.get(r.record_id, r.payload_digest),
                     authority=r.authority))
                 continue
+            if r.authority not in _NOTE_AUTHORITIES:
+                continue  # sub-user content has no honest note rendering
             rev = self._record_rev.get(r.record_id, 0)
             text = self._record_texts.get(r.record_id, "")
             first = text.splitlines()[0] if text else r.payload_digest
             notes.append(StateNote(
                 record_id=r.record_id, kind=r.kind, status=r.status,
-                summary=first[:120], revision=rev,
+                summary=first[:120], revision=rev, authority=r.authority,
                 evidence_refs=r.evidence))
         pinned.sort(key=lambda p: p.record_id)
         snapshot = tuple(
@@ -513,19 +552,24 @@ class ContextSession:
                 auth, correlation_id=cid, input_digest=input_digest,
                 reason="unknown_kind")
 
-        # 2. C04 screen BEFORE any L0–L3 write.
+        # 2. C04 screen BEFORE any L0–L3 write. Line-level quarantine is
+        # preserved conservatively: ONE quarantined line downgrades the
+        # whole event to observation_untrusted — instruction-imitating
+        # content never rides inside a part labelled with higher authority.
         source = trusted_meta.source_authority.name.lower()
         labelled = label_lines(event.text.splitlines(), source_authority=source)
         screened = event.text
         if contains_secret(screened):
             screened = redact_secrets_in(screened)
-        all_quarantined = bool(labelled) and all(
-            line.quarantined for line in labelled)
+        any_quarantined = any(line.quarantined for line in labelled)
 
-        # 3. Persist the screened payload (L3) via C12.
+        # 3. Persist the screened payload (L3) via C12 — the source key is
+        # session-namespaced: blob dedup partitions by (tenant, branch) only,
+        # so two sessions sharing an event id must never share a key.
         blob = self._storage.put_blob(
             auth, self._scope, screened.encode("utf-8"),
-            BlobPolicy(source_key=event.event_id[:200]))
+            BlobPolicy(
+                source_key=(f"{self._session_id}:{event.event_id}")[:200]))
         if isinstance(blob, Rejected):
             return self._reject_decision(
                 auth, correlation_id=cid, input_digest=input_digest,
@@ -535,9 +579,9 @@ class ContextSession:
                              if blob.missing_right else ()))
         self._blob_refs[blob.ref_id] = blob.digest
 
-        # 4. Build the delta; downgrade authority when EVERY line quarantined.
+        # 4. Build the delta; any quarantined line downgrades the event.
         authority = (Authority.OBSERVATION_UNTRUSTED
-                     if all_quarantined else trusted_meta.source_authority)
+                     if any_quarantined else trusted_meta.source_authority)
         if event.op != "add" and event.record_id is None:
             return self._reject_decision(
                 auth, correlation_id=cid, input_digest=input_digest,
@@ -677,10 +721,13 @@ class ContextSession:
             parent=(self._head.checkpoint_id
                     if self._head is not None else None))
         payload_digest = sha256_bytes(canonical_bytes(checkpoint.to_dict()))
+        # Idempotency is namespaced by session: the same caller key in two
+        # sessions is two distinct operations, never a cross-session replay.
+        ns_key = f"{self._session_id}:{idempotency_key}"[:256]
         req = StoreCommitRequest(
             commit_id=(
-                f"commit-{sha256_text(idempotency_key + state_digest)[:40]}"),
-            idempotency_key=idempotency_key, scope=self._scope,
+                f"commit-{sha256_text(ns_key + state_digest)[:40]}"),
+            idempotency_key=ns_key, scope=self._scope,
             branch=state.branch,
             parent_revision=self._commit_revision,
             parent_digest=(self._head.state_digest
@@ -737,14 +784,11 @@ class ContextSession:
         cid = f"step:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
 
-        # tokenizer drift → conservative diff (full invalidation)
-        probe = self._token_count("probe")
-        tokenizer_exact = bool(probe.exact) and (
-            self._tokenizer_ref == self._target.tokenizer_id)
-
         # stable-mode recoverability: lossy compaction is refused fail-open
-        # when any evidence ref it could drop does not resolve.
+        # when any evidence ref it could drop does not resolve — or when the
+        # original input itself cannot be persisted as a durable reference.
         extra: tuple[Message, ...] = ()
+        original_ref: str | None = None
         if lossy_compress and original_input is not None:
             compressed = self._lossy_compress(auth, original_input, query)
             if compressed is None:
@@ -759,9 +803,10 @@ class ContextSession:
                     revision=self._state.revision, receipt=receipt,
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
-            self._step_input = compressed
+            compressed_text, original_ref = compressed
+            self._step_input = compressed_text
             extra = (Message("user", (Part.text_part(
-                compressed, provenance="user_authored",
+                compressed_text, provenance="user_authored",
                 authority="user"),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
@@ -779,14 +824,12 @@ class ContextSession:
         total_tokens = sum(
             self._token_count(m.text).value for m in projection.messages)
 
-        # diff + reusable prefix + joint select
+        # diff + reusable prefix + joint select — no provider token streams
+        # are available in-process, so the diff stays conservative.
         change = projection_diff(
             prev_projection if prev_projection is not None else projection,
             projection,
-            tokenizer_exact=tokenizer_exact,
-            tokenizer_ref=self._tokenizer_ref,
-            verified_cache_blocks=False,
-            count_tokens=lambda t: self._token_count(t).value)
+            tokenizer_ref=self._tokenizer_ref)
         block = max(1, self._target.cache_block_size)
         reuse = reusable_prefix(
             total_tokens=total_tokens,
@@ -820,7 +863,8 @@ class ContextSession:
             tokens_before=tokens_before, tokens_after=total_tokens,
             reason_codes=(
                 ("planner-act",) if acted else ("keep-now",))
-            + (change.reason,))
+            + (change.reason,),
+            selected=(original_ref,) if original_ref is not None else ())
         self._persist_receipt(auth, receipt)
         self._last_valid_projection = projection
         self._last_valid_state = self._state
@@ -859,10 +903,15 @@ class ContextSession:
 
     def _lossy_compress(
         self, auth: AuthContext, text: str, query: str
-    ) -> str | None:
-        """Fail-open lossy compaction. Returns the compressed text, or
-        ``None`` when any evidence ref it could drop does not resolve —
-        the caller then keeps the original untouched."""
+    ) -> tuple[str, str] | None:
+        """Fail-open lossy compaction → ``(compressed, original_ref)``.
+
+        ``None`` means the caller must keep the original untouched: either
+        an evidence ref the compression could drop does not resolve, or the
+        original input itself cannot be preserved as a durable reference.
+        The original is persisted pinned BEFORE any compressed result may
+        be used — lossy output is never the only copy of its input.
+        """
         # every evidence ref the state cites must resolve before anything
         # derived from it may be dropped
         refs = {ev for r in self._state.records for ev in r.evidence}
@@ -871,16 +920,26 @@ class ContextSession:
             res = self._storage.read_range(auth, ref, 0, 1)
             if isinstance(res, Rejected):
                 return None
+        original = self._storage.put_blob(
+            auth, self._scope, text.encode("utf-8"),
+            BlobPolicy(
+                pinned=True,
+                source_key=(
+                    f"{self._session_id}:lossy-original:"
+                    f"{sha256_text(text)[:32]}")[:200]))
+        if isinstance(original, Rejected):
+            return None
+        self._blob_refs[original.ref_id] = original.digest
         labelled = label_lines(text.splitlines(), source_authority="user")
         if lossy_transform_permitted(labelled):
             result = compress_context(text, query or "", ccr=False)
-            return result.compressed_text
+            return result.compressed_text, original.ref_id
         # quarantined lines survive verbatim; only permitted lines compress
         safe = "\n".join(line.text for line in strip_quarantined(labelled))
         held = [line.text for line in labelled if line.quarantined]
         result = compress_context(safe, query or "", ccr=False)
-        return result.compressed_text + (
-            "\n" + "\n".join(held) if held else "")
+        return (result.compressed_text + (
+            "\n" + "\n".join(held) if held else ""), original.ref_id)
 
     # ------------------------------------------------------------- fallback
 
@@ -1017,6 +1076,10 @@ class ContextSession:
         quarantined.
         """
         auth = auth_context if auth_context is not None else self._auth
+        # the documented recovery right gates the boundary BEFORE any
+        # protected blob bytes are read; storage authz stays as depth.
+        if not auth.permits("restore"):
+            return Rejected("unauthorised", missing_right="restore")
         data = self._storage.read_range(auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
@@ -1171,6 +1234,10 @@ class ContextSession:
             return fail("manifest_provenance_invalid")
         if manifest_id in self._imported_manifest_ids:
             return fail("manifest_replay", manifest_id)
+        # durable replay guard: the committed state's applied-delta marker
+        # survives restart — an in-memory set alone cannot see a replay.
+        if f"import:{manifest_id[:80]}" in self._state.applied_delta_ids:
+            return fail("manifest_replay", manifest_id)
         if manifest.get("downgrade") != "observation_untrusted":
             return fail("manifest_provenance_invalid", manifest_id)
 
@@ -1208,7 +1275,8 @@ class ContextSession:
 
         # ---- success path: mandatory downgrade import ----
         try:
-            imported, quarantined, untrusted_evidence = self._downgrade_records(
+            (imported, quarantined, untrusted_evidence,
+             collisions) = self._downgrade_records(
                 bundle.get("records", ()), manifest_id)
             raw_lineage = bundle.get("lineage", ())
             if isinstance(raw_lineage, str):
@@ -1224,15 +1292,55 @@ class ContextSession:
         except (ValueError, KeyError, TypeError, IndexError):
             return fail("manifest_schema_invalid", manifest_id)
 
+        # 6. verified transition — the imported record set must pass the
+        # same C09 gates an ingest delta faces (structure, evidence
+        # dependency, economic effect, authority veto) plus the reducer's
+        # add-only invariants, BEFORE any next state is constructed. The
+        # reducer itself cannot express a downgraded import (its ``add``
+        # forces status/evidence/provenance), so equivalence is enforced
+        # explicitly; commit binding stays with ``_commit_state``.
+        if imported:
+            reject = self._verify_import_transition(
+                imported, resolved_refs, manifest_id)
+            if reject is not None:
+                return fail(reject, manifest_id)
+
         new_rev = self._state.revision + 1
+        # divergent same-id imports are kept, never auto-resolved: both
+        # versions coexist and a Conflict records the divergence. The id's
+        # owner may be an existing current record or an earlier record in
+        # this same bundle.
+        conflicts = list(self._state.conflicts)
+        for orig_rid, imported_rec in collisions:
+            owner = next(
+                (r for r in self._state.records
+                 if r.record_id == orig_rid and r.current), None)
+            if owner is None:
+                pos = next(
+                    i for i, r in enumerate(imported)
+                    if r is imported_rec)
+                owner = next(
+                    (r for r in imported[:pos]
+                     if r.record_id == orig_rid), None)
+            if owner is not None and _import_diverges(owner, imported_rec):
+                conflicts.append(Conflict(
+                    conflict_id=(
+                        f"import:{manifest_id[:32]}:{orig_rid}:"
+                        f"{len(conflicts)}"),
+                    record_id=orig_rid, reason="import-conflict",
+                    lineages=()))
+        needs_clarification = (
+            self._state.needs_clarification
+            or len(conflicts) >= MAX_CONFLICTS)
+        conflicts = conflicts[:MAX_CONFLICTS]
         next_state = IntentState(
             branch=self._state.branch, revision=new_rev,
             records=self._state.records + tuple(imported),
-            conflicts=self._state.conflicts,
+            conflicts=tuple(conflicts),
             applied_delta_ids=(self._state.applied_delta_ids
                                | {f"import:{manifest_id[:80]}"}),
             lineage=lineage, parents=parents,
-            needs_clarification=self._state.needs_clarification,
+            needs_clarification=needs_clarification,
             revoked_permissions=self._state.revoked_permissions,
             gc_roots=self._state.gc_roots)
 
@@ -1268,11 +1376,68 @@ class ContextSession:
             revision=next_state.revision, receipt=receipt,
             projection=projection, unsealed=self._unsealed)
 
+    def _verify_import_transition(
+        self,
+        imported: list[IntentRecord],
+        resolved_refs: list[str],
+        manifest_id: str,
+    ) -> str | None:
+        """C09 + reducer-equivalent checks for a downgraded import.
+
+        Returns the rejection reason, or ``None`` when the transition is
+        verified. Evidence may resolve only through refs the manifest
+        itself carried (already read-verified) or refs this session
+        already knows — a record citing anything else is dangling.
+        """
+        current = [r for r in self._state.records if r.current]
+        known_targets = frozenset(r.record_id for r in current)
+        known_evidence = (
+            frozenset(resolved_refs) | frozenset(self._blob_refs)
+            | self._untrusted_only_refs
+            | {ev for r in current for ev in r.evidence})
+        # reducer add-invariants: fresh unique targets disjoint from every
+        # current record, mandatory downgrade, unpinned, next revision.
+        seen: set[str] = set()
+        for rec in imported:
+            if rec.record_id in seen or rec.record_id in known_targets:
+                return "import_id_conflict"
+            seen.add(rec.record_id)
+            if (rec.authority != Authority.OBSERVATION_UNTRUSTED.name.lower()
+                    or rec.pinned
+                    or rec.valid_from_revision != self._state.revision + 1):
+                return "manifest_schema_invalid"
+        ops = tuple(DeltaOperation(
+            op="add", target=rec.record_id, kind=rec.kind,
+            payload_digest=rec.payload_digest or None,
+            evidence=rec.evidence) for rec in imported)
+        delta = StateDelta(
+            delta_id=f"import:{manifest_id[:80]}",
+            branch=self._state.branch, base_seq=self._state.revision,
+            authority=Authority.OBSERVATION_UNTRUSTED, operations=ops)
+        try:
+            prep = verification.prepare(
+                delta.to_dict(), known_targets=known_targets,
+                known_evidence=known_evidence,
+                target_authorities={
+                    r.record_id: Authority.parse(r.authority)
+                    for r in current},
+                pinned_targets=frozenset(
+                    self._session_pins
+                    | {r.record_id for r in current if r.pinned}))
+        except ValidationFailure:
+            return "manifest_schema_invalid"
+        outcome = verification.verify(prep)
+        if not outcome.passed:
+            return (outcome.reason_codes[0]
+                    if outcome.reason_codes else "verification_failed")
+        return None
+
     def _downgrade_records(
         self,
         raw_records: Any,
         manifest_id: str,
-    ) -> tuple[list[IntentRecord], list[str], set[str]]:
+    ) -> tuple[list[IntentRecord], list[str], set[str],
+               list[tuple[str, IntentRecord]]]:
         """Bundle records → downgraded ``observation_untrusted`` imports.
 
         ``permission_ref`` never crosses; ``pinned`` strips to quarantine;
@@ -1280,12 +1445,16 @@ class ContextSession:
         import never claims completion it did not earn under this engine.
         Only CURRENT records (``valid_to_revision`` unset) import: history
         intervals cannot be re-anchored onto this revision honestly.
+        Returns ``(records, quarantined_ids, untrusted_evidence,
+        collisions)`` where each collision is ``(original_rid, record)``
+        for an id that needed the ``@manifest`` disambiguation.
         """
         if not isinstance(raw_records, (list, tuple)):
             raise TypeError("records must be a list")
         imported: list[IntentRecord] = []
         quarantined: list[str] = []
         untrusted_evidence: set[str] = set()
+        collisions: list[tuple[str, IntentRecord]] = []
         seen_ids = {r.record_id for r in self._state.records}
         new_rev = self._state.revision + 1
         for rec in raw_records:
@@ -1306,20 +1475,26 @@ class ContextSession:
             if not isinstance(evidence_raw, (list, tuple)):
                 raise TypeError("malformed evidence")
             evidence = tuple(str(e) for e in evidence_raw)
-            final_id = (rid if rid not in seen_ids
-                        else f"{rid}@{manifest_id[:_IMPORT_ID_CAP]}")
+            final_id = rid
+            if final_id in seen_ids:
+                final_id = f"{rid}@{manifest_id[:_IMPORT_ID_CAP]}"
+                while final_id in seen_ids:
+                    final_id = f"{final_id}@{manifest_id[:8]}"
             seen_ids.add(final_id)
             was_pinned = bool(rec.get("pinned", False))
             final_status = ("active" if status in TERMINAL_STATUSES
                             or status not in STATUSES or status == "complete"
                             else status)
-            imported.append(IntentRecord(
+            record = IntentRecord(
                 record_id=final_id, kind=kind, status=final_status,
                 authority="observation_untrusted",
                 payload_digest=str(rec.get("payload_digest", "")),
                 valid_from_revision=new_rev, valid_to_revision=None,
-                pinned=False, evidence=evidence, provenance="derived"))
+                pinned=False, evidence=evidence, provenance="derived")
+            imported.append(record)
+            if final_id != rid:
+                collisions.append((rid, record))
             if was_pinned:
                 quarantined.append(final_id)
             untrusted_evidence.update(evidence)
-        return imported, quarantined, untrusted_evidence
+        return imported, quarantined, untrusted_evidence, collisions
