@@ -10,8 +10,13 @@ it rejects what the canonical writer would never emit:
 * floats in hashed positions — callers declare which fields feed digests,
   and canonical JSON requires integers there, since ``1`` and ``1.0``
   serialise differently across languages;
-* trailing data, lone surrogates already decoded by the transport, and any
-  non-object/array/scalar structure the stdlib would never produce.
+* lone surrogates — ``\\uXXXX`` escapes that do not form a valid pair are
+  rejected, while valid pairs fold to the astral code point every conforming
+  JSON reader must produce;
+* inputs over ``MAX_INPUT_BYTES`` or nested deeper than ``MAX_DEPTH``, so a
+  hostile document cannot exhaust memory or the C stack;
+* trailing data and any non-object/array/scalar structure the stdlib would
+  never produce.
 
 The parser is stdlib-only and deterministic: same bytes, same result.
 """
@@ -19,6 +24,15 @@ from __future__ import annotations
 
 import json
 from typing import Any
+
+#: Hard cap on input size, in bytes. Contract payloads are small documents;
+#: anything larger is rejected before parsing rather than buffered.
+MAX_INPUT_BYTES = 1_048_576
+
+#: Hard cap on container nesting. Far below the interpreter recursion limit,
+#: so post-parse walks stay iterative-safe and C-stack recursion cannot be
+#: reached through legitimate structure.
+MAX_DEPTH = 100
 
 
 class CanonicalJSONError(ValueError):
@@ -42,20 +56,101 @@ def _object_pairs_strict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _clean_string(text: str) -> str:
+    """Fold valid surrogate pairs to astral code points; reject lone ones.
+
+    ``json.loads`` decodes each ``\\uXXXX`` escape independently, so a proper
+    pair arrives as two surrogate code units. RFC 8259 defines the pair as
+    one astral character — folding it here keeps the parsed value identical
+    to what every conforming reader produces, while an unpaired surrogate is
+    not a character at all and fails closed.
+    """
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        cp = ord(text[i])
+        if 0xD800 <= cp < 0xDC00:
+            if i + 1 < len(text) and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+                out.append(chr(0x10000 + ((cp - 0xD800) << 10) + ord(text[i + 1]) - 0xDC00))
+                i += 2
+                continue
+            raise CanonicalJSONError("lone_surrogate")
+        if 0xDC00 <= cp <= 0xDFFF:
+            raise CanonicalJSONError("lone_surrogate")
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _clean_strings(obj: Any) -> Any:
+    """Apply ``_clean_string`` to every string and object key in the tree.
+
+    Keys are cleaned too: ``\\uXXXX`` escapes work identically there, and two
+    distinct raw keys can fold to the same astral character, so duplicate
+    detection runs again on the cleaned keys.
+    """
+    if isinstance(obj, str):
+        return _clean_string(obj)
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for key, value in obj.items():
+            clean_key = _clean_string(key)
+            if clean_key in out:
+                raise CanonicalJSONError("duplicate_key")
+            out[clean_key] = _clean_strings(value)
+        return out
+    if isinstance(obj, list):
+        return [_clean_strings(item) for item in obj]
+    return obj
+
+
+def _check_depth(obj: Any) -> None:
+    """Reject container nesting beyond ``MAX_DEPTH`` without recursion."""
+    stack: list[tuple[Any, int]] = []
+    if isinstance(obj, (dict, list)):
+        stack.append((obj, 1))
+    while stack:
+        value, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            raise CanonicalJSONError("nesting_too_deep")
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+
+
 def strict_loads(data: str | bytes) -> Any:
-    """Parse JSON rejecting non-finite numbers and duplicate keys."""
+    """Parse JSON under the canonical contract's strictness rules.
+
+    Rejects non-finite numbers, duplicate keys, lone surrogates, inputs over
+    ``MAX_INPUT_BYTES`` and nesting beyond ``MAX_DEPTH`` — always as
+    ``CanonicalJSONError``, never a bare ``RecursionError``.
+    """
+    if isinstance(data, str):
+        if len(data) > MAX_INPUT_BYTES:
+            raise CanonicalJSONError("input_too_large")
+        if len(data.encode("utf-8", "surrogatepass")) > MAX_INPUT_BYTES:
+            raise CanonicalJSONError("input_too_large")
+    elif len(data) > MAX_INPUT_BYTES:
+        raise CanonicalJSONError("input_too_large")
     try:
-        return json.loads(
+        obj = json.loads(
             data,
             parse_constant=_reject_constant,
             object_pairs_hook=_object_pairs_strict,
         )
     except CanonicalJSONError:
         raise
+    except RecursionError as exc:
+        raise CanonicalJSONError("nesting_too_deep") from exc
     except json.JSONDecodeError as exc:
         raise CanonicalJSONError("malformed_json") from exc
     except UnicodeDecodeError as exc:
         raise CanonicalJSONError("malformed_encoding") from exc
+    _check_depth(obj)
+    return _clean_strings(obj)
 
 
 def _walk_hashed_paths(obj: Any, prefix: tuple[str, ...], hashed: frozenset[tuple[str, ...]]) -> None:
