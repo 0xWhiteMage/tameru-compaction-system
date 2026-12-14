@@ -38,23 +38,27 @@ _SECRETS_RE = re.compile(
     # ``${...}`` / ``<...>`` placeholder, an attribute chain, a snake_case
     # variable such as ``api_key=fallback_api_key,``) names no credential.
     # The exclusions are bounded, as in ``_SECRET_NOT_CODE``.
-    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]}]))"
-    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]}]))"
+    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]};]))"
+    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]};]))"
     r"[^\s\"']{16,})"
     # 1.4.1 fix-all: the code exclusions above also let through unquoted
     # snake_case passphrases and dotted passwords. A whole-line ``.env`` /
     # shell assignment (``DB_PASSWORD=correct_horse_battery_staple``, no
     # spaces around ``=``) or a YAML ``key: value`` line still names one: the
-    # value runs to the end of the line and does not end in ``,`` ``;`` ``)``
-    # (a keyword argument on its own line). YAML keeps the attribute-chain
-    # exclusion (``api_key: pydantic.types.SecretStr`` is an annotation).
+    # value runs to the end of the line, past an optional ``#`` comment,
+    # and does not end in ``,`` ``;`` ``)`` (a keyword argument on its own
+    # line). YAML keeps the attribute-chain exclusion
+    # (``api_key: pydantic.types.SecretStr`` is an annotation), and the key
+    # may carry the decorations real YAML puts on it: ``- `` sequence
+    # markers, quotes, whitespace before the colon.
     r"|(?im:^[ \t]*(?:export[ \t]+)?(?:[A-Za-z0-9_]+_)?"
     r"(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)"
-    r"=(?![^\s\"']*[(\[{<$])[^\s\"']{15,}[^\s\"',;)][ \t]*\r?$)"
-    r"|(?im:^[ \t]*(?:[A-Za-z0-9_]+_)?"
+    r"=(?![^\s\"']*[(\[{<$])[^\s\"']{15,}[^\s\"',;)](?:[ \t]+#.*)?[ \t]*\r?$)"
+    r"|(?im:^[ \t]*(?:-[ \t]+)*(?:export[ \t]+)?[\"']?(?:[A-Za-z0-9_]+_)?"
     r"(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)"
-    r":[ \t]+(?![^\s\"']*[(\[{<$])(?!(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*[ \t]*$)"
-    r"[^\s\"']{15,}[^\s\"',;)][ \t]*\r?$)"
+    r"[\"']?[ \t]*:[ \t]+(?![^\s\"']*[(\[{<$])"
+    r"(?!(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*(?:[ \t]+#.*)?[ \t]*$)"
+    r"[^\s\"']{15,}[^\s\"',;)](?:[ \t]+#.*)?[ \t]*\r?$)"
 )
 
 _SECRET_KEYWORD = (
@@ -70,8 +74,8 @@ _SECRET_NEW_KEYWORD = (
 )
 
 _SECRET_NOT_CODE = (
-    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]}]))"
-    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]}]))"
+    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]};]))"
+    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]};]))"
 )
 _SECRETS_EXTRA_RE = re.compile(
     r"\bASIA[0-9A-Z]{16}\b"

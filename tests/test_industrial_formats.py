@@ -203,6 +203,69 @@ CREATE TABLE archive (id int);
         self.assertNotIn("CREATE TABLE users", result.text)
         self.assertNotIn("CREATE TABLE archive", result.text)
 
+    def test_backslash_quote_boundary_declines_because_sql_dialects_disagree(self):
+        source = "select 'abc\\';\n-- don't\nselect ordinary;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+        compressed = compress_context(source, "target", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_even_backslashes_before_quote_keep_statement_boundary(self):
+        source = "select 'abc\\\\';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_backslash_inside_string_does_not_decline_when_not_before_quote(self):
+        source = "select 'C:\\temp\\file';\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
+    def test_hash_boundary_declines_because_comment_and_temp_table_dialects_disagree(self):
+        source = "select 1; # mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_dash_dash_without_space_declines_because_mysql_parses_operators(self):
+        source = "select 1--1;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_dash_dash_comment_with_space_still_splits_statements(self):
+        source = "select 1; -- mysql comment ; still comment\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(
+            result.text,
+            "-- mysql comment ; still comment\nselect 'target';",
+        )
+        self.assertNotIn("select tail", result.text)
+
+    def test_dollar_tag_after_identifier_declines_statement_boundary(self):
+        source = "select a$b$ from t;\nselect 'target';\nselect c$b$ from u;\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+    def test_whitespace_separated_dollar_quote_still_splits_statements(self):
+        source = "select $b$abc;$b$;\nselect 'target';\nselect tail;"
+        result = adapt_format(source, "target", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, "select 'target';")
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
@@ -1689,6 +1752,28 @@ def test_ndjson_zero_valued_error_fields_do_not_pull_context():
         assert result.compressed_text == target
 
 
+def test_json_text_sequence_records_are_selectable():
+    # `jq --seq` frames each JSON text with an ASCII record separator (RFC 7464);
+    # the framing must not cost the stream its NDJSON detection and exact-record
+    # selection.
+    recs = []
+    for index in range(1, 21):
+        body = '{"id": %d, "event": "routine"}' % index
+        if index == 5:
+            body = '{"id": 5, "event": "uniqueneedle"}'
+        recs.append("\x1e" + body)
+    text = "\n".join(recs) + "\n"
+    result = compress_context(text, "uniqueneedle", ccr=False, citations=False)
+    industrial = result.receipt.get("industrial") or {}
+    format_result = industrial.get("format_result") or {}
+    assert format_result.get("format") == "ndjson"
+    assert format_result.get("applied") is True
+    assert "uniqueneedle" in result.compressed_text
+    assert result.compressed_text.count('"event"') == 1
+    # framing is preserved verbatim in the emitted record
+    assert '\x1e{"id": 5, "event": "uniqueneedle"}' in result.compressed_text
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))
@@ -1702,6 +1787,17 @@ def test_csv_error_context_stays_in_source_order_when_recompressed():
 
     second = compress_context(first.compressed_text, query, ccr=False, citations=False)
     assert second.compressed_text == first.compressed_text
+
+
+def test_csv_inert_false_flag_does_not_pull_error_context():
+    # `failures=false` inside a CSV column is a complete inert field — the
+    # comma that follows it is a field boundary, not prose — so the row is not
+    # a failure and the preceding row must not be kept as error context.
+    rows = ["request,details,status", "alpha,completed,200", "beta,failures=false,200"]
+    rows += [f"gamma{index},routine,200" for index in range(30)]
+    result = compress_context("\n".join(rows), "beta", ccr=False, citations=False)
+    assert "beta,failures=false,200" in result.compressed_text
+    assert "alpha,completed,200" not in result.compressed_text
 
 
 def test_csv_error_context_screen_drops_credential_shaped_row():

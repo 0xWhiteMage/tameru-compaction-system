@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .detectors import _grep_parse_lines, _grouped_grep_rows, detect_grep_lines
+from .detectors import _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
 from .diff import AdapterResult, GapMarker, _Matcher, _marker, _matcher_for, _plural
 
 def _inlines(gap_marker: GapMarker | None, marker: str, dropped: str) -> bool:
@@ -28,6 +28,17 @@ _GREP_DEFINITION_RE = re.compile(
 )
 
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
+_GREP_LINE_REF_CAP = 128
+_GREP_PATH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]+?):"
+    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
+)
+_GREP_WORD_LINE_REF_RE = re.compile(
+    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
+)
+_GREP_TOKEN_LINE_REF_RE = re.compile(
+    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+)
 
 def adapt_grep_lines(
     text: str,
@@ -39,7 +50,10 @@ def adapt_grep_lines(
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches that mention the query
-    are kept; a file with none keeps its first ``per_file_cap``. One marker per
+    are kept; a file with none keeps its first ``per_file_cap`` in ordinary
+    grep rows. In input already grouped by path, a file with no hit is omitted
+    once another file hits: its orientation sample cannot justify hiding the
+    hit's source path. One marker per
     run of omitted matches. With no query the regroup is lossless whenever it
     is shorter than the input (otherwise the per-file cap applies).
 
@@ -59,17 +73,16 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    grouped = _grouped_grep_rows(text)
-    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
-    original_rows = [raw for _, raw in grouped] if grouped is not None else rows
+    grouped_parsed = _grouped_grep_parsed(text)
+    grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
+    rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
+    original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
     grouped_path = None
     grouped_lineno = 0
-    parsed_rows = _grep_parse_lines(rows)
-    bodies_by_original = {
-        original_rows[index]: parsed[3]
-        for index, parsed in enumerate(parsed_rows)
-        if parsed is not None
-    }
+    if grouped_parsed is not None:
+        parsed_rows = [parse for _, _, parse in grouped_parsed]
+    else:
+        parsed_rows = _grep_parse_lines(rows)
     for index, parsed in enumerate(parsed_rows):
         raw = rows[index]
         original_raw = original_rows[index]
@@ -96,9 +109,56 @@ def adapt_grep_lines(
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
-    protected_bodies = {
-        bodies_by_original[line] for line in protected_lines if line in bodies_by_original
-    }
+    line_refs: dict[str, list[tuple[int, int]]] = {}
+
+    def add_line_ref(path: str, start: str, end: str | None) -> None:
+        first = int(start)
+        last = int(end) if end is not None else first
+        if first <= last:
+            line_refs.setdefault(path, []).append((first, last))
+
+    def path_alias_matches(reference: str, path: str) -> bool:
+        ref = reference.strip("'\"`(),;[]<>").casefold()
+        candidate = path.casefold()
+        return bool(ref) and (
+            ref == candidate
+            or candidate.endswith("/" + ref)
+            or candidate.endswith("\\" + ref)
+            or ref.endswith("/" + candidate)
+            or ref.endswith("\\" + candidate)
+        )
+
+    query_text = query or ""
+    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
+    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
+        if direct_count >= _GREP_LINE_REF_CAP:
+            break
+        reference = match.group("ref")
+        matched_paths = [path for path in per_file if path_alias_matches(reference, path)]
+        if len(matched_paths) == 1:
+            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+
+    unbound_refs: list[tuple[int, int]] = []
+    for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
+        for match in pattern.finditer(query_text):
+            first = int(match.group(1))
+            last = int(match.group(2)) if match.group(2) is not None else first
+            if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
+                unbound_refs.append((first, last))
+    if unbound_refs:
+        path_hits = [path for path in per_file if matcher.hit(path)]
+        if len(path_hits) > 1:
+            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
+        if len(path_hits) == 1:
+            line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
+
+    def line_ref_hit(path: str, lineno: int) -> bool:
+        return any(start <= lineno <= end for start, end in line_refs.get(path, ()))
+
+    # v1.x: protection is row-exact — the engine supplies whole input rows, so membership
+    # is keyed on the original row, not the body. Body-keyed protection kept every duplicate
+    # of a repeated error message instead of the single exemplar.
+    protected_originals = frozenset(protected_lines)
     total_matches = sum(1 for recs in per_file.values() for r in recs if r.kind == "m")
 
     saturated = False
@@ -125,6 +185,9 @@ def adapt_grep_lines(
             seen_texts: set[str] = set()
             for path, recs in per_file.items():
                 selected: set[int] = set()
+                for i, r in enumerate(recs):
+                    if line_ref_hit(path, r.lineno):
+                        selected.add(i)
                 for i, r in enumerate(recs):
                     if (
                         r.kind == "m"
@@ -159,8 +222,12 @@ def adapt_grep_lines(
                 saturated_keep[path] = selected
 
     any_hit = [False]
+    query_hit_anywhere = not matcher.empty and any(
+        matcher.hit(path) or any(r.kind == "m" and matcher.hit(r.text) for r in recs)
+        for path, recs in per_file.items()
+    )
 
-    def render(keep_all: bool) -> tuple[str, int]:
+    def render(keep_all: bool, compact_cross: bool = False) -> tuple[str, int]:
         out: list[str] = []
         kept_total = 0
         # v1.4.1: with a caller marker (a host's long elision marker, ~100
@@ -168,18 +235,31 @@ def adapt_grep_lines(
         # but share ONE marker per consecutive run of such files, instead of
         # one marker each. The default ``[… N matches omitted …]`` is unchanged.
         cross: list[_GrepRec] = []
+        cross_show_marker = False
 
         def line_of(r: _GrepRec) -> str:
             return f"  L{r.lineno}{':' if r.kind == 'm' else '-'} {r.text}"
 
+        cross_emitted = False
+        compact_matches = 0
+        compact_chars = 0
+
         def flush_cross() -> None:
-            nonlocal cross
+            nonlocal cross, cross_show_marker, cross_emitted, compact_matches, compact_chars
             n_match = sum(1 for r in cross if r.kind == "m")
             if n_match:
                 omitted = len("\n".join(r.raw for r in cross))
-                out.append("  " + _marker(gap_marker, omitted, len(text), "", "matches"))
+                if compact_cross:
+                    compact_matches += n_match
+                    compact_chars += omitted
+                else:
+                    default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
+                    out.append("  " + _marker(gap_marker, omitted, len(text), default, "matches"))
+                    cross_emitted = True
             cross = []
+            cross_show_marker = False
 
+        compact_insert_at: int | None = None
         for path, recs in per_file.items():
             matches = [i for i, r in enumerate(recs) if r.kind == "m"]
             keep = [True] * len(recs)
@@ -190,12 +270,21 @@ def adapt_grep_lines(
                     for i in saturated_keep.get(path, ()):
                         keep[i] = True
                 else:
-                    hits = [i for i in matches if matcher.hit(recs[i].text)] if not matcher.empty else []
+                    path_hit = not matcher.empty and matcher.hit(path)
+                    hits = [
+                        i
+                        for i, r in enumerate(recs)
+                        if (r.kind == "m" and matcher.hit(r.text))
+                        or line_ref_hit(path, r.lineno)
+                    ] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
-                    for i in hits or matches[:per_file_cap]:
+                    orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
+                    for i in hits or orient:
                         keep[i] = True
+                    if path_hit and orient:
+                        any_hit[0] = True
                 for i, r in enumerate(recs):
-                    if r.text in protected_bodies:
+                    if r.raw in protected_originals:
                         keep[i] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
@@ -219,6 +308,15 @@ def adapt_grep_lines(
                         near = keep[i]
                     elif near:
                         keep[i] = True
+            file_hit = not matcher.empty and any(
+                r.kind == "m" and matcher.hit(r.text) for r in recs
+            )
+            if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                if compact_cross and compact_insert_at is None:
+                    compact_insert_at = len(out)
+                cross.extend(recs)
+                cross_show_marker = True
+                continue
             if gap_marker is not None and not any(keep):
                 out.append(f"{path}  ({_plural(len(matches), 'match')})")
                 cross.extend(recs)
@@ -256,8 +354,21 @@ def adapt_grep_lines(
                     run.append(r)
             flush()
         flush_cross()
+        if compact_cross and compact_matches:
+            default = f"[… {_plural(compact_matches, 'match')} omitted …]"
+            marker = _marker(gap_marker, compact_chars, len(text), default, "matches")
+            if compact_insert_at is None or compact_insert_at >= len(out):
+                out.append(marker)
+            else:
+                out.insert(compact_insert_at, marker)
         out.extend(other)
-        return "\n".join(out), kept_total
+        rendered = "\n".join(out)
+        if not compact_cross and cross_emitted and len(rendered) >= len(text):
+            # Per-run markers consumed the grouping savings: one compact
+            # summary keeps the hit groups (and their source paths) inside
+            # the adapter's shorter-than-input contract instead.
+            return render(keep_all, compact_cross=True)
+        return rendered, kept_total
 
     if matcher.empty:
         lossless, kept = render(True)

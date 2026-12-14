@@ -11,6 +11,7 @@ except ModuleNotFoundError:  # Python 3.10 — dev extra installs tomli
     import tomli as tomllib
 
 from tameru import compress_context as cc
+from tameru.core.restoration import _restore_scope_represented
 from tameru.core import pipeline as cpipe
 from tameru.transcript import build_query, build_selector_query
 
@@ -1669,3 +1670,197 @@ def test_restored_opener_joins_its_surviving_array_entry():
     # A dead entry still restores as its own element.
     out2 = cc._restored_block('w = 2', ['v = """'], lh, oi, before.split("\n"))
     assert tomllib.loads(out2) == {"w": 2, "x": [{"v": "body\n"}]}
+
+
+def test_fact_floor_declines_restore_when_ancestor_chain_not_in_output():
+    from tameru.compress_context import compress_context
+    # `batch_color = green550` lives under the production bullet. When the
+    # extract keeps only the staging frame, restoring it bare frames it as
+    # staging's setting — worse than missing. Owner ruling: decline the
+    # restore when the setting's ancestor chain is not represented.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "purple991", ccr=False, citations=False)
+    assert "batch_color = purple991" in result.compressed_text
+    assert "batch_color = green550" not in result.compressed_text
+
+
+def test_fact_floor_restores_scoped_setting_when_its_chain_survives():
+    from tameru.compress_context import compress_context
+    # Control: when the production frame survives in the extract, the restore
+    # still proceeds.
+    lines = ["routine note %d" % i for i in range(30)]
+    body = ["server_configuration:", "  staging:",
+            "    - batch_color = purple991",
+            "  production:",
+            "    - batch_color = green550"]
+    text = "\n".join(lines[:15] + body + lines[15:])
+    result = compress_context(text, "production", ccr=False, citations=False)
+    assert "batch_color = green550" in result.compressed_text
+
+
+def test_fact_floor_scope_guard_runs_without_marked_lines():
+    # The extract kept YAML ancestor frames but no assignment/supersession-capable
+    # line, so ``marked`` is empty. The scope map must still be built or the guard
+    # cannot tell that ``production:`` — the fact's own frame — is absent.
+    original = "\n".join([
+        "server_configuration:",
+        "  staging:",
+        "    - batch_color = purple991",
+        "  production:",
+        "    - batch_color = green550",
+    ])
+    compressed = "server_configuration:\n  staging:"
+    facts = [(4, "batch_color", "green550", "    - batch_color = green550")]
+    out = cc._apply_fact_floor(
+        compressed=compressed, facts=facts, query="", budget_chars=None,
+        original_text=original,
+    )
+    assert out == compressed
+
+
+def test_restore_scope_guard_matches_surviving_code_frames():
+    # ``_document_scopes`` labels code parents ``fn def foo``/``cls Foo`` —
+    # internal names, not the literal ``def foo():`` line. The guard must
+    # recognise the surviving declaration, or every fact inside a live
+    # function/class frame is declined even though its chain is present.
+    before = "def load_settings():\n    batch_color = green550\n    return batch_color"
+    scope_of = cc._document_scopes(before)
+    ln = "    batch_color = green550"
+    kept = ["def load_settings():", "    return batch_color"]
+    assert _restore_scope_represented(ln, scope_of, kept) is True
+    # The frame genuinely absent still declines.
+    assert _restore_scope_represented(ln, scope_of, ["    return batch_color"]) is False
+    before_cls = "class Settings:\n    batch_color = green550"
+    scope_cls = cc._document_scopes(before_cls)
+    assert _restore_scope_represented(ln, scope_cls, ["class Settings:", "    pass"]) is True
+    assert _restore_scope_represented(ln, scope_cls, ["    pass"]) is False
+
+
+
+
+def test_unscoped_failure_context_restores_before_failure_and_stays_stable():
+    rows = [f"- ordinary host-{index}" for index in range(80)]
+    rows.extend(["- ordinary context", "- failed XYZZY-778"])
+    rows.extend(f"- ordinary tail-{index}" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = cc.compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = cc.compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        "- ordinary context\n"
+        "- failed XYZZY-778\n"
+        "- ordinary tail-79"
+    )
+    assert second.compressed_text == first.compressed_text
+
+
+def test_plain_failure_context_restores_before_failure_and_stays_stable():
+    rows = [f"ordinary noise {index}" for index in range(80)]
+    rows.extend(["ordinary context", "failed XYZZY-778"])
+    rows.extend(f"ordinary tail {index}" for index in range(80))
+    query = "find XYZZY-778"
+
+    first = cc.compress_context("\n".join(rows), query, ccr=False, citations=False)
+    second = cc.compress_context(first.compressed_text, query, ccr=False, citations=False)
+
+    assert first.compressed_text == (
+        "ordinary context\n"
+        "failed XYZZY-778\n"
+        "ordinary tail 79"
+    )
+    assert second.compressed_text == first.compressed_text
+
+
+def test_unscoped_restore_places_unique_missing_lines_in_source_order():
+    before = "alpha\ncontext one\nfailure hit\ncontext two\nomega"
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["context two", "context one"], {}, index, lines)
+
+    assert out == before
+
+
+def test_unscoped_restore_falls_back_to_append_when_a_line_is_ambiguous():
+    before = "alpha\nrepeat\nfailure hit\nrepeat\nomega"
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["repeat"], {}, index, lines)
+
+    assert out == after + "\nrepeat"
+
+
+def test_unscoped_restore_does_not_reorder_an_explicitly_reordered_extract():
+    before = "alpha\ncontext\nfailure hit\nomega"
+    lines = before.split("\n")
+    after = "omega\nfailure hit\nalpha"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["context"], {}, index, lines)
+
+    assert out == after + "\ncontext"
+
+
+def test_unscoped_restore_keeps_multiline_values_atomic():
+    before = 'alpha\nkey = """\nbody evidence\n"""\nfailure hit\nomega'
+    lines = before.split("\n")
+    after = "alpha\nfailure hit\nomega"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ['key = """'], {}, index, lines)
+
+    assert 'key = """\nbody evidence\n"""' in out
+
+
+def test_unscoped_restore_uses_complete_repeated_lines_as_ordered_anchors():
+    before = "setup complete\nfailed deploy\nfailed deploy\nretry scheduled after failures"
+    lines = before.split("\n")
+    after = "setup complete\nfailed deploy\nfailed deploy"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["retry scheduled after failures"], {}, index, lines)
+
+    assert out == before
+
+
+def test_unscoped_restore_does_not_insert_prose_inside_a_fence():
+    before = (
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(after, ["prose aftermath"], {}, index, lines)
+
+    assert out == after + "\nprose aftermath"
+
+
+def test_unscoped_restore_positions_safe_lines_when_another_line_is_unsafe():
+    before = (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\n"
+        "```python\nother\n```\nprose aftermath"
+    )
+    lines = before.split("\n")
+    after = "failure hit\n```python\nprint(unique_call)\n```"
+    index = {ln: i for i, ln in enumerate(lines)}
+
+    out = cc._restored_block(
+        after, ["intro safe context", "prose aftermath"], {}, index, lines
+    )
+
+    assert out == (
+        "intro safe context\nfailure hit\n"
+        "```python\nprint(unique_call)\n```\nprose aftermath"
+    )
