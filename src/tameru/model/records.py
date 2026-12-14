@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .authority import Authority
-from .validate import load_schema, validate
+from .validate import ValidationFailure, load_schema, validate
 
 _DG = "0" * 64  # placeholder shape only; real digests come from digest_bytes
 
@@ -104,6 +104,10 @@ class StateDelta:
     base_seq: int
     authority: Authority
     operations: tuple[DeltaOperation, ...]
+
+    def __post_init__(self) -> None:
+        if not self.operations:
+            raise ValidationFailure("min_items_violation at operations")
 
     def to_dict(self) -> dict[str, Any]:
         return {
