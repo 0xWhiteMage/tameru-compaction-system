@@ -685,17 +685,29 @@ def test_import_rejects_without_import_right() -> None:
     assert d.security_reject is True
 
 
-def test_import_rejects_workspace_mismatch() -> None:
-    s = _session(policy=_policy(workspace_fingerprint="ws-a"))
+def test_import_workspace_check_is_receiver_bound() -> None:
+    store = MemoryStore()
+    s = _session(store=store, policy=_policy(workspace_fingerprint="ws-a"))
     s.ingest(_ev("e1", "content"), _meta())
     bundle = _roundtrip_bundle(s, _auth())
-    d = s.import_manifest(_auth(), bundle, expected_workspace="ws-b")
+    # a forged fingerprint can never be talked into matching — the check
+    # compares against the RECEIVER's configured policy, and there is no
+    # caller-supplied expectation left to override it
+    evil = dict(bundle)
+    evil["workspace_fingerprint"] = "ws-b"
+    _redigest(evil)
+    d = s.import_manifest(_auth(), evil)
     assert d.committed is False
     assert d.reject_reason == "workspace_mismatch"
-    # matching expectation passes the check (may still fail elsewhere is
-    # fine — here it should succeed since bundle fp is ws-a)
-    d2 = s.import_manifest(_auth(), bundle, expected_workspace="ws-a")
-    assert d2.committed is True
+    # the untouched bundle matches the receiver policy and imports
+    assert s.import_manifest(_auth(), bundle).committed is True
+    # an unconfigured receiver only accepts unconfigured bundles: the
+    # ws-a bundle reaches the workspace check (same store resolves its
+    # refs) and is refused there
+    s2 = _session(store=store)
+    d2 = s2.import_manifest(_auth(), bundle)
+    assert d2.committed is False
+    assert d2.reject_reason == "workspace_mismatch"
 
 
 def test_import_downgrade_strips_pin_and_complete() -> None:

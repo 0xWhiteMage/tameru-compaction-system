@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from tameru.foundation.canonical_json import canonical_bytes
 from tameru.model.records import AuthContext
 from tameru.model.validate import load_schema, validate
 from tameru.protocol.schema import PROTOCOL_VERSION, ProtocolError
@@ -45,6 +46,7 @@ def _session(store: MemoryStore | None = None) -> ContextSession:
         store if store is not None else MemoryStore(),
         _auth(),
         RuntimePolicy("extract", 200_000, 0),
+        session_id="sess-v4",
     )
 
 
@@ -328,7 +330,8 @@ def test_restore_requires_exactly_one_locator() -> None:
 def test_full_session_op_parity() -> None:
     store = MemoryStore()
     w = _worker(session=ContextSession(
-        store, _auth(), RuntimePolicy("extract", 200_000, 0)))
+        store, _auth(), RuntimePolicy("extract", 200_000, 0),
+        session_id="sess-v4-parity"))
     w.handle_request(_ingest_req("i1", "first fact"))
     w.handle_request(_ingest_req("i2", "second fact"))
     step = w.handle_request(_v4("step", event_kind="turn"))
@@ -346,7 +349,9 @@ def test_full_session_op_parity() -> None:
 
     # a fresh session on the same store cannot claim the committed head —
     # the fenced commit refuses it as stale_parent (fail closed, receipted)
-    session2 = ContextSession(store, _auth(), RuntimePolicy("extract", 200_000, 0))
+    session2 = ContextSession(
+        store, _auth(), RuntimePolicy("extract", 200_000, 0),
+        session_id="sess-v4-parity-2")
     w2 = WorkerV4(session2, _auth())
     stale = w2.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert stale["ok"] is True and stale["committed"] is False
@@ -393,3 +398,273 @@ def test_domain_reject_is_a_decision_not_a_protocol_error() -> None:
     assert reply["ok"] is True and reply["committed"] is False
     assert reply["reject_reason"] == "unknown_kind"
     assert reply["security_reject"] is False
+
+
+# ------------------------------------------------- identity-field hygiene
+
+
+def test_identity_fields_reject_lone_surrogates() -> None:
+    """Lone surrogates in CONTROL identities are rejected, never
+    U+FFFD-collapsed: two distinct wire ids must not merge into one."""
+    w = _worker()
+    surr = "ev\ud800il"
+    cases = [
+        (_ingest_req("d1", "t", event_id=surr), "invalid_request"),
+        (_v4("ingest", delta_id=surr, text="t"), "invalid_idempotency_key"),
+        (_ingest_req("d1", "t", correlation_id=surr),
+         "invalid_idempotency_key"),
+        (_ingest_req("d1", "t", role=surr), "invalid_request"),
+        (_ingest_req("d1", "t", kind=surr), "invalid_request"),
+        (_ingest_req("d1", "t", record_id=surr), "invalid_request"),
+        (_ingest_req("d1", "t", evidence_refs=[surr]), "invalid_request"),
+        (_v4("step", event_kind=surr), "invalid_request"),
+        (_v4("step", cache_state=surr), "invalid_request"),
+        (_v4("step", correlation_id=surr), "invalid_idempotency_key"),
+        (_v4("session_state", correlation_id=surr), "invalid_idempotency_key"),
+        (_v4("receipts", correlation_id=surr), "invalid_idempotency_key"),
+    ]
+    for req, code in cases:
+        reply = w.handle_request(req)
+        assert reply["ok"] is False and reply["error"] == code, (req, reply)
+
+
+def test_surrogate_identities_never_collapse() -> None:
+    """Regression: pre-fix, ``a\\ud800`` and ``a\\ud801`` delta_ids both
+    cleaned to ``a\\ufffd`` — the second request would have replayed the
+    first. Now both are refused before any state is touched."""
+    w = _worker()
+    for did in ("a\ud800", "a\ud801"):
+        reply = w.handle_request(_ingest_req(did, "payload"))
+        assert reply["ok"] is False
+        assert reply["error"] == "invalid_idempotency_key"
+    state = w.handle_request(_v4("session_state"))
+    assert state["state"]["records"] == []
+
+
+def test_payload_text_keeps_explicit_fffd_replacement() -> None:
+    """Payload is content, not identity: the v3 U+FFFD rule still applies
+    and the ingest commits normally."""
+    w = _worker()
+    reply = w.handle_request(_ingest_req("p1", "bad\ud800char"))
+    assert reply["ok"] is True and reply["committed"] is True
+
+
+# ------------------------------------------------------------- wire bounds
+
+
+def test_raw_frame_size_and_depth_bounds() -> None:
+    oversized = (b'{"op":"ingest","protocol":4,"delta_id":"d","text":"'
+                 + b"x" * (2 * 1024 * 1024) + b'"}')
+    with pytest.raises(ProtocolError) as e:
+        decode_raw_json_frame(oversized)
+    assert e.value.code == "raw_json_invalid"
+    deep = b"[" * 65 + b"1" + b"]" * 65
+    with pytest.raises(ProtocolError) as e:
+        decode_raw_json_frame(deep)
+    assert e.value.code == "raw_json_invalid"
+    # boundary: depth exactly at the cap still parses
+    edge = b"[" * 64 + b"1" + b"]" * 64
+    assert decode_raw_json_frame(edge) is not None
+    # and the worker surfaces the same closed code over the wire
+    w = _worker()
+    reply = decode_raw_json_frame(w.handle_raw_frame(oversized))
+    assert reply == {"id": None, "ok": False, "error": "raw_json_invalid"}
+
+
+def test_text_payload_size_bounds() -> None:
+    w = _worker()
+    over = "x" * (1_048_577)
+    for req in (
+        _ingest_req("big", over),
+        _v4("step", original_input=over),
+        _v4("step", query=over),
+    ):
+        reply = w.handle_request(req)
+        assert reply["ok"] is False and reply["error"] == "invalid_request"
+    # at the cap the validator accepts; downstream decides the outcome
+    edge = w.handle_request(_ingest_req("edge", "x" * 1_048_576))
+    assert edge.get("error") != "invalid_request"
+
+
+def test_import_bundle_structural_bounds() -> None:
+    w = _worker()
+    too_many_records = {"records": [{}] * 1025, "refs": []}
+    assert w.handle_request(
+        _v4("import_manifest", bundle=too_many_records))["error"] \
+        == "invalid_request"
+    too_many_refs = {"records": [], "refs": [{}] * 4097}
+    assert w.handle_request(
+        _v4("import_manifest", bundle=too_many_refs))["error"] \
+        == "invalid_request"
+    # boundary sizes pass wire validation; the session then answers with a
+    # domain decision, not a protocol error
+    edge = {"records": [{}] * 1024, "refs": [{}] * 4096}
+    reply = w.handle_request(_v4("import_manifest", bundle=edge))
+    assert reply["ok"] is True and reply["committed"] is False
+
+
+def test_import_expected_workspace_is_not_a_wire_field() -> None:
+    """Workspace validation is receiver-bound: the caller cannot assert an
+    expectation, so the field left the wire contract entirely."""
+    w = _worker()
+    reply = w.handle_request(_v4(
+        "import_manifest", bundle={}, expected_workspace="ws-a"))
+    assert reply["error"] == "unknown_field"
+
+
+# ------------------------------------------------------ protected reads
+
+
+def test_read_ops_require_current_rights_scope_and_revocation() -> None:
+    store = MemoryStore()
+    session = _session(store=store)
+    w = _worker(session=session)
+    # positive: full rights read everything
+    for op in ("session_state", "receipts", "projection"):
+        assert w.handle_request(_v4(op))["ok"] is True, op
+
+    no_read = mint_auth(
+        "alice", [r for r in STORAGE_RIGHTS if r != "read"])
+    w_nr = WorkerV4(session, no_read)
+    for op in ("session_state", "projection"):
+        assert w_nr.handle_request(_v4(op))["error"] == "unauthorised", op
+    # receipts is journal-tier: still served without "read"
+    assert w_nr.handle_request(_v4("receipts"))["ok"] is True
+
+    no_journal = mint_auth(
+        "alice", [r for r in STORAGE_RIGHTS if r != "journal"])
+    w_nj = WorkerV4(session, no_journal)
+    assert w_nj.handle_request(_v4("receipts"))["error"] == "unauthorised"
+    assert w_nj.handle_request(_v4("session_state"))["ok"] is True
+
+    # a revoked principal loses every protected read immediately
+    store.revoke_principal("alice")
+    for op in ("session_state", "receipts", "projection"):
+        assert w.handle_request(_v4(op))["error"] == "unauthorised", op
+    store._revoked_principals.discard("alice")  # restore for next cases
+
+    # foreign scope: an auth minted for another tenant/branch cannot read
+    foreign = mint_auth("alice", STORAGE_RIGHTS, tenant="t2")
+    w_f = WorkerV4(session, foreign)
+    assert w_f.handle_request(_v4("session_state"))["error"] == "unauthorised"
+    foreign_b = mint_auth("alice", STORAGE_RIGHTS, branch="dev")
+    w_fb = WorkerV4(session, foreign_b)
+    assert w_fb.handle_request(_v4("receipts"))["error"] == "unauthorised"
+
+    # epoch revocation: the store's own fencing reaches the read path
+    scope_id = canonical_bytes([None, "main"]).decode("utf-8")
+    store.revoke_epoch(scope_id, 2)
+    assert w.handle_request(_v4("session_state"))["error"] == "unauthorised"
+    assert w.handle_request(_v4("projection"))["error"] == "unauthorised"
+
+
+def test_read_ops_honour_trusted_wire_auth() -> None:
+    """In trusted-forwarding mode the per-request auth_context is the
+    authority — a wire auth without the right is denied even though the
+    worker credential holds it."""
+    session = _session()
+    w = WorkerV4(session, _auth(), trust_wire_auth=True)
+    bob_full = mint_auth("bob", STORAGE_RIGHTS).to_dict()
+    assert w.handle_request(
+        _v4("session_state", auth_context=bob_full))["ok"] is True
+    bob_no_read = mint_auth(
+        "bob", [r for r in STORAGE_RIGHTS if r != "read"]).to_dict()
+    assert w.handle_request(
+        _v4("session_state", auth_context=bob_no_read))[
+        "error"] == "unauthorised"
+    # and without trusted-forwarding mode the same field fails closed
+    w_closed = WorkerV4(session, _auth())
+    assert w_closed.handle_request(
+        _v4("session_state", auth_context=bob_full))[
+        "error"] == "invalid_auth_context"
+
+
+# ------------------------------------------------------------- projection
+
+
+def test_projection_op_serves_committed_context() -> None:
+    session = _session()
+    w = _worker(session=session)
+    w.handle_request(_ingest_req("p1", "a fact to project"))
+    step = w.handle_request(_v4("step", event_kind="turn"))
+    assert step["ok"] is True
+    reply = w.handle_request(_v4("projection"))
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    assert proj["truncated"] is False
+    assert proj["digest"] == session.render_committed().digest
+    assert proj["messages"], "committed state renders at least one message"
+    doc = proj["messages"][0]
+    assert isinstance(doc["role"], str) and doc["role"]
+    assert all("kind" in p and "text" in p for p in doc["parts"])
+    # a rejected op leaves the committed projection untouched
+    bad = w.handle_request(_ingest_req("bad", "x", kind="not_a_kind"))
+    assert bad["committed"] is False
+    again = w.handle_request(_v4("projection"))
+    assert again["projection"]["digest"] == proj["digest"]
+
+
+def test_projection_op_is_bounded() -> None:
+    """The wire form caps messages and text; ``truncated`` marks an
+    incomplete prefix while ``digest`` still names the full projection."""
+    session = _session()
+    w = _worker(session=session)
+    for i in range(3):
+        w.handle_request(_ingest_req(f"b{i}", f"fact number {i} " + "x" * 100))
+    reply = w.handle_request(_v4("projection"))
+    proj = reply["projection"]
+    assert proj["truncated"] is False
+    total = sum(
+        len(p["text"] or "")
+        for m in proj["messages"] for p in m["parts"])
+    assert total <= 1_048_576
+    assert len(proj["messages"]) <= 1024
+
+
+# ------------------------------------------------------- negotiation schema
+
+
+def test_negotiate_protocol_schema_validates_reply() -> None:
+    w = _worker()
+    neg = negotiate_protocol(w.handle_request)
+    assert neg.version == PROTOCOL_V4_VERSION
+    assert neg.capabilities is not None
+    assert set(neg.capabilities) == {
+        "schema", "protocol_versions", "supported_ops", "engine_version",
+        "python_version", "unidata_version",
+        "supports_raw_json_surrogates", "supports_idempotency"}
+
+    good = capabilities_response()
+
+    def send_reply(**over: Any) -> Any:
+        def send(_payload: dict[str, Any]) -> dict[str, Any]:
+            body = {"id": 1, "ok": True, **good, **over}
+            return body
+        return send
+
+    # an extra field outside the closed schema fails negotiation
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(send_reply(surprise=1))
+    assert e.value.code == "negotiation_failed"
+    # a missing required field fails
+    def send_missing(_payload: dict[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in good.items() if k != "supports_idempotency"}
+        return {"id": 1, "ok": True, **body}
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(send_missing)
+    assert e.value.code == "negotiation_failed"
+    # wrong field types fail
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(send_reply(protocol_versions="4"))
+    assert e.value.code == "negotiation_failed"
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(send_reply(supports_idempotency="yes"))
+    assert e.value.code == "negotiation_failed"
+    # a well-formed reply that does not offer v4 fails closed
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(send_reply(protocol_versions=[1, 2, 3]))
+    assert e.value.code == "negotiation_failed"
+    # a non-object reply fails closed
+    with pytest.raises(ProtocolError) as e:
+        negotiate_protocol(lambda _p: ["not", "a", "mapping"])
+    assert e.value.code == "negotiation_failed"
