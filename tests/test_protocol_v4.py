@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from tameru.foundation.canonical_json import canonical_bytes
+from tameru.foundation.digest import sha256_canonical
 from tameru.model.records import AuthContext
 from tameru.model.validate import load_schema, validate
 from tameru.protocol.schema import PROTOCOL_VERSION, ProtocolError
@@ -387,6 +388,65 @@ def test_full_session_op_parity() -> None:
     replay = w.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert replay["committed"] is False
     assert replay["reject_reason"] == "manifest_replay"
+
+
+def test_ingest_reply_withholds_projection_without_read() -> None:
+    """Commit rights alone must not serve session content: a caller with
+    ``blob_write``/``commit`` but no ``read`` gets the honest committed
+    decision with the projection withheld — and a read-capable caller on
+    the same session still receives it."""
+    session = _session()
+    w_full = _worker(session=session)
+    w_writer = _worker(session=session, auth=mint_auth(
+        "bob", STORAGE_RIGHTS - {"read"}))
+    seeded = w_full.handle_request(_ingest_req("d1", "seed fact"))
+    assert "projection" in seeded
+    reply = w_writer.handle_request(_ingest_req("d2", "writer fact"))
+    assert reply["ok"] is True and reply["committed"] is True
+    assert reply["revision"] == seeded["revision"] + 1
+    assert "projection" not in reply
+    control = w_full.handle_request(_ingest_req("d3", "read fact"))
+    assert control["committed"] is True and "projection" in control
+
+
+def _refs_free(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Drop blob refs and re-seal integrity — a no-read caller never
+    reaches ``read_range``, so the import commit path stays reachable."""
+    bundle["refs"] = []
+    bundle["integrity_digest"] = sha256_canonical({
+        "manifest": bundle["manifest"],
+        "records": bundle["records"],
+        "refs": bundle["refs"],
+        "lineage": bundle["lineage"],
+        "parents": bundle["parents"],
+        "workspace_fingerprint": bundle["workspace_fingerprint"],
+        "source_tenant": bundle["source_tenant"],
+        "source_branch": bundle["source_branch"],
+    })
+    return bundle
+
+
+def test_import_reply_withholds_projection_without_read() -> None:
+    """Same gate on the import path: a refs-free bundle lets a no-read
+    caller reach the commit (``read_range`` is never called), but the
+    decision reply still withholds the projection; a read-capable import
+    of a fresh bundle receives it."""
+    session = _session()
+    w_full = _worker(session=session)
+    w_writer = _worker(session=session, auth=mint_auth(
+        "bob", STORAGE_RIGHTS - {"read"}))
+    w_full.handle_request(_ingest_req("i1", "seed fact"))
+    bundle = _refs_free(
+        w_full.handle_request(_v4("export_manifest"))["bundle"])
+    imp = w_writer.handle_request(_v4("import_manifest", bundle=bundle))
+    assert imp["ok"] is True and imp["committed"] is True
+    assert "projection" not in imp
+    # positive control: the post-import export carries a new manifest_id,
+    # so a read-capable import commits and serves the projection
+    bundle2 = _refs_free(
+        w_full.handle_request(_v4("export_manifest"))["bundle"])
+    imp2 = w_full.handle_request(_v4("import_manifest", bundle=bundle2))
+    assert imp2["committed"] is True and "projection" in imp2
 
 
 def test_session_ops_reject_unknown_fields() -> None:

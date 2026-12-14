@@ -786,9 +786,15 @@ class ContextSession:
             tokens_before=0, tokens_after=tokens_after,
             reason_codes=("committed",))
         self._persist_receipt(auth, receipt)
-        projection = self._render_current()
+        projection: Projection | None = self._render_current()
         self._last_valid_projection = projection
         self._last_valid_state = self._state
+        # the commit ran under the caller's write rights; the projection is
+        # session content and passes the same read + live-fencing gate every
+        # served projection does — a commit-only caller gets the honest
+        # committed decision with the projection withheld.
+        if self._check_read_auth(auth) is not None:
+            projection = None
         return SessionDecision(
             committed=True, acted=state_changed,
             revision=next_state.revision, receipt=receipt,
@@ -1584,9 +1590,14 @@ class ContextSession:
             tokens_before=0, tokens_after=0,
             reason_codes=("imported", f"records:{len(imported)}"))
         self._persist_receipt(auth, receipt)
-        projection = self._render_current()
+        projection: Projection | None = self._render_current()
         self._last_valid_projection = projection
         self._last_valid_state = self._state
+        # same gate as the ingest commit: ``import`` + ``commit`` rights
+        # authorise the write, never the read — the projection is withheld
+        # from a caller that fails the read/live-fencing check.
+        if self._check_read_auth(auth) is not None:
+            projection = None
         return SessionDecision(
             committed=True, acted=bool(imported),
             revision=next_state.revision, receipt=receipt,

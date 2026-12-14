@@ -214,6 +214,32 @@ def test_tool_pairing_and_multimodal_passthrough() -> None:
     assert "tool_call" in kinds and "tool_result" in kinds
 
 
+def test_mixed_part_tool_message_omitted_from_projection() -> None:
+    """A tool turn holding a result PLUS other parts has no honest wire
+    form — the strictest mapper requires exactly one part — so the
+    projection omits the whole message instead of emitting content every
+    wire mapper would decline."""
+    call = Message("assistant", (Part(
+        kind="tool_call", text='{"fn":"ls"}', provenance="model_generated",
+        authority="assistant", call_id="c1"),))
+    mixed = Message("tool", (
+        Part(kind="tool_result", text="out", provenance="tool_output",
+             authority="tool", call_id="c1"),
+        Part.text_part("extra note", provenance="tool_output",
+                       authority="tool"),
+    ))
+    proj = render(_checkpoint(), EvidenceView(), _env(call, mixed),
+                  _target())
+    assert all(m.role != "tool" for m in proj.messages)
+    # the paired single-result form remains representable
+    clean = Message("tool", (Part(
+        kind="tool_result", text="out", provenance="tool_output",
+        authority="tool", call_id="c1"),))
+    proj2 = render(_checkpoint(), EvidenceView(), _env(call, clean),
+                   _target())
+    assert any(m.role == "tool" for m in proj2.messages)
+
+
 def test_orphan_tool_result_rejected() -> None:
     orphan = Message("tool", (Part(
         kind="tool_result", text="x", provenance="tool_output",

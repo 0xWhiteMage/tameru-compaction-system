@@ -241,12 +241,16 @@ def _wire_representable(message: _envelope.Message) -> bool:
 
     A ``tool`` turn exists to carry one call's result; standalone text
     parked under the tool role has no provider pairing to ride and every
-    wire mapper declines it. Such content stays in session history and
-    state — the projection omits it rather than fabricate a call.
+    wire mapper declines it. The strictest wire form — OpenAI's — is
+    exactly one ``tool_result`` part and nothing else, so a result parked
+    next to text or media has no honest wire shape either. Such content
+    stays in session history and state — the projection omits it rather
+    than fabricate a call.
     """
     if message.role != "tool":
         return True
-    return sum(p.kind == "tool_result" for p in message.parts) == 1
+    return (len(message.parts) == 1
+            and message.parts[0].kind == "tool_result")
 
 
 def _validated_history(
