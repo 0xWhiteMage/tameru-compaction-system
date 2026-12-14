@@ -4,6 +4,7 @@ Byte-identical move.
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 _HUNK_ANY_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
@@ -32,6 +33,10 @@ _GREP_ROTATION_TAIL_RE = re.compile(r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]):
 _GREP_PATH_MAX = 512  # longer "paths" are text, and are not looked up
 
 _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
+
+# Line-number distance within which a same-group match evidences a grep
+# context window around it (rotation/context ambiguity resolution).
+_GREP_CTX_EVIDENCE_WINDOW = 10
 
 _GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
 
@@ -78,6 +83,26 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     if not lengths:
         return parsed
     longest = max(lengths)
+    group_of: list[int] = []
+    group = 0
+    for line in lines:
+        group_of.append(group)
+        if line == "--":
+            group += 1
+    # Index the provisional match rows once: line numbers by (group, path)
+    # for O(log n) proximity checks and counts by path, so each ambiguous
+    # row does not rescan the whole parse list.
+    match_lines: dict[tuple[int, str], list[int]] = {}
+    match_counts: dict[str, int] = {}
+    match_counts_by_group: dict[tuple[int, str], int] = {}
+    for k, p in enumerate(parsed):
+        if p is not None and p[0] == "m":
+            match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
+            match_counts[p[1]] = match_counts.get(p[1], 0) + 1
+            group_key = (group_of[k], p[1])
+            match_counts_by_group[group_key] = match_counts_by_group.get(group_key, 0) + 1
+    for positions in match_lines.values():
+        positions.sort()
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
@@ -89,8 +114,49 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # ``path-YYYY-MM-DD:N:`` is a match row for the dated rotation
                 # of ``path``, not context line YYYY of ``path``. A real ISO
                 # date in context text is followed by whitespace, not ``:N:``.
+                # The two readings are genuinely ambiguous when the context
+                # body opens with a timestamp, so independent evidence decides:
+                # a match of the base file adjacent inside the same `--` group
+                # means a real context window; sibling rows of the rotated path
+                # inside that same group mean the file was really searched —
+                # rotated matches in a different `--` group are a separate
+                # search and cannot veto the local context reading. With
+                # neither, the row is left unparsed rather than given a source
+                # location it may not have — the adapter then preserves the
+                # input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
-                    break
+                    base = line[: m.start()]
+                    ctx_lineno = int(m.group(1))
+                    own_parse = parsed[index]
+                    rotated = own_parse[1] if own_parse is not None else None
+                    positions = match_lines.get((group_of[index], base), [])
+                    at = bisect.bisect_left(
+                        positions, ctx_lineno - _GREP_CTX_EVIDENCE_WINDOW
+                    )
+                    adjacent = (
+                        at < len(positions)
+                        and positions[at] <= ctx_lineno + _GREP_CTX_EVIDENCE_WINDOW
+                    )
+                    supported = (
+                        rotated is not None and match_counts.get(rotated, 0) > 1
+                    )
+                    same_group_supported = (
+                        rotated is not None
+                        and match_counts_by_group.get((group_of[index], rotated), 0) > 1
+                    )
+                    if adjacent and same_group_supported:
+                        # Both readings carry independent evidence inside this
+                        # `--` group — a base-file match near the year AND
+                        # sibling rows of the rotated path — so the row is
+                        # genuinely ambiguous. Keep the rotated-file match
+                        # rather than refile it as base-file context at a
+                        # bogus line.
+                        break
+                    if not adjacent:
+                        if supported:
+                            break
+                        parsed[index] = None
+                        break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
@@ -108,8 +174,12 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
         return None
     return path, int(counted.group(1)) if counted else None
 
-def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
-    """Canonical ``path:N:text`` lines and original rows for path-grouped grep output.
+def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int, str] | None]] | None:
+    """Canonical ``path:N:text`` lines, original rows, and direct parses for path-grouped
+    grep output. The heading already names each row's file, so the parse is exact — the
+    flat-input heuristic in ``_grep_parse_lines`` must not re-read it: a ``-digits-``
+    inside the file name (rotations, backups) would be mistaken for a context delimiter
+    and the row would be filed under a different file.
 
     Hosts and marker-free adapter output may group matches as a path heading followed by
     indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
@@ -145,15 +215,23 @@ def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
     if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
         return None
 
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, tuple[str, str, int, str] | None]] = []
     for path, count, rows in grouped:
         match_rows = sum(1 for row in rows if row.group(2) == ":")
         if count is not None and count != match_rows:
             return None
         for row in rows:
             sep = ":" if row.group(2) == ":" else "-"
-            out.append((f"{path}{sep}{row.group(1)}{sep}{row.group(3)}", row.group(0)))
+            kind = "m" if sep == ":" else "c"
+            lineno = int(row.group(1))
+            body = row.group(3)
+            out.append((f"{path}{sep}{row.group(1)}{sep}{body}", row.group(0), (kind, path, lineno, body)))
     return out
+
+def _grouped_grep_rows(text: str) -> list[tuple[str, str]] | None:
+    """Canonical rows and original rows for path-grouped grep output, without parses."""
+    parsed = _grouped_grep_parsed(text)
+    return [(line, raw) for line, raw, _ in parsed] if parsed is not None else None
 
 def detect_grep_lines(text: str) -> bool:
     """≥70% of the non-blank lines are grep rows, or the whole text is path-grouped grep output."""
@@ -161,11 +239,15 @@ def detect_grep_lines(text: str) -> bool:
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not text:
         return False
-    grouped = _grouped_grep_rows(text)
-    rows = [line for line, _ in grouped] if grouped is not None else [raw for raw in text.split("\n") if raw.strip()]
+    grouped_parsed = _grouped_grep_parsed(text)
+    rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
-    for raw, parsed in zip(rows, _grep_parse_lines(rows)):
+    if grouped_parsed is not None:
+        parsed_input = [parse for _, _, parse in grouped_parsed]
+    else:
+        parsed_input = _grep_parse_lines(rows)
+    for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
             ok += 1
         elif parsed is not None:

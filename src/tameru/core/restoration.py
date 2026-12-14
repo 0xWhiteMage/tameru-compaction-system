@@ -6,6 +6,7 @@ and the protected-line/pinned-line constants the pipeline shares.
 """
 from __future__ import annotations
 
+import bisect
 import collections
 import contextvars
 import copy
@@ -18,9 +19,11 @@ from ..analysis.fingerprints import _COUNT_PREFIX_RE
 from ..analysis.terms import _extract_terms
 from ..error_lines import _OUTCOME_ANOMALY_RE, _OUTCOME_ERR_NEAR_RE
 from ..foundation.content_cache import _MEMO_MAX_CHARS
-from ..trust.trust_lines import _is_trust_risk_line
+from ..foundation.text import strip_ansi
+from ..trust.trust_lines import _FENCE_RUN_RE, _is_trust_risk_line
 from .supersession import (
     _ASSIGN_RE,
+    _FUNC_DEF_RE,
     _SUPERSESSION_MARKERS,
     _assignments,
     _comment_only_value,
@@ -230,7 +233,12 @@ def _fact_superseded_in(
             return entry, None
         surviving = sum(1 for m in marked if m == o)
         if surviving <= data_count:
-            return entry, None
+            # No surviving copy is provably live — every copy in the output can
+            # be documentation, so the replacement never reached the extract as
+            # a live setting. Supersession on the example's evidence would drop
+            # the earlier live setting and leave neither live line; decline
+            # instead (owner ruling: no supersession without proven live evidence).
+            return None, -1
         live = [(i, e) for i, e in enumerate(occurrences) if not _is_data(e)]
         # Surviving copies provably include a live occurrence, but not WHICH one when
         # several live occurrences differ: identical assignments in different sections
@@ -259,6 +267,8 @@ def _fact_superseded_in(
         newer_is_later = _later(o)
         if scope_of is not None:
             resolved_scope, ordinal = _replacement_scope(o, line)
+            if ordinal == -1:
+                return False
             if ordinal is not None:
                 section = _occurrence_section(resolved_scope)
                 if section is not None:
@@ -380,6 +390,42 @@ def _missing_in_original_order(missing: list[tuple[int, int, str]]) -> list[str]
     """The restored lines, ordered by original index, then exemplar position, then text — never
     by hash order, so the same call appends the same sequence on every run."""
     return [ln for _i, _p, ln in sorted(missing, key=lambda m: (m[0], m[1], m[2]))]
+def _verbatim_boundaries(lines: list[str]) -> list[bool]:
+    """Whether inserting before ``lines[i]`` lands inside a fence/string.
+
+    The final boundary describes insertion after the last line. The scan is
+    conservative: fences do not nest, fences inside strings are content, and
+    triple quotes inside fences are content.
+    """
+    boundaries: list[bool] = []
+    in_basic = in_literal = False
+    fence_marker: str | None = None
+    for ln in lines:
+        in_string = in_basic or in_literal
+        boundaries.append(in_string or fence_marker is not None)
+        probe = _GUTTER_RE.sub("", ln, count=1).strip()
+        opener = _FENCE_RUN_RE.match(probe)
+        closer = _FENCE_RUN_RE.fullmatch(probe)
+        if fence_marker is not None:
+            if (
+                closer is not None
+                and closer.group(0)[0] == fence_marker[0]
+                and len(closer.group(0)) >= len(fence_marker)
+            ):
+                fence_marker = None
+            continue
+        if not in_string and opener is not None and (
+            opener.group(0)[0] != "`" or "`" not in probe[len(opener.group(0)):]
+        ):
+            fence_marker = opener.group(0)
+            continue
+        code = ln if in_string else _quote_aware_code_part(ln)
+        if not in_literal and _unescaped_triple_count(code, '"""') % 2:
+            in_basic = not in_basic
+        if not in_basic and _unescaped_triple_count(code, "'''") % 2:
+            in_literal = not in_literal
+    boundaries.append(in_basic or in_literal or fence_marker is not None)
+    return boundaries
 def _restored_block(
     after: str,
     lines: list[str],
@@ -593,6 +639,101 @@ def _restored_block(
             if len({header_of.get(h) for h in hits}) > 1:
                 return ln
         return hits[0] if hits else ln
+
+    if not header_texts and orig_lines is not None:
+        # Without sections there is no structural boundary to repair, but
+        # appending every missing line still inverts evidence order: the
+        # step before a failure must stay before that failure when the
+        # failure survived. Use occurrence-consistent source lines as anchors
+        # (a repeated line can anchor only when every occurrence survived) and
+        # decline positional repair when the relevant line is duplicated, no
+        # longer identifiable, part of a multiline value, or the extract was
+        # explicitly reordered; the generic append below is the safer fallback
+        # for those ambiguous cases.
+        occurrences: dict[str, list[int]] = {}
+        for oidx, ol in enumerate(orig_lines):
+            occurrences.setdefault(ol, []).append(oidx)
+        unique_pos = {
+            ol: positions[0]
+            for ol, positions in occurrences.items()
+            if len(positions) == 1
+        }
+        after_counts: dict[str, int] = {}
+        for line in after_lines:
+            after_counts[line] = after_counts.get(line, 0) + 1
+        after_seen: dict[str, int] = {}
+        after_pos: list[int | None] = []
+        for line in after_lines:
+            positions = occurrences.get(line, [])
+            if positions and after_counts[line] == len(positions):
+                occurrence = after_seen.get(line, 0)
+                after_seen[line] = occurrence + 1
+                after_pos.append(positions[occurrence])
+            else:
+                after_pos.append(None)
+        anchored_positions = [pos for pos in after_pos if pos is not None]
+        present_positional = {
+            l for i, l in enumerate(after_lines) if not in_string[i]
+        }
+        positional_entries: list[tuple[int, str]] = []
+        positional_seen: set[str] = set()
+        positional = all(
+            later >= earlier
+            for earlier, later in zip(anchored_positions, anchored_positions[1:])
+        )
+        for ln in lines:
+            if ln in positional_seen or ln in present_positional:
+                continue
+            positional_seen.add(ln)
+            orig = _resolve(ln)
+            if orig in present_positional:
+                continue
+            src_pos = unique_pos.get(orig)
+            if src_pos is None or src_pos in cont_of or src_pos in body_of:
+                positional = False
+                break
+            positional_entries.append((src_pos, ln))
+        if positional and positional_entries:
+            positional_entries.sort()
+            anchor_at_pos: dict[int, int] = {}
+            for index, apos in enumerate(after_pos):
+                if apos is not None:
+                    anchor_at_pos[apos] = index
+            ordered_anchor_positions = sorted(anchor_at_pos)
+            insert_before_pos: dict[int, list[str]] = {}
+            insert_after_pos: dict[int, list[str]] = {}
+            unplaced: list[str] = []
+            verbatim_boundary = _verbatim_boundaries(after_lines)
+            for pos, ln in positional_entries:
+                anchor = bisect.bisect_right(ordered_anchor_positions, pos)
+                if anchor < len(ordered_anchor_positions):
+                    successor = anchor_at_pos[ordered_anchor_positions[anchor]]
+                    insertion_index = successor
+                elif anchor:
+                    predecessor = anchor_at_pos[ordered_anchor_positions[anchor - 1]]
+                    insertion_index = predecessor + 1
+                else:
+                    insertion_index = len(after_lines)
+                if verbatim_boundary[insertion_index]:
+                    # Only this line is unsafe to position. Appending every
+                    # line because one target falls inside a verbatim span
+                    # would needlessly displace evidence whose anchor is safe.
+                    unplaced.append(ln)
+                    continue
+                if anchor < len(ordered_anchor_positions):
+                    insert_before_pos.setdefault(insertion_index, []).append(ln)
+                    continue
+                if anchor:
+                    insert_after_pos.setdefault(insertion_index - 1, []).append(ln)
+                else:
+                    unplaced.append(ln)
+            merged_positional: list[str] = []
+            for i, l in enumerate(after_lines):
+                merged_positional.extend(insert_before_pos.get(i, []))
+                merged_positional.append(l)
+                merged_positional.extend(insert_after_pos.get(i, []))
+            merged_positional.extend(unplaced)
+            return "\n".join(merged_positional)
 
     present = {
         l for i, l in enumerate(after_lines) if not in_string[i]
@@ -1489,6 +1630,7 @@ def _restore_facts(protected: Any, after: str, before: str | None = None) -> str
             for i, pos, ln, must in pending
             if not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
             and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))
+            and _restore_scope_represented(ln, scope_of, kept)
         ]
     else:
         line_headers = {}
@@ -1500,6 +1642,44 @@ def _restore_facts(protected: Any, after: str, before: str | None = None) -> str
         orig_index,
         before_lines,
     )
+def _restore_scope_represented(ln: str, scope_of: Any, kept_lines: list[str]) -> bool:
+    """A restore lands bare — or under its INI/TOML header — so a fact nested
+    under YAML bullets/mappings whose nearest ancestor frame is absent from
+    the output would read as the wrong section's setting. Owner ruling:
+    decline the restore rather than misattribute the fact."""
+    bare = re.sub(r"^\s*[-*+]\s+", "", ln).strip()
+    if scope_of is None or _ASSIGN_RE.match(bare) is None:
+        return True
+    entry = scope_of.get(ln)
+    if not entry or len(entry) < 2 or not entry[1]:
+        return True
+    labels = []
+    for parent in entry[1]:
+        label = parent if isinstance(parent, str) else (parent[1] if len(parent) >= 2 else "")
+        if label and not label.startswith("") and not label.startswith("```"):
+            labels.append(label)
+    if not labels:
+        return True
+    want = labels[-1] + ":"
+    if any(kept_ln.strip() == want for kept_ln in kept_lines):
+        return True
+    frame = labels[-1]
+    if not frame.startswith(("fn ", "cls ")):
+        return False
+    # Code scopes carry internal ``fn``/``cls`` labels, not the literal
+    # ``def foo():``/``class Foo:`` line — the frame counts as represented
+    # when a kept declaration normalizes to the same scope label.
+    return any(_code_frame_label(kept_ln) == frame for kept_ln in kept_lines)
+def _code_frame_label(line: str) -> str:
+    """The ``fn``/``cls`` scope label a declaration line mints — the same
+    normalization ``_document_scopes`` applies to code parents (it reads
+    supersession's ``_FUNC_DEF_RE``, the edge already exists)."""
+    fm = _FUNC_DEF_RE.match(line)
+    if fm is None:
+        return ""
+    kw = " ".join(fm.group("kind").split())
+    kind = "cls" if kw == "class" else "fn " + kw
+    return kind + " " + fm.group("fn")
 def _restore_fact_lines(before: str, after: str) -> str:
     """A destructive stage may not delete a protected fact line: any it lost goes back, verbatim,
     in original line order. A fact line that IS the whole input (a single-line JSON payload) is
@@ -1524,7 +1704,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
-               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))]
+               and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
+               and _restore_scope_represented(ln, scope_of, kept)]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
     # E12: protected outcome lines get the same treatment.
@@ -1546,7 +1727,9 @@ def _eq_assignment_line(ln: str) -> bool:
     return eq >= 0 and (colon < 0 or eq < colon)
 def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: int | None,
                       scored: Any = None, kept_ids: Any = None, min_savings_ratio: Any = None,
-                      original_text: Any = None, adapter_info: Any = None) -> str:
+                      original_text: Any = None, adapter_info: Any = None,
+                      non_evictable_lines: set[str] | None = None,
+                      restored_indices: list[int] | None = None) -> str:
     """Floor in selection: protected fact lines the render left out are appended as whole original
     lines — at most ``_FACT_FLOOR_MAX_LINES`` lines and ``_FACT_FLOOR_RATIO`` of the extract's
     character budget (of the unprotected extract's length when there is no explicit budget).
@@ -1559,7 +1742,9 @@ def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: 
     paid for by evicting the lowest-scored rendered lines first, so a borderline extract keeps its
     verdict instead of amplifying a small restore into a fail-open. Marker/adaptor lines (render
     output that never was an original line) are never eviction candidates; when nothing evictable
-    remains the append stands and the cost gate decides, exactly as before."""
+    remains the append stands and the cost gate decides, exactly as before.
+    ``non_evictable_lines`` names ANSI-stripped source rows whose exact byte
+    provenance must survive for later line-ending restoration."""
     kept = compressed.split("\n")
     orig_index = {ln: i for i, ln in enumerate(original_text.split("\n"))} if original_text else None
     orig_first_index = _first_line_index(original_text)
@@ -1612,13 +1797,20 @@ def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: 
     hit_terms = tuple(t.casefold() for t in raw_terms)
     marked = _marked_lines(kept)
     # ``line_headers`` is restore metadata, but the floor returns before using
-    # it when nothing is missing. The scope scans exist only for the veto.
+    # it when nothing is missing. ``scopes``/``confirmed_scopes`` feed the
+    # supersession veto; ``scope_of`` also gates bare restores, so it is built
+    # whenever marked lines exist or an assignment-shaped fact is absent.
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(original_text, line_headers) if original_text and marked else None
     confirmed_scopes = (_confirmed_settings_scopes([original_text])
                         if original_text is not None and marked else None)
+    needs_scope = bool(marked) or any(
+        f[3] not in compressed
+        and _ASSIGN_RE.match(re.sub(r"^\s*[-*+]\s+", "", f[3]).strip()) is not None
+        for f in facts
+    )
     scope_of = (_document_scopes(original_text, confirmed_scopes)
-                if original_text is not None and marked else None)
+                if original_text is not None and needs_scope else None)
     # A stale assignment kept outright — the head of a document is kept without
     # scoring, so a ``k = v1`` at line 2 could sit beside the later ``k = v2``
     # that redefines it — gets the same veto a restore would: only original
@@ -1671,6 +1863,7 @@ def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: 
         if f[3] not in compressed and not (marked and _fact_superseded_in(f[3], marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index))
         and not _fact_variant_present(f[3], kept, tuple(s for s in (f[1], f[2]) if s))
         and not _pair_kept(f)
+        and _restore_scope_represented(f[3], scope_of, kept)
     ]
     if not missing:
         return compressed
@@ -1741,6 +1934,8 @@ def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: 
             kept_fps.add(fp)
     if not chosen:
         return compressed
+    if restored_indices is not None:
+        restored_indices.extend(f[0] for f in sorted(chosen, key=lambda f: f[0]))
     if original_text and not line_headers:
         _line_scopes(original_text, line_headers)
     # Each restored setting goes back inside its own section — mid-document
@@ -1844,6 +2039,10 @@ def _apply_fact_floor(*, compressed: str, facts: Any, query: str, budget_chars: 
             and ln not in span_texts
             and not _OUTCOME_ERR_NEAR_RE.search(ln)
             and not _is_trust_risk_line(ln)
+            and (
+                non_evictable_lines is None
+                or strip_ansi(ln) not in non_evictable_lines
+            )
         ),
         key=lambda i: (line_score[rendered[i]], i),
     )

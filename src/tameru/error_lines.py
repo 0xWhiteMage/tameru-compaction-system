@@ -364,12 +364,39 @@ def _outcome_field_in_structure(ln: str, pos: int, end: int, in_brace: "bytearra
     return False
 
 
-def _outcome_strip_inert_counts(ln: str) -> str:
+def _outcome_strip_inert_counts(ln: str, *, literal_commas: bool = False) -> str:
     structure: "list[tuple[bytearray, bytearray] | None]" = [None]
+    quote_scan = [0, 0]
+
+    def comma_outside_quotes(end: int) -> bool:
+        # CSV doubles quotes inside a cell, so raw `"` parity tracks cell
+        # boundaries; a comma inside quotes is literal text, not a delimiter.
+        pos, parity = quote_scan
+        while pos < end:
+            if ln[pos] == '"':
+                parity ^= 1
+            pos += 1
+        quote_scan[0], quote_scan[1] = pos, parity
+        return parity == 0
 
     def repl(m: "re.Match[str]") -> str:
         if _OUTCOME_INERT_ERROR_COUNT_PLAIN_RE.match(ln, m.start()):
             return ""
+        # A comma the match consumed can be a delimited-field boundary: the
+        # inert value is complete when what follows is a single simple field
+        # that ends at the next delimiter or end of line (``beta,failures=false,200``).
+        # Prose continuations (``failures=false,retrying …`` or ``, retrying``)
+        # run into whitespace — or start with it — and never qualify. Inside a
+        # quoted CSV cell or a parsed field the comma is literal text, so it
+        # is never a boundary.
+        if m.group(0).rstrip().endswith(",") and not literal_commas and comma_outside_quotes(m.end()):
+            tail = ln[m.end():]
+            if tail and tail[0] not in " \t":
+                f = 0
+                while f < len(tail) and tail[f] not in " \t,":
+                    f += 1
+                if f and (f >= len(tail) or tail[f] == ","):
+                    return ""
         if structure[0] is None:
             structure[0] = _outcome_structure_map(ln)
         in_brace, in_tag, kind_at = structure[0]
@@ -380,7 +407,9 @@ def _outcome_strip_inert_counts(ln: str) -> str:
     return _OUTCOME_INERT_ERROR_COUNT_RE.sub(repl, ln)
 
 
-def _outcome_is_error_line(ln: str) -> bool:
+def _outcome_is_error_line(ln: str, *, literal_commas: bool = False) -> bool:
     if _outcome_is_frame_line(ln) or _outcome_is_doc_link_line(ln):
         return False
-    return _OUTCOME_ERR_ANY_RE.search(_outcome_strip_inert_counts(ln)) is not None
+    return _OUTCOME_ERR_ANY_RE.search(
+        _outcome_strip_inert_counts(ln, literal_commas=literal_commas)
+    ) is not None

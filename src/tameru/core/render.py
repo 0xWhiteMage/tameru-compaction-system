@@ -17,6 +17,7 @@ from ..analysis.terms import _extract_entities, _extract_terms
 from ..foundation.gap_kind import call_gap_marker, gap_accepts_kind
 from .classify import _is_frame_line
 from .fingerprints import _PROGRESS_RE, _log_fingerprint
+from .pins import _PIN_LINE_BREAK_RE
 from .preprocess.quotes import _GUTTER_RE, _SECTION_LIKE_RE, _toml_section_scope, _toml_string_repair
 from .segment import estimate_tokens
 from .selection import _FRAMES_FOLDED_RE
@@ -447,21 +448,13 @@ def _window_oversized_line(
     if pos < n:
         segs.append(mark(n - pos))
     return "".join(segs)
-def _render(
-    lines: list[str],
-    blocks: list[dict[str, Any]],
-    kept: set[int],
-    citations: bool = False,
-    reorder_best: bool = False,
-    gap_marker: Callable[[int, int], str] | None = None,
-    total_chars: int | None = None,
-    content_lines: list[str] | None = None,
-    query: str | None = None,
-) -> str:
-    chronological_blocks: list[dict[str, Any]] | None = None
-    block_starts: list[int] = []
+
+
+def _render_block_order(
+    blocks: list[dict[str, Any]], kept: set[int], reorder_best: bool
+) -> list[dict[str, Any]]:
+    """Kept blocks in the exact order ``_render`` emits them."""
     order = sorted((b for b in blocks if b["id"] in kept), key=lambda b: b["start"])
-    chronological = True
     if reorder_best and len(order) >= 3:
         # Lost-in-the-middle mitigation (LongLLMLingua / twotrim): models
         # attend hardest to window edges. Best-scoring block anchors the
@@ -487,7 +480,29 @@ def _render(
                 ))
                 emitted_groups.add(group)
         order = grouped_order
-        chronological = False
+    return order
+
+
+def _render(
+    lines: list[str],
+    blocks: list[dict[str, Any]],
+    kept: set[int],
+    citations: bool = False,
+    reorder_best: bool = False,
+    gap_marker: Callable[[int, int], str] | None = None,
+    total_chars: int | None = None,
+    content_lines: list[str] | None = None,
+    query: str | None = None,
+    source_indices: list[int | None] | None = None,
+) -> str:
+    if source_indices is not None:
+        source_indices.clear()
+    chronological_blocks: list[dict[str, Any]] | None = None
+    block_starts: list[int] = []
+    for block in blocks:
+        block.pop("render_end", None)
+    order = _render_block_order(blocks, kept, reorder_best)
+    chronological = not (reorder_best and len(order) >= 3)
     # v1.4.0 (E8): a caller-supplied gap marker replaces EVERY gap marker
     # (citations=False only): leading, internal and trailing. It is called as
     # gap_marker(omitted_chars, total_chars) with the length of the dropped
@@ -552,6 +567,16 @@ def _render(
 
     parts: list[str] = []
 
+    def _append_part(text: str, source_position: int | None = None) -> None:
+        parts.append(text)
+        if source_indices is not None:
+            source_indices.append(source_position)
+
+    def _extend_parts(seq: list[str], positions: list[int | None] | None = None) -> None:
+        parts.extend(seq)
+        if source_indices is not None:
+            source_indices.extend(positions if positions is not None else [None] * len(seq))
+
     def _will_emit(pos: int, upto: int) -> bool:
         # The header's own kept line still renders (a covered position is
         # emitted by its block, or an earlier overlapping one) — minting
@@ -580,7 +605,7 @@ def _render(
         for pos in chain:
             if pos in emitted_heads or _will_emit(pos, upto):
                 continue
-            parts.append(head_text[pos])
+            _append_part(head_text[pos], pos)
             emitted_heads.add(pos)
 
     # Lines the most recent _gap inlined verbatim: an emit_prefix on the
@@ -621,13 +646,15 @@ def _render(
         exactly as if the lines had flowed through the normal emit path."""
         if seq is None:
             return
+        positions: list[int | None] | None = None
         if seq is inlined_gap:
             _emit_scope(lo, upto)
+            positions = list(range(lo, hi))
             for i in range(lo, hi):
                 rendered_line_positions[i] = 1
                 if i in head_text and i not in orig_in_string:
                     emitted_heads.add(i)
-        parts.extend(seq)
+        _extend_parts(seq, positions)
 
     prev_end = -1
     for upto, b in enumerate(order):
@@ -677,7 +704,7 @@ def _render(
                     if len(dropped) > 8:
                         first = dropped[0]
                         last = dropped[-1]
-                        parts.append(
+                        _append_part(
                             f"[§run:{len(dropped)} blocks #{first['start']}–{last['end']} elided]"
                         )
                     else:
@@ -687,16 +714,16 @@ def _render(
                             if d.get("trust_risk") and not d.get("pinned"):
                                 # A block dropped as a suspected injection is
                                 # not quoted back into its citation stub.
-                                parts.append(f"[§{digest}] (flagged block withheld)")
+                                _append_part(f"[§{digest}] (flagged block withheld)")
                                 continue
                             head = d_text.split("\n", 1)[0][:60]
                             tail = d_text.rsplit("\n", 1)[-1][:60]
-                            parts.append(f'[§{digest}] "{head}"…"{tail}"')
+                            _append_part(f'[§{digest}] "{head}"…"{tail}"')
                 else:
                     # Citations would add more tokens than they save — use bare gap
-                    parts.append("[…]")
+                    _append_part("[…]")
             else:
-                parts.append("[…]")
+                _append_part("[…]")
         start, end = b["start"], b["end"]
         if chronological:
             start = max(start, prev_end + 1)
@@ -738,6 +765,8 @@ def _render(
                     end = j
                     break
                 j += 1
+        if end != b["end"]:
+            b["render_end"] = end
         # Verbatim regions are exempt from the oversized-line window: a pinned
         # block must come back byte-for-byte (the pin gate compares exact
         # source), and rewriting text inside an intact fence presents altered
@@ -791,12 +820,18 @@ def _render(
                     ):
                         emitted_heads.add(pos)
         _emit_scope(start, upto)
-        parts.extend(prefix_lines)
+        for prefix_line in prefix_lines:
+            prefix_pos: int | None = None
+            for pos in range(start - 1, -1, -1):
+                if lines[pos] == prefix_line:
+                    prefix_pos = pos
+                    break
+            _append_part(prefix_line, prefix_pos)
         if b.get("pinned"):
             _emit_scope(start, upto)
             for i in range(start, end + 1):
                 ln = lines[i]
-                parts.append(ln)
+                _append_part(ln, i)
                 if i not in orig_in_string and i in head_text:
                     emitted_heads.add(i)
         else:
@@ -807,20 +842,33 @@ def _render(
                 if in_fence is not None:
                     if _closes(in_fence, _fence_closer(ln)):
                         in_fence = None
-                    parts.append(ln)
+                    _append_part(ln, i)
                 elif m is not None:
                     in_fence = m
-                    parts.append(ln)
+                    _append_part(ln, i)
                 else:
                     if i not in orig_in_string:
                         _emit_scope(i, upto)
                         if i in head_text:
                             emitted_heads.add(i)
-                    parts.append(_bound(ln))
+                    _append_part(_bound(ln), i)
         prev_end = end
     if marker_fn is not None and chronological and parts and prev_end < len(lines) - 1:
         trail = _gap(prev_end + 1, len(lines))
         _emit_gap(prev_end + 1, len(lines), trail, len(order))
-    parts = _toml_string_repair(parts, orig_header_texts)
+    parts = _toml_string_repair(parts, orig_header_texts, source_indices)
+    if source_indices is not None:
+        flattened: list[int | None] = []
+        for part_index, (part, source_position) in enumerate(zip(parts, source_indices)):
+            row_count = 1 + sum(1 for _ in _PIN_LINE_BREAK_RE.finditer(part))
+            if part_index + 1 < len(parts) and part.endswith("\r"):
+                # The joiner's LF completes a trailing bare CR into one CRLF
+                # break rather than starting another row.
+                row_count -= 1
+            if source_position is None or row_count != 1:
+                flattened.extend([None] * row_count)
+            else:
+                flattened.append(source_position)
+        source_indices[:] = flattened
     return "\n".join(parts)
 _FLAGGED_BLOCK_WITHHELD = "[§] (flagged block withheld)"

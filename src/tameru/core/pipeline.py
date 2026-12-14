@@ -181,6 +181,7 @@ from .lexical_verify import (
     _verify_and_adjust_risk,
 )
 from .pins import (
+    _PIN_LINE_BREAK_RE,
     _PINNED_BLOCK_TEXTS,
     _apply_pins,
     _compute_confidence,
@@ -207,6 +208,7 @@ from .render import (
     _FLAGGED_BLOCK_WITHHELD,
     _inlines_short,
     _render,
+    _render_block_order,
     _span_chars,
 )
 from .restoration import (
@@ -4134,14 +4136,20 @@ def _score_select_render(
         selection=selection,
     )
 
+    render_source_indices: list[int | None] | None = (
+        [] if _uses_mixed_newlines(caller_text) else None
+    )
     compressed, kept, fail_open, risk, recall, structural_collapse_only = _render_and_check_recall(
         adapter_info=adapter_info, ambiguity_fail_open=ambiguity_fail_open, caller_text=caller_text,
         citations=citations, decision_cache=decision_cache, fail_open=fail_open,
         gap_marker=gap_marker, kept=kept, lines=lines, original_text=original_text, query=query,
         recall_base=recall_base, _reorder=_reorder, risk=risk, score_lines=score_lines,
-        scored=scored,
+        scored=scored, source_indices_out=render_source_indices,
     )
-    return scored, decision_cache, kept, fail_open, risk, selection, compressed, recall, structural_collapse_only
+    return (
+        scored, decision_cache, kept, fail_open, risk, selection, compressed,
+        recall, structural_collapse_only, render_source_indices,
+    )
 
 
 def _apply_cost_gates(
@@ -4276,10 +4284,25 @@ def _render_and_check_recall(
     _reorder: Any,
     risk: Any,
     score_lines: Any,
-    scored: Any) -> Any:
+    scored: Any,
+    source_indices_out: Any = None) -> Any:
     """Render the kept blocks (or restore the original when failing open), then widen the selection once if query entities were lost. Returns ``(compressed, kept, fail_open, risk, recall, structural_collapse_only)``."""
     collapsed = "\n".join(lines)
     structural_collapse_only = False
+    render_source_indices: list[int | None] | None = [] if source_indices_out is not None else None
+    rendered_from_selection = False
+
+    def render_selection() -> str:
+        nonlocal rendered_from_selection
+        out = _render(
+            lines, scored, kept, citations=citations, reorder_best=_reorder,
+            gap_marker=gap_marker, total_chars=len(caller_text),
+            content_lines=score_lines, query=query,
+            source_indices=render_source_indices,
+        )
+        rendered_from_selection = True
+        return out
+
     if fail_open:
         annotated_ids = {
             b["id"] for b in scored if b.get("trust_risk") and not b.get("pinned")
@@ -4288,11 +4311,7 @@ def _render_and_check_recall(
             # Restore ordinary data when uncertain, but never undo a block
             # annotation. Explicitly pinned blocks remain eligible.
             kept = {b["id"] for b in scored if b["id"] not in annotated_ids}
-            compressed = _render(
-                lines, scored, kept, citations=citations, reorder_best=_reorder,
-                gap_marker=gap_marker, total_chars=len(caller_text),
-                content_lines=score_lines, query=query,
-            )
+            compressed = render_selection()
             fail_open = False
             risk = "high"
         # Do not undo a useful structured collapse (repeated INFO lines).
@@ -4305,6 +4324,7 @@ def _render_and_check_recall(
         ):
             fail_open = False
             compressed = collapsed
+            rendered_from_selection = False
             kept = {b["id"] for b in scored}
             # v1.4.0 (E7): the query never selected anything here; what is
             # returned is the structural collapse alone (repeat folding,
@@ -4314,11 +4334,7 @@ def _render_and_check_recall(
             compressed = original_text
             kept = {b["id"] for b in scored}
     else:
-        compressed = _render(
-            lines, scored, kept, citations=citations, reorder_best=_reorder,
-            gap_marker=gap_marker, total_chars=len(caller_text),
-            content_lines=score_lines, query=query,
-        )
+        compressed = render_selection()
 
     if (adapter_info is not None and not fail_open
             and all(block["id"] in kept for block in scored)):
@@ -4336,11 +4352,7 @@ def _render_and_check_recall(
                 kept.add(b["id"])
         if decision_cache is not None:
             kept = _enforce_frozen_decisions(scored, kept)
-        compressed = _render(
-            lines, scored, kept, citations=citations, reorder_best=_reorder,
-            gap_marker=gap_marker, total_chars=len(caller_text),
-            content_lines=score_lines, query=query,
-        )
+        compressed = render_selection()
         recall = _entity_recall(recall_base, compressed, query or "")
         trust_risks = {
             b["id"]
@@ -4355,17 +4367,18 @@ def _render_and_check_recall(
             kept = {bid for bid in kept if bid not in trust_risks}
             if decision_cache is not None:
                 kept = _enforce_frozen_decisions(scored, kept)
-            compressed = _render(
-                lines, scored, kept, citations=citations, reorder_best=_reorder,
-                gap_marker=gap_marker, total_chars=len(caller_text),
-                content_lines=score_lines, query=query,
-            )
+            compressed = render_selection()
             risk = "high"
         elif recall < 0.5:
             compressed = original_text
+            rendered_from_selection = False
             fail_open = True
             risk = "high"
             kept = {b["id"] for b in scored}
+    if source_indices_out is not None:
+        source_indices_out.clear()
+        if rendered_from_selection and render_source_indices is not None:
+            source_indices_out.extend(render_source_indices)
     return compressed, kept, fail_open, risk, recall, structural_collapse_only
 
 
@@ -5181,6 +5194,293 @@ def _reuse_probe_or_none(
     return None
 
 
+def _uses_uniform_crlf(text: str) -> bool:
+    """Whether every line ending in ``text`` is CRLF."""
+    crlf = text.count("\r\n")
+    return crlf > 0 and text.count("\n") == crlf and text.count("\r") == crlf
+
+
+def _uses_mixed_newlines(text: str) -> bool:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    return (crlf > 0) + (lf > 0) + (cr > 0) > 1
+
+
+def _lines_with_endings(text: str) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _PIN_LINE_BREAK_RE.finditer(text):
+        lines.append((text[start:match.start()], match.group(0)))
+        start = match.end()
+    if start < len(text):
+        lines.append((text[start:], ""))
+    return lines
+
+
+def _collapsed_blank_source_indices(lines: list[str], source: str) -> list[int | None] | None:
+    """Source row indexes for ``lines`` when they are exactly blank-collapsed source rows."""
+    source_rows = _norm_newlines(strip_ansi(source)).split("\n")
+    # Paths that end in blank collapsing apply only row-preserving rewrites
+    # first; replay those rewrites so the indexes stay aligned.
+    compacted = _compact_progress_lines(source_rows)
+    row_variants = [compacted]
+    folded = _fold_repeated_sentences(compacted)
+    if folded != compacted:
+        row_variants.append(folded)
+
+    for rows in row_variants:
+        collapsed: list[str] = []
+        mapping: list[int | None] = []
+        blanks = 0
+        for source_index, line in enumerate(rows):
+            if not line.strip():
+                blanks += 1
+                if blanks > 1:
+                    continue
+            else:
+                blanks = 0
+            collapsed.append(line)
+            mapping.append(source_index)
+        if collapsed == lines:
+            return mapping
+    return None
+
+
+def _verbatim_subsequence_row_map(lines: list[str], source: str) -> list[int | None]:
+    """Map unchanged working rows to source rows in order; rewritten rows get ``None``."""
+    source_rows = _neutralize_forged_markers(
+        _norm_newlines(strip_ansi(source))
+    ).split("\n")
+    positions: dict[str, list[int]] = collections.defaultdict(list)
+    for index, row in enumerate(source_rows):
+        positions[row].append(index)
+    source_counts = collections.Counter(source_rows)
+    working_counts = collections.Counter(lines)
+    conflicting = {
+        line
+        for line, ending in _source_endings_by_line(_lines_with_endings(source)).items()
+        if ending is None
+    }
+    mapping: list[int | None] = []
+    cursor = 0
+    for line in lines:
+        candidates = positions.get(line, [])
+        at = bisect.bisect_left(candidates, cursor)
+        if at < len(candidates) and not (
+            line in conflicting and working_counts[line] != source_counts[line]
+        ):
+            found = candidates[at]
+            mapping.append(found)
+            cursor = found + 1
+        else:
+            mapping.append(None)
+    return mapping
+
+
+def _line_source_row_map(lines: list[str], source: str) -> tuple[list[int | None], int] | None:
+    """Working-row to source-row map when the rows are traceable."""
+    source_lines = _lines_with_endings(source)
+    source_count = len(source_lines)
+    trailing_empty = len(lines) == source_count + 1 and not lines[-1]
+    row_map: list[int | None] | None = None
+    if len(lines) == source_count or trailing_empty:
+        if all(
+            lines[index] == strip_ansi(source_lines[index][0])
+            for index in range(source_count)
+        ):
+            row_map = list(range(len(lines)))
+    if row_map is None:
+        row_map = _collapsed_blank_source_indices(lines, source)
+    if row_map is None:
+        row_map = _verbatim_subsequence_row_map(lines, source)
+    return row_map, source_count
+
+
+def _kept_source_indices(
+    lines: list[str],
+    source: str,
+    scored: list[dict[str, Any]] | None,
+    kept: set[int],
+    emitted_blocks: list[dict[str, Any]] | None = None,
+) -> list[int] | None:
+    """Original row indexes emitted from kept blocks when their source rows are traceable."""
+    if scored is None:
+        return None
+    mapped = _line_source_row_map(lines, source)
+    if mapped is None:
+        return None
+    row_map, source_count = mapped
+    indices: list[int] = []
+    seen: set[int] = set()
+    block_order = emitted_blocks if emitted_blocks is not None else sorted(scored, key=lambda item: item["start"])
+    for block in block_order:
+        if block["id"] not in kept:
+            continue
+        end = block.get("render_end", block["end"])
+        for index in range(block["start"], end + 1):
+            if index >= len(row_map):
+                continue
+            source_index = row_map[index]
+            if source_index is not None and source_index < source_count and source_index not in seen:
+                seen.add(source_index)
+                indices.append(source_index)
+    return indices
+
+
+def _source_endings_by_line(source_lines: list[tuple[str, str]]) -> dict[str, str | None]:
+    """Line ending by ANSI-stripped text; ``None`` when repeats conflict."""
+    endings: dict[str, str | None] = {}
+    for content, ending in source_lines:
+        key = strip_ansi(content)
+        if key not in endings:
+            endings[key] = ending
+        elif endings[key] != ending:
+            endings[key] = None
+    return endings
+
+
+def _protected_row_source_indices(protected_lines: list[str], source: str) -> list[int | None]:
+    """Map protected working rows back to source rows after whole-row filtering."""
+    source_rows = _neutralize_forged_markers(
+        _norm_newlines(strip_ansi(source))
+    ).split("\n")
+    mapping: list[int | None] = []
+    cursor = 0
+    for row in protected_lines:
+        found: int | None = None
+        while cursor < len(source_rows):
+            index = cursor
+            cursor += 1
+            if source_rows[index] == row:
+                found = index
+                break
+        mapping.append(found)
+    return mapping
+
+
+def _inserted_indices_in_output(
+    output: str,
+    source_lines: list[tuple[str, str]],
+    added_indices: list[int],
+    candidate_mask: list[bool] | None = None,
+) -> list[int | None]:
+    """Output-line source indexes for original rows inserted by the fact floor.
+
+    A floor candidate is chosen only when its exact text is absent from the
+    pre-floor extract, so every matching output row is one of those inserts.
+    """
+    output_lines = _PIN_LINE_BREAK_RE.split(output)
+    added_by_key: dict[str, list[int]] = collections.defaultdict(list)
+    for source_index in added_indices:
+        if source_index < len(source_lines):
+            added_by_key[strip_ansi(source_lines[source_index][0])].append(source_index)
+    output_indices: list[int | None] = [None] * len(output_lines)
+    for position, content in enumerate(output_lines):
+        if candidate_mask is not None and (
+            position >= len(candidate_mask) or not candidate_mask[position]
+        ):
+            continue
+        key = strip_ansi(content)
+        if added_by_key.get(key):
+            output_indices[position] = added_by_key[key].pop(0)
+    return output_indices
+
+
+def _positions_after_ordered_insert(
+    before_lines: list[str],
+    before_positions: list[int | None],
+    after_lines: list[str],
+) -> tuple[list[int | None], list[bool]]:
+    """Positions after line insertion when every prior line survives in order.
+
+    Any deletion or reorder makes the alignment uncertain, so all inherited
+    positions are dropped rather than guessed; inserted-row positions can
+    still be overlaid exactly by the fact-floor scan.
+    """
+    aligned: list[int | None] = [None] * len(after_lines)
+    matched = [False] * len(after_lines)
+    if len(before_lines) != len(before_positions):
+        return aligned, matched
+    cursor = 0
+    for position, line in enumerate(after_lines):
+        if cursor < len(before_lines) and line == before_lines[cursor]:
+            aligned[position] = before_positions[cursor]
+            matched[position] = True
+            cursor += 1
+    if cursor != len(before_lines):
+        return [None] * len(after_lines), [False] * len(after_lines)
+    return aligned, matched
+
+
+def _restore_source_line_endings(
+    output: str,
+    source: str,
+    preferred_indices: list[int] | None = None,
+    output_indices: list[int | None] | None = None,
+) -> str:
+    """Restore each recognizable output line's own source ending.
+
+    Engine-written lines have no source counterpart and keep the ending the
+    renderer already gave them. Repeated source lines with conflicting endings
+    are ambiguous, so only complete emission-order provenance or unambiguous
+    endings are restored."""
+    source_lines = _lines_with_endings(source)
+    output_lines = _lines_with_endings(output)
+    if not source_lines or not output_lines:
+        return output
+    endings = _source_endings_by_line(source_lines)
+    preferred_positions: dict[str, list[int]] = collections.defaultdict(list)
+    if preferred_indices is not None:
+        for pref_index in preferred_indices:
+            preferred_positions[strip_ansi(source_lines[pref_index][0])].append(pref_index)
+    output_counts = collections.Counter(strip_ansi(content) for content, _ in output_lines)
+    positional_counts: collections.Counter[str] = collections.Counter()
+    unpositioned_counts: collections.Counter[str] = collections.Counter()
+    if output_indices is not None:
+        for position in range(len(output_lines)):
+            source_index = (
+                output_indices[position] if position < len(output_indices) else None
+            )
+            key = strip_ansi(output_lines[position][0])
+            if source_index is not None and source_index < len(source_lines):
+                positional_counts[key] += 1
+            else:
+                unpositioned_counts[key] += 1
+    preferred_offsets: dict[str, int] = {}
+    restored: list[str] = []
+    for output_index, (content, current_ending) in enumerate(output_lines):
+        ending: str | None = None
+        key = strip_ansi(content)
+        if output_indices is not None and output_index < len(output_indices):
+            source_index = output_indices[output_index]
+            if source_index is not None and source_index < len(source_lines):
+                ending = source_lines[source_index][1]
+        preferred = preferred_positions.get(key, [])
+        at = preferred_offsets.get(key, 0)
+        if (
+            ending is None
+            and not unpositioned_counts[key]
+            and len(preferred) == output_counts[key] - positional_counts[key]
+            and at < len(preferred)
+        ):
+            source_index = preferred[at]
+            ending = source_lines[source_index][1]
+            preferred_offsets[key] = at + 1
+        if ending is None:
+            # Without kept-row provenance, a repeated line with conflicting
+            # endings is ambiguous. Guessing by occurrence order can copy a
+            # newline into the wrong physical record; keep the renderer's
+            # ending instead. Unambiguous repeats still resolve here.
+            ending = endings.get(key)
+        if ending is None or (not ending and output_index + 1 < len(output_lines)):
+            # Only the final output line may borrow an unterminated source
+            # ending; anywhere else it would fuse two output rows.
+            ending = current_ending
+        restored.append(content + ending)
+    return "".join(restored)
+
+
 def _compress_context_impl(
     context: str,
     query: str | Iterable[str],
@@ -5518,6 +5818,11 @@ def _compress_context_impl(
     # One split shared by both protection passes (S7): the fact memo and the break
     # scan each used to split the same text — a second line-objects copy at 1M.
     protected_lines = protected_source.split("\n")
+    newline_protected_row_map = (
+        _protected_row_source_indices(protected_lines, caller_text)
+        if _uses_mixed_newlines(caller_text)
+        else None
+    )
     n_protected_chars = len(protected_source)
     fact_lines, fact_dense = (
         _fact_summary_lines(protected_lines)
@@ -5603,6 +5908,15 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+    # Plain CRLF input is scanned in a normalized LF shadow, but extracted
+    # lines are caller source text. Re-emit successful extracts with the
+    # caller's uniform newline convention instead of silently transliterating
+    # them to LF. Wrapped JSON payloads are excluded because decoding `\n`
+    # escapes can introduce semantic LF characters that were never CRLF line
+    # endings in the serialized caller text. Decide only after artifact
+    # cleanup has had a chance to recover an envelope hidden behind noise.
+    plain_source_output = not pin_payload.wrapped and not tool_payload.wrapped
+    preserve_crlf_output = plain_source_output and _uses_uniform_crlf(caller_text)
     # JSON-decoded control bytes are payload text too: the outer strip ran before
     # decoding, when they were still spelled ``\u001b``. Keep the working copy in
     # the same ANSI-free spelling plain tool output already uses.
@@ -5809,6 +6123,7 @@ def _compress_context_impl(
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,
             requested_mode=requested_mode, strategy=strategy,
         )
+    render_source_indices: list[int | None] | None = None
     if structural_exit:
         # 1.10.0 early exit: the objective is empty, filler or absent from the text and the structural fold
         # already clears min_savings_ratio, so scoring cannot add anything: the fold IS the result.
@@ -5822,7 +6137,7 @@ def _compress_context_impl(
         compressed, recall, structural_collapse_only = "\n".join(lines), 1.0, True
     else:
         (scored, decision_cache, kept, fail_open, risk, selection, compressed, recall,
-         structural_collapse_only) = _score_select_render(
+         structural_collapse_only, render_source_indices) = _score_select_render(
             adapter_info=adapter_info, ambiguity_fail_open=ambiguity_fail_open, blocks=blocks,
             budget_ratio=budget_ratio, caller_text=caller_text, citations=citations, code_hint=code_hint,
             content_type=content_type, decision_cache=decision_cache, degraded=degraded,
@@ -5840,6 +6155,50 @@ def _compress_context_impl(
     # the selection go back as whole original lines. A fact line that never reached `lines` (a stage
     # outside the S5 exemptions removed it — e.g. the env-dump reducer stripping a secret-keyed
     # assignment) is not restored: the floor fixes selection losses, never safety deletions.
+    non_evictable_lines: set[str] | None = None
+    newline_source_lines: list[tuple[str, str]] | None = None
+    newline_preferred_indices: list[int] | None = None
+    newline_output_indices: list[int | None] | None = None
+    if plain_source_output and _uses_mixed_newlines(caller_text):
+        newline_source_lines = _lines_with_endings(caller_text)
+        source_endings = _source_endings_by_line(newline_source_lines)
+        non_evictable_lines = {
+            line for line, ending in source_endings.items() if ending is None
+        }
+        if render_source_indices is not None:
+            mapped_rows = _line_source_row_map(lines, caller_text)
+            if mapped_rows is not None:
+                row_map, source_count = mapped_rows
+                newline_output_indices = []
+                for row_index in render_source_indices:
+                    source_index = (
+                        row_map[row_index]
+                        if row_index is not None and row_index < len(row_map)
+                        else None
+                    )
+                    newline_output_indices.append(
+                        source_index
+                        if source_index is not None and source_index < source_count
+                        else None
+                    )
+                newline_preferred_indices = [
+                    source_index
+                    for source_index in newline_output_indices
+                    if source_index is not None
+                ]
+        if newline_preferred_indices is None:
+            newline_preferred_indices = _kept_source_indices(
+                lines,
+                caller_text,
+                scored,
+                kept,
+                _render_block_order(
+                    scored,
+                    kept,
+                    bool(reorder_best) and adapter_info is None and not structural_collapse_only,
+                ),
+            )
+
     # Never on a fail-open (the floor alone never decides the verdict): the cost gates below still
     # judge the result, so an extract plus the floor that misses min_savings_ratio fails open under
     # the existing rule.
@@ -5867,12 +6226,50 @@ def _compress_context_impl(
         ]
         if floor_pool:
             budget_chars = int(budget_ratio * len(caller_text)) if budget_ratio else None
+            before_floor = compressed
+            restored_source_indices: list[int] = []
             compressed = _apply_fact_floor(
                 compressed=compressed, facts=floor_pool, query=query or "",  # type: ignore[arg-type]
                 budget_chars=budget_chars, scored=scored, kept_ids=kept,
                 min_savings_ratio=min_savings_ratio, original_text=original_text,
-                adapter_info=adapter_info,
+                adapter_info=adapter_info, non_evictable_lines=non_evictable_lines,
+                restored_indices=restored_source_indices,
             )
+            if (
+                compressed != before_floor
+                and newline_source_lines is not None
+            ):
+                if newline_protected_row_map is not None:
+                    mapped_source_indices: list[int] = []
+                    for row_index in restored_source_indices:
+                        if row_index >= len(newline_protected_row_map):
+                            continue
+                        source_index = newline_protected_row_map[row_index]
+                        if source_index is not None:
+                            mapped_source_indices.append(source_index)
+                    restored_source_indices = mapped_source_indices
+                if newline_output_indices is not None:
+                    aligned, matched = _positions_after_ordered_insert(
+                        _PIN_LINE_BREAK_RE.split(before_floor),
+                        newline_output_indices,
+                        _PIN_LINE_BREAK_RE.split(compressed),
+                    )
+                    inserted_indices = _inserted_indices_in_output(
+                        compressed,
+                        newline_source_lines,
+                        restored_source_indices,
+                        [not was_matched for was_matched in matched],
+                    )
+                    newline_output_indices = [
+                        inserted if inserted is not None else inherited
+                        for inherited, inserted in zip(aligned, inserted_indices)
+                    ]
+                else:
+                    newline_output_indices = _inserted_indices_in_output(
+                        compressed,
+                        newline_source_lines,
+                        restored_source_indices,
+                    )
 
     # v1.4.0 (E3): for content routed as a log, report how many level-tagged
     # error fingerprints survive. The engine keeps one exemplar per
@@ -5895,6 +6292,8 @@ def _compress_context_impl(
     body_empty = not compressed.strip()
     if tool_meta_line and not fail_open:
         compressed = tool_meta_line + compressed
+        if newline_output_indices is not None:
+            newline_output_indices = [None, *newline_output_indices]
 
     original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall = _apply_cost_gates(
         adapter_info=adapter_info, caller_text=caller_text, compressed=compressed,
@@ -5922,12 +6321,28 @@ def _compress_context_impl(
         scored=scored, secret_in_input=secret_in_input, source_pin_loss=source_pin_loss,
         structural_collapse_only=structural_collapse_only,
     )
+    if plain_source_output and not fail_open and _uses_mixed_newlines(caller_text):
+        compressed = _restore_source_line_endings(
+            compressed,
+            caller_text,
+            newline_preferred_indices,
+            newline_output_indices,
+        )
     result_text, ccr_info, compressed, kept, fail_open, risk, cache_applied, line_keep = _finalize_result_text_and_ccr(
         _ccr_defer=_ccr_defer, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
         ccr_dir=ccr_dir, compressed=compressed, fail_open=fail_open, kept=kept, line_keep=line_keep,
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
+    if not fail_open and result_text.rsplit("\n", 1)[-1].startswith("\x1e"):
+        # RFC 7464 terminates every JSON text sequence record with LF,
+        # including the last retained one; line rendering drops it, and
+        # `jq --seq` would read a final top-level number as truncated.
+        result_text += "\n"
+    if preserve_crlf_output and not fail_open:
+        # Custom markers and cache framing can already carry CRLF. Convert
+        # only bare LF endings; blindly prefixing every LF doubles the CR.
+        result_text = re.sub(r"(?<!\r)\n", "\r\n", result_text)
 
     kept_tokens = estimate_tokens(result_text)
     keep_ratio = kept_tokens / max(1, original_tokens)

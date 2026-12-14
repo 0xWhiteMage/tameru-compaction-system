@@ -58,6 +58,22 @@ def test_code_expressions_are_not_unquoted_secrets():
         assert not contains_secret(text), text
 
 
+def test_semicolon_delimited_code_references_are_not_secrets():
+    """``;`` terminates a code reference exactly like ``,`` ``)`` ``]``
+    ``}`` do — ``api_key = fallback_api_key;`` names a variable, not a
+    credential."""
+    for text in (
+        "api_key = fallback_api_key;",
+        "const api_key = settings.service_api_key;",
+        "password = vault.get_password();",
+        "api_secret = self.config.service_secret_key;",
+    ):
+        assert not contains_secret(text), text
+    # a literal credential sharing the line still redacts
+    assert contains_secret(
+        "api_key = fallback_api_key; DB_PASSWORD=Xk9-2mQ_vL8+pR4/zT6=")
+
+
 def test_unquoted_credentials_with_punctuation_still_match():
     assert contains_secret("password=p@ss!word#2024xyz")
     assert contains_secret("DB_PASSWORD=Xk9-2mQ_vL8+pR4/zT6=")
@@ -104,6 +120,40 @@ def test_the_line_anchored_assignments_stay_linear():
         started = time.perf_counter()
         contains_secret(text)
         assert time.perf_counter() - started < 2.0
+
+
+def test_yaml_and_env_lines_with_trailing_comments_and_key_decorations_match():
+    """The line-anchored rules used to require the value to reach end of
+    line, so a ``#`` comment, a ``- `` sequence marker, quotes or
+    whitespace before the colon made an unquoted YAML password invisible
+    to both the general rule (snake_case values are code-shaped) and the
+    YAML safety net."""
+    for text in (
+        "password: correct_horse_battery_staple # rotate quarterly",
+        "db_password: correct_horse_battery_staple # comment",
+        "- password: correct_horse_battery_staple",
+        "  - db_password: correct_horse_battery_staple # rotate",
+        "password : correct_horse_battery_staple",
+        '"password": correct_horse_battery_staple',
+        "'password': correct_horse_battery_staple",
+        "DB_PASSWORD=correct_horse_battery_staple # trailing note",
+        "export DB_PASSWORD=correct_horse_battery_staple # comment",
+        "users:\n  - name: bob\n    password: correct_horse_battery_staple # c",
+    ):
+        assert contains_secret(text), text
+
+
+def test_decorated_yaml_lines_keep_the_code_exclusions():
+    for text in (
+        "api_key: pydantic.types.SecretStr # annotation",
+        "api_key: foo.bar.baz # note",
+        "password: correct_horse_battery_staple,",
+        "* password: correct_horse_battery_staple",
+        "# password: correct_horse_battery_staple",
+        "note: password: correct_horse_battery_staple",
+        "db_password: ${DB_PASSWORD_FROM_ENV} # from vault",
+    ):
+        assert not contains_secret(text), text
 
 
 def test_database_aliases_short_literals_and_pgpass_are_screened():

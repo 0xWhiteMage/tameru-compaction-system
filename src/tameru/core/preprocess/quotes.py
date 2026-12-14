@@ -381,12 +381,22 @@ def _advance_triple_state(ln: str, inside_basic: bool, inside_literal: bool) -> 
 
 _CITATION_SHAPE_RE = re.compile(r"\[§[0-9a-f]{0,16}\]\s")
 
-def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
+def _toml_string_repair(
+    parts: list[str],
+    header_texts: set[str],
+    source_positions: list[int | None] | None = None,
+) -> list[str]:
     """Close a multiline TOML string whose closer was dropped with the
     lines around it. Emitted while still inside one, a section header or
     gap marker would be swallowed as string content — so the closer goes
     out first. A string still open at the end is closed there."""
     out: list[str] = []
+    out_positions: list[int | None] = []
+
+    def append_part(line: str, index: int | None = None) -> None:
+        out.append(line)
+        out_positions.append(source_positions[index] if source_positions is not None and index is not None else None)
+
     inside_basic = inside_literal = False
     in_fence = False
     in_s_fence = False
@@ -443,7 +453,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         sv = ln.strip()
         if not in_s and sv.startswith("```"):
             in_fence = not in_fence
-            out.append(ln)
+            append_part(ln, i)
             continue
         scan_suppressed = False
         if sv.startswith("[§"):
@@ -451,7 +461,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                 # Citation annotations embed quoted content verbatim —
                 # their quote runs are not TOML delimiters, so the line is
                 # emitted untouched and never scanned.
-                out.append(ln)
+                append_part(ln, i)
                 continue
             # Inside a multiline string the shape means something else
             # entirely: a source content line may genuinely start with
@@ -465,7 +475,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
         if in_fence:
             # Fenced code is kept verbatim — a """/''' or a header-shaped
             # line inside it is code content, never TOML syntax.
-            out.append(ln)
+            append_part(ln, i)
             continue
         if in_s and sv.startswith("```"):
             # A Markdown fence *inside* a TOML string is content too:
@@ -506,6 +516,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
             # before the first such run so the extract still parses.
             at = out_pos[hazard_at] if hazard_at >= 0 else len(out)
             out.insert(at, delim)
+            out_positions.insert(at, None)
             # Re-sync the scan with the mutated reality: the minted closer
             # ends the string before the hazard line, so everything from
             # there on is fresh code — re-scan it or later delimiters of
@@ -526,7 +537,7 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
                 if not hb and (inside_basic or inside_literal) and str_start < 0:
                     str_start = k
             in_s = False
-        out.append(ln)
+        append_part(ln, i)
         if scan_suppressed:
             # The annotation's quoted fragments are text — advancing the
             # delimiter scan over them would toggle phantom string state.
@@ -545,9 +556,11 @@ def _toml_string_repair(parts: list[str], header_texts: set[str]) -> list[str]:
             if str_start < 0:
                 str_start = i
     if inside_basic:
-        out.append('"""')
+        append_part('"""')
     elif inside_literal:
-        out.append("'''")
+        append_part("'''")
+    if source_positions is not None:
+        source_positions[:] = out_positions
     return out
 
 def _triple_quoted_lines(text: str) -> set[str]:

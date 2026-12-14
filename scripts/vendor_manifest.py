@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -331,9 +332,11 @@ def verify_tree(target: Path, manifest, *,
                 denylist: list[dict] | None = None) -> list[str]:
     """Strict parity of a vendored directory against a manifest.
 
-    Reports missing files, content drift, unexpected files, symlinks and a
-    doctored manifest digest. ``__pycache__`` subtrees and ``*.pyc`` files are
-    runtime artifacts, not vendored content, and are ignored.
+    Reports missing files — including recorded host-owned files, which must
+    exist as regular non-symlink files even though their contents stay out of
+    digest parity — content drift, unexpected files, symlinks and a doctored
+    manifest digest. ``__pycache__`` subtrees and ``*.pyc`` files are runtime
+    artifacts, not vendored content, and are ignored.
     """
     target = Path(target)
     problems = validate_manifest(manifest)
@@ -363,8 +366,7 @@ def verify_tree(target: Path, manifest, *,
     for entry in manifest.get("files", []):
         rel = entry["path"]
         listed_paths.add(rel)
-        if entry.get("owner", "engine") != "engine":
-            continue  # host-owned: recorded, never digest-compared
+        owner = entry.get("owner", "engine")
         p = target / rel
         if not _inside(target, p):
             problems.append(f"unsafe:    {rel} resolves outside the target")
@@ -375,6 +377,8 @@ def verify_tree(target: Path, manifest, *,
         if not p.is_file():
             problems.append(f"missing:   {rel} (manifest file absent from target)")
             continue
+        if owner != "engine":
+            continue  # host-owned: presence proven above; contents stay out of parity
         payload = _lf_bytes(p)
         if len(payload) != entry["size"] or \
                 hashlib.sha256(payload).hexdigest() != entry["sha256"]:
@@ -551,14 +555,86 @@ def _git_lines(repo_root: Path, *args: str) -> list[str] | None:
 
 
 # Paths whose state decides whether working-tree bytes can be attributed to a
-# commit: the export tree itself, the travelling repository files and the
-# version metadata that lands in the manifest header.
-_EXPORT_DIRTY_SCOPES = ("src/tameru", "LICENSE", "NOTICE", "pyproject.toml")
+# commit: the export tree itself, the travelling repository files, the version
+# metadata that lands in the manifest header, and the generation inputs whose
+# bytes shape the output — this generator and the recall list it embeds.
+# ``.gitignore`` is included because it defines which files the ignored-input
+# check below can see.
+_EXPORT_DIRTY_SCOPES = (
+    "src/tameru", "LICENSE", "NOTICE", "pyproject.toml", ".gitignore",
+    "scripts/vendor_manifest.py", "scripts/vendor_denylist.json",
+)
 
 
-def export_dirty_lines(repo_root: Path) -> list[str] | None:
-    """git status lines inside the export scopes; None when git cannot answer."""
-    return _git_lines(repo_root, "status", "--porcelain", "--", *_EXPORT_DIRTY_SCOPES)
+def export_dirty_lines(repo_root: Path,
+                       scopes: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
+    """git status lines inside the generation scopes; None when git cannot answer."""
+    return _git_lines(repo_root, "status", "--porcelain", "--untracked-files=all",
+                      "--", *(scopes if scopes is not None else _EXPORT_DIRTY_SCOPES))
+
+
+def export_ignored_lines(repo_root: Path,
+                         scopes: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
+    """Ignored untracked files inside the generation scopes.
+
+    ``git status`` never reports ignored paths, but ``upstream_files`` walks the
+    working tree with ``rglob`` and would happily hash an ignored exportable
+    file — the unreproducible-attribution gap the cleanliness proof exists to
+    close. Returns repo-relative paths, or None when git cannot answer.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z", "--others", "--ignored",
+             "--exclude-standard", "--",
+             *(scopes if scopes is not None else _EXPORT_DIRTY_SCOPES)],
+            capture_output=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    # ``-z`` emits raw NUL-separated paths: ``core.quotePath`` quoting of
+    # non-ASCII names never applies, so ``os.fsdecode`` restores the real
+    # repo-relative spelling the working-tree walk will see.
+    return [os.fsdecode(part) for part in out.stdout.split(b"\0") if part.strip()]
+
+
+def _ignored_affects_generation(repo_rel: str) -> bool:
+    """Whether an ignored untracked path can change generated manifest bytes.
+
+    Under ``src/tameru`` only exportable suffixes matter (``.py``/``.json``
+    outside dot-directories and ``__pycache__``); the root ``__init__.py`` is
+    generation-affecting through the version read even though it is not
+    exported, so every ``.py``/``.json`` candidate is treated as affecting.
+    Every other scope is a single file that always affects output.
+    """
+    parts = repo_rel.split("/")
+    if len(parts) > 2 and parts[0] == "src" and parts[1] == "tameru":
+        if any(part.startswith(".") or part == "__pycache__" for part in parts[2:]):
+            return False
+        return Path(repo_rel).suffix in (".py", ".json")
+    return True
+
+
+def _in_repo_scopes(repo_root: Path, *paths: Path | None) -> list[str]:
+    """Repo-relative POSIX paths for caller-supplied inputs inside the checkout.
+
+    Inputs outside the repository (``--src`` trees, external denylist or
+    module-map files) are declared non-git inputs, like ``--commit`` labels:
+    their bytes are the caller's responsibility, not the commit's.
+    """
+    root = repo_root.resolve()
+    out: list[str] = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            rel = path.resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel not in out:
+            out.append(rel)
+    return out
 
 
 def describe_provenance(repo_root: Path = REPO_ROOT) -> str | None:
@@ -621,7 +697,12 @@ def _cmd_generate(args) -> int:
                   f"but HEAD is {head[:12]}; check out the target commit first "
                   "or pass --src for non-git input", file=sys.stderr)
             return 2
-        dirty = export_dirty_lines(repo_root)
+        explicit_scopes = set(_in_repo_scopes(
+            repo_root, Path(args.denylist),
+            Path(args.module_map) if args.module_map else None))
+        scopes = list(_EXPORT_DIRTY_SCOPES) + [
+            s for s in explicit_scopes if s not in _EXPORT_DIRTY_SCOPES]
+        dirty = export_dirty_lines(repo_root, scopes)
         if dirty is None:
             print("error: git status failed inside the checkout; cannot verify the "
                   "export tree is clean", file=sys.stderr)
@@ -631,6 +712,23 @@ def _cmd_generate(args) -> int:
                   "commit or remove them before generating a manifest:",
                   file=sys.stderr)
             for line in dirty[:10]:
+                print(f"  {line}", file=sys.stderr)
+            return 2
+        ignored = export_ignored_lines(repo_root, scopes)
+        if ignored is None:
+            print("error: git ls-files failed inside the checkout; cannot verify "
+                  "ignored generation inputs", file=sys.stderr)
+            return 2
+        # An explicitly named input is generation-affecting by declaration:
+        # even an ignored path the suffix rules would wave through (a dot
+        # directory under ``src/tameru``) must refuse, because its bytes are
+        # stamped into the manifest.
+        affecting = [line for line in ignored
+                     if line in explicit_scopes or _ignored_affects_generation(line)]
+        if affecting:
+            print("error: ignored files that can change the manifest are present; "
+                  "track or remove them before generating:", file=sys.stderr)
+            for line in affecting[:10]:
                 print(f"  {line}", file=sys.stderr)
             return 2
     provenance = args.provenance

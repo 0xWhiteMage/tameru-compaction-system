@@ -44,6 +44,20 @@ def test_negative_and_float_values_rejected():
         obs(value=1.5)  # type: ignore[arg-type]
 
 
+def test_boolean_is_not_an_integer_value():
+    for bad in (True, False):
+        with pytest.raises(ObservationError):
+            obs(value=bad)  # type: ignore[arg-type]
+
+
+def test_config_digest_bounded_identifier():
+    for bad in ("", None, 42, "x" * 129, "has space", "line\nbreak", "tab\there"):
+        with pytest.raises(ObservationError):
+            obs(cfg=bad)  # type: ignore[arg-type]
+    obs(cfg="a" * 128)   # boundary length is allowed
+    obs(cfg="rotated-v2.1")
+
+
 def test_estimate_source_never_verified_trust():
     with pytest.raises(ObservationError):
         obs(source="estimate", trust="verified")
@@ -89,9 +103,55 @@ def test_config_digest_reset_breaks_continuity():
 def test_stale_observation_does_not_extend_continuity():
     w = ObservationWindow.fresh("cfg", ttl_s=60)
     w = w.ingest(obs(value=500, clock=1000.0))
-    # observation far older than TTL relative to newest clock: fresh baseline
+    # observation far older than TTL relative to newest clock: continuity-inert
     w2 = w.ingest(obs(value=100, clock=1000.0 - 3600))
+    assert w2 is w
+    assert w2.last_values[("cache_read_tokens", "provider_usage_field")] == 500
+    assert w2.last_clock == 1000.0
+
+
+def test_estimate_with_new_digest_cannot_reset_continuity():
+    w = ObservationWindow.fresh("cfg", ttl_s=60).ingest(obs(value=100, clock=1.0))
+    # a labelled estimate carrying a rotated digest must not reset the window
+    w2 = w.ingest(obs(value=5, clock=2.0, cfg="rotated", trust="estimate"))
+    assert w2 is w
+    assert w2.config_digest == "cfg"
     assert w2.last_values[("cache_read_tokens", "provider_usage_field")] == 100
+    # estimate source is equally inert even under a non-estimate trust label
+    w3 = w.ingest(obs(value=7, clock=2.0, cfg="rotated", source="estimate",
+                      trust="host_reported"))
+    assert w3 is w
+    # a real rotation still resets — but only via an authoritative reading
+    w4 = w.ingest(obs(value=5, clock=2.0, cfg="rotated"))
+    assert w4.config_digest == "rotated"
+    assert w4.last_values[("cache_read_tokens", "provider_usage_field")] == 5
+
+
+def test_estimated_counter_value_never_rewrites_baseline():
+    w = ObservationWindow.fresh("cfg", ttl_s=60).ingest(obs(value=100, clock=1.0))
+    # an estimate far above the baseline must not advance it — and a lower
+    # estimate must not trip the forged-counter check either
+    assert w.ingest(obs(value=9999, clock=2.0, trust="estimate")) is w
+    assert w.ingest(obs(value=1, clock=2.0, trust="estimate")) is w
+    assert w.ingest(obs(value=50, clock=2.0, source="estimate",
+                        trust="host_reported")) is w
+    assert w.last_values[("cache_read_tokens", "provider_usage_field")] == 100
+    # the true baseline still governs: a real decrease is forged
+    with pytest.raises(ForgedCounterError):
+        w.ingest(obs(value=80, clock=3.0))
+
+
+def test_stale_replay_then_current_decrease_still_forged():
+    w = ObservationWindow.fresh("cfg", ttl_s=60)
+    w = w.ingest(obs(value=500, clock=1000.0))
+    # replaying an old low reading must not lower the baseline it compares to
+    w2 = w.ingest(obs(value=100, clock=1000.0 - 3600))
+    assert w2 is w
+    with pytest.raises(ForgedCounterError):
+        w2.ingest(obs(value=400, clock=1001.0))  # 400 < true baseline 500
+    # and a genuine advance still commits
+    w3 = w2.ingest(obs(value=600, clock=1001.0))
+    assert w3.last_values[("cache_read_tokens", "provider_usage_field")] == 600
 
 
 def test_untrusted_never_mutates_window():
