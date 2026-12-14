@@ -220,6 +220,10 @@ class SimulatedDurableStore(MemoryStore):
 
     def _restore_blob(self, doc: dict[str, Any]) -> None:
         pol = doc["policy"]
+        bound_keys = set(doc.get("source_keys") or ())
+        legacy_key = doc.get("source_key")
+        if legacy_key:
+            bound_keys.add(legacy_key)
         rec = _BlobRec(
             ref_id=doc["ref_id"], scope_id=doc["scope_id"],
             tenant=doc["tenant"], branch=doc["branch"], digest=doc["digest"],
@@ -233,13 +237,21 @@ class SimulatedDurableStore(MemoryStore):
                 source_key=pol["source_key"],
             ),
             created_at=doc["created_at"], grace_until=doc["grace_until"],
-            expires_at=doc["expires_at"], source_key=doc["source_key"],
+            expires_at=doc["expires_at"], source_keys=bound_keys,
         )
+        # A blob frame can rewrite an existing ref (policy merge, source-key
+        # bind, resurrection): commit-reference protection survives because
+        # frames do not serialize ``referenced_by`` — it is rebuilt from
+        # commit frames, so carry it over when replacing a live record.
+        old = self._blobs.get(rec.ref_id)
+        if old is not None:
+            rec.referenced_by = set(old.referenced_by)
         self._blobs[rec.ref_id] = rec
-        if rec.source_key is not None:
+        if bound_keys:
             scope = self._scope_state_for_id(
                 rec.scope_id, rec.tenant, rec.branch)
-            scope.source_keys[rec.source_key] = (rec.digest, rec.ref_id)
+            for key in bound_keys:
+                scope.source_keys[key] = (rec.digest, rec.ref_id)
 
     def _restore_commit(self, doc: dict[str, Any]) -> None:
         c, j, d = doc["commit"], doc["journal"], doc["dedup"]
@@ -280,5 +292,5 @@ class SimulatedDurableStore(MemoryStore):
         dk = (doc["scope_id"], d["session"], c["branch"],
               d["idempotency_key"])
         scope.dedup[dk] = _DedupRec(
-            committed=committed, created_at=d["created_at"],
-            journal_seq=d["journal_seq"])
+            committed=committed, fingerprint=d.get("fingerprint"),
+            created_at=d["created_at"], journal_seq=d["journal_seq"])

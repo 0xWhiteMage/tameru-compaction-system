@@ -31,6 +31,7 @@ from tameru.foundation.digest import sha256_canonical, sha256_text
 from tameru.model.records import Checkpoint
 from tameru.storage import (
     BlobPolicy,
+    BlobRef,
     Committed,
     JournalPage,
     Lease,
@@ -358,3 +359,46 @@ def test_storage_conformance_vector(vector: dict[str, Any],
     }
     for step in vector["steps"]:
         _run_step(ctx["store"], step, ctx)
+
+
+def test_closed_handles_release_payload_references() -> None:
+    """Closing a snapshot/export must drop its payload references while a
+    repeated close still returns ``False`` — bounded resource use, not just
+    an open-handle flag."""
+    clock = [0.0]
+    store = MemoryStore(clock=lambda: clock[0])
+    auth = mint_auth("writer", _FULL_RIGHTS)
+    scope = ScopeKey(tenant=None, branch="main", session="s1")
+    blob = store.put_blob(auth, scope, b"export-me")
+    assert isinstance(blob, BlobRef)
+    lease = store.acquire_lease(auth, scope)
+    assert isinstance(lease, Lease)
+    cp = Checkpoint(
+        checkpoint_id="cp1", branch="main", state_digest=sha256_text("cp1"),
+        created_seq=1, record_count=1)
+    committed = store.commit(auth, StoreCommitRequest(
+        commit_id="c1", idempotency_key="k1", scope=scope, branch="main",
+        parent_revision=None, parent_digest=None, checkpoint=cp,
+        payload_digest=sha256_canonical(cp.to_dict()),
+        lease_epoch=lease.epoch, policy_epoch=1,
+        referenced_blobs=(blob.ref_id,)))
+    assert isinstance(committed, Committed)
+
+    snap = store.snapshot(auth, scope)
+    assert isinstance(snap, SnapshotHandle)
+    assert snap.pinned_refs
+    sid = snap.snapshot_id
+    assert store._snapshots[sid].pinned_refs == snap.pinned_refs
+    assert store.close_snapshot(auth, sid) is True
+    assert store._snapshots[sid].pinned_refs == frozenset()
+    assert store.close_snapshot(auth, sid) is False
+
+    exp_id = store.begin_export(auth, scope)
+    assert isinstance(exp_id, str)
+    erec = store._exports[exp_id]
+    assert erec.entries and erec.pinned_refs
+    assert store.close_export(auth, exp_id) is True
+    assert erec.entries == [] and erec.pinned_refs == frozenset()
+    assert store.close_export(auth, exp_id) is False
+    assert store.read_export_page(auth, exp_id) == Rejected(
+        "malformed", detail="export_closed")
