@@ -4,7 +4,6 @@ compress_context (which consumes this module), so no import cycles.
 """
 from __future__ import annotations
 
-import ast
 import bisect
 import contextvars
 import copy
@@ -1014,19 +1013,23 @@ def _unclosed_multiline_string_start(value: str) -> bool:
 
 
 _PY_EVAL_RHS_MAX = 256
+_PY_RHS_PREFIX_RE = re.compile(r"(?:rb|br|rf|fr|r|b|u|f)(?=['\"])", re.IGNORECASE)
+_PY_RHS_ATTR_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,8}")
 
 
 def _python_eval_rhs(value: str) -> bool:
-    """The value parses as one complete Python expression — a plausible
-    assignment RHS (``None``, ``r"verbose"``, ``logging.DEBUG``). Bounded
-    and never evaluated; multi-word log prose is not an expression."""
+    """The value is one affirmative Python assignment RHS shape — ``None``,
+    a prefixed string literal (``r"verbose"``, ``f"..."``), or a dotted
+    attribute reference (``logging.DEBUG``). Bounded and purely syntactic:
+    no parser, no warnings, and multi-word log prose never qualifies."""
     if not value or len(value) > _PY_EVAL_RHS_MAX:
         return False
-    try:
-        ast.parse(value, mode="eval")
-    except (SyntaxError, ValueError, RecursionError):
-        return False
-    return True
+    if value == "None":
+        return True
+    prefix = _PY_RHS_PREFIX_RE.match(value)
+    if prefix is not None and _whole_python_quoted_scalar(value[prefix.end():]):
+        return True
+    return _PY_RHS_ATTR_RE.fullmatch(value) is not None
 
 
 def _typed_equals_value(value: str, validate_escapes: bool = True,

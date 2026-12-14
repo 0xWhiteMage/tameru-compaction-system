@@ -84,6 +84,25 @@ def test_grouped_cross_file_omission_inlines_short_no_hit_groups():
     assert "#" * 200 not in res.text
 
 
+def test_cross_file_run_inlining_decides_at_run_granularity():
+    """Twenty consecutive no-hit groups share ONE omission marker; the
+    inlining check compares that shared marker against the whole run's
+    verbatim text — per-file checks would inline every tiny group and lose
+    the compression the shared marker exists for."""
+    lines = ["src/handler42.py  (1 match)", "  L1: handler42 needle"]
+    for i in range(20):
+        lines.append(f"src/routine{i}.py  (1 match)")
+        lines.append("  L1: routine step")
+    text = "\n".join(lines)
+    marker = InliningGapMarker(lambda o, t: "#" * 70)
+    res = adapt_grep_lines(text, "handler42", gap_marker=marker)
+    assert res is not None
+    assert len(res.text) < len(text)
+    assert "src/handler42.py  (1 match)\n  L1: handler42 needle" in res.text
+    assert "routine step" not in res.text
+    assert "#" * 70 in res.text
+
+
 def test_compress_context_grep_with_host_marker_keeps_the_definition():
     text = _grep_text()
     res = compress_context(

@@ -1640,6 +1640,53 @@ def test_python_expression_severity_rhs_keeps_function_scope():
         assert new in result.compressed_text, rhs
 
 
+def test_python_bare_word_severity_rhs_keeps_function_scope():
+    # A bare name or hyphenated prose is not an affirmative RHS shape: the
+    # assignment stays an ambiguous log boundary and both readings survive.
+    from tameru.compress_context import compress_context
+    old = "    telemetry_reading = 41"
+    new = "    telemetry_reading = 42"
+    for rhs in ("retrying", "cache-miss"):
+        doc = "\n".join((
+            "def configure():",
+            "    server_port = 8000",
+            f"    DEBUG = {rhs}",
+            old,
+            new,
+            *(f"    # ordinary filler row {i}" for i in range(100)),
+        ))
+        result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+        assert not result.fail_open, rhs
+        assert old in result.compressed_text, rhs
+        assert new in result.compressed_text, rhs
+
+
+def test_python_expression_severity_rhs_is_warning_free():
+    # The RHS recognizer is purely syntactic: output must not depend on the
+    # warnings filter (ast.parse could emit SyntaxWarning on odd literals).
+    import warnings
+    from tameru.compress_context import compress_context
+    old = "    connect_timeout_ms = 30000"
+    new = "    connect_timeout_ms = 5000"
+    for rhs in ('r"verbose"', "None", "logging.DEBUG"):
+        doc = "\n".join((
+            "def configure():",
+            "    server_port = 8000",
+            f"    DEBUG = {rhs}",
+            old,
+            new,
+            *(f"    # ordinary filler row {i}" for i in range(100)),
+        ))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            strict = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        plain = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        assert strict.compressed_text == plain.compressed_text, rhs
+        assert not strict.fail_open, rhs
+        assert old not in strict.compressed_text, rhs
+        assert new in strict.compressed_text, rhs
+
+
 def test_python_prose_severity_rhs_still_closes_function_scope():
     from tameru.compress_context import compress_context
     old = "    telemetry_reading = 41"

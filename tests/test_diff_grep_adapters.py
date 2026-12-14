@@ -678,6 +678,24 @@ def test_rotated_log_ambiguity_scan_does_not_rescan_all_rows():
         for p in parsed[1:]
     )
 
+def test_cross_group_rotated_matches_do_not_veto_local_context():
+    # `--` scopes the corroboration: rotated-path matches in a LATER group
+    # are a separate search and cannot refile an ambiguous row whose own
+    # group holds the adjacent base-file match as rotated context.
+    text = "\n".join([
+        "logs/api.log:2025:needle original",
+        "logs/api.log-2026-11-22:05:00 INFO request ended",
+        "--",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "L2026- 11-22:05:00 INFO request ended" in res.text
+    assert "logs/api.log-2026-11-22  (3 matches)" not in res.text
+
 def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     # `grep -rn -C1 ERROR dated/` where the file name itself holds `-digits-`.
     text = "\n--\n".join(

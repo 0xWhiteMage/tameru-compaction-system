@@ -683,10 +683,11 @@ def _cmd_generate(args) -> int:
                   f"but HEAD is {head[:12]}; check out the target commit first "
                   "or pass --src for non-git input", file=sys.stderr)
             return 2
-        scopes = list(_EXPORT_DIRTY_SCOPES)
-        scopes += _in_repo_scopes(
+        explicit_scopes = set(_in_repo_scopes(
             repo_root, Path(args.denylist),
-            Path(args.module_map) if args.module_map else None)
+            Path(args.module_map) if args.module_map else None))
+        scopes = list(_EXPORT_DIRTY_SCOPES) + [
+            s for s in explicit_scopes if s not in _EXPORT_DIRTY_SCOPES]
         dirty = export_dirty_lines(repo_root, scopes)
         if dirty is None:
             print("error: git status failed inside the checkout; cannot verify the "
@@ -704,7 +705,12 @@ def _cmd_generate(args) -> int:
             print("error: git ls-files failed inside the checkout; cannot verify "
                   "ignored generation inputs", file=sys.stderr)
             return 2
-        affecting = [line for line in ignored if _ignored_affects_generation(line)]
+        # An explicitly named input is generation-affecting by declaration:
+        # even an ignored path the suffix rules would wave through (a dot
+        # directory under ``src/tameru``) must refuse, because its bytes are
+        # stamped into the manifest.
+        affecting = [line for line in ignored
+                     if line in explicit_scopes or _ignored_affects_generation(line)]
         if affecting:
             print("error: ignored files that can change the manifest are present; "
                   "track or remove them before generating:", file=sys.stderr)
