@@ -539,11 +539,17 @@ class MemoryStore:
                 if seen_digest != digest:
                     return Rejected(
                         "malformed", detail="source_key_conflict")
-                if existing is not None and not existing.tombstoned:
+                if existing is not None and existing.tombstoned:
+                    # a deletion tombstone is not upgraded away: retries
+                    # against deleted content refuse until GC collects it
+                    return Rejected("malformed", detail="tombstoned")
+                if existing is not None:
                     return self._reuse_dedup_hit(scope, existing, pol)
-                # The bound blob was tombstoned or collected: fall through
-                # and rebind the key to the fresh write below.
-        if existing is not None and not existing.tombstoned:
+                # the index entry outlived its blob (GC) — fall through
+                # and let the fresh write below re-bind the source key
+        if existing is not None and existing.tombstoned:
+            return Rejected("malformed", detail="tombstoned")
+        if existing is not None:
             return self._reuse_dedup_hit(scope, existing, pol)
         # Quota: evict only unprotected blobs; pinned/GC roots never yield.
         # Candidates are simulated first and deleted only once the incoming
@@ -1083,6 +1089,21 @@ class MemoryStore:
         return True
 
     # -------------------------------------------------------- retention/gc
+
+    def retention_policy(
+        self,
+        auth_context: AuthContext,
+        scope_key: ScopeKey,
+    ) -> RetentionPolicy | Rejected:
+        """Current retention policy for the scope — the live
+        ``policy_epoch`` fence commits must track."""
+        scope = self._scope_state(scope_key)
+        err = self._check_auth(
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
+        if err is not None:
+            return err
+        return scope.policy
 
     def apply_retention(
         self,
