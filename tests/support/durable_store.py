@@ -239,13 +239,6 @@ class SimulatedDurableStore(MemoryStore):
             created_at=doc["created_at"], grace_until=doc["grace_until"],
             expires_at=doc["expires_at"], source_keys=bound_keys,
         )
-        # A blob frame can rewrite an existing ref (policy merge, source-key
-        # bind, resurrection): commit-reference protection survives because
-        # frames do not serialize ``referenced_by`` — it is rebuilt from
-        # commit frames, so carry it over when replacing a live record.
-        old = self._blobs.get(rec.ref_id)
-        if old is not None:
-            rec.referenced_by = set(old.referenced_by)
         self._blobs[rec.ref_id] = rec
         if bound_keys:
             scope = self._scope_state_for_id(
@@ -280,10 +273,11 @@ class SimulatedDurableStore(MemoryStore):
         scope.commits[(c["branch"], c["revision"])] = rec
         scope.commits_by_digest[checkpoint.state_digest] = rec
         scope.branch_heads[c["branch"]] = rec
+        # Backrefs live on the scope, so they attach even when the blob
+        # frame has not replayed yet (GC-then-restore ordering).
         for ref in rec.referenced_blobs:
-            blob = self._blobs.get(ref)
-            if blob is not None:
-                blob.referenced_by.add(checkpoint.state_digest)
+            scope.blob_backrefs.setdefault(ref, set()).add(
+                checkpoint.state_digest)
         committed = Committed(
             commit_id=c["commit_id"], branch=c["branch"],
             revision=c["revision"], checkpoint=checkpoint,

@@ -103,7 +103,6 @@ class _BlobRec:
     expires_at: float | None
     source_keys: set[str] = field(default_factory=set)
     tombstoned: bool = False
-    referenced_by: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -173,6 +172,11 @@ class _ScopeState:
     commits_by_digest: dict[str, _CommitRec] = field(default_factory=dict)
     dedup: dict[tuple[str, str, str, str], _DedupRec] = field(default_factory=dict)
     source_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Commit-reference back index, keyed by blob ref_id. Kept on the scope —
+    # not on the blob record — so GC collecting a blob cannot lose the links
+    # a retained commit still holds; a later write of the same content
+    # (same deterministic ref_id) inherits the protection immediately.
+    blob_backrefs: dict[str, set[str]] = field(default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
 
@@ -288,7 +292,7 @@ class MemoryStore:
         self, scope: _ScopeState, rec: _BlobRec, now: float
     ) -> bool:
         ttl = scope.policy.default_ttl_seconds
-        for digest in rec.referenced_by:
+        for digest in scope.blob_backrefs.get(rec.ref_id, ()):
             commit = scope.commits_by_digest.get(digest)
             if commit is None:
                 continue
@@ -471,8 +475,8 @@ class MemoryStore:
         scope.commits_by_digest[req.checkpoint.state_digest] = crec
         scope.branch_heads[req.branch] = crec
         for ref in req.referenced_blobs:
-            blob = self._blobs[ref]
-            blob.referenced_by.add(req.checkpoint.state_digest)
+            scope.blob_backrefs.setdefault(ref, set()).add(
+                req.checkpoint.state_digest)
         scope.dedup[dk] = _DedupRec(committed=committed,
                                     fingerprint=fingerprint, created_at=now,
                                     journal_seq=seq)
@@ -567,8 +571,6 @@ class MemoryStore:
             created_at=now,
             grace_until=now + scope.policy.grace_window_seconds,
             expires_at=expires_at, source_keys=source_keys,
-            referenced_by=(set(existing.referenced_by)
-                           if existing is not None else set()),
         )
         self._blobs[ref_id] = rec
         if pol.source_key is not None:
