@@ -185,7 +185,18 @@ class GCReport:
 
 class StoragePort(Protocol):
     """The C12 storage contract. ``auth_context`` is always the first
-    parameter; stored scope is derived from records, never caller claims."""
+    parameter; stored scope is derived from records, never caller claims.
+
+    Every method requires an explicit right from ``STORAGE_RIGHTS`` —
+    scope membership alone never implies one. ``read`` gates
+    ``get_checkpoint``, ``heads``, ``usage``, ``snapshot`` and
+    ``read_range``; ``write`` gates ``close_snapshot`` (closing unpins
+    evidence, a mutation); ``export`` gates the export lifecycle;
+    ``commit``, ``blob_write``, ``delete``, ``journal``,
+    ``journal_compact``, ``lease``, ``retention_apply`` and ``gc`` gate
+    their namesake operations. A missing right is ``unauthorised`` with
+    ``missing_right`` set.
+    """
 
     capability_profile: str
 

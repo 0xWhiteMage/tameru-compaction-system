@@ -271,13 +271,15 @@ class SimulatedDurableStore(MemoryStore):
         scope.journal_seq = max(scope.journal_seq, entry.seq)
         scope.journal.append(entry)
         scope.commits[(c["branch"], c["revision"])] = rec
-        scope.commits_by_digest[checkpoint.state_digest] = rec
         scope.branch_heads[c["branch"]] = rec
         # Backrefs live on the scope, so they attach even when the blob
-        # frame has not replayed yet (GC-then-restore ordering).
+        # frame has not replayed yet (GC-then-restore ordering). They are
+        # keyed by commit identity ``(branch, revision)`` — the same
+        # identity ``commit`` records — so replay rebuilds exactly what
+        # the live path wrote.
         for ref in rec.referenced_blobs:
             scope.blob_backrefs.setdefault(ref, set()).add(
-                checkpoint.state_digest)
+                (c["branch"], c["revision"]))
         committed = Committed(
             commit_id=c["commit_id"], branch=c["branch"],
             revision=c["revision"], checkpoint=checkpoint,
