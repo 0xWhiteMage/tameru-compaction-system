@@ -59,7 +59,7 @@ def test_closed_enums_enforced():
 def test_forged_counter_backwards_rejected():
     w = ObservationWindow.fresh("cfg", ttl_s=60).ingest(obs(value=100, clock=1.0))
     with pytest.raises(ForgedCounterError):
-        w.ingest(obs(value=99, clock=2.0, source="host_counter", trust="host_reported"))
+        w.ingest(obs(value=99, clock=2.0))  # same kind AND source: forged
 
 
 def test_monotonic_counters_cover_all_counter_kinds():
@@ -91,4 +91,51 @@ def test_stale_observation_does_not_extend_continuity():
     w = w.ingest(obs(value=500, clock=1000.0))
     # observation far older than TTL relative to newest clock: fresh baseline
     w2 = w.ingest(obs(value=100, clock=1000.0 - 3600))
-    assert w2.last_values["cache_read_tokens"] == 100
+    assert w2.last_values[("cache_read_tokens", "provider_usage_field")] == 100
+
+
+def test_untrusted_never_mutates_window():
+    w = ObservationWindow.fresh("cfg", ttl_s=60).ingest(obs(value=100, clock=1.0))
+    # matching digest: a would-be forged counter and an older clock are ignored
+    assert w.ingest(obs(value=99, clock=0.5, trust="untrusted")) == w
+    # a different digest must not reset continuity either
+    assert w.ingest(obs(value=5, clock=2.0, cfg="rotated", trust="untrusted")) == w
+    # an untrusted observation without a value is equally absent
+    assert w.ingest(obs(value=None, clock=2.0, trust="untrusted")) == w
+
+
+def test_counter_baselines_are_per_source():
+    w = ObservationWindow.fresh("cfg", ttl_s=60).ingest(obs(value=100, clock=1.0))
+    # a different source's first reading establishes its own baseline — not forged
+    w2 = w.ingest(obs(value=10, clock=2.0, source="host_counter", trust="host_reported"))
+    assert w2.last_values[("cache_read_tokens", "host_counter")] == 10
+    assert w2.last_values[("cache_read_tokens", "provider_usage_field")] == 100
+    # within that source the monotonic rule applies
+    with pytest.raises(ForgedCounterError):
+        w2.ingest(obs(value=9, clock=3.0, source="host_counter", trust="host_reported"))
+
+
+def test_interleaved_sources_keep_independent_baselines():
+    w = ObservationWindow.fresh("cfg", ttl_s=60)
+    w = w.ingest(obs(value=100, clock=1.0))                          # provider baseline 100
+    w = w.ingest(obs(value=10, clock=2.0, source="host_counter"))     # host baseline 10
+    w = w.ingest(obs(value=101, clock=3.0))                           # provider 101 ok
+    w = w.ingest(obs(value=11, clock=4.0, source="host_counter"))     # host 11 ok
+    with pytest.raises(ForgedCounterError):
+        w.ingest(obs(value=100, clock=5.0))                           # provider 100 < 101
+    with pytest.raises(ForgedCounterError):
+        w.ingest(obs(value=9, clock=6.0, source="host_counter"))      # host 9 < 11
+
+
+def test_observed_at_must_be_finite_number():
+    for bad in ("1.0", float("nan"), float("inf"), float("-inf"), None, True):
+        with pytest.raises(ObservationError):
+            obs(clock=bad)  # type: ignore[arg-type]
+
+
+def test_ttl_s_must_be_non_negative_integer():
+    for bad in (-1, 1.5, "60", None, True):
+        with pytest.raises(ObservationError):
+            ObservationWindow.fresh("cfg", ttl_s=bad)  # type: ignore[arg-type]
+    ObservationWindow.fresh("cfg", ttl_s=0)   # zero TTL is allowed
+    ObservationWindow.fresh("cfg", ttl_s=60)
