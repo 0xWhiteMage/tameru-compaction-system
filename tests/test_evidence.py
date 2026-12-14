@@ -47,10 +47,25 @@ def test_reference_validation():
                     span_start=0, span_end=1, authority="root")
 
 
+def test_make_ref_span_must_address_existing_bytes():
+    payload = b"hello world"
+    # the last valid bound is end-exclusive: span_end == len(payload)
+    ref = make_ref("r", payload, "fact", 6, len(payload), "user")
+    assert ref.span_end == len(payload)
+    assert payload[ref.span_start:ref.span_end] == b"world"
+    # one byte past the end names bytes that do not exist
+    with pytest.raises(ReferenceError):
+        make_ref("r", payload, "fact", 0, len(payload) + 1, "user")
+    with pytest.raises(ReferenceError):
+        make_ref("r", payload, "fact", len(payload), len(payload) + 5, "user")
+    # an empty span at the very end is still in range
+    assert make_ref("r", payload, "fact", len(payload), len(payload), "user")
+
+
 def test_classifier_precedence_security_first():
     d = LineDetectors()
     # a line that is both error-shaped and credential-shaped: credential wins
-    line = "ERROR: password=hunter2 rejected"
+    line = "ERROR: Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456"
     assert classify_line(line, detectors=d) == "credential_redacted"
 
 
@@ -86,6 +101,49 @@ def test_classifier_credential_matches_outcome_path():
     assert classify_line("SESSION=abcdefghijklmnopqrst", detectors=d) == "credential_redacted"
     # the existing inline-password positive is preserved
     assert classify_line("password=hunter2", detectors=d) == "credential_redacted"
+
+
+def test_classifier_credential_covers_trust_screen_shapes():
+    d = LineDetectors()
+    # shapes the canonical trust screen protects must never fall through as
+    # fact — the annotation path consumes the same _secret_scan decision
+    # through the C07→C01b kernel edge
+    assert classify_line(
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456",
+        detectors=d) == "credential_redacted"
+    assert classify_line(
+        "bearer tok_abcdefghijklmnop1234567890", detectors=d) == "credential_redacted"
+    assert classify_line(
+        "key " + "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc",
+        detectors=d) == "credential_redacted"
+    assert classify_line(
+        "rk_live_" + "51H7xK2eZvKYlo2C0abcdef",
+        detectors=d) == "credential_redacted"
+    # benign neighbours of those shapes stay ordinary evidence
+    assert classify_line("the bearer of bad news arrived", detectors=d) == "fact"
+    assert classify_line("sk_live is a test fixture name", detectors=d) != "credential_redacted"
+
+
+def test_classifier_credential_rejects_benign_keyword_lines():
+    d = LineDetectors()
+    # keyword-shaped but VALUELESS lines are not credentials: the outcome
+    # screen's bare keyword+:/= rule used to flag them; the canonical
+    # value-aware screen — the same one the trust screen applies — does not
+    for line in (
+        "private: false",
+        "token: yes",
+        "api_key: none",
+        "password: required",
+        "secret: rotate quarterly",
+    ):
+        assert classify_line(line, detectors=d) != "credential_redacted", line
+    # the boundary is the trust screen's own: a short password embedded in
+    # prose is not credential material there either, so it is not here
+    assert classify_line(
+        "ERROR: password=hunter2 rejected", detectors=d) == "error"
+    # while the whole-line env assignment the screen DOES protect stays
+    # credential material
+    assert classify_line("DB_PASSWORD=hunter2", detectors=d) == "credential_redacted"
 
 
 def test_classifier_canonical_filler_is_noise():
@@ -147,6 +205,42 @@ def test_closure_duplicate_fan_in_still_bounded():
 
     with pytest.raises(Overflow):
         closure([seed], neighbours, bound=4)
+
+
+def test_closure_duplicate_only_stream_terminates_on_work_bound():
+    # a neighbour stream that only ever re-offers seen refs cannot grow
+    # len(seen) — without the work bound this generator never ends
+    seed = make_ref("s", b"s", "fact", 0, 1, "user")
+    pulled = []
+
+    def neighbours(_ref):
+        for _ in itertools.count():
+            pulled.append(1)
+            yield seed
+
+    with pytest.raises(Overflow) as excinfo:
+        closure([seed], neighbours, bound=100, work_bound=25)
+    assert excinfo.value.offers == 26
+    assert len(pulled) <= 25
+
+
+def test_closure_duplicate_seed_stream_bounded():
+    # duplicate seeds are edge offers too — an infinite run of the same
+    # ref must not hang the walk before the neighbour phase even starts
+    seed = make_ref("s", b"s", "fact", 0, 1, "user")
+
+    def seeds():
+        for _ in itertools.count():
+            yield seed
+
+    with pytest.raises(Overflow):
+        closure(seeds(), lambda ref: (), bound=100, work_bound=10)
+
+
+def test_closure_work_bound_validation():
+    seed = make_ref("s", b"s", "fact", 0, 1, "user")
+    with pytest.raises(ValueError):
+        closure([seed], lambda ref: (), work_bound=0)
 
 
 def test_closure_overflow_never_silent():

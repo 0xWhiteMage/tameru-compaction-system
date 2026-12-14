@@ -57,18 +57,13 @@ def classify_line(line: str, *, detectors: "LineDetectors") -> str:
 
 
 def _default_is_credential(line: str) -> bool:
-    # kernel-side composition (C07 may not import C04 trust): the same
-    # credential screen the C01b outcome path applies — literals are a
-    # pre-filter, never proof; env assignments parse through _env_match.
-    import unicodedata
-
-    from ..analysis.directives import _env_is_sensitive, _env_match
-    from ..analysis.outcome import _OUTCOME_CRED_RE, _outcome_secret_hit
-    probe = line if line.isascii() else unicodedata.normalize("NFKC", line)
-    if _outcome_secret_hit(probe) or _OUTCOME_CRED_RE.search(probe):
-        return True
-    em = _env_match(probe)
-    return em is not None and _env_is_sensitive(em.group(1), em.group(2))
+    # the canonical trust-screen credential decision through the permitted
+    # C07→C01b kernel path: value-aware ``_secret_scan`` plus the
+    # env-assignment sensitivity test — the same bytes the protection screen
+    # judges, so classification can never disagree with it in either
+    # direction (no missed bearer/live keys, no keyword-only false hits).
+    from ..analysis.secrets import _secret_line_hit
+    return _secret_line_hit(line)
 
 
 def _default_is_instruction(line: str) -> bool:

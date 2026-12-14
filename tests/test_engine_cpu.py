@@ -22,7 +22,7 @@ from tameru import agent_formats as af
 from tameru.formats import families_meta as fmt_meta
 from tameru import compress_context as cc
 from tameru.core import pipeline as cpipe
-import tameru.trust.secrets as tsec
+import tameru.analysis.secrets as tsec
 from tameru.analysis import fingerprints as afp
 from tameru import folding
 from tameru import format_adapters as fa
