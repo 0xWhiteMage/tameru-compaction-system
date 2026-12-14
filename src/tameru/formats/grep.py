@@ -128,14 +128,27 @@ def adapt_grep_lines(
             or ref.endswith("\\" + candidate)
         )
 
+    def line_ref_paths(reference: str) -> list[str]:
+        # Exact path equality settles the reference before any alias guess:
+        # `src/auth.py` is `src/auth.py` even when `nested/src/auth.py` is
+        # also present. Suffix/normalized aliases count only when they
+        # identify a single file — several candidates are ambiguous, not a
+        # reason to hand the line request to the wrong file.
+        ref = reference.strip("'\"`(),;[]<>")
+        exact = [path for path in per_file if path == ref]
+        if exact:
+            return exact
+        aliased = [path for path in per_file if path_alias_matches(reference, path)]
+        return aliased if len(aliased) == 1 else []
+
     query_text = query or ""
     reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
     for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
         reference = match.group("ref")
-        matched_paths = [path for path in per_file if path_alias_matches(reference, path)]
-        if len(matched_paths) == 1:
+        matched_paths = line_ref_paths(reference)
+        if matched_paths:
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
 
     unbound_refs: list[tuple[int, int]] = []
@@ -312,6 +325,23 @@ def adapt_grep_lines(
                 r.kind == "m" and matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                # A no-hit group shorter than its omission marker costs less
+                # verbatim — keep it inline rather than aggregating it away.
+                n_match = sum(1 for r in recs if r.kind == "m")
+                group_lines = [line_of(r) for r in recs]
+                marker = "  " + _marker(
+                    gap_marker,
+                    len("\n".join(r.raw for r in recs)),
+                    len(text),
+                    f"[… {_plural(n_match, 'match')} omitted …]",
+                    "matches",
+                )
+                if _inlines(gap_marker, marker, "\n".join(group_lines)):
+                    flush_cross()
+                    out.append(f"{path}  ({_plural(len(matches), 'match')})")
+                    out.extend(group_lines)
+                    kept_total += n_match
+                    continue
                 if compact_cross and compact_insert_at is None:
                     compact_insert_at = len(out)
                 cross.extend(recs)

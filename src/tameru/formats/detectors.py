@@ -4,6 +4,7 @@ Byte-identical move.
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 _HUNK_ANY_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
@@ -88,6 +89,17 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
         group_of.append(group)
         if line == "--":
             group += 1
+    # Index the provisional match rows once: line numbers by (group, path)
+    # for O(log n) proximity checks and counts by path, so each ambiguous
+    # row does not rescan the whole parse list.
+    match_lines: dict[tuple[int, str], list[int]] = {}
+    match_counts: dict[str, int] = {}
+    for k, p in enumerate(parsed):
+        if p is not None and p[0] == "m":
+            match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
+            match_counts[p[1]] = match_counts.get(p[1], 0) + 1
+    for positions in match_lines.values():
+        positions.sort()
     for index, line in enumerate(lines):
         if "-" not in line[: longest + 1]:
             continue
@@ -111,17 +123,25 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                     ctx_lineno = int(m.group(1))
                     own_parse = parsed[index]
                     rotated = own_parse[1] if own_parse is not None else None
-                    adjacent = any(
-                        p is not None and p[0] == "m" and p[1] == base
-                        and abs(p[2] - ctx_lineno) <= _GREP_CTX_EVIDENCE_WINDOW
-                        and group_of[k] == group_of[index]
-                        for k, p in enumerate(parsed)
+                    positions = match_lines.get((group_of[index], base), [])
+                    at = bisect.bisect_left(
+                        positions, ctx_lineno - _GREP_CTX_EVIDENCE_WINDOW
                     )
+                    adjacent = (
+                        at < len(positions)
+                        and positions[at] <= ctx_lineno + _GREP_CTX_EVIDENCE_WINDOW
+                    )
+                    supported = (
+                        rotated is not None and match_counts.get(rotated, 0) > 1
+                    )
+                    if adjacent and supported:
+                        # Both readings carry independent evidence — a base-file
+                        # match near the year AND sibling rows of the rotated
+                        # path — so the row is genuinely ambiguous. Keep the
+                        # rotated-file match rather than refile it as base-file
+                        # context at a bogus line.
+                        break
                     if not adjacent:
-                        supported = any(
-                            k != index and p is not None and p[0] == "m" and p[1] == rotated
-                            for k, p in enumerate(parsed)
-                        )
                         if supported:
                             break
                         parsed[index] = None

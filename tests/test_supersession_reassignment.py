@@ -1620,6 +1620,44 @@ def test_quoted_severity_constant_keeps_function_scope():
         assert new in result.compressed_text, constant
 
 
+def test_python_expression_severity_rhs_keeps_function_scope():
+    from tameru.compress_context import compress_context
+    old = "    connect_timeout_ms = 30000"
+    new = "    connect_timeout_ms = 5000"
+    for rhs in ('r"verbose"', "None", "logging.DEBUG"):
+        doc = "\n".join((
+            "def configure():",
+            "    server_port = 8000",
+            f"    DEBUG = {rhs}",
+            old,
+            new,
+            *(f"    # ordinary filler row {i}" for i in range(100)),
+        ))
+        result = compress_context(doc, "connect_timeout", ccr=False, citations=False)
+        assert result.compressed_text != doc, rhs
+        assert not result.fail_open, rhs
+        assert old not in result.compressed_text, rhs
+        assert new in result.compressed_text, rhs
+
+
+def test_python_prose_severity_rhs_still_closes_function_scope():
+    from tameru.compress_context import compress_context
+    old = "    telemetry_reading = 41"
+    new = "    telemetry_reading = 42"
+    doc = "\n".join((
+        "def configure():",
+        "    server_port = 8000",
+        "    DEBUG = connection refused at port 8080",
+        old,
+        new,
+        *(f"    # ordinary filler row {i}" for i in range(100)),
+    ))
+    result = compress_context(doc, "telemetry_reading", ccr=False, citations=False)
+    assert not result.fail_open
+    assert old in result.compressed_text
+    assert new in result.compressed_text
+
+
 def test_python_semicolon_severity_constant_keeps_function_scope():
     from tameru.compress_context import compress_context
     old = "    connect_timeout_ms = 30000"

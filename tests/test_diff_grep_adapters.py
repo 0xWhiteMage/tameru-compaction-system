@@ -1,7 +1,9 @@
 """E5: unified-diff and grep/rg adapters."""
 import re
+import time
 
 from tameru.agent_formats import (
+    _grep_parse_lines,
     adapt_grep_lines,
     adapt_unified_diff,
     detect_grep_lines,
@@ -390,6 +392,34 @@ class TestGrep:
         assert "L19: alpha beta" not in auth_section
         assert "L19: alpha beta" in cache_section
 
+    def test_exact_path_line_reference_beats_suffix_alias(self):
+        # `src/auth.py` is an exact path match even though
+        # `nested/src/auth.py` suffix-matches the same reference; the line
+        # request must bind to the exact file only.
+        rows = []
+        for path in ("src/auth.py", "nested/src/auth.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "src/auth.py:19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        auth_section, nested_section = result.compressed_text.split(
+            "nested/src/auth.py  (24 matches)", 1
+        )
+        assert "L19: alpha beta" in auth_section
+        assert "L19: alpha beta" not in nested_section
+
+    def test_ambiguous_suffix_alias_line_reference_is_declined(self):
+        # `auth.py` exact-matches nothing and suffix-matches both files, so
+        # the line request is ambiguous and must not pick a winner.
+        rows = []
+        for path in ("src/auth.py", "nested/src/auth.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "auth.py:19", ccr=False, citations=False)
+        assert "L19: alpha beta" not in result.compressed_text
+
     def test_filename_token_is_not_a_line_reference(self):
         rows = []
         for path in ("src/lessons/l19.py", "src/other.py"):
@@ -616,6 +646,37 @@ def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
     assert "logs/api.log-2026-11-22  (2 matches)" in res.text
     assert "  L5: needle rotation" in res.text
     assert "L2026-" not in res.text
+
+def test_rotated_matches_with_evidence_on_both_readings_stay_rotated():
+    # `logs/api.log:2025:` sits inside the evidence window of year 2026 AND
+    # the dated path has sibling matches — both readings carry independent
+    # evidence, so the rows must stay matches of the rotated file rather
+    # than become `logs/api.log` `L2026-` context.
+    text = "\n".join([
+        "logs/api.log:2025:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "L2026-" not in res.text
+
+def test_rotated_log_ambiguity_scan_does_not_rescan_all_rows():
+    # One base-file match plus thousands of dated-rotation rows: resolving
+    # each ambiguous row must not walk the whole parse list.
+    rows = ["logs/api.log:10:needle original"]
+    rows += [
+        f"logs/api.log-2026-11-22:{n}:needle rotation {n}" for n in range(1, 4001)
+    ]
+    start = time.monotonic()
+    parsed = _grep_parse_lines(rows)
+    assert time.monotonic() - start < 0.5
+    assert all(
+        p is not None and p[0] == "m" and p[1] == "logs/api.log-2026-11-22"
+        for p in parsed[1:]
+    )
 
 def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     # `grep -rn -C1 ERROR dated/` where the file name itself holds `-digits-`.

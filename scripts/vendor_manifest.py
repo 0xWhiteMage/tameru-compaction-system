@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -581,9 +582,21 @@ def export_ignored_lines(repo_root: Path,
     file — the unreproducible-attribution gap the cleanliness proof exists to
     close. Returns repo-relative paths, or None when git cannot answer.
     """
-    return _git_lines(repo_root, "ls-files", "--others", "--ignored",
-                      "--exclude-standard", "--",
-                      *(scopes if scopes is not None else _EXPORT_DIRTY_SCOPES))
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z", "--others", "--ignored",
+             "--exclude-standard", "--",
+             *(scopes if scopes is not None else _EXPORT_DIRTY_SCOPES)],
+            capture_output=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    # ``-z`` emits raw NUL-separated paths: ``core.quotePath`` quoting of
+    # non-ASCII names never applies, so ``os.fsdecode`` restores the real
+    # repo-relative spelling the working-tree walk will see.
+    return [os.fsdecode(part) for part in out.stdout.split(b"\0") if part.strip()]
 
 
 def _ignored_affects_generation(repo_rel: str) -> bool:

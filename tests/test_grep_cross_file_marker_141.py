@@ -66,6 +66,24 @@ def test_inlining_marker_inlines_a_short_grep_run():
     assert res.kept_records == res.total_records
 
 
+def test_grouped_cross_file_omission_inlines_short_no_hit_groups():
+    """A no-hit grouped file whose rows are shorter than the omission marker
+    stays inline instead of being aggregated into the cross-file summary."""
+    lines = []
+    for i in range(20):
+        hit = i % 2 == 0
+        path = f"src/handler{i}.py" if hit else f"src/routine{i}.py"
+        lines.append(f"{path}  (1 match)")
+        lines.append(f"  L1: {'handler42 needle' if hit else 'routine step'}")
+    text = "\n".join(lines)
+    marker = InliningGapMarker(lambda o, t: "#" * 200)
+    res = adapt_grep_lines(text, "handler42", gap_marker=marker)
+    assert res is not None
+    assert res.text.count("handler42 needle") == 10
+    assert res.text.count("routine step") == 10
+    assert "#" * 200 not in res.text
+
+
 def test_compress_context_grep_with_host_marker_keeps_the_definition():
     text = _grep_text()
     res = compress_context(

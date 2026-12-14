@@ -1774,6 +1774,14 @@ def test_json_text_sequence_records_are_selectable():
     assert '\x1e{"id": 5, "event": "uniqueneedle"}' in result.compressed_text
 
 
+def test_json_text_sequence_keeps_trailing_lf_on_final_record():
+    # RFC 7464 terminates every record with LF, including the last selected
+    # one — `jq --seq` discards a trailing top-level number without it.
+    text = '\x1e{"alpha": 1}\n\x1e987654\n\x1e{"beta": 2}\n'
+    result = compress_context(text, "987654", ccr=False, citations=False)
+    assert result.compressed_text.endswith("\x1e987654\n")
+
+
 def test_csv_error_context_stays_in_source_order_when_recompressed():
     rows = ["host,status"]
     rows.extend(f"host-{index},ok" for index in range(80))
@@ -1798,6 +1806,17 @@ def test_csv_inert_false_flag_does_not_pull_error_context():
     result = compress_context("\n".join(rows), "beta", ccr=False, citations=False)
     assert "beta,failures=false,200" in result.compressed_text
     assert "alpha,completed,200" not in result.compressed_text
+
+
+def test_csv_quoted_field_comma_is_not_an_inert_boundary():
+    # `"failures=false,retrying"` is one CSV cell — the comma is literal text,
+    # not a column boundary — so the row keeps its error/retry classification
+    # and the preceding row survives as error context.
+    rows = ["request,details,status", "1,standby standby,200", '2,"failures=false,retrying",needle42']
+    rows += [f"{index},routine pass,200" for index in range(3, 15)]
+    result = compress_context("\n".join(rows), "needle42", ccr=False, citations=False)
+    assert '2,"failures=false,retrying",needle42' in result.compressed_text
+    assert "1,standby standby,200" in result.compressed_text
 
 
 def test_csv_error_context_screen_drops_credential_shaped_row():
