@@ -235,6 +235,11 @@ class SimulatedDurableStore(MemoryStore):
             created_at=doc["created_at"], grace_until=doc["grace_until"],
             expires_at=doc["expires_at"], source_key=doc["source_key"],
         )
+        prior = self._blobs.get(rec.ref_id)
+        if prior is not None:
+            # a rewritten blob frame (e.g. a pin upgrade) must not drop
+            # the commit references earlier frames established
+            rec.referenced_by.update(prior.referenced_by)
         self._blobs[rec.ref_id] = rec
         if rec.source_key is not None:
             scope = self._scope_state_for_id(
