@@ -19,6 +19,9 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
+from ..foundation.canonical_json import canonical_dumps
+from ..model.authority import Authority
+
 # Closed part vocabulary. Adding a kind is a schema-version event, never a
 # silent extension: mappers decline parts they do not know.
 PART_KINDS = (
@@ -109,6 +112,7 @@ class Part:
             raise ValueError(f"unknown part kind: {self.kind!r}")
         if self.provenance not in PROVENANCES:
             raise ValueError(f"unknown provenance: {self.provenance!r}")
+        Authority.parse(self.authority)  # closed lattice wire names only
         if self.kind == "reasoning_opaque" and self.opaque is None:
             raise ValueError("reasoning_opaque parts carry an OpaquePart")
         if self.kind in ("text", "tool_call", "tool_result") and self.text is None:
@@ -174,16 +178,43 @@ class Envelope:
     model: str | None = None
 
     def digest(self) -> str:
-        """Content digest over canonical fields — identity, never ordering."""
-        h = hashlib.sha256()
-        h.update(self.provider.encode("utf-8"))
-        for message in self.messages:
-            h.update(message.role.encode("utf-8"))
-            for part in message.parts:
-                h.update(part.kind.encode("utf-8"))
-                h.update(part.authority.encode("utf-8"))
-                if part.text is not None:
-                    h.update(part.text.encode("utf-8"))
-                if part.opaque is not None:
-                    h.update(bytes.fromhex(part.opaque.digest))
-        return h.hexdigest()
+        """Canonical content digest over every semantic field.
+
+        The preimage is the canonical-JSON rendering of the whole envelope —
+        sorted keys, self-delimiting strings, explicit nulls — so distinct
+        transcripts cannot collide through concatenation ambiguity, and
+        provenance, call ids, media data, part digests and the session
+        provider/model all bind identity. An ``OpaquePart`` contributes its
+        provider and digest (the blob's sha256 handle), never the blob.
+        """
+        doc = {
+            "provider": self.provider,
+            "model": self.model,
+            "messages": [
+                {
+                    "role": message.role,
+                    "parts": [
+                        {
+                            "kind": part.kind,
+                            "text": part.text,
+                            "provenance": part.provenance,
+                            "authority": part.authority,
+                            "opaque": (
+                                {
+                                    "provider": part.opaque.provider,
+                                    "digest": part.opaque.digest,
+                                }
+                                if part.opaque is not None
+                                else None
+                            ),
+                            "media_type": part.media_type,
+                            "digest": part.digest,
+                            "call_id": part.call_id,
+                        }
+                        for part in message.parts
+                    ],
+                }
+                for message in self.messages
+            ],
+        }
+        return hashlib.sha256(canonical_dumps(doc).encode("utf-8")).hexdigest()
