@@ -220,6 +220,10 @@ class SimulatedDurableStore(MemoryStore):
 
     def _restore_blob(self, doc: dict[str, Any]) -> None:
         pol = doc["policy"]
+        bound_keys = set(doc.get("source_keys") or ())
+        legacy_key = doc.get("source_key")
+        if legacy_key:
+            bound_keys.add(legacy_key)
         rec = _BlobRec(
             ref_id=doc["ref_id"], scope_id=doc["scope_id"],
             tenant=doc["tenant"], branch=doc["branch"], digest=doc["digest"],
@@ -233,13 +237,14 @@ class SimulatedDurableStore(MemoryStore):
                 source_key=pol["source_key"],
             ),
             created_at=doc["created_at"], grace_until=doc["grace_until"],
-            expires_at=doc["expires_at"], source_key=doc["source_key"],
+            expires_at=doc["expires_at"], source_keys=bound_keys,
         )
         self._blobs[rec.ref_id] = rec
-        if rec.source_key is not None:
+        if bound_keys:
             scope = self._scope_state_for_id(
                 rec.scope_id, rec.tenant, rec.branch)
-            scope.source_keys[rec.source_key] = (rec.digest, rec.ref_id)
+            for key in bound_keys:
+                scope.source_keys[key] = (rec.digest, rec.ref_id)
 
     def _restore_commit(self, doc: dict[str, Any]) -> None:
         c, j, d = doc["commit"], doc["journal"], doc["dedup"]
@@ -266,12 +271,15 @@ class SimulatedDurableStore(MemoryStore):
         scope.journal_seq = max(scope.journal_seq, entry.seq)
         scope.journal.append(entry)
         scope.commits[(c["branch"], c["revision"])] = rec
-        scope.commits_by_digest[checkpoint.state_digest] = rec
         scope.branch_heads[c["branch"]] = rec
+        # Backrefs live on the scope, so they attach even when the blob
+        # frame has not replayed yet (GC-then-restore ordering). They are
+        # keyed by commit identity ``(branch, revision)`` — the same
+        # identity ``commit`` records — so replay rebuilds exactly what
+        # the live path wrote.
         for ref in rec.referenced_blobs:
-            blob = self._blobs.get(ref)
-            if blob is not None:
-                blob.referenced_by.add(checkpoint.state_digest)
+            scope.blob_backrefs.setdefault(ref, set()).add(
+                (c["branch"], c["revision"]))
         committed = Committed(
             commit_id=c["commit_id"], branch=c["branch"],
             revision=c["revision"], checkpoint=checkpoint,
@@ -280,5 +288,5 @@ class SimulatedDurableStore(MemoryStore):
         dk = (doc["scope_id"], d["session"], c["branch"],
               d["idempotency_key"])
         scope.dedup[dk] = _DedupRec(
-            committed=committed, created_at=d["created_at"],
-            journal_seq=d["journal_seq"])
+            committed=committed, fingerprint=d.get("fingerprint"),
+            created_at=d["created_at"], journal_seq=d["journal_seq"])

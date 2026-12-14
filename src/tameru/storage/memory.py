@@ -58,6 +58,34 @@ def _retention_pinned(policy: BlobPolicy) -> bool:
     return policy.retention_class not in ("", "default")
 
 
+def _merge_dedup_policy(
+    stored: BlobPolicy, requested: BlobPolicy
+) -> BlobPolicy | None:
+    """Strongest-wins reconciliation for dedup reuse: ``pinned`` and
+    ``legal_hold`` OR together, a non-default ``retention_class``
+    upgrades a default one, and ``ttl_seconds`` keeps the longer
+    retention — ``None`` (never expires) beats any finite value. Two
+    different non-default classes cannot be ordered, so the reuse is
+    rejected (``None``) rather than acknowledge a weaker request
+    silently."""
+    stored_class = _retention_pinned(stored)
+    requested_class = _retention_pinned(requested)
+    if (stored_class and requested_class
+            and stored.retention_class != requested.retention_class):
+        return None
+    ttl = (None if stored.ttl_seconds is None
+           or requested.ttl_seconds is None
+           else max(stored.ttl_seconds, requested.ttl_seconds))
+    return replace(
+        stored,
+        pinned=stored.pinned or requested.pinned,
+        legal_hold=stored.legal_hold or requested.legal_hold,
+        retention_class=(stored.retention_class if stored_class
+                         else requested.retention_class),
+        ttl_seconds=ttl,
+    )
+
+
 def _block_digests(data: bytes) -> tuple[str, ...]:
     return tuple(
         sha256_bytes(data[i:i + _BLOCK])
@@ -79,9 +107,8 @@ class _BlobRec:
     created_at: float
     grace_until: float
     expires_at: float | None
-    source_key: str | None
+    source_keys: set[str] = field(default_factory=set)
     tombstoned: bool = False
-    referenced_by: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -103,6 +130,7 @@ class _CommitRec:
 @dataclass
 class _DedupRec:
     committed: Committed
+    fingerprint: str | None
     created_at: float
     journal_seq: int
 
@@ -147,9 +175,17 @@ class _ScopeState:
     journal_seq: int = 0
     branch_heads: dict[str, _CommitRec] = field(default_factory=dict)
     commits: dict[tuple[str, int], _CommitRec] = field(default_factory=dict)
-    commits_by_digest: dict[str, _CommitRec] = field(default_factory=dict)
     dedup: dict[tuple[str, str, str, str], _DedupRec] = field(default_factory=dict)
     source_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Commit-reference back index, keyed by blob ref_id and valued by
+    # commit identity ``(branch, revision)`` — unique per commit, unlike
+    # ``state_digest`` which can recur across revisions. Kept on the
+    # scope, not on the blob record, so GC collecting a blob cannot lose
+    # the links a retained commit still holds; a later write of the same
+    # content (same deterministic ref_id) inherits the protection
+    # immediately.
+    blob_backrefs: dict[str, set[tuple[str, int]]] = field(
+        default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
 
@@ -233,9 +269,10 @@ class MemoryStore:
         scope_id: str,
         tenant: str | None,
         branch: str,
-        right: str | None,
+        right: str,
     ) -> Rejected | None:
-        """Authorisation — always before dedup, reads or mutation."""
+        """Authorisation — always before dedup, reads or mutation. Every
+        method names its required right; membership alone grants none."""
         err = self._check_caller(auth_context)
         if err is not None:
             return err
@@ -243,7 +280,7 @@ class MemoryStore:
             return Rejected("unauthorised")
         if auth_context.tenant != tenant or auth_context.branch != branch:
             return Rejected("unauthorised")
-        if right is not None and right not in auth_context.rights:
+        if right not in auth_context.rights:
             return Rejected("unauthorised", missing_right=right)
         return None
 
@@ -265,8 +302,8 @@ class MemoryStore:
         self, scope: _ScopeState, rec: _BlobRec, now: float
     ) -> bool:
         ttl = scope.policy.default_ttl_seconds
-        for digest in rec.referenced_by:
-            commit = scope.commits_by_digest.get(digest)
+        for branch, revision in scope.blob_backrefs.get(rec.ref_id, ()):
+            commit = scope.commits.get((branch, revision))
             if commit is None:
                 continue
             if ttl is None or now - commit.timestamp <= ttl:
@@ -340,6 +377,8 @@ class MemoryStore:
             return Rejected("malformed", detail=f"bad_checkpoint:{exc}")
         if sha256_bytes(canonical) != req.payload_digest:
             return Rejected("malformed", detail="payload_digest_mismatch")
+        if req.checkpoint.branch != req.branch:
+            return Rejected("malformed", detail="checkpoint_branch_mismatch")
         return None
 
     def _check_parent(
@@ -383,11 +422,20 @@ class MemoryStore:
         if bad is not None:
             return bad
         now = self._clock()
+        fingerprint = sha256_bytes(canonical_bytes([
+            req.commit_id, req.parent_revision, req.parent_digest,
+            req.payload_digest, list(req.referenced_blobs),
+            req.is_fork, req.fork_parent_branch,
+            list(req.merged_branches),
+        ]))
         # Idempotency lookup runs before parent/lease/policy checks: a seen
-        # key replays its original Committed even after the parent moved.
+        # key replays its original Committed even after the parent moved —
+        # but only for the identical request fingerprint.
         dk = (scope.scope_id, req.scope.session, req.branch, req.idempotency_key)
         prior = scope.dedup.get(dk)
         if prior is not None and not self._dedup_expired(prior, scope, now):
+            if prior.fingerprint != fingerprint:
+                return Rejected("malformed", detail="idempotency_conflict")
             return replace(prior.committed, deduplicated=True)
         lease = scope.lease
         if (lease is None or lease.expires_at <= now
@@ -429,16 +477,17 @@ class MemoryStore:
         # Durability order: journal frame is durable before the commit is
         # acknowledged; the checkpoint/commit frame follows.
         self._durable_write("journal", _journal_frame(entry))
-        self._durable_write("commit", _commit_frame(scope, req, entry, crec))
+        self._durable_write(
+            "commit", _commit_frame(scope, req, entry, crec, fingerprint))
         scope.journal_seq = seq
         scope.journal.append(entry)
         scope.commits[(req.branch, revision)] = crec
-        scope.commits_by_digest[req.checkpoint.state_digest] = crec
         scope.branch_heads[req.branch] = crec
         for ref in req.referenced_blobs:
-            blob = self._blobs[ref]
-            blob.referenced_by.add(req.checkpoint.state_digest)
-        scope.dedup[dk] = _DedupRec(committed=committed, created_at=now,
+            scope.blob_backrefs.setdefault(ref, set()).add(
+                (req.branch, revision))
+        scope.dedup[dk] = _DedupRec(committed=committed,
+                                    fingerprint=fingerprint, created_at=now,
                                     journal_seq=seq)
         return committed
 
@@ -479,55 +528,91 @@ class MemoryStore:
             return Rejected("malformed", detail="bad_source_key")
         now = self._clock()
         digest = sha256_bytes(raw)
-        if pol.source_key is not None:
-            seen = scope.source_keys.get(pol.source_key)
-            if seen is not None:
-                seen_digest, seen_ref = seen
-                if seen_digest != digest:
-                    return Rejected(
-                        "malformed", detail="source_key_conflict")
-                rec = self._blobs[seen_ref]
-                return BlobRef(rec.ref_id, rec.scope_id, rec.digest,
-                               rec.size_bytes)
         ref_id = sha256_bytes(
             b"tameru-blob-v1:" + canonical_bytes(
                 [scope.scope_id, digest]))
         existing = self._blobs.get(ref_id)
+        if pol.source_key is not None:
+            seen = scope.source_keys.get(pol.source_key)
+            if seen is not None:
+                seen_digest, _seen_ref = seen
+                if seen_digest != digest:
+                    return Rejected(
+                        "malformed", detail="source_key_conflict")
+                if existing is not None and not existing.tombstoned:
+                    return self._reuse_dedup_hit(scope, existing, pol)
+                # The bound blob was tombstoned or collected: fall through
+                # and rebind the key to the fresh write below.
         if existing is not None and not existing.tombstoned:
-            return BlobRef(existing.ref_id, existing.scope_id,
-                           existing.digest, existing.size_bytes)
+            return self._reuse_dedup_hit(scope, existing, pol)
         # Quota: evict only unprotected blobs; pinned/GC roots never yield.
+        # Candidates are simulated first and deleted only once the incoming
+        # write is known to fit — a rejected write changes nothing. The
+        # incoming ref_id is excluded so a tombstoned rewrite is never
+        # double-counted against itself.
         projected = (self._scope_bytes(scope) + len(raw)
                      - (existing.size_bytes if existing is not None else 0))
         evicted: list[str] = []
+        excluded = frozenset({ref_id})
         while projected > self._bytes_quota:
             candidate = self._eviction_candidate(
-                scope, now, frozenset(evicted))
+                scope, now, excluded | frozenset(evicted))
             if candidate is None:
                 break
             evicted.append(candidate.ref_id)
             projected -= candidate.size_bytes
+        if projected > self._bytes_quota:
+            return Rejected("quota_exceeded")
         if evicted:
             self._durable_write("gc", _gc_frame(evicted))
             for ref in evicted:
                 self._blobs.pop(ref, None)
-        if projected > self._bytes_quota:
-            return Rejected("quota_exceeded")
         expires_at = (now + pol.ttl_seconds
                       if pol.ttl_seconds is not None else None)
+        source_keys = (
+            set(existing.source_keys) if existing is not None else set())
+        if pol.source_key is not None:
+            source_keys.add(pol.source_key)
         rec = _BlobRec(
             ref_id=ref_id, scope_id=scope.scope_id, tenant=scope.tenant,
             branch=scope.branch, digest=digest, size_bytes=len(raw),
             data=raw, block_digests=_block_digests(raw), policy=pol,
             created_at=now,
             grace_until=now + scope.policy.grace_window_seconds,
-            expires_at=expires_at, source_key=pol.source_key,
+            expires_at=expires_at, source_keys=source_keys,
         )
         self._blobs[ref_id] = rec
         if pol.source_key is not None:
             scope.source_keys[pol.source_key] = (digest, ref_id)
         self._durable_write("blob", _blob_frame(rec))
         return BlobRef(ref_id, scope.scope_id, digest, len(raw))
+
+    def _reuse_dedup_hit(
+        self, scope: _ScopeState, rec: _BlobRec, pol: BlobPolicy
+    ) -> BlobRef | Rejected:
+        """Dedup hit on live content: reconcile protection strongest-wins,
+        bind any newly accepted source key, and acknowledge the existing
+        usable ref. ``rec`` must be present and not tombstoned."""
+        merged = _merge_dedup_policy(rec.policy, pol)
+        if merged is None:
+            return Rejected("malformed", detail="retention_class_conflict")
+        changed = merged != rec.policy
+        if pol.source_key is not None and pol.source_key not in rec.source_keys:
+            rec.source_keys.add(pol.source_key)
+            scope.source_keys[pol.source_key] = (rec.digest, rec.ref_id)
+            changed = True
+        # Strongest-wins TTL: expiry is re-derived from creation so an
+        # acknowledged longer or absent TTL extends protection and a
+        # weaker request never shortens it.
+        new_expiry = (rec.created_at + merged.ttl_seconds
+                      if merged.ttl_seconds is not None else None)
+        if new_expiry != rec.expires_at:
+            rec.expires_at = new_expiry
+            changed = True
+        if changed:
+            rec.policy = merged
+            self._durable_write("blob", _blob_frame(rec))
+        return BlobRef(rec.ref_id, rec.scope_id, rec.digest, rec.size_bytes)
 
     def _scope_bytes(self, scope: _ScopeState) -> int:
         return sum(r.size_bytes for r in self._scope_blobs(scope))
@@ -563,7 +648,7 @@ class MemoryStore:
         if rec is None:
             return Rejected("malformed", detail="unknown_ref")
         err = self._check_auth(
-            auth_context, rec.scope_id, rec.tenant, rec.branch, None)
+            auth_context, rec.scope_id, rec.tenant, rec.branch, "read")
         if err is not None:
             return err
         if rec.tombstoned:
@@ -775,7 +860,8 @@ class MemoryStore:
     ) -> SnapshotHandle | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         if self._open_count("snapshot", scope) >= self._max_open_snapshots:
@@ -802,13 +888,16 @@ class MemoryStore:
         rec = self._snapshots.get(snapshot_id)
         if rec is None:
             return Rejected("malformed", detail="unknown_snapshot")
+        # Closing unpins evidence — a mutation, so it needs ``write``
+        # rather than the ``read`` right that opens a snapshot.
         err = self._check_auth(
-            auth_context, rec.scope_id, rec.tenant, rec.branch, None)
+            auth_context, rec.scope_id, rec.tenant, rec.branch, "write")
         if err is not None:
             return err
         if rec.closed:
             return False
         rec.closed = True
+        rec.pinned_refs = frozenset()
         return True
 
     # ------------------------------------------------------------- heads
@@ -818,7 +907,8 @@ class MemoryStore:
     ) -> dict[str, Checkpoint] | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         return {b: r.checkpoint for b, r in
@@ -834,7 +924,7 @@ class MemoryStore:
     ) -> Checkpoint | Rejected:
         st = self._scope_state(scope)
         err = self._check_auth(
-            auth_context, st.scope_id, st.tenant, st.branch, None)
+            auth_context, st.scope_id, st.tenant, st.branch, "read")
         if err is not None:
             return err
         head = st.branch_heads.get(st.branch)
@@ -863,7 +953,8 @@ class MemoryStore:
     ) -> Usage | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         blobs = self._scope_blobs(scope)
@@ -987,6 +1078,8 @@ class MemoryStore:
         if rec.closed:
             return False
         rec.closed = True
+        rec.entries = []
+        rec.pinned_refs = frozenset()
         return True
 
     # -------------------------------------------------------- retention/gc
@@ -1064,7 +1157,7 @@ def _journal_frame(entry: JournalEntry) -> bytes:
 
 def _commit_frame(
     scope: _ScopeState, req: StoreCommitRequest,
-    entry: JournalEntry, rec: _CommitRec,
+    entry: JournalEntry, rec: _CommitRec, fingerprint: str,
 ) -> bytes:
     return json.dumps({
         "scope_id": scope.scope_id, "tenant": scope.tenant,
@@ -1091,6 +1184,7 @@ def _commit_frame(
         "dedup": {
             "session": req.scope.session,
             "idempotency_key": req.idempotency_key,
+            "fingerprint": fingerprint,
             "created_at": entry.timestamp, "journal_seq": entry.seq,
             "revision": rec.revision, "branch": rec.branch,
             "commit": {
@@ -1118,7 +1212,8 @@ def _blob_frame(rec: _BlobRec) -> bytes:
             "source_key": pol.source_key,
         },
         "created_at": rec.created_at, "grace_until": rec.grace_until,
-        "expires_at": rec.expires_at, "source_key": rec.source_key,
+        "expires_at": rec.expires_at,
+        "source_keys": sorted(rec.source_keys),
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
