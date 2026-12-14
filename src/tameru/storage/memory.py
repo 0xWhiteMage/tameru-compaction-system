@@ -62,21 +62,27 @@ def _merge_dedup_policy(
     stored: BlobPolicy, requested: BlobPolicy
 ) -> BlobPolicy | None:
     """Strongest-wins reconciliation for dedup reuse: ``pinned`` and
-    ``legal_hold`` OR together and a non-default ``retention_class``
-    upgrades a default one. Two different non-default classes cannot be
-    ordered, so the reuse is rejected (``None``) rather than acknowledge
-    a weaker request silently."""
+    ``legal_hold`` OR together, a non-default ``retention_class``
+    upgrades a default one, and ``ttl_seconds`` keeps the longer
+    retention — ``None`` (never expires) beats any finite value. Two
+    different non-default classes cannot be ordered, so the reuse is
+    rejected (``None``) rather than acknowledge a weaker request
+    silently."""
     stored_class = _retention_pinned(stored)
     requested_class = _retention_pinned(requested)
     if (stored_class and requested_class
             and stored.retention_class != requested.retention_class):
         return None
+    ttl = (None if stored.ttl_seconds is None
+           or requested.ttl_seconds is None
+           else max(stored.ttl_seconds, requested.ttl_seconds))
     return replace(
         stored,
         pinned=stored.pinned or requested.pinned,
         legal_hold=stored.legal_hold or requested.legal_hold,
         retention_class=(stored.retention_class if stored_class
                          else requested.retention_class),
+        ttl_seconds=ttl,
     )
 
 
@@ -169,14 +175,17 @@ class _ScopeState:
     journal_seq: int = 0
     branch_heads: dict[str, _CommitRec] = field(default_factory=dict)
     commits: dict[tuple[str, int], _CommitRec] = field(default_factory=dict)
-    commits_by_digest: dict[str, _CommitRec] = field(default_factory=dict)
     dedup: dict[tuple[str, str, str, str], _DedupRec] = field(default_factory=dict)
     source_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
-    # Commit-reference back index, keyed by blob ref_id. Kept on the scope —
-    # not on the blob record — so GC collecting a blob cannot lose the links
-    # a retained commit still holds; a later write of the same content
-    # (same deterministic ref_id) inherits the protection immediately.
-    blob_backrefs: dict[str, set[str]] = field(default_factory=dict)
+    # Commit-reference back index, keyed by blob ref_id and valued by
+    # commit identity ``(branch, revision)`` — unique per commit, unlike
+    # ``state_digest`` which can recur across revisions. Kept on the
+    # scope, not on the blob record, so GC collecting a blob cannot lose
+    # the links a retained commit still holds; a later write of the same
+    # content (same deterministic ref_id) inherits the protection
+    # immediately.
+    blob_backrefs: dict[str, set[tuple[str, int]]] = field(
+        default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
 
@@ -260,9 +269,10 @@ class MemoryStore:
         scope_id: str,
         tenant: str | None,
         branch: str,
-        right: str | None,
+        right: str,
     ) -> Rejected | None:
-        """Authorisation — always before dedup, reads or mutation."""
+        """Authorisation — always before dedup, reads or mutation. Every
+        method names its required right; membership alone grants none."""
         err = self._check_caller(auth_context)
         if err is not None:
             return err
@@ -270,7 +280,7 @@ class MemoryStore:
             return Rejected("unauthorised")
         if auth_context.tenant != tenant or auth_context.branch != branch:
             return Rejected("unauthorised")
-        if right is not None and right not in auth_context.rights:
+        if right not in auth_context.rights:
             return Rejected("unauthorised", missing_right=right)
         return None
 
@@ -292,8 +302,8 @@ class MemoryStore:
         self, scope: _ScopeState, rec: _BlobRec, now: float
     ) -> bool:
         ttl = scope.policy.default_ttl_seconds
-        for digest in scope.blob_backrefs.get(rec.ref_id, ()):
-            commit = scope.commits_by_digest.get(digest)
+        for branch, revision in scope.blob_backrefs.get(rec.ref_id, ()):
+            commit = scope.commits.get((branch, revision))
             if commit is None:
                 continue
             if ttl is None or now - commit.timestamp <= ttl:
@@ -472,11 +482,10 @@ class MemoryStore:
         scope.journal_seq = seq
         scope.journal.append(entry)
         scope.commits[(req.branch, revision)] = crec
-        scope.commits_by_digest[req.checkpoint.state_digest] = crec
         scope.branch_heads[req.branch] = crec
         for ref in req.referenced_blobs:
             scope.blob_backrefs.setdefault(ref, set()).add(
-                req.checkpoint.state_digest)
+                (req.branch, revision))
         scope.dedup[dk] = _DedupRec(committed=committed,
                                     fingerprint=fingerprint, created_at=now,
                                     journal_seq=seq)
@@ -592,6 +601,14 @@ class MemoryStore:
             rec.source_keys.add(pol.source_key)
             scope.source_keys[pol.source_key] = (rec.digest, rec.ref_id)
             changed = True
+        # Strongest-wins TTL: expiry is re-derived from creation so an
+        # acknowledged longer or absent TTL extends protection and a
+        # weaker request never shortens it.
+        new_expiry = (rec.created_at + merged.ttl_seconds
+                      if merged.ttl_seconds is not None else None)
+        if new_expiry != rec.expires_at:
+            rec.expires_at = new_expiry
+            changed = True
         if changed:
             rec.policy = merged
             self._durable_write("blob", _blob_frame(rec))
@@ -631,7 +648,7 @@ class MemoryStore:
         if rec is None:
             return Rejected("malformed", detail="unknown_ref")
         err = self._check_auth(
-            auth_context, rec.scope_id, rec.tenant, rec.branch, None)
+            auth_context, rec.scope_id, rec.tenant, rec.branch, "read")
         if err is not None:
             return err
         if rec.tombstoned:
@@ -843,7 +860,8 @@ class MemoryStore:
     ) -> SnapshotHandle | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         if self._open_count("snapshot", scope) >= self._max_open_snapshots:
@@ -870,8 +888,10 @@ class MemoryStore:
         rec = self._snapshots.get(snapshot_id)
         if rec is None:
             return Rejected("malformed", detail="unknown_snapshot")
+        # Closing unpins evidence — a mutation, so it needs ``write``
+        # rather than the ``read`` right that opens a snapshot.
         err = self._check_auth(
-            auth_context, rec.scope_id, rec.tenant, rec.branch, None)
+            auth_context, rec.scope_id, rec.tenant, rec.branch, "write")
         if err is not None:
             return err
         if rec.closed:
@@ -887,7 +907,8 @@ class MemoryStore:
     ) -> dict[str, Checkpoint] | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         return {b: r.checkpoint for b, r in
@@ -903,7 +924,7 @@ class MemoryStore:
     ) -> Checkpoint | Rejected:
         st = self._scope_state(scope)
         err = self._check_auth(
-            auth_context, st.scope_id, st.tenant, st.branch, None)
+            auth_context, st.scope_id, st.tenant, st.branch, "read")
         if err is not None:
             return err
         head = st.branch_heads.get(st.branch)
@@ -932,7 +953,8 @@ class MemoryStore:
     ) -> Usage | Rejected:
         scope = self._scope_state(scope_key)
         err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, None)
+            auth_context, scope.scope_id, scope.tenant, scope.branch,
+            "read")
         if err is not None:
             return err
         blobs = self._scope_blobs(scope)

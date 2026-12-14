@@ -20,7 +20,7 @@
       "id": "fork-commit-preserves-parent-tip",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
@@ -131,8 +131,8 @@
       "id": "cross-tenant-access-refused",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "t1": {"principal": "tenant-one", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": "t1", "epoch": 1},
-        "t2": {"principal": "tenant-two", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": "t2", "epoch": 1}
+        "t1": {"principal": "tenant-one", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": "t1", "epoch": 1},
+        "t2": {"principal": "tenant-two", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": "t2", "epoch": 1}
       },
       "steps": [
         {"op": "put_blob", "auth": "t1", "scope": {"tenant": "t1", "branch": "main", "session": "s1"}, "data": "tenant-one-bytes", "save": "b1", "expect": {"type": "blob"}},
@@ -194,17 +194,17 @@
       ]
     },
     {
-      "id": "metadata-ops-need-only-membership",
+      "id": "read-gated-metadata-ops",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "member": {"principal": "member", "rights": [], "branch": "main", "tenant": null, "epoch": 1},
-        "foreign": {"principal": "other", "rights": [], "branch": "dev", "tenant": null, "epoch": 1}
+        "member": {"principal": "member", "rights": ["read"], "branch": "main", "tenant": null, "epoch": 1},
+        "foreign": {"principal": "other", "rights": ["read"], "branch": "dev", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "snapshot", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "snap", "expect": {"type": "snapshot_handle"}},
         {"op": "heads", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "heads", "branches": []}},
         {"op": "usage", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "usage", "bytes_used": 0, "blob_count": 0, "checkpoint_count": 0, "open_snapshots": 1}},
-        {"op": "close_snapshot", "auth": "member", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "bool", "value": true}},
+        {"op": "close_snapshot", "auth": "member", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
         {"op": "snapshot", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}},
         {"op": "heads", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}},
         {"op": "usage", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}}
@@ -232,7 +232,7 @@
       "id": "delete-pinned-tombstone-gc",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "delete", "gc", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "delete", "gc", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": null, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
@@ -270,7 +270,7 @@
       "id": "put-vs-gc-grace-window-race",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write", "gc", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "gc", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": null, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
@@ -286,7 +286,7 @@
       "profiles": ["volatile"],
       "store": {"bytes_quota": 100},
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
@@ -318,7 +318,7 @@
       "profiles": ["volatile", "durable_fenced"],
       "store": {"max_open_snapshots": 2},
       "principals": {
-        "w": {"principal": "writer", "rights": [], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["read", "write"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "snapshot", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "s1", "expect": {"type": "snapshot_handle"}},
@@ -332,7 +332,7 @@
       "id": "heads-after-merge-and-gc",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "gc"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "gc", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
@@ -380,7 +380,7 @@
       "id": "corrupted-blob-detection",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "integrity-check-payload", "save": "b1", "expect": {"type": "blob"}},
@@ -423,7 +423,7 @@
       "id": "durable-torn-journal-write",
       "profiles": ["durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "inject_fault", "at": "torn_journal", "expect": {"type": "ok"}},
@@ -439,7 +439,7 @@
       "id": "durable-crash-between-journal-and-checkpoint",
       "profiles": ["durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
@@ -457,7 +457,7 @@
       "id": "durable-crash-between-verify-and-commit",
       "profiles": ["durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "journal", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
@@ -488,7 +488,7 @@
       "id": "durable-blob-survives-restart",
       "profiles": ["durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "durable-payload", "save": "b1", "expect": {"type": "blob"}},
@@ -500,7 +500,7 @@
       "id": "durable-corrupt-blob-frame-detected",
       "profiles": ["durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "will-rot", "save": "b1", "expect": {"type": "blob"}},
@@ -516,7 +516,7 @@
       "profiles": ["volatile", "durable_fenced"],
       "store": {"bytes_quota": 100},
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": null, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.0, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
@@ -533,7 +533,7 @@
       "profiles": ["durable_fenced"],
       "store": {"bytes_quota": 100},
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": null, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.0, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
@@ -593,7 +593,7 @@
       "id": "source-key-rebind-after-tombstone-and-gc",
       "profiles": ["volatile", "durable_fenced"],
       "principals": {
-        "w": {"principal": "writer", "rights": ["blob_write", "delete", "gc"], "branch": "main", "tenant": null, "epoch": 1}
+        "w": {"principal": "writer", "rights": ["blob_write", "delete", "gc", "read"], "branch": "main", "tenant": null, "epoch": 1}
       },
       "steps": [
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "revive-me", "policy": {"source_key": "k-revive"}, "save": "b1", "expect": {"type": "blob"}},
@@ -671,6 +671,105 @@
         {"op": "advance_clock", "seconds": 70.0, "expect": {"type": "ok"}},
         {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 1}},
         {"op": "read_range", "auth": "w", "ref": "$b1.ref_id", "expect": {"type": "bytes", "data": "restore-protected"}}
+      ]
+    },
+    {
+      "id": "empty-rights-denied-read-and-close-ops",
+      "profiles": ["volatile", "durable_fenced"],
+      "principals": {
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "read", "write"], "branch": "main", "tenant": null, "epoch": 1},
+        "e": {"principal": "eaves", "rights": [], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "scope-secret", "save": "b1", "expect": {"type": "blob"}},
+        {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cp1", "branch": "main", "state_digest": "sha256:cp1", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 1, "referenced_blobs": ["$b1.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "snapshot", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "snap", "expect": {"type": "snapshot_handle"}},
+        {"op": "read_range", "auth": "e", "ref": "$b1.ref_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "read"}},
+        {"op": "get_checkpoint", "auth": "e", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "read"}},
+        {"op": "heads", "auth": "e", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "read"}},
+        {"op": "usage", "auth": "e", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "read"}},
+        {"op": "snapshot", "auth": "e", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "read"}},
+        {"op": "close_snapshot", "auth": "e", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
+        {"op": "close_snapshot", "auth": "w", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "bool", "value": true}}
+      ]
+    },
+    {
+      "id": "commit-backref-keyed-by-commit-identity",
+      "profiles": ["volatile", "durable_fenced"],
+      "principals": {
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "gc", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": 100.0, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
+        {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "ttl_seconds": 10000.0, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "blob-a", "save": "bA", "expect": {"type": "blob"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "blob-b", "save": "bB", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cpX", "branch": "main", "state_digest": "sha256:shared", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$bA.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "advance_clock", "seconds": 120.0, "expect": {"type": "ok"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c2", "idempotency_key": "k2", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": 1, "parent_digest": "sha256:shared", "checkpoint": {"checkpoint_id": "cpX", "branch": "main", "state_digest": "sha256:shared", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$bB.ref_id"]}, "expect": {"type": "committed", "revision": 2}},
+        {"op": "advance_clock", "seconds": 50.0, "expect": {"type": "ok"}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 1, "reclaimed_bytes": 6, "retained_roots": 1}}
+      ]
+    },
+    {
+      "id": "commit-backref-identity-survives-restart",
+      "profiles": ["durable_fenced"],
+      "principals": {
+        "w": {"principal": "writer", "rights": ["commit", "blob_write", "lease", "gc", "retention_apply"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": 100.0, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
+        {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "ttl_seconds": 10000.0, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "blob-a", "save": "bA", "expect": {"type": "blob"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "blob-b", "save": "bB", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cpX", "branch": "main", "state_digest": "sha256:shared", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$bA.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "advance_clock", "seconds": 120.0, "expect": {"type": "ok"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c2", "idempotency_key": "k2", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": 1, "parent_digest": "sha256:shared", "checkpoint": {"checkpoint_id": "cpX", "branch": "main", "state_digest": "sha256:shared", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$bB.ref_id"]}, "expect": {"type": "committed", "revision": 2}},
+        {"op": "restart", "expect": {"type": "ok"}},
+        {"op": "advance_clock", "seconds": 50.0, "expect": {"type": "ok"}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 1, "reclaimed_bytes": 6, "retained_roots": 1}}
+      ]
+    },
+    {
+      "id": "dedup-ttl-strongest-wins-on-reuse",
+      "profiles": ["volatile", "durable_fenced"],
+      "principals": {
+        "w": {"principal": "writer", "rights": ["blob_write", "commit", "lease", "gc", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": 1000.0, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
+        {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "ttl_seconds": 10000.0, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-a", "policy": {"ttl_seconds": 10.0, "source_key": "k-a"}, "save": "b1", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cp1", "branch": "main", "state_digest": "sha256:cp1", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$b1.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "advance_clock", "seconds": 5.0, "expect": {"type": "ok"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-a", "policy": {"ttl_seconds": 100.0, "source_key": "k-a"}, "expect": {"type": "blob", "ref_id": "$b1.ref_id"}},
+        {"op": "advance_clock", "seconds": 20.0, "expect": {"type": "ok"}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 1}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-b", "policy": {"ttl_seconds": 10.0, "source_key": "k-b"}, "save": "b2", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c2", "idempotency_key": "k2", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": 1, "parent_digest": "sha256:cp1", "checkpoint": {"checkpoint_id": "cp2", "branch": "main", "state_digest": "sha256:cp2", "created_seq": 2, "record_count": 2}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$b2.ref_id"]}, "expect": {"type": "committed", "revision": 2}},
+        {"op": "advance_clock", "seconds": 5.0, "expect": {"type": "ok"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-b", "policy": {"ttl_seconds": 200.0, "source_key": "k-c"}, "expect": {"type": "blob", "ref_id": "$b2.ref_id"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-b", "policy": {"ttl_seconds": 50.0}, "expect": {"type": "blob", "ref_id": "$b2.ref_id"}},
+        {"op": "advance_clock", "seconds": 20.0, "expect": {"type": "ok"}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 2}}
+      ]
+    },
+    {
+      "id": "dedup-reuse-revives-expired-uncollected",
+      "profiles": ["volatile", "durable_fenced"],
+      "principals": {
+        "w": {"principal": "writer", "rights": ["blob_write", "commit", "lease", "gc", "retention_apply", "read"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "apply_retention", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": 1000.0, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
+        {"op": "acquire_lease", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "ttl_seconds": 10000.0, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-x", "policy": {"ttl_seconds": 10.0}, "save": "b1", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "w", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cp1", "branch": "main", "state_digest": "sha256:cp1", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$b1.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "advance_clock", "seconds": 20.0, "expect": {"type": "ok"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "ttl-x", "policy": {"ttl_seconds": 100.0}, "expect": {"type": "blob", "ref_id": "$b1.ref_id"}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 1}},
+        {"op": "read_range", "auth": "w", "ref": "$b1.ref_id", "expect": {"type": "bytes", "data": "ttl-x"}}
       ]
     }
   ]
