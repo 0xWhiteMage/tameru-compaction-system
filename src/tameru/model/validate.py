@@ -3,11 +3,13 @@
 A deliberately small stdlib validator covering exactly the JSON-Schema
 subset the engine's own schemas use: ``type``, ``required``, ``properties``,
 ``additionalProperties: false``, ``enum``, ``const``, ``minimum``,
-``minItems``/``maxItems``, string length bounds, ``$ref`` to fragment-local
-definitions and array item schemas. It is not a general JSON Schema engine —
+``minItems``/``maxItems``, string length bounds, ``if``/``then``/``else``
+conditionals and array item schemas. It is not a general JSON Schema engine —
 it exists so conformance vectors run with zero dependencies and identical
-verdicts in every implementation. Anything outside the subset is a schema
-authoring error, not silent acceptance.
+verdicts in every implementation. Anything outside the subset — an unknown
+keyword, a non-``false`` ``additionalProperties``, a dangling ``then`` or
+``else``, a ``$ref`` or a malformed subschema — is a schema authoring error,
+not silent acceptance.
 """
 from __future__ import annotations
 
@@ -48,14 +50,54 @@ def _fail(path: str, rule: str) -> None:
     raise ValidationFailure(f"{rule} at {path or '$'}")
 
 
+#: Every keyword the bundled schemas may use: the validation subset above
+#: plus the annotation keywords they carry. Anything else — including ``$ref``,
+#: ``anyOf`` or ``patternProperties`` — is rejected as an authoring error.
+_SUPPORTED_KEYWORDS = frozenset({
+    "$id", "$schema", "description", "title",
+    "additionalProperties", "const", "else", "enum", "if", "items",
+    "maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum",
+    "pattern", "properties", "required", "then", "type",
+})
+
+#: Keywords whose value must itself be a schema object.
+_SCHEMA_KEYWORDS = ("properties", "if", "then", "else", "items")
+
+#: Keywords whose value must be an array.
+_ARRAY_KEYWORDS = ("enum", "required")
+
+
+def _check_schema_form(schema: dict[str, Any]) -> None:
+    """Reject schemas outside the supported subset before any instance check."""
+    unsupported = sorted(set(schema) - _SUPPORTED_KEYWORDS)
+    if unsupported:
+        raise SchemaError("unsupported_keyword:" + ",".join(unsupported))
+    if schema.get("additionalProperties", False) is not False:
+        raise SchemaError("additionalProperties must be false when present")
+    for key in _SCHEMA_KEYWORDS:
+        if key in schema and not isinstance(schema[key], dict):
+            raise SchemaError(f"{key} must be a schema object")
+    for key in _ARRAY_KEYWORDS:
+        if key in schema and not isinstance(schema[key], list):
+            raise SchemaError(f"{key} must be an array")
+    if "type" in schema and not isinstance(schema["type"], (str, list)):
+        raise SchemaError("type must be a string or array")
+    if ("then" in schema or "else" in schema) and "if" not in schema:
+        raise SchemaError("then/else require if")
+
+
 def validate(instance: Any, schema: dict[str, Any], path: str = "") -> None:
     """Validate instance against the supported schema subset.
 
     Raises ValidationFailure on the first violation; deterministic ordering
-    means the same invalid instance always fails the same way.
+    means the same invalid instance always fails the same way. Raises
+    SchemaError when the schema itself uses unsupported features.
     """
+    if not isinstance(schema, dict):
+        raise SchemaError("schema_not_object")
     if "$ref" in schema:
         raise SchemaError("fragment $ref must be resolved by caller")
+    _check_schema_form(schema)
     if "const" in schema and instance != schema["const"]:
         _fail(path, "const_mismatch")
     if "enum" in schema and instance not in schema["enum"]:
@@ -68,6 +110,15 @@ def validate(instance: Any, schema: dict[str, Any], path: str = "") -> None:
             _fail(path, "type_mismatch")
         if not isinstance(instance, (dict, list)):
             _scalar_bounds(instance, schema, path)
+    if "if" in schema:
+        try:
+            validate(instance, schema["if"], path)
+        except ValidationFailure:
+            if "else" in schema:
+                validate(instance, schema["else"], path)
+        else:
+            if "then" in schema:
+                validate(instance, schema["then"], path)
     if isinstance(instance, dict):
         _validate_object(instance, schema, path)
     elif isinstance(instance, list):
@@ -102,9 +153,8 @@ def _validate_object(instance: dict[str, Any], schema: dict[str, Any], path: str
             if key not in props:
                 _fail(path, "additional_property")
     for key, value in instance.items():
-        sub = props.get(key)
-        if sub is not None:
-            validate(value, sub, f"{path}.{key}" if path else key)
+        if key in props:
+            validate(value, props[key], f"{path}.{key}" if path else key)
 
 
 def _validate_array(instance: list[Any], schema: dict[str, Any], path: str) -> None:
