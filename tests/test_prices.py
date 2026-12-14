@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tameru import prices
+from tameru.context_planner.v1 import prices
 
 PRICES_SHA256 = "070dcfa3551e875c310334781f534346817c3d73008299d872a432c17543faa0"
 DATA = Path(prices.__file__).with_name("prices.json")

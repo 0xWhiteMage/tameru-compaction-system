@@ -82,25 +82,63 @@ class SyncCheckTests(unittest.TestCase):
         self.assertRegex(out, rf"missing:\s+{re.escape(victim.name)}")
 
     def test_package_data_is_copied_and_checked(self):
-        data = self.target / "presets.json"
+        data = self.target / "context_planner" / "v1" / "presets.json"
         self.assertTrue(data.is_file(), "presets.json must be vendored with the modules")
-        self.assertEqual(data.read_bytes(), (SRC / "presets.json").read_bytes().replace(b"\r\n", b"\n"))
-        prices = self.target / "prices.json"
+        self.assertEqual(data.read_bytes(), (SRC / "context_planner" / "v1" / "presets.json").read_bytes().replace(b"\r\n", b"\n"))
+        prices = self.target / "context_planner" / "v1" / "prices.json"
         self.assertTrue(prices.is_file(), "prices.json must be vendored with the modules")
-        self.assertEqual(prices.read_bytes(), (SRC / "prices.json").read_bytes().replace(b"\r\n", b"\n"))
+        self.assertEqual(prices.read_bytes(), (SRC / "context_planner" / "v1" / "prices.json").read_bytes().replace(b"\r\n", b"\n"))
         data.write_text("{}\n", encoding="utf-8")
         code, out = self._check()
         self.assertEqual(code, 1)
-        self.assertRegex(out, r"differs:\s+presets\.json")
+        self.assertRegex(out, r"differs:\s+context_planner/v1/presets\.json")
         data.unlink()
         code, out = self._check()
         self.assertEqual(code, 1)
-        self.assertRegex(out, r"missing:\s+presets\.json")
+        self.assertRegex(out, r"missing:\s+context_planner/v1/presets\.json")
         self.assertEqual(_run(str(self.target), "--manifest", "../plugin.yaml")[0], 0)
         self.assertEqual(self._check()[0], 0)
 
     def test_harness_owned_json_is_not_removed(self):
         mine = self.target / "package.json"
+        mine.write_text("{}\n", encoding="utf-8")
+        self.assertEqual(self._check()[0], 0)
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertTrue(mine.is_file())
+
+    def test_harness_owned_nested_glue_is_not_removed(self):
+        # A harness may keep its own glue in directories upstream does not ship.
+        glue = self.target / "myplugin"
+        glue.mkdir()
+        (glue / "__init__.py").write_text("# host glue\n", encoding="utf-8")
+        (glue / "helper.py").write_text("X = 1\n", encoding="utf-8")
+        self.assertEqual(self._check()[0], 0)
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertTrue((glue / "helper.py").is_file())
+
+    def test_stale_nested_engine_module_is_removed(self):
+        stale = self.target / "foundation" / "removed_upstream.py"
+        stale.write_text("x = 1\n", encoding="utf-8")
+        code, out = self._check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"stale:\s+foundation/removed_upstream\.py")
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertFalse(stale.exists())
+
+    def test_moved_engine_data_is_removed(self):
+        # Engine package data that moved into a subpackage leaves a stale copy behind.
+        old = self.target / "calibration.json"
+        old.write_text("{}\n", encoding="utf-8")
+        code, out = self._check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"stale:\s+calibration\.json")
+        _run(str(self.target), "--manifest", "../plugin.yaml")
+        self.assertFalse(old.exists())
+
+    def test_host_json_sharing_engine_data_name_is_not_removed(self):
+        # A host-owned JSON inside a vendored subdirectory survives even when
+        # its basename matches engine package data shipped under another path.
+        mine = self.target / "foundation" / "presets.json"
         mine.write_text("{}\n", encoding="utf-8")
         self.assertEqual(self._check()[0], 0)
         _run(str(self.target), "--manifest", "../plugin.yaml")

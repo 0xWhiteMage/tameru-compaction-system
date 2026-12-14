@@ -2,7 +2,7 @@
 """Sync vendored Tameru modules into a harness plugin directory.
 
 Vendored integrations (the Hermes plugin repo's `hermes_tameru_plugin/tameru/`,
-Pi/OpenCode extensions, etc.) track this repo by copying `src/tameru/*.py` (plus its package data, `presets.json` and `prices.json`) wholesale.
+Pi/OpenCode extensions, etc.) track this repo by copying `src/tameru` (modules plus its JSON package data) wholesale.
 This script makes that a single command:
 
     python scripts/sync_to_harness.py <target_plugin_dir> [--manifest plugin.yaml]
@@ -28,7 +28,7 @@ vendored subpackage, e.g. `hermes_tameru_plugin/plugin.yaml` for the target
 
 --check is a read-only drift check for CI. It reports what a sync would change
 (modules whose content differs, upstream modules missing from the target, stale
-vendored modules a sync would remove, manifest description stamps that
+vendored files a sync would remove, manifest description stamps that
 would change, manifest files that cannot be found) and exits 1 with that list
 if anything differs, 0 if the target is in sync. It never writes anything.
 """
@@ -45,7 +45,8 @@ SRC = REPO_ROOT / "src" / "tameru"
 
 # Files upstream deliberately does NOT ship into vendored dirs.
 _SKIP = {"__init__.py", "__main__.py"}
-# Non-.py package data upstream ships next to the modules (presets.json and prices.json are read at run time).
+# Non-.py package data upstream ships next to the modules (the planner presets,
+# prices, calibration and loss profiles are read at run time).
 _DATA = {".json"}
 
 
@@ -87,24 +88,57 @@ def _read_lf(path: Path) -> bytes:
 
 
 def _sources(stamp_only: bool) -> list[Path]:
+    """Upstream files to vendor, as absolute paths; subpackage layout mirrors the tree.
+
+    The root ``__init__.py``/``__main__.py`` stay harness-owned and are never
+    shipped, but nested package inits are engine modules like any other.
+    """
     if stamp_only:
         return []
-    return sorted(
-        f
-        for f in SRC.iterdir()
-        if f.is_file() and _is_module_or_data(f) and f.name not in _SKIP and not f.name.startswith(".")
-    )
+    out: list[Path] = []
+    for f in SRC.rglob("*"):
+        if not f.is_file() or not _is_module_or_data(f) or f.name.startswith("."):
+            continue
+        rel = f.relative_to(SRC)
+        if len(rel.parts) == 1 and f.name in _SKIP:
+            continue
+        if "__pycache__" in rel.parts:
+            continue
+        out.append(f)
+    return sorted(out)
+
+
+# Engine package data that moved (the planner JSONs left the package root for
+# context_planner/v1/). Only those known legacy root copies are stale: a
+# basename match inside a vendored subdirectory would delete host-owned JSON
+# that happens to share a name with engine data shipped elsewhere.
+_LEGACY_ROOT_DATA = frozenset(
+    {"calibration.json", "loss_profiles.json", "presets.json", "prices.json"}
+)
 
 
 def _stale(target: Path, stamp_only: bool) -> list[str]:
-    """Vendored modules in the target that no longer exist upstream."""
+    """Vendored files in the target that upstream no longer ships (relative POSIX paths)."""
     if stamp_only:
         return []
-    return [
-        f.name
-        for f in target.glob("*.py")  # data files are never removed: the harness may own its own json
-        if f.name not in _SKIP and not (SRC / f.name).exists()
-    ]
+    out: list[str] = []
+    for f in sorted(target.rglob("*")):
+        if not f.is_file() or "__pycache__" in f.parts:
+            continue
+        # Sync manages only the mirror of upstream's tree: a file whose parent
+        # directory upstream does not ship is harness-owned and left alone.
+        parent = f.parent.relative_to(target)
+        if parent.parts and not (SRC / parent).is_dir():
+            continue
+        rel = f.relative_to(target).as_posix()
+        if (SRC / rel).exists():
+            continue
+        if f.suffix == ".py" and rel not in _SKIP:
+            out.append(rel)
+        elif f.suffix in _DATA and rel in _LEGACY_ROOT_DATA:
+            # Old engine data copy at the package root (moved into a subpackage).
+            out.append(rel)
+    return out
 
 
 def _manifest_paths(target: Path, entries: list[str] | None) -> list[Path]:
@@ -119,11 +153,12 @@ def _check(target: Path, entries: list[str] | None, stamp_only: bool) -> int:
     version = _upstream_version()
     problems: list[str] = []
     for src in _sources(stamp_only):
-        dst = target / src.name
+        rel = src.relative_to(SRC).as_posix()
+        dst = target / rel
         if not dst.is_file():
-            problems.append(f"missing:  {src.name} (upstream file absent from target)")
+            problems.append(f"missing:  {rel} (upstream file absent from target)")
         elif _read_lf(dst) != _read_lf(src):
-            problems.append(f"differs:  {src.name} (content differs from upstream)")
+            problems.append(f"differs:  {rel} (content differs from upstream)")
     for name in _stale(target, stamp_only):
         problems.append(f"stale:    {name} (no longer upstream; a sync would remove it)")
     for manifest in _manifest_paths(target, entries):
@@ -170,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "read-only drift check: list what a sync would change (differing, "
-            "missing and stale modules, manifest stamps) and exit 1 if anything "
+            "missing and stale files, manifest stamps) and exit 1 if anything "
             "differs, else 0. Never writes"
         ),
     )
@@ -189,15 +224,17 @@ def main(argv: list[str] | None = None) -> int:
     sources = _sources(args.stamp_only)
     changed = []
     for src in sources:
-        dst = target / src.name
+        rel = src.relative_to(SRC).as_posix()
+        dst = target / rel
         payload = _read_lf(src)
         if dst.is_file() and _read_lf(dst) == payload:
             continue
-        changed.append(src.name)
+        changed.append(rel)
         if not args.dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(payload)
 
-    # Remove stale vendored modules that no longer exist upstream.
+    # Remove stale vendored files that upstream no longer ships.
     stale = _stale(target, args.stamp_only)
     for name in stale:
         if not args.dry_run:
@@ -220,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         for src in sources:
             if src.suffix == ".py":
-                py_compile.compile(str(target / src.name), doraise=True)
+                py_compile.compile(str(target / src.relative_to(SRC).as_posix()), doraise=True)
 
     prefix = "[dry-run] " if args.dry_run else ""
     print(f"{prefix}tameru {version} -> {target}")

@@ -1,7 +1,7 @@
 """Fit and check the S6 calibrators on the round-2 dev split, leave-family-out.
 
     python -m benchmarks.engine_bench.calibrate --rows benchmarks/engine_bench/results/r2-candidate-e6-dev-s6.jsonl \
-        [--write src/tameru/calibration.json] [--report build/s6/calibration-report.json]
+        [--write src/tameru/context_planner/v1/calibration.json] [--report build/s6/calibration-report.json]
 
 Unit: one accepted row (the host profile accepted the extract). Label y = 1 when the row kept every gold line and
 dropped no protected fact line (ANALYSIS-PLAN-ROUND2.md, 2026-11-22 clarification). A row with
@@ -262,7 +262,7 @@ def _print(title: str, m: dict) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rows", type=Path, required=True)
-    ap.add_argument("--write", type=Path, help="write the table fit on every row here (src/tameru/calibration.json)")
+    ap.add_argument("--write", type=Path, help="write the table fit on every row here (src/tameru/context_planner/v1/calibration.json)")
     ap.add_argument("--report", type=Path)
     args = ap.parse_args(argv)
     raw = args.rows.read_bytes()
