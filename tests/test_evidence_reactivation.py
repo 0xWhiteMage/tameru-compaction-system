@@ -35,9 +35,13 @@ from tameru.storage import (
 # ----------------------------------------------------------------- helpers
 
 
-def _auth(branch: str = "main", principal: str = "tester") -> AuthContext:
+def _auth(
+    branch: str = "main",
+    principal: str = "tester",
+    rights: frozenset[str] = frozenset({"read", "write"}),
+) -> AuthContext:
     return AuthContext(
-        principal=principal, rights=frozenset({"read", "write"}),
+        principal=principal, rights=rights,
         branch=branch, epoch=1)
 
 
@@ -49,11 +53,12 @@ def _irec(
     authority: str = "user",
     pinned: bool = False,
     evidence: tuple[str, ...] = (),
+    branch: str = "main",
 ) -> IntentRecord:
     return IntentRecord(
         record_id=record_id, kind=kind, status=status, authority=authority,
         payload_digest=f"d:{record_id}", valid_from_revision=1,
-        pinned=pinned, evidence=tuple(evidence),
+        branch=branch, pinned=pinned, evidence=tuple(evidence),
         provenance="derived" if kind in ("hypothesis", "decision") else "host")
 
 
@@ -320,9 +325,32 @@ def test_explicit_reopen_revoked_never_recovered() -> None:
                      revoked_refs=frozenset({"ev-revoked", "ev-gone"}))
     plan = evaluate(
         _event("explicit_reopen", target_records=("t1",)), cp, _auth())
-    assert _op_targets(plan, "reopen") == {"t1"}
+    # every citation blocked: fail closed with an unresolved conflict —
+    # a reopen op with empty evidence would revive the blocked refs through
+    # the reducer's keep-on-empty fallback, so none is emitted
+    assert _op_targets(plan, "reopen") == set()
+    assert [c.reason for c in plan.conflicts] == ["reopen-strips-all-evidence"]
+    assert plan.conflicts[0].record_id == "t1"
     assert plan.recovery_requests == ()
     assert plan.skipped_revoked_refs == ("ev-gone", "ev-revoked")
+
+
+def test_reopen_strip_conflict_leaves_record_closed() -> None:
+    # reducer-level proof: the conflicted record is never reopened, so no
+    # successor version can retain a blocked ref
+    task = _irec("t1", "task", "complete", evidence=("ev-revoked",))
+    cp = _checkpoint((_view(task),),
+                     revoked_refs=frozenset({"ev-revoked"}))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp, _auth())
+    assert all(o.op != "reopen" for d in plan.deltas for o in d.operations)
+    new_state = _apply_plan(_state_with((task,)), plan)
+    current = new_state.record("t1")
+    assert current is not None
+    assert current.status == "complete"
+    assert current.evidence == ("ev-revoked",)  # closed history, not revived
+    assert any(c.reason == "reopen-strips-all-evidence"
+               for c in new_state.conflicts)
 
 
 # ------------------------------------------------------- poisoned / revoked
@@ -425,6 +453,62 @@ def test_empty_principal_fails_closed() -> None:
     assert plan.rejected_reason == "unauthorised"
 
 
+def test_empty_rights_fail_closed() -> None:
+    cp = _checkpoint((_view(_irec("t1", "task", "complete",
+                                 evidence=("ev-a",))),))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp,
+        _auth(rights=frozenset()))
+    assert plan.rejected_reason == "unauthorised"
+    assert plan.deltas == () and plan.recovery_requests == ()
+    assert plan.conflicts == ()
+
+
+def test_non_io_rights_fail_closed() -> None:
+    # a valid right that is neither read nor write consumes no channel
+    cp = _checkpoint((_view(_irec("t1", "task", "complete",
+                                 evidence=("ev-a",))),))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp,
+        _auth(rights=frozenset({"gc"})))
+    assert plan.rejected_reason == "unauthorised"
+    assert plan.deltas == () and plan.recovery_requests == ()
+
+
+def test_unknown_rights_fail_closed() -> None:
+    cp = _checkpoint((_view(_irec("t1", "task", "complete",
+                                 evidence=("ev-a",))),))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp,
+        _auth(rights=frozenset({"read", "write", "bogus-right"})))
+    assert plan.rejected_reason == "unauthorised"
+    assert plan.deltas == () and plan.recovery_requests == ()
+
+
+def test_read_only_withholds_mutation_effects() -> None:
+    task = _irec("t1", "task", "complete", evidence=("ev-a",))
+    cp = _checkpoint((_view(task),))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp,
+        _auth(rights=frozenset({"read"})))
+    assert plan.rejected_reason is None
+    assert plan.deltas == () and plan.conflicts == ()
+    assert plan.blocklist_additions == () and plan.cache_invalidations == ()
+    # recovery reads remain available to a read-only caller
+    assert [r.ref_id for r in plan.recovery_requests] == ["ev-a"]
+
+
+def test_write_only_withholds_recovery_reads() -> None:
+    task = _irec("t1", "task", "complete", evidence=("ev-a",))
+    cp = _checkpoint((_view(task),))
+    plan = evaluate(
+        _event("explicit_reopen", target_records=("t1",)), cp,
+        _auth(rights=frozenset({"write"})))
+    assert plan.rejected_reason is None
+    assert _op_targets(plan, "reopen") == {"t1"}
+    assert plan.recovery_requests == ()
+
+
 def test_unknown_event_kind_rejected() -> None:
     cp = _checkpoint((_view(_irec("t1", "task", "complete")),))
     plan = evaluate(
@@ -490,6 +574,27 @@ def test_apply_plan_through_reducer() -> None:
     assert new_state.record("h1") is not None
     assert new_state.record("h1").status == "invalidated"  # type: ignore[union-attr]
     # repair delta_ids are recorded — replay is a no-op
+    assert {d.delta_id for d in plan.deltas} <= new_state.applied_delta_ids
+
+
+def test_chunked_repair_applies_end_to_end() -> None:
+    # >64 ops split into chained deltas: each chunk's base_seq is the
+    # revision the previous chunk leaves, so the whole plan applies
+    records = tuple(
+        _irec(f"h{i}", "hypothesis", "active", evidence=("ev-old",))
+        for i in range(70))
+    cp = _checkpoint(tuple(_view(r) for r in records))
+    plan = evaluate(
+        _event("file_version_changed", target_refs=("ev-old",),
+               replacement_refs=("ev-new",), event_id="big-1"),
+        cp, _auth())
+    assert [len(d.operations) for d in plan.deltas] == [64, 6]
+    assert [d.base_seq for d in plan.deltas] == [5, 6]
+    new_state = _apply_plan(_state_with(records), plan)
+    assert new_state.revision == 5 + len(plan.deltas)
+    for i in range(70):
+        rec = new_state.record(f"h{i}")
+        assert rec is not None and rec.status == "invalidated"
     assert {d.delta_id for d in plan.deltas} <= new_state.applied_delta_ids
 
 

@@ -9,8 +9,8 @@ cache invalidations, ``ConflictProposal``s and skip accounting.
 Load-bearing disciplines:
 
 * fail-closed authorisation before any work — a foreign branch, empty
-  principal or unknown event kind returns an empty plan with
-  ``rejected_reason`` set;
+  principal, unknown event kind or missing/unknown rights returns an
+  empty plan with ``rejected_reason`` set;
 * blocklist/revoked refs are never revived: recovery candidates inside the
   effective blocklist land in ``skipped_revoked_refs``, never in
   ``RecoveryReadRequest``;
@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 from ..model.authority import Authority
 from ..model.records import AuthContext, DeltaOperation, StateDelta
+from ..model.validate import load_schema
 
 EVENT_KINDS = (
     "file_version_changed", "contradictory_result", "goal_changed",
@@ -44,6 +45,13 @@ DEFAULT_RECOVERY_TIME_MS = 500
 
 # Matches C08 MAX_OPS_PER_DELTA — kept local so C07 stays DAG-clean of C08.
 _MAX_OPS_PER_DELTA = 64
+
+# Closed rights vocabulary from the bundled auth-context/1 schema — the
+# canonical C06 source; C12's STORAGE_RIGHTS is unreachable without a new
+# DAG edge. Repair effects need "write" (deltas/conflicts/blocklist/cache)
+# or "read" (recovery requests); each channel fails closed on its own.
+_KNOWN_RIGHTS = frozenset(
+    load_schema("auth-context/1")["properties"]["rights"]["items"]["enum"])
 
 # Record kinds repair may invalidate: derived claims only. Goals,
 # constraints, tasks (reopen-only), permission_ref and pinned records are
@@ -60,6 +68,7 @@ _REOPENABLE_STATUSES = frozenset(
 _PINNED_CONFLICT_REASON = "pinned-record-affected"
 _FLIP_CONFLICT_REASON = "repair-flip-loop"
 _CONTRADICTION_REASON = "evidenced-contradiction"
+_STRIP_CONFLICT_REASON = "reopen-strips-all-evidence"
 
 
 @dataclass(frozen=True)
@@ -232,6 +241,13 @@ def evaluate(
             or auth_context.branch != checkpoint.branch
             or event.branch != checkpoint.branch):
         return _reject(event.event_id, "unauthorised")
+    # Rights fail closed: unknown strings reject outright; a caller holding
+    # neither "read" nor "write" can consume no effect channel at all.
+    if (auth_context.rights - _KNOWN_RIGHTS
+            or not {"read", "write"} & auth_context.rights):
+        return _reject(event.event_id, "unauthorised")
+    can_read = "read" in auth_context.rights
+    can_write = "write" in auth_context.rights
     if event.kind not in EVENT_KINDS:
         return _reject(event.event_id, "unknown_event_kind")
     if max_work <= 0:
@@ -352,10 +368,21 @@ def evaluate(
             # a revoked/poisoned citation is never revived as truth.
             clean_refs = tuple(
                 sorted(set(rec.evidence_refs) - effective_blocklist))
-            ops.append(DeltaOperation(
-                "reopen", rec.record_id, evidence=clean_refs))
             for ref in sorted(set(rec.evidence_refs)):
                 _recoverable(ref)
+            if rec.evidence_refs and not clean_refs:
+                # Every citation is blocked: the C06 wire cannot express
+                # "clear evidence" (an empty tuple means keep), so a reopen
+                # op would let the reducer fallback revive the blocked refs.
+                # Fail closed with an unresolved conflict instead.
+                conflicts.append(ConflictProposal(
+                    record_id=rec.record_id,
+                    reason=_STRIP_CONFLICT_REASON,
+                    lineages=(checkpoint.branch,),
+                    evidence_refs=tuple(sorted(rec.evidence_refs))))
+                continue
+            ops.append(DeltaOperation(
+                "reopen", rec.record_id, evidence=clean_refs))
 
     else:  # evidence_poisoned | evidence_revoked
         for rec in affected:
@@ -384,14 +411,28 @@ def evaluate(
         _recover_candidates(version_refs)
 
     # --- deterministic delta construction ----------------------------------
+    # Chunks chain parent revisions: each applied delta advances the ledger
+    # by one, so chunk N claims base_seq = checkpoint.revision + N.
     ops_sorted = sorted(ops, key=lambda o: (o.target, o.op))
     deltas: list[StateDelta] = []
     for idx in range(0, len(ops_sorted), _MAX_OPS_PER_DELTA):
         chunk = ops_sorted[idx:idx + _MAX_OPS_PER_DELTA]
+        chunk_seq = idx // _MAX_OPS_PER_DELTA
         deltas.append(StateDelta(
-            delta_id=f"repair:{event.event_id}:{idx // _MAX_OPS_PER_DELTA}",
-            branch=checkpoint.branch, base_seq=checkpoint.revision,
+            delta_id=f"repair:{event.event_id}:{chunk_seq}",
+            branch=checkpoint.branch,
+            base_seq=checkpoint.revision + chunk_seq,
             authority=event.authority, operations=tuple(chunk)))
+
+    # Rights gate the effect channels independently: mutation proposals
+    # need "write", recovery reads need "read" — each fails closed alone.
+    if not can_write:
+        deltas = []
+        conflicts = []
+        blocklist_additions = set()
+        cache_invalidations = set()
+    if not can_read:
+        recovery = {}
 
     return RepairPlan(
         event_id=event.event_id, deltas=tuple(deltas),
