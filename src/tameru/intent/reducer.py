@@ -15,9 +15,19 @@ conditional scattered through control flow:
 * unknown targets are rejected; unexplained removal is rejected (``update``
   and friends never delete — only the terminal ops close a record, and they
   keep the record in history with a closed interval);
+* ``base_seq`` binds the patch to its parent: it must equal the state's
+  current revision. The check runs after replay dedup, so a re-sent delta
+  stays an idempotent no-op even though its base is now stale;
 * duplicate ``delta_id`` within the same branch lineage is an idempotent
-  no-op returning the state unchanged;
+  no-op returning the state unchanged — but only after the branch check,
+  so a cross-branch reuse of an applied id is a rejection, not a silent
+  success;
+* the delta-schema kind vocabulary maps onto the canonical state kinds —
+  ``permission`` is the wire spelling of ``permission_ref`` — and anything
+  outside the map rejects rather than crashing the record constructor;
 * bounds are hard caps: operations per delta and changes per apply.
+  Unresolved conflicts are never truncated — the cap escalation lands
+  with the merge path that can mint them.
 """
 from __future__ import annotations
 
@@ -34,7 +44,20 @@ OPS = ("add", "update", "complete", "supersede", "retract",
        "invalidate", "reopen", "block")
 
 MAX_OPS_PER_DELTA = 64
-MAX_CONFLICTS = 32
+
+# Delta-schema kind (tameru.state-delta/1) → canonical state kind. The wire
+# vocabulary is the proposer's coarse grammar; ``permission`` is the wire
+# spelling of the canonical ``permission_ref`` grant record. State-only
+# kinds (``plan_dependency``, ``evidence``) are not wire kinds and reject.
+KIND_MAP = {
+    "goal": "goal",
+    "constraint": "constraint",
+    "fact": "fact",
+    "hypothesis": "hypothesis",
+    "task": "task",
+    "decision": "decision",
+    "permission": "permission_ref",
+}
 
 # op × current-status → resulting status, or None = shape-rejected.
 # Uniform across kinds; the sparse kind overrides live in KIND_OVERRIDES.
@@ -84,6 +107,18 @@ def _may_mutate(delta_authority: Authority, record: IntentRecord) -> bool:
     return int(delta_authority) <= _rank(record.authority)
 
 
+def _provenance_for(authority: Authority) -> str:
+    """Origin label for a record created by a delta of this authority."""
+    if authority == Authority.ASSISTANT:
+        return "model_proposal"
+    if authority in (Authority.USER, Authority.USER_PIN):
+        return "user"
+    if authority in (Authority.TOOL, Authority.OBSERVATION,
+                     Authority.OBSERVATION_UNTRUSTED):
+        return "derived"
+    return "host"
+
+
 def _pin_guard(delta: StateDelta, record: IntentRecord, op: str) -> str | None:
     """Pin immutability — returns the rejection reason or None."""
     if not record.pinned:
@@ -99,17 +134,20 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
     """Apply one validated delta — pure transition, total function."""
     if len(delta.operations) > MAX_OPS_PER_DELTA:
         return Rejection(delta.delta_id, "delta-too-large")
-    if delta.delta_id in state.applied_delta_ids:
-        return state  # idempotent no-op: lineage-keyed dedup
     if delta.branch != state.branch:
         return Rejection(delta.delta_id, "branch-mismatch")
+    if delta.delta_id in state.applied_delta_ids:
+        return state  # idempotent no-op: lineage-keyed dedup
+    if delta.base_seq != state.revision:
+        return Rejection(delta.delta_id, "stale-parent")
 
     records = list(state.records)
-    conflicts = list(state.conflicts)
 
     for op in delta.operations:
         if op.op not in OPS:
             return Rejection(delta.delta_id, "unknown-op", op.op)
+        if op.kind is not None and op.kind not in KIND_MAP:
+            return Rejection(delta.delta_id, "unknown-kind", op.kind)
         if op.op == "add":
             if state.record(op.target) is not None or any(
                 r.record_id == op.target and r.current for r in records
@@ -117,12 +155,13 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
                 return Rejection(delta.delta_id, "add-existing", op.target)
             records.append(IntentRecord(
                 record_id=op.target,
-                kind=op.kind or "task",
+                kind=KIND_MAP[op.kind or "task"],
                 status="active",
                 authority=delta.authority.name.lower(),
                 payload_digest=op.payload_digest or "",
                 valid_from_revision=state.revision + 1,
-                provenance="model_proposal" if delta.authority == Authority.ASSISTANT else "host",
+                evidence=op.evidence,
+                provenance=_provenance_for(delta.authority),
             ))
             continue
 
@@ -170,13 +209,8 @@ def apply(state: IntentState, delta: StateDelta) -> IntentState | Rejection:
         records[idx] = closed
         records.append(successor)
 
-    if len(conflicts) > MAX_CONFLICTS:
-        # cap escalation is host-visible, never silent growth (P1-01 merge
-        # path adds conflicts; the cap check is post-merge per spec)
-        conflicts = conflicts[:MAX_CONFLICTS]
-
     return state.with_revision(
         records=tuple(records),
-        conflicts=tuple(conflicts),
+        conflicts=state.conflicts,
         applied=state.applied_delta_ids | {delta.delta_id},
     )
