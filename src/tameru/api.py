@@ -18,10 +18,15 @@ from .model.authority import Authority as Authority
 from .model.records import AuthContext as AuthContext
 from .runtime import (
     ContextSession as ContextSession,
+    ContextToolHandler as ContextToolHandler,
     IngestEvent as IngestEvent,
+    PinRequest as PinRequest,
     PolicySnapshot as PolicySnapshot,
     RuntimeTriple as RuntimeTriple,
     SessionDecision as SessionDecision,
+    ToolBudget as ToolBudget,
+    ToolRequest as ToolRequest,
+    ToolResponse as ToolResponse,
     TrustedIngestMeta as TrustedIngestMeta,
 )
 from .storage.memory import MemoryStore as MemoryStore
@@ -39,9 +44,11 @@ __all__ = [
     "BlobPolicy",
     "BlobRef",
     "ContextSession",
+    "ContextToolHandler",
     "DEFAULT_TOKENIZER",
     "IngestEvent",
     "MemoryStore",
+    "PinRequest",
     "PolicySnapshot",
     "Rejected",
     "RuntimeTriple",
@@ -49,6 +56,9 @@ __all__ = [
     "SessionDecision",
     "StoragePort",
     "TokenizerPort",
+    "ToolBudget",
+    "ToolRequest",
+    "ToolResponse",
     "TrustedIngestMeta",
     "reset_process_state",
 ]
