@@ -25,6 +25,7 @@ from typing import Any
 
 from ..evidence.references import EvidenceRef
 from ..foundation.digest import sha256_canonical
+from ..model.authority import Authority
 from ..model.records import Checkpoint
 from ..transcript import envelope as _envelope
 from ..transcript import pairing as _pairing
@@ -74,14 +75,22 @@ class PinnedItem:
 
 @dataclass(frozen=True)
 class StateNote:
-    """A sparse state note; consolidated into the prefix only on rebuild."""
+    """A sparse state note; consolidated into the prefix only on rebuild.
+
+    ``authority`` is the note source's ADR-007 lattice label — the renderer
+    never promotes a note above it.
+    """
 
     record_id: str
     kind: str
     status: str
     summary: str
     revision: int
+    authority: str
     evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        Authority.parse(self.authority)
 
 
 @dataclass(frozen=True)
@@ -136,10 +145,36 @@ def _system_text(text: str) -> _envelope.Message:
             text, provenance="host_injected", authority="system"),))
 
 
+def _authority_render(authority: str) -> tuple[str, str]:
+    """``(role, provenance)`` for standalone state/evidence content.
+
+    The rendered role never exceeds the declared authority: system and
+    developer state keep their roles, the user plane stays ``user``, and
+    assistant stays ``assistant``. Content below ``user`` — ``tool``,
+    ``observation``, ``observation_untrusted`` — has NO honest standalone
+    role: every provider wire maps roles to authority ceilings and drops
+    the part's own label, so rendering it as ``user`` would promote
+    untrusted output into user authority. Standalone snippets have no
+    provider tool pairing to carry them, so they DECLINE — the caller
+    fails open rather than launder the authority.
+    """
+    if authority == "system":
+        return "system", "host_injected"
+    if authority == "developer":
+        return "developer", "host_injected"
+    if authority in ("user_pin", "user"):
+        return "user", "user_authored"
+    if authority == "assistant":
+        return "assistant", "model_generated"
+    raise ValueError(
+        f"standalone content at {authority!r} authority has no honest "
+        "provider role — decline rather than promote to user")
+
+
 def _note_line(note: StateNote) -> str:
     return "|".join((
         note.record_id, note.kind, note.status, f"r{note.revision}",
-        note.summary, ",".join(note.evidence_refs)))
+        note.summary, ",".join(note.evidence_refs), note.authority))
 
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
@@ -155,21 +190,23 @@ def _snippet_text(snippet: EvidenceSnippet) -> str:
 
 
 def _snippet_message(snippet: EvidenceSnippet) -> _envelope.Message:
-    """Render an evidence snippet preserving its declared authority —
-    evidence is NEVER elevated to system."""
+    """Render an evidence snippet at NO higher role than its declared
+    authority — evidence is NEVER elevated to system. Standalone snippets
+    have no provider tool pairing; content below ``user`` authority
+    declines (see ``_authority_render``) rather than riding the ``user``
+    role the wire cannot distinguish from real user input."""
     authority = snippet.ref.authority
-    text = _snippet_text(snippet)
-    if authority in ("tool", "observation", "observation_untrusted"):
-        return _MESSAGE(role="tool", parts=(_PART.text_part(
-            text, provenance="tool_output", authority=authority),))
-    if authority in ("user", "user_pin"):
-        return _MESSAGE(role="user", parts=(_PART.text_part(
-            text, provenance="user_authored", authority=authority),))
-    if authority == "assistant":
-        return _MESSAGE(role="assistant", parts=(_PART.text_part(
-            text, provenance="model_generated", authority="assistant"),))
-    return _MESSAGE(role="system", parts=(_PART.text_part(
-        text, provenance="host_injected", authority=authority),))
+    role, provenance = _authority_render(authority)
+    return _MESSAGE(role=role, parts=(_PART.text_part(
+        _snippet_text(snippet), provenance=provenance,
+        authority=authority),))
+
+
+def _note_message(note: StateNote) -> _envelope.Message:
+    role, provenance = _authority_render(note.authority)
+    return _MESSAGE(role=role, parts=(_PART.text_part(
+        _note_line(note), provenance=provenance,
+        authority=note.authority),))
 
 
 def _message_doc(message: _envelope.Message) -> dict[str, Any]:
@@ -256,8 +293,17 @@ def render(
                 item.text, provenance="user_authored",
                 authority=item.authority),)))
     if evidence_view.active_snapshot:
-        lines = sorted(_note_line(n) for n in evidence_view.active_snapshot)
-        stable.append(_system_text("\n".join(lines)))
+        grouped: dict[str, list[str]] = {}
+        for n in evidence_view.active_snapshot:
+            grouped.setdefault(n.authority, []).append(_note_line(n))
+        for authority in sorted(
+                grouped, key=lambda a: int(Authority.parse(a))):
+            role, provenance = _authority_render(authority)
+            stable.append(_MESSAGE(
+                role=role,
+                parts=(_PART.text_part(
+                    "\n".join(sorted(grouped[authority])),
+                    provenance=provenance, authority=authority),)))
     stable_tuple = tuple(stable)
 
     history_list = list(_validated_history(recent_turns, target))
@@ -266,7 +312,7 @@ def render(
     history_tuple = tuple(history_list)
 
     sparse_tuple = tuple(
-        _system_text(_note_line(n)) for n in evidence_view.sparse_notes)
+        _note_message(n) for n in evidence_view.sparse_notes)
 
     messages = stable_tuple + history_tuple + sparse_tuple
     bounds = (
