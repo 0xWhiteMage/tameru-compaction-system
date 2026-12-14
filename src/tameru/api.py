@@ -11,6 +11,14 @@ the layered packages and are not part of this surface.
 """
 from __future__ import annotations
 
+from .context_planner.v2 import (
+    ConfigKey as ConfigKey,
+    PassiveTimingStore as PassiveTimingStore,
+    TIMING_OPERATIONS as TIMING_OPERATIONS,
+    TimingPrior as TimingPrior,
+    TimingSample as TimingSample,
+    TimingSummary as TimingSummary,
+)
 from .core.tokenizer import DEFAULT_TOKENIZER as DEFAULT_TOKENIZER
 from .core.tokenizer import TokenizerPort as TokenizerPort
 from .foundation.state_registry import clear_all as _clear_all_state
@@ -58,6 +66,7 @@ __all__ = [
     "Authority",
     "BlobPolicy",
     "BlobRef",
+    "ConfigKey",
     "ContextSession",
     "ContextToolHandler",
     "DEFAULT_TOKENIZER",
@@ -74,6 +83,7 @@ __all__ = [
     "LifecycleOutcome",
     "MemoryStore",
     "OBSERVATION_PROVENANCES",
+    "PassiveTimingStore",
     "PendingEffect",
     "PinRequest",
     "PolicySnapshot",
@@ -83,6 +93,10 @@ __all__ = [
     "SessionDecision",
     "StoragePort",
     "TokenizerPort",
+    "TIMING_OPERATIONS",
+    "TimingPrior",
+    "TimingSample",
+    "TimingSummary",
     "ToolBudget",
     "ToolRequest",
     "ToolResponse",
