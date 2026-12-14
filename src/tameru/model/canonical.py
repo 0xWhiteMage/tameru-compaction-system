@@ -5,7 +5,8 @@ manifest, checkpoint or delta must parse under these rules on every platform.
 The strict parser is the receiving half of ``foundation.canonical_json`` —
 it rejects what the canonical writer would never emit:
 
-* NaN/Infinity tokens (JSON has no portable spelling for them);
+* non-finite numbers — ``NaN``/``Infinity`` tokens and overflow such as
+  ``1e309`` (JSON has no portable spelling for them);
 * duplicate object keys (last-wins semantics are a cross-language hazard);
 * floats in hashed positions — callers declare which fields feed digests,
   and canonical JSON requires integers there, since ``1`` and ``1.0``
@@ -23,6 +24,7 @@ The parser is stdlib-only and deterministic: same bytes, same result.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 #: Hard cap on input size, in bytes. Contract payloads are small documents;
@@ -45,6 +47,20 @@ class CanonicalJSONError(ValueError):
 
 def _reject_constant(token: str) -> None:
     raise CanonicalJSONError("non_finite_number")
+
+
+def _parse_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise CanonicalJSONError("non_finite_number")
+    return value
+
+
+def _parse_int(token: str) -> int:
+    try:
+        return int(token)
+    except ValueError as exc:
+        raise CanonicalJSONError("integer_too_large") from exc
 
 
 def _object_pairs_strict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -124,9 +140,11 @@ def _check_depth(obj: Any) -> None:
 def strict_loads(data: str | bytes) -> Any:
     """Parse JSON under the canonical contract's strictness rules.
 
-    Rejects non-finite numbers, duplicate keys, lone surrogates, inputs over
-    ``MAX_INPUT_BYTES`` and nesting beyond ``MAX_DEPTH`` — always as
-    ``CanonicalJSONError``, never a bare ``RecursionError``.
+    Rejects non-finite numbers (``NaN``/``Infinity`` tokens and overflow such
+    as ``1e309``), duplicate keys, lone surrogates, inputs over
+    ``MAX_INPUT_BYTES``, nesting beyond ``MAX_DEPTH`` and integers beyond the
+    interpreter's conversion limit — always as ``CanonicalJSONError``, never a
+    bare ``RecursionError`` or ``ValueError``.
     """
     if isinstance(data, str):
         if len(data) > MAX_INPUT_BYTES:
@@ -139,6 +157,8 @@ def strict_loads(data: str | bytes) -> Any:
         obj = json.loads(
             data,
             parse_constant=_reject_constant,
+            parse_float=_parse_float,
+            parse_int=_parse_int,
             object_pairs_hook=_object_pairs_strict,
         )
     except CanonicalJSONError:

@@ -50,6 +50,46 @@ def _fail(path: str, rule: str) -> None:
     raise ValidationFailure(f"{rule} at {path or '$'}")
 
 
+def _pattern_matches(pattern: str, instance: str) -> bool:
+    """``re.search`` under ECMA-262 ``$`` semantics.
+
+    JSON Schema ``pattern`` is ECMA-262, where ``$`` matches only at the very
+    end of input; Python's ``$`` also matches before a trailing ``\\n``, which
+    would let e.g. a digest with a trailing newline pass vectors every other
+    implementation rejects. Unescaped ``$`` anchors outside character classes
+    are rewritten to ``\\Z``; ``\\$``, class members and ``^`` are untouched.
+    A malformed pattern is a schema authoring error, not a match failure.
+    """
+    out: list[str] = []
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+            out.append(ch)
+            i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                out.append("^")
+                i += 1
+            if i < len(pattern) and pattern[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+        out.append("\\Z" if ch == "$" and not in_class else ch)
+        i += 1
+    try:
+        return re.search("".join(out), instance) is not None
+    except re.error as exc:
+        raise SchemaError("invalid_pattern") from exc
+
+
 #: Every keyword the bundled schemas may use: the validation subset above
 #: plus the annotation keywords they carry. Anything else — including ``$ref``,
 #: ``anyOf`` or ``patternProperties`` — is rejected as an authoring error.
@@ -139,7 +179,7 @@ def _scalar_bounds(instance: Any, schema: dict[str, Any], path: str) -> None:
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             _fail(path, "max_length_violation")
         if "pattern" in schema:
-            if not re.search(schema["pattern"], instance):
+            if not _pattern_matches(schema["pattern"], instance):
                 _fail(path, "pattern_violation")
 
 

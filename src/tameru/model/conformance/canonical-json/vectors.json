@@ -142,6 +142,13 @@
       "expect": "reject",
       "rule": "duplicate_key",
       "note": "escaped pair and literal astral char fold to the same key"
+    },
+    {
+      "id": "cj24-float-overflow-rejected",
+      "input": "{\"a\": 1e309}",
+      "expect": "reject",
+      "rule": "non_finite_number",
+      "note": "overflow to a non-finite double has no portable spelling either"
     }
   ],
   "limits": {

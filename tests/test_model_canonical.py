@@ -113,3 +113,26 @@ def test_validate_rejects_unsupported_keywords():
         validate({}, {"$ref": "#/$defs/thing"})
     with pytest.raises(SchemaError):
         validate({}, {"items": True})
+
+
+def test_strict_loads_rejects_oversized_integer():
+    # CPython caps int<->str digits; the rejection must stay inside the
+    # CanonicalJSONError contract rather than escape as a bare ValueError.
+    with pytest.raises(CanonicalJSONError):
+        strict_loads("9" * 5000)
+
+
+def test_pattern_end_anchor_rejects_trailing_newline():
+    # ECMA-262 `$` matches only at the very end; Python's also matches before
+    # a trailing newline, which would diverge from every other implementation.
+    s = load_schema("checkpoint/1")
+    good = {"schema": "tameru.checkpoint/1", "checkpoint_id": "c", "branch": "b",
+            "state_digest": "a" * 64, "created_seq": 0, "record_count": 0}
+    validate(good, s)
+    bad = dict(good, state_digest="a" * 64 + "\n")
+    with pytest.raises(ValidationFailure):
+        validate(bad, s)
+    escaped = {"type": "string", "pattern": "a\\$b$"}
+    validate("a$b", escaped)
+    with pytest.raises(ValidationFailure):
+        validate("a$b\n", escaped)

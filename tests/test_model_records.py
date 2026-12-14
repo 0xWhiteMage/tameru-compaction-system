@@ -36,6 +36,14 @@ def test_state_delta_roundtrip_and_wire_spelling():
     assert StateDelta.from_dict(out) == d
 
 
+def test_state_delta_rejects_empty_operations():
+    # state-delta/1 requires minItems 1; the constructor must not emit a record
+    # that from_dict would refuse.
+    with pytest.raises(ValidationFailure):
+        StateDelta(delta_id="d", branch="b", base_seq=0, authority=Authority.USER,
+                   operations=())
+
+
 def test_delta_rejects_bad_op_via_schema():
     d = StateDelta(delta_id="d", branch="b", base_seq=0, authority=Authority.USER,
                    operations=(DeltaOperation(op="add", target="t"),))
