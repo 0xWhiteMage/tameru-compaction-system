@@ -1,0 +1,277 @@
+{
+ "schema": "tameru.transcript-conformance/1",
+ "provider": "openai-responses",
+ "vectors": [
+  {
+   "id": "OR-RT-01",
+   "kind": "roundtrip",
+   "summary": "typed and untyped message items with string content round-trip",
+   "wire": [
+    {
+     "type": "message",
+     "role": "user",
+     "content": "hello"
+    },
+    {
+     "role": "assistant",
+     "content": "hi there"
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-02",
+   "kind": "roundtrip",
+   "summary": "input_text/output_text parts keep item id, status and annotations",
+   "wire": [
+    {
+     "type": "message",
+     "id": "msg_1",
+     "status": "completed",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "look at this",
+       "annotations": [
+        {
+         "type": "file_citation",
+         "file_id": "file-1"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "role": "assistant",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "the answer"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-03",
+   "kind": "roundtrip",
+   "summary": "input_image and input_audio content parts pass through exactly",
+   "wire": [
+    {
+     "type": "message",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "media below"
+      },
+      {
+       "type": "input_image",
+       "image_url": "data:image/png;base64,aGk=",
+       "detail": "high"
+      },
+      {
+       "type": "input_audio",
+       "input_audio": {
+        "data": "QUJD",
+        "format": "wav"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-04",
+   "kind": "roundtrip",
+   "summary": "parallel function calls pair with out-of-order outputs by call_id",
+   "wire": [
+    {
+     "type": "function_call",
+     "id": "fc_1",
+     "call_id": "call_1",
+     "name": "alpha",
+     "arguments": "{\"a\": 1}",
+     "status": "completed"
+    },
+    {
+     "type": "function_call",
+     "id": "fc_2",
+     "call_id": "call_2",
+     "name": "beta",
+     "arguments": "{}"
+    },
+    {
+     "type": "function_call_output",
+     "id": "fo_2",
+     "call_id": "call_2",
+     "output": "two"
+    },
+    {
+     "type": "function_call_output",
+     "id": "fo_1",
+     "call_id": "call_1",
+     "output": "one",
+     "status": "completed"
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-05",
+   "kind": "roundtrip",
+   "summary": "reasoning item with encrypted_content echoes byte-exact",
+   "wire": [
+    {
+     "type": "reasoning",
+     "id": "rs_1",
+     "summary": [],
+     "content": null,
+     "encrypted_content": "gAAAAEncryptedBlob==",
+     "status": "completed"
+    },
+    {
+     "type": "message",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "done"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-06",
+   "kind": "roundtrip",
+   "summary": "compaction item echoes its encrypted payload byte-exact",
+   "wire": [
+    {
+     "type": "compaction",
+     "encrypted_content": "COMPACTED_BLOB_BYTES"
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-07",
+   "kind": "roundtrip",
+   "summary": "developer and system roles plus plain text part types survive",
+   "wire": [
+    {
+     "type": "message",
+     "role": "developer",
+     "content": [
+      {
+       "type": "text",
+       "text": "dev note"
+      }
+     ]
+    },
+    {
+     "role": "system",
+     "content": "system string"
+    },
+    {
+     "type": "message",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "first"
+      },
+      {
+       "type": "input_text",
+       "text": "second"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-RT-08",
+   "kind": "roundtrip",
+   "summary": "single-element content list stays a list, never collapses",
+   "wire": [
+    {
+     "type": "function_call_output",
+     "call_id": "call_9",
+     "output": "result nine",
+     "id": "fo_9",
+     "status": "completed"
+    },
+    {
+     "type": "message",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "solo"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-DECLINE-01",
+   "kind": "decline",
+   "summary": "unknown item types decline rather than drop",
+   "wire": [
+    {
+     "type": "web_search_call",
+     "id": "ws_1",
+     "status": "completed"
+    }
+   ]
+  },
+  {
+   "id": "OR-DECLINE-02",
+   "kind": "decline",
+   "summary": "function_call without call_id declines",
+   "wire": [
+    {
+     "type": "function_call",
+     "name": "alpha",
+     "arguments": "{}"
+    }
+   ]
+  },
+  {
+   "id": "OR-DECLINE-03",
+   "kind": "decline",
+   "summary": "unknown content part types decline rather than drop",
+   "wire": [
+    {
+     "type": "message",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_file",
+       "file_id": "file-9"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "OR-DECLINE-04",
+   "kind": "decline",
+   "summary": "non-object items decline rather than reinterpret",
+   "wire": [
+    "not-an-item"
+   ]
+  },
+  {
+   "id": "OR-DECLINE-05",
+   "kind": "decline",
+   "summary": "function_call_output without call_id declines",
+   "wire": [
+    {
+     "type": "function_call_output",
+     "output": "orphan"
+    }
+   ]
+  }
+ ]
+}

@@ -86,7 +86,13 @@ class OpaquePart:
 
 @dataclass(frozen=True)
 class Part:
-    """One typed fragment of a message, with provenance and authority."""
+    """One typed fragment of a message, with provenance and authority.
+
+    ``wire_meta`` is the provider-fidelity channel: ordered ``(key, value)``
+    string pairs a mapper uses to remember wire shape the canonical fields
+    cannot express (cache breakpoints, item ids, content shapes). It never
+    enters ``Envelope.digest()`` — identity stays content, not wire trivia.
+    """
 
     kind: str
     text: str | None
@@ -96,6 +102,7 @@ class Part:
     media_type: str | None = None
     digest: str | None = None
     call_id: str | None = None
+    wire_meta: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in PART_KINDS:
@@ -108,11 +115,33 @@ class Part:
             raise ValueError(f"{self.kind} parts carry text")
         if self.kind in ("tool_call", "tool_result") and not self.call_id:
             raise ValueError(f"{self.kind} parts carry a provider call_id")
+        for entry in self.wire_meta:
+            if (
+                not isinstance(entry, tuple)
+                or len(entry) != 2
+                or not all(isinstance(item, str) for item in entry)
+            ):
+                raise ValueError("wire_meta entries are (str, str) pairs")
+
+    def meta(self, key: str) -> str | None:
+        """First ``wire_meta`` value for ``key``, or ``None`` when absent."""
+        for meta_key, value in self.wire_meta:
+            if meta_key == key:
+                return value
+        return None
 
     @classmethod
-    def text_part(cls, text: str, *, provenance: str, authority: str) -> "Part":
+    def text_part(
+        cls,
+        text: str,
+        *,
+        provenance: str,
+        authority: str,
+        wire_meta: tuple[tuple[str, str], ...] = (),
+    ) -> "Part":
         return cls(
             kind="text", text=text, provenance=provenance, authority=authority,
+            wire_meta=wire_meta,
         )
 
 
