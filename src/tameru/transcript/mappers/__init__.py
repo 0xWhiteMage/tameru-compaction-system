@@ -1,1 +1,2 @@
-"""Provider wire-shape mappers (C05). OpenAI Chat now; Anthropic/Responses in P2/P3."""
+"""Provider wire-shape mappers (C05). OpenAI Chat, Anthropic Messages and
+OpenAI Responses now; further providers land with their own work packages."""
