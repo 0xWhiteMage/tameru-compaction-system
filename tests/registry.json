@@ -848,16 +848,27 @@
    "kind": "requirement",
    "repo": "0xWhiteMage/tameru-compaction-system",
    "owner": "WP-P2-09",
-   "summary": "A model repeatedly proposing premature compaction is damped by shared cooldown and hysteresis so proposals cannot oscillate every turn; deferred to the Phase P2 planner work package.",
-   "positive_control": "n/a: deferred - the damping control ships with WP-P2-09 and has no binding yet",
-   "negative_control": "n/a: deferred - no executable control exists until WP-P2-09 lands",
+   "summary": "A model repeatedly proposing premature compaction is damped by shared cooldown and hysteresis so proposals cannot oscillate every turn.",
+   "positive_control": "repeated premature compaction proposals hit cooldown_active on the shared damping clock, record_planner_action feeds the same budget, and a legitimate proposal is evaluated again once the cooldown expires",
+   "negative_control": "tool output cannot exceed model_proposal authority: update_intent cannot mutate user-owned records, cannot add permission_ref, cannot pin; context.pin only queues a PinRequest until a user-authority ingest adopts it",
    "expected_result": "proposal rate converges below the hysteresis band under repeated triggers",
    "fail_class": "functional_fail_open",
    "host_profile": "any",
-   "required": false,
-   "evidence": "deferred to Phase P2 (WP-P2-09); no executable binding yet",
+   "required": true,
+   "evidence": "tests/test_model_tools.py premature-compaction damping and authority-cap tests",
    "failure_taxonomy": "planner-stability",
-   "bindings": []
+   "bindings": [
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_model_tools.py::test_premature_compaction_proposals_damped_by_shared_cooldown"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_model_tools.py::test_tool_output_never_exceeds_model_proposal_authority"
+    }
+   ]
   },
   {
    "id": "TCB-20",
