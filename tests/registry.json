@@ -1508,6 +1508,11 @@
      "repo": "0xWhiteMage/tameru-compaction-system",
      "kind": "pytest",
      "ref": "tests/test_planner_v2_contract.py::test_adt01_optional_never_stock_scored_even_when_enabled"
+    },
+    {
+     "repo": "0xWhiteMage/tameru-compaction-system",
+     "kind": "pytest",
+     "ref": "tests/test_structured_codecs.py::test_unqualified_codec_declines_to_canonical"
     }
    ]
   },
