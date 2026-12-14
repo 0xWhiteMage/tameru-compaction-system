@@ -319,6 +319,11 @@ class ContextSession:
         """The storage scope this session commits under (read-only)."""
         return self._scope
 
+    @property
+    def policy(self) -> PolicySnapshot:
+        """The immutable policy snapshot in force (read-only)."""
+        return self._policy
+
     def state(self) -> IntentState:
         """The current immutable intent state (read-only, lock-free)."""
         return self._state

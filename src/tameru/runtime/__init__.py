@@ -10,6 +10,16 @@ from .handoff import (
     import_handoff_bundle as import_handoff_bundle,
     merge_handoff_lineage as merge_handoff_lineage,
 )
+from .lifecycle import (
+    LIFECYCLE_EVENTS as LIFECYCLE_EVENTS,
+    OBSERVATION_PROVENANCES as OBSERVATION_PROVENANCES,
+    HostAdoptionReport as HostAdoptionReport,
+    HostCapabilities as HostCapabilities,
+    LifecycleAdapter as LifecycleAdapter,
+    LifecycleEvent as LifecycleEvent,
+    LifecycleGeneration as LifecycleGeneration,
+    LifecycleOutcome as LifecycleOutcome,
+)
 from .session import (
     ContextSession as ContextSession,
     IngestEvent as IngestEvent,
