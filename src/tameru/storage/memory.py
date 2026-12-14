@@ -487,6 +487,7 @@ class MemoryStore:
                     return Rejected(
                         "malformed", detail="source_key_conflict")
                 rec = self._blobs[seen_ref]
+                self._durable_pin_upgrade(rec, pol)
                 return BlobRef(rec.ref_id, rec.scope_id, rec.digest,
                                rec.size_bytes)
         ref_id = sha256_bytes(
@@ -494,6 +495,7 @@ class MemoryStore:
                 [scope.scope_id, digest]))
         existing = self._blobs.get(ref_id)
         if existing is not None and not existing.tombstoned:
+            self._durable_pin_upgrade(existing, pol)
             return BlobRef(existing.ref_id, existing.scope_id,
                            existing.digest, existing.size_bytes)
         # Quota: evict only unprotected blobs; pinned/GC roots never yield.
@@ -528,6 +530,18 @@ class MemoryStore:
             scope.source_keys[pol.source_key] = (digest, ref_id)
         self._durable_write("blob", _blob_frame(rec))
         return BlobRef(ref_id, scope.scope_id, digest, len(raw))
+
+    def _durable_pin_upgrade(self, rec: _BlobRec, pol: BlobPolicy) -> None:
+        """A pinned/legal-hold write against an existing blob strengthens
+        its retention — content dedup must never silently drop the
+        durability guarantee the caller asked for."""
+        if (pol.pinned and not rec.policy.pinned) or (
+                pol.legal_hold and not rec.policy.legal_hold):
+            rec.policy = replace(
+                rec.policy,
+                pinned=rec.policy.pinned or pol.pinned,
+                legal_hold=rec.policy.legal_hold or pol.legal_hold)
+            self._durable_write("blob", _blob_frame(rec))
 
     def _scope_bytes(self, scope: _ScopeState) -> int:
         return sum(r.size_bytes for r in self._scope_blobs(scope))

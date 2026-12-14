@@ -10,6 +10,7 @@ migration and the public API surface.
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -786,6 +787,186 @@ def test_export_requires_export_right() -> None:
     res = s.export_manifest(limited)
     assert isinstance(res, StoreRejected)
     assert res.reason == "unauthorised"
+
+
+# ------------------------------------------------- review regressions
+
+
+def test_replay_never_regresses_write_fence() -> None:
+    """An idempotent replay is a no-op: it must not re-commit the old
+    revision (which would fence out every later write) or duplicate the
+    event's history/message effects."""
+    s = _session()
+    s.ingest(_ev("e1", "first"), _meta())
+    s.ingest(_ev("e2", "second"), _meta())
+    before = len(s.render_committed().messages)
+    replay = s.ingest(_ev("e1", "first"), _meta())
+    assert replay.committed and replay.acted is False
+    assert replay.revision == 2
+    assert len(s.render_committed().messages) == before
+    nxt = s.ingest(_ev("e3", "third"), _meta())
+    assert nxt.committed and nxt.revision == 3
+
+
+def test_long_ids_commit_without_key_collision() -> None:
+    """Hashed session-namespaced keys: a long session id plus schema-max
+    event ids would overflow the old truncated key — distinct operations
+    must still produce distinct commits, never a silent dedup replay."""
+    store = MemoryStore()
+    s = _session(store=store, session_id="s" * 200)
+    d1 = s.ingest(_ev("e" * 120 + "A", "same payload"), _meta())
+    d2 = s.ingest(_ev("e" * 120 + "B", "same payload"), _meta())
+    assert d1.committed and d2.committed
+    assert d2.revision == 2
+    heads = store.heads(_auth(), ScopeKey(tenant=None, branch="main"))
+    assert not isinstance(heads, StoreRejected)
+    assert heads["main"].created_seq == 2
+
+
+def test_import_completed_record_no_false_conflict() -> None:
+    """Re-importing an identical completed record is benign: divergence
+    compares the bundle's claimed status, not the downgraded ``active``."""
+    s = _session()
+    s.ingest(_ev("e1", "finish the report", record_id="t1"), _meta())
+    ref = next(iter(s._blob_refs))  # the ingest payload blob
+    s.ingest(_ev("e2", "done", record_id="t1", op="complete",
+                 evidence_refs=(ref,)), _meta())
+    rec = s.state().record("t1")
+    assert rec is not None and rec.status == "complete"
+    bundle2 = _roundtrip_bundle(s, _auth())
+    d = s.import_manifest(_auth(), bundle2)
+    assert d.committed
+    assert not any(c.reason == "import-conflict"
+                   for c in s.state().conflicts)
+
+
+def test_lossy_original_pin_survives_dedup_and_gc() -> None:
+    """A pinned write that dedups onto an existing unpinned blob upgrades
+    its retention — GC cannot collect the durable original."""
+    now = [1000.0]
+    store = MemoryStore(clock=lambda: now[0])
+    auth = _auth()
+    scope = ScopeKey(tenant=None, branch="main")
+    original = "pinned-original-" + "x" * 100
+    pre = store.put_blob(auth, scope, original.encode("utf-8"))
+    assert not isinstance(pre, StoreRejected)
+    s = _session(store=store)
+    d = s.step(lossy_compress=True, original_input=original)
+    assert d.receipt.selected == (pre.ref_id,)
+    now[0] += 3600.0  # well past the grace window
+    rep = store.gc(auth, scope)
+    assert not isinstance(rep, StoreRejected)
+    restored = s.restore(pre.ref_id)
+    assert not isinstance(restored, StoreRejected)
+    assert restored[0] == original.encode("utf-8")
+
+
+def test_lossy_original_pin_survives_dedup_restart_and_gc() -> None:
+    """The dedup pin upgrade is durable: WAL replay keeps the pin, so a
+    restarted store still cannot GC the preserved original."""
+    now = [1000.0]
+    store = SimulatedDurableStore(clock=lambda: now[0])
+    auth = _auth()
+    scope = ScopeKey(tenant=None, branch="main")
+    original = "durable-original-" + "y" * 80
+    pre = store.put_blob(auth, scope, original.encode("utf-8"))
+    assert not isinstance(pre, StoreRejected)
+    s = _session(store=store)
+    d = s.step(lossy_compress=True, original_input=original)
+    assert d.receipt.selected == (pre.ref_id,)
+    now[0] += 7200.0
+    recovered = store.restart()
+    rep = recovered.gc(auth, scope)
+    assert not isinstance(rep, StoreRejected)
+    s2 = _session(store=recovered)
+    restored = s2.restore(pre.ref_id)
+    assert isinstance(restored, tuple)
+    assert restored[0] == original.encode("utf-8")
+
+
+def test_lossy_original_screens_credentials() -> None:
+    """The pinned original is durable storage: credentials in the input
+    are redacted before any bytes reach the blob store."""
+    s = _session()
+    secret_text = "deploy with api_key=sk-abcdefghijklmnopqrstuvwx now"
+    d = s.step(lossy_compress=True, original_input=secret_text)
+    assert d.receipt.selected
+    res = s.restore(d.receipt.selected[0])
+    assert not isinstance(res, StoreRejected)
+    assert b"sk-abcdefghijklmnopqrstuvwx" not in res[0]
+    assert b"[tameru:redacted]" in res[0]
+
+
+def test_step_over_budget_refuses_projection() -> None:
+    """The documented budget binds the normal step path too — an over-
+    budget projection is refused, not silently served."""
+    s = _session(policy=_policy(budget_tokens=1))
+    s.ingest(_ev("e1", "content that renders well past one token"), _meta())
+    d = s.step()
+    assert d.committed is False
+    assert d.projection is None
+    assert d.reject_reason == "budget_exceeded"
+
+
+def test_step_denies_revoked_caller() -> None:
+    """The normal step path enforces the same auth check the fallback
+    does: a revoked caller gets no projection."""
+    store = MemoryStore()
+    s = _session(store=store)
+    s.ingest(_ev("e1", "content"), _meta())
+    assert s.step().projection is not None
+    store.revoke_principal("alice")
+    d = s.step()
+    assert d.security_reject is True
+    assert d.projection is None
+    assert d.reject_reason == "unauthorised"
+
+
+def test_export_manifest_is_atomic_snapshot() -> None:
+    """The manifest describes ONE committed snapshot: an ingest landing
+    mid-export cannot leave refs and records from different revisions."""
+
+    class SlowStore(MemoryStore):
+        def read_export_page(self, auth_context, export_id, cursor,
+                             page_limit=50):
+            time.sleep(0.05)
+            return super().read_export_page(
+                auth_context, export_id, cursor, page_limit=page_limit)
+
+    store = SlowStore()
+    s = _session(store=store)
+    s.ingest(_ev("e1", "first"), _meta())
+    out: dict[str, object] = {}
+
+    def run() -> None:
+        out["bundle"] = s.export_manifest(_auth())
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.02)
+    d = s.ingest(_ev("e2", "second"), _meta())
+    t.join()
+    assert d.committed
+    bundle = out["bundle"]
+    assert isinstance(bundle, dict)
+    assert len(bundle["records"]) == 1  # pre-ingest snapshot only
+
+
+def test_receipt_identifiers_screen_credentials() -> None:
+    """Receipt correlation ids and persisted receipt blobs never carry
+    credential-shaped text from event ids."""
+    s = _session()
+    secret = "api_key=sk-abcdefghijklmnopqrstuvwx"
+    d = s.ingest(_ev(f"e-{secret}", "payload"), _meta())
+    assert d.committed
+    for r in s.receipts():
+        assert "sk-abcdefghijklmnopqrstuvwx" not in r.correlation_id
+        assert "sk-abcdefghijklmnopqrstuvwx" not in r.receipt_id
+    bundle = _roundtrip_bundle(s, _auth())
+    for ref in bundle["refs"]:
+        res = s.restore(ref["ref_id"])
+        assert not isinstance(res, StoreRejected)
+        assert b"sk-abcdefghijklmnopqrstuvwx" not in res[0]
 
 
 # ------------------------------------------------------------ api surface
