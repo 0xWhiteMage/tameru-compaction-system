@@ -470,6 +470,47 @@ def test_v5_over_budget_stops_immediately() -> None:
     assert "v5_budget_exceeded" in out.reason_codes
 
 
+def test_v5_zero_token_budget_accepts_zero_token_verdict() -> None:
+    """max_tokens=0 is a real budget, not a pre-emptive rejection: the
+    hook still runs, and a verdict measuring zero tokens satisfies it."""
+    seen: list[int] = []
+
+    def free(p: Any, b: Any) -> V5Response:
+        seen.append(b.max_tokens)
+        return V5Response(True, 0)
+
+    out = verify(_v5_prep(free, V5Budget(max_tokens=0)))
+    assert out.passed and out.rejecting_gate is None
+    assert seen == [0]  # the hook ran with the zero remaining budget
+    v5 = next(g for g in out.gates if g.gate == "V5")
+    assert v5.passed and v5.reason == "ok"
+
+
+def test_v5_zero_token_budget_still_rejects_positive_use() -> None:
+    """Under a zero-token budget any positive measured use exceeds the
+    cap and fails closed — the hook ran, the spend did not fit."""
+    out = verify(_v5_prep(
+        lambda p, b: V5Response(True, 1), V5Budget(max_tokens=0)))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_budget_exceeded" in out.reason_codes
+
+
+def test_v5_rejected_not_applicable_reaches_outcome_and_receipt() -> None:
+    """A V5 hook that ran and rejected with reason='not_applicable' is a
+    real rejection: the reason must reach reason_codes and the receipt,
+    not be filtered like a gate that never ran."""
+    prep = _v5_prep(
+        lambda p, b: V5Response(False, 0, reason="not_applicable"))
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "not_applicable" in out.reason_codes
+    receipt = build_receipt(
+        prep, out, correlation_id="c", input_digest="77" * 32,
+        output_digest="88" * 32)
+    assert "not_applicable" in receipt.reason_codes
+    validate(receipt.to_dict(), load_schema("receipt/2"))
+
+
 def test_v5_success_accounts_attempts_tokens_and_calls() -> None:
     calls = {"n": 0}
 

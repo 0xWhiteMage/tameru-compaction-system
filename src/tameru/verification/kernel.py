@@ -325,9 +325,13 @@ def verify(prep: PreparedTransaction) -> VerificationOutcome:
             rejecting = gate_id
             break
     passed = rejecting is None
+    # not_applicable is dropped only for a gate that genuinely did not
+    # run (passed with no check context); a rejected not_applicable —
+    # e.g. a V5 hook verdict — is the rejection reason and must surface
     codes = tuple(
         r.reason for r in results
-        if r.reason not in ("ok", NOT_APPLICABLE))
+        if r.reason != "ok"
+        and not (r.passed and r.reason == NOT_APPLICABLE))
     v5_metrics: dict[str, int] = {}
     for g in results:
         if g.gate == "V5" and g.metrics:

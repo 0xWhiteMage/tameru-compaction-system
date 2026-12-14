@@ -218,9 +218,9 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         now = time.monotonic()
         if now >= deadline:
             return GateResult("V5", False, "v5_timeout", metrics())
+        # no pre-invocation rejection: a zero remaining budget still
+        # reaches the hook — only measured use can exceed the cap
         remaining_tokens = max_tokens - tokens_spent
-        if remaining_tokens <= 0:
-            return GateResult("V5", False, "v5_budget_exceeded", metrics())
         attempts += 1
         resp, status = _call_hook(
             deadline - now, hook, prep,
