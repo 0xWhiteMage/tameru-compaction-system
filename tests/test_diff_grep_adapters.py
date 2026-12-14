@@ -1,7 +1,9 @@
 """E5: unified-diff and grep/rg adapters."""
 import re
+import time
 
 from tameru.agent_formats import (
+    _grep_parse_lines,
     adapt_grep_lines,
     adapt_unified_diff,
     detect_grep_lines,
@@ -270,6 +272,14 @@ class TestGrep:
             assert "L10: ERROR database exploded" in result.compressed_text
             assert "L20: needle target" in result.compressed_text
 
+    def test_grep_adapter_keeps_only_the_exemplar_row_of_a_repeated_error(self):
+        rows = [f"app.log:{1000 + i}:ERROR connection refused upstream" for i in range(159)]
+        result = compress_context("\n".join(rows), "connection refused", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        kept = result.compressed_text.count("ERROR connection refused upstream")
+        assert kept <= 2, f"expected bounded duplicates, kept {kept}/159"
+        assert "L1000: ERROR connection refused upstream" in result.compressed_text
+
     def test_grep_adapter_keeps_a_timestamped_protected_context_error(self):
         rows = [
             "src/core.py-9-2026-11-22 10:00:00 ERROR database exploded",
@@ -282,6 +292,21 @@ class TestGrep:
         result = compress_context("\n".join(rows), "needle target", ccr=False, citations=False)
         assert result.receipt["adapter"]["name"] == "grep"
         assert "ERROR database exploded" in result.compressed_text
+
+    def test_grouped_rows_of_a_backup_file_stay_with_their_file(self):
+        # `logs/app.log-2-backup` holds `-2-`, which the flat-input heuristic
+        # misreads as a context delimiter for `logs/app.log`; grouped rows must
+        # keep the heading's identity instead of being re-parsed.
+        rows = ["logs/app.log"]
+        rows.append("  1: needle first-hit plus padding text")
+        rows += [f"  {n}: unrelated filler row padding text {n}" for n in range(2, 30)]
+        rows.append("logs/app.log-2-backup")
+        rows += [f"  {100 + i}: needle hit {i} extra padding text" for i in range(6)]
+        result = compress_context("\n".join(rows), "needle", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "logs/app.log-2-backup  (6 matches)" in result.compressed_text
+        for i in range(6):
+            assert f"needle hit {i}" in result.compressed_text
 
     def test_path_grouped_rows_through_compress_context_keep_the_path(self):
         rows = []
@@ -296,6 +321,191 @@ class TestGrep:
         hit = next(i for i, line in enumerate(lines) if "needle_target" in line)
         header = next(lines[i] for i in range(hit - 1, -1, -1) if not lines[i].startswith(" "))
         assert header.startswith("src/pkg/mod2.py  (")
+
+    def test_sparse_path_grouped_rows_keep_the_hit_file(self):
+        rows = []
+        for file_no in range(100):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = compress_context("\n".join(rows), "handler_42", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m42.py  (1 match)\n  L42: def handler_42(): pass" in result.compressed_text
+        assert len(result.compressed_text) < 200
+
+    def test_sparse_grouped_query_can_select_a_named_file(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = adapt_grep_lines("\n".join(rows), "what is in src/m7.py", gap_marker=None)
+        assert "src/m7.py  (1 match)" in result.text
+        assert "handler_7" in result.text
+        assert "handler_8" not in result.text
+
+    def test_named_grouped_file_survives_engine_entry_point(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = compress_context("\n".join(rows), "what is in src/m7.py", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m7.py  (1 match)" in result.compressed_text
+        assert "handler_7" in result.compressed_text
+        assert "handler_8" not in result.compressed_text
+
+    def test_named_grouped_file_line_survives_engine_entry_point(self):
+        rows = []
+        for file_no in range(10):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 21):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "what is in src/m7.py line 19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert "src/m7.py  (20 matches)" in result.compressed_text
+        assert "L19: alpha beta" in result.compressed_text
+        assert "L8: alpha beta" not in result.compressed_text
+        assert "src/m8.py  (20 matches)" not in result.compressed_text
+
+    def test_named_grouped_file_line_survives_saturated_selection(self):
+        rows = []
+        for file_no in range(10):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 21):
+                rows.append(f"  {line_no}: needle123 constant")
+        result = compress_context("\n".join(rows), "needle123 in src/m7.py line 19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        assert result.receipt["adapter"]["reason"].startswith("matches grouped by file; saturated query")
+        assert "src/m7.py  (20 matches)" in result.compressed_text
+        assert "L19: needle123 constant" in result.compressed_text
+
+    def test_line_reference_stays_with_its_named_file(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines(
+            "\n".join(rows), "compare src/auth.py with src/cache.py:19", gap_marker=None
+        )
+        auth_section, cache_section = result.text.split("src/cache.py  (24 matches)", 1)
+        assert "L1: alpha beta" in auth_section
+        assert "L19: alpha beta" not in auth_section
+        assert "L19: alpha beta" in cache_section
+
+    def test_exact_path_line_reference_beats_suffix_alias(self):
+        # `src/auth.py` is an exact path match even though
+        # `nested/src/auth.py` suffix-matches the same reference; the line
+        # request must bind to the exact file only.
+        rows = []
+        for path in ("src/auth.py", "nested/src/auth.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "src/auth.py:19", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        auth_section, nested_section = result.compressed_text.split(
+            "nested/src/auth.py  (24 matches)", 1
+        )
+        assert "L19: alpha beta" in auth_section
+        assert "L19: alpha beta" not in nested_section
+
+    def test_ambiguous_suffix_alias_line_reference_is_declined(self):
+        # `auth.py` exact-matches nothing and suffix-matches both files, so
+        # the line request is ambiguous and must not pick a winner.
+        rows = []
+        for path in ("src/auth.py", "nested/src/auth.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = compress_context("\n".join(rows), "auth.py:19", ccr=False, citations=False)
+        assert "L19: alpha beta" not in result.compressed_text
+
+    def test_filename_token_is_not_a_line_reference(self):
+        rows = []
+        for path in ("src/lessons/l19.py", "src/other.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines("\n".join(rows), "what is in src/lessons/l19.py", gap_marker=None)
+        assert "L1: alpha beta" in result.text
+        assert "L8: alpha beta" in result.text
+        assert "L19: alpha beta" not in result.text
+
+    def test_uppercase_l_reference_selects_the_requested_row(self):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {line_no}: alpha beta" for line_no in range(1, 25))
+        result = adapt_grep_lines("\n".join(rows), "what is in src/auth.py L19", gap_marker=None)
+        assert "L19: alpha beta" in result.text
+        assert "L8: alpha beta" not in result.text
+
+    def test_path_line_range_keeps_each_requested_row(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines("\n".join(rows), "src/auth.py:19-21", gap_marker=None)
+        assert "L19: alpha beta" in result.text
+        assert "L20: alpha beta" in result.text
+        assert "L21: alpha beta" in result.text
+        assert "src/cache.py  (24 matches)\n  L19" not in result.text
+        columned = adapt_grep_lines("\n".join(rows), "src/auth.py:19:3", gap_marker=None)
+        assert "L19: alpha beta" in columned.text
+
+    def test_comma_separated_path_line_references_still_bind(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        result = adapt_grep_lines(
+            "\n".join(rows), "src/auth.py:10,src/cache.py:20", gap_marker=None
+        )
+        assert "L10: alpha beta" in result.text
+        assert "L20: alpha beta" in result.text
+        assert "L8: alpha beta" not in result.text
+
+    def test_line_range_can_select_context_rows(self):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {line_no}- context row" for line_no in range(18, 21))
+        rows.extend(f"  {line_no}: match row" for line_no in range(22, 26))
+        result = adapt_grep_lines("\n".join(rows), "src/auth.py:18-20", gap_marker=None)
+        assert "L18- context row" in result.text
+        assert "L19- context row" in result.text
+        assert "L20- context row" in result.text
+
+    def test_ambiguous_file_line_comparison_fails_open_to_generic_extraction(self):
+        rows = []
+        for path in ("src/auth.py", "src/cache.py"):
+            rows.append(path)
+            for line_no in range(1, 25):
+                rows.append(f"  {line_no}: alpha beta")
+        text = "\n".join(rows)
+        query = "compare src/auth.py line 10 with src/cache.py line 20"
+        assert adapt_grep_lines(text, query, gap_marker=None).text == text
+        result = compress_context(text, query, ccr=False, citations=False)
+        assert result.receipt.get("adapter") is None
+        assert "  10: alpha beta" in result.compressed_text
+        assert "  20: alpha beta" in result.compressed_text
+
+    def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
+        rows = []
+        for file_no in range(6):
+            rows.append(f"src/m{file_no}.py")
+            for line_no in range(1, 20):
+                rows.append(f"  {line_no}: needle repeated")
+        result = adapt_grep_lines("\n".join(rows), "needle", gap_marker=None)
+        for file_no in range(6):
+            assert f"src/m{file_no}.py" in result.text
+
+    def test_dropped_grouped_files_keep_an_omission_marker(self):
+        rows = []
+        for file_no in range(20):
+            rows.append(f"src/m{file_no}.py")
+            rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+        result = adapt_grep_lines("\n".join(rows), "handler_7", gap_marker=_marker)
+        assert "src/m7.py  (1 match)" in result.text
+        assert "<<gap" in result.text
 
     def test_query_matches_are_kept_grouped_with_counts(self):
         res = adapt_grep_lines(GREP, "where is handler_4 used?", gap_marker=None)
@@ -392,6 +602,38 @@ def test_grep_context_lines_holding_a_clock_stay_with_their_file():
     assert "disk full on /var/data shard=227" in through.compressed_text
 
 
+def test_timestamped_context_row_is_not_a_rotated_file_match():
+    # `var/log/service.log-1200-04-15:12:00:00 Started` is context line 1200 of
+    # `var/log/service.log` whose body opens with a timestamp, not a match at
+    # line 12 of a file grep never searched — the adjacent match at 1201 is
+    # the independent evidence.
+    rows = [
+        "var/log/service.log-1200-04-15:12:00:00 Started",
+        "var/log/service.log:1201:ERROR connection refused",
+    ]
+    rows += [f"var/log/service.log:{n}:ordinary value {n}" for n in range(1300, 1330)]
+    result = compress_context("\n".join(rows), "connection refused", ccr=False, citations=False)
+    assert result.receipt["adapter"]["name"] == "grep"
+    assert "var/log/service.log-1200-04-15" not in result.compressed_text
+    assert "L1200- 04-15:12:00:00 Started" in result.compressed_text
+
+
+def test_rotation_match_without_evidence_either_way_stays_verbatim():
+    # A lone `path-YYYY-MM-DD:N:` row with no adjacent base-file window and no
+    # sibling rows of the rotated path is ambiguous; the adapter declines
+    # rather than invent a source location.
+    rows = [
+        "logs/api.log:10:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+    ]
+    rows += [f"logs/api.log:{n}:ordinary value {n}" for n in range(100, 120)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert res.reason == "unparsed lines; unchanged"
+    assert res.text == text
+
+
 def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
     text = "\n".join([
         "logs/api.log:10:needle original",
@@ -404,6 +646,55 @@ def test_rotated_log_matches_are_not_context_for_the_unrotated_log():
     assert "logs/api.log-2026-11-22  (2 matches)" in res.text
     assert "  L5: needle rotation" in res.text
     assert "L2026-" not in res.text
+
+def test_rotated_matches_with_evidence_on_both_readings_stay_rotated():
+    # `logs/api.log:2025:` sits inside the evidence window of year 2026 AND
+    # the dated path has sibling matches — both readings carry independent
+    # evidence, so the rows must stay matches of the rotated file rather
+    # than become `logs/api.log` `L2026-` context.
+    text = "\n".join([
+        "logs/api.log:2025:needle original",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "L2026-" not in res.text
+
+def test_rotated_log_ambiguity_scan_does_not_rescan_all_rows():
+    # One base-file match plus thousands of dated-rotation rows: resolving
+    # each ambiguous row must not walk the whole parse list.
+    rows = ["logs/api.log:10:needle original"]
+    rows += [
+        f"logs/api.log-2026-11-22:{n}:needle rotation {n}" for n in range(1, 4001)
+    ]
+    start = time.monotonic()
+    parsed = _grep_parse_lines(rows)
+    assert time.monotonic() - start < 0.5
+    assert all(
+        p is not None and p[0] == "m" and p[1] == "logs/api.log-2026-11-22"
+        for p in parsed[1:]
+    )
+
+def test_cross_group_rotated_matches_do_not_veto_local_context():
+    # `--` scopes the corroboration: rotated-path matches in a LATER group
+    # are a separate search and cannot refile an ambiguous row whose own
+    # group holds the adjacent base-file match as rotated context.
+    text = "\n".join([
+        "logs/api.log:2025:needle original",
+        "logs/api.log-2026-11-22:05:00 INFO request ended",
+        "--",
+        "logs/api.log-2026-11-22:5:needle rotation",
+        "logs/api.log-2026-11-22:6:rotation tail",
+    ])
+    res = adapt_grep_lines(text, "needle", gap_marker=None)
+    assert res is not None
+    assert "logs/api.log  (1 match)" in res.text
+    assert "logs/api.log-2026-11-22  (2 matches)" in res.text
+    assert "L2026- 11-22:05:00 INFO request ended" in res.text
+    assert "logs/api.log-2026-11-22  (3 matches)" not in res.text
 
 def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     # `grep -rn -C1 ERROR dated/` where the file name itself holds `-digits-`.

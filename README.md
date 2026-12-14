@@ -132,7 +132,7 @@ The engine is harness-agnostic. Each plugin lives in its own repository and vend
 | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | [hermes-tameru-plugin](https://github.com/0xWhiteMage/hermes-tameru-plugin) | **v0.1.0** released; independent plugin versioning; release vendors engine v1.10.0 |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | [dsh-tameru-plugin](https://github.com/0xWhiteMage/dsh-tameru-plugin) | **v0.1.0 Beta** evaluation tag; GitHub release is still draft |
 
-Both plugins version independently of the engine. Their `v0.1.0` tags vendor the v1.10.0 release commit `d37fd43`; their current `main` branches re-vendor later 1.10.0-line fixes at `6ea331c`.
+Both plugins version independently of the engine. Their `v0.1.0` tags vendor the v1.10.0 release commit `d37fd43`; their current `main` branches re-vendor later 1.10.0-line fixes, and each plugin's `VENDORED_FROM` marker records the exact engine commit it vendors.
 
 Writing your own: [harness plugin guide](docs/INTEGRATION.md#4-writing-a-harness-plugin) · [what each repo owns](docs/REPOSITORIES.md).
 

@@ -41,7 +41,11 @@ from .structured_reports import (
 from .unicode_profile import graphemes, matching_shadow, search_units
 
 
-def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]:
+def _include_error_context(
+    lines: list[str],
+    selected: list[bool],
+    error_flags: "list[bool] | None" = None,
+) -> list[bool]:
     """Add the worthy row immediately preceding each selected failure line."""
     # compress_context owns the shared injection/secret/noise screen; the lazy
     # import avoids a module cycle because it already imports these adapters.
@@ -83,8 +87,13 @@ def _include_error_context(lines: list[str], selected: list[bool]) -> list[bool]
         fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
         exact_counts[line] = exact_counts.get(line, 0) + 1
     flags = list(selected)
+    errors = (
+        error_flags
+        if error_flags is not None
+        else [_outcome_is_error_line(line) for line in lines]
+    )
     for index, (hit, line) in enumerate(zip(selected, lines)):
-        if index and hit and _outcome_is_error_line(line):
+        if index and hit and errors[index]:
             previous = lines[index - 1]
             fingerprint = _log_fingerprint(previous) or previous
             # Template frequency is meaningful only on a large enough sample;
@@ -322,6 +331,12 @@ _NONPHYSICAL_JSON_SEPARATOR_RE = re.compile(f"[{_NONPHYSICAL_JSON_SEPARATORS}]")
 
 
 def _ndjson_record_evidence(line: str) -> bool:
+    # JSON text sequences (RFC 7464, `jq --seq`) frame each value with a leading
+    # ASCII record separator. The separator is framing, not content — control
+    # characters can never appear unescaped inside JSON — so validate the value
+    # behind it rather than rejecting the stream.
+    if line.startswith("\x1e"):
+        line = line[1:]
     try:
         return json.loads(line) is not None
     except json.JSONDecodeError as exc:
@@ -572,7 +587,9 @@ def _adapt_ndjson(
         try:
             if len(line) > limits.max_record_chars:
                 raise ValueError("record size limit exceeded")
-            if json.loads(line, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
+            # A leading record separator is RFC 7464 framing, not content.
+            parseable = line[1:] if line.startswith("\x1e") else line
+            if json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
                 raise ValueError("null record is not selectable")
         except (ValueError, RecursionError):
             return _decline(
@@ -588,10 +605,16 @@ def _adapt_ndjson(
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))
     out_lines = kept if gap_marker is None else _with_gaps(lines, flags, "\n", gap_marker, len(text))
+    separator = _line_separator(text)
+    # RFC 7464 frames every record with a trailing LF — including the last —
+    # so `jq --seq` does not read a final top-level number as truncated.
+    rendered = separator.join(out_lines)
+    if any(line.startswith("\x1e") for line in lines):
+        rendered += separator
     return FormatResult(
         format="ndjson",
         applied=True,
-        text=_line_separator(text).join(out_lines),
+        text=rendered,
         total_records=len(lines),
         kept_records=len(kept),
         reason="exact matching NDJSON records",
@@ -620,7 +643,16 @@ def _adapt_delimited(
     flags = [
         _contains_selector("\t".join(row or []), selectors) for row in parsed[1:]
     ]
-    flags = _include_error_context(records[1:], flags)
+    # Field boundaries are the value terminators: a CSV column `failures=false`
+    # is a complete inert field even though a comma follows it in the raw row,
+    # so error classification runs per parsed field, not on the raw line. A
+    # comma inside a parsed field is literal cell text (`"failures=false,
+    # retrying"`), never a column boundary.
+    error_flags = [
+        any(_outcome_is_error_line(field, literal_commas=True) for field in (row or ()))
+        for row in parsed[1:]
+    ]
+    flags = _include_error_context(records[1:], flags, error_flags=error_flags)
     kept = [record for record, hit in zip(records[1:], flags) if hit]
     total = max(0, len(records) - 1)
     if not kept or len(kept) == total:
@@ -1297,16 +1329,29 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if quote:
             char = text[index]
             if char == quote:
+                if quote not in {"]", "］", "》"}:
+                    backslashes = 0
+                    probe = index - 1
+                    while probe >= 0 and text[probe] == "\\":
+                        backslashes += 1
+                        probe -= 1
+                    if backslashes % 2:
+                        # SQL dialects disagree on backslash escapes. An odd
+                        # run before a quote closes the literal under the
+                        # standard-conforming reading but not under MySQL's
+                        # default reading, so the boundary is unknowable.
+                        return None
                 if index + 1 < len(text) and text[index + 1] == quote:
                     index += 2
                     continue
                 quote = ""
-            elif char == "\\" and quote not in {"]", "］"} and index + 1 < len(text):
-                index += 2
-                continue
             index += 1
             continue
         if text.startswith("--", index):
+            if index + 2 >= len(text) or text[index + 2] not in " \t\r\n\v\f":
+                # SQL treats every ``--`` as a comment, while MySQL requires
+                # whitespace after it (``1--1`` is subtraction of a negative).
+                return None
             line_comment = True
             index += 2
             continue
@@ -1317,6 +1362,11 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 2
             continue
         char = text[index]
+        if char == "#":
+            # ``#`` starts a MySQL comment but also starts SQL Server
+            # temporary-table identifiers. The boundary grammar is therefore
+            # dialect-dependent; retain the original rather than guessing.
+            return None
         if char in "gGdD" and _SQL_CLIENT_LINE_RE.match(text, index):
             before = index
             while before and text[before - 1] in " \t":
@@ -1344,6 +1394,10 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if char == "$":
             match = _SQL_DOLLAR_TAG_RE.match(text, index)
             if match:
+                if index and text[index - 1] not in " \t\r\n(,":
+                    # PostgreSQL treats a tag immediately after an identifier
+                    # as identifier text, not as a dollar-quote opener.
+                    return None
                 tag = match.group(0)
                 close = text.find(tag, match.end())
                 if close < 0:
