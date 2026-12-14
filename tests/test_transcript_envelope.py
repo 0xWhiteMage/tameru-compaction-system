@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from tameru.transcript.envelope import (
+    Envelope,
     Message,
     OpaquePart,
     Part,
@@ -52,13 +53,100 @@ def test_trailing_open_call_is_legitimate() -> None:
     assert report.well_formed  # mid-turn prefix is not corruption
 
 
+def _call(call_id: str) -> Part:
+    return Part(
+        kind="tool_call", text="fn\n{}",
+        provenance="model_generated", authority="assistant", call_id=call_id,
+    )
+
+
+def _result(call_id: str) -> Part:
+    return Part(
+        kind="tool_result", text="out",
+        provenance="tool_output", authority="tool", call_id=call_id,
+    )
+
+
+def _envelope(*messages: Message) -> Envelope:
+    return Envelope(messages=messages, provider="openai-chat")
+
+
 def test_orphan_result_is_corruption() -> None:
-    wire = [
-        {"role": "tool", "content": "orphan", "tool_call_id": "nope"},
-    ]
-    report = pair(from_wire(wire))
+    envelope = _envelope(Message(role="tool", parts=(_result("nope"),)))
+    report = pair(envelope)
     assert len(report.results_without_call) == 1
     assert not report.well_formed
+    # …and the mapping boundary refuses to admit it at all.
+    with pytest.raises(ValueError, match="pairing"):
+        from_wire([{"role": "tool", "content": "orphan", "tool_call_id": "nope"}])
+
+
+def test_duplicate_call_ids_are_corruption() -> None:
+    envelope = _envelope(Message(
+        role="assistant", parts=(_call("c1"), _call("c1")),
+    ))
+    report = pair(envelope)
+    assert report.duplicate_call_ids == ("c1",)
+    assert not report.well_formed
+
+
+def test_unanswered_call_before_later_turn_is_abandoned() -> None:
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"),)),
+        Message(role="user", parts=(Part.text_part(
+            "never mind", provenance="user_authored", authority="user",
+        ),)),
+    )
+    report = pair(envelope)
+    assert len(report.abandoned_calls) == 1
+    assert not report.well_formed
+
+
+def test_partial_parallel_results_then_new_turn_abandons() -> None:
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"), _call("c2"))),
+        Message(role="tool", parts=(_result("c1"),)),
+        Message(role="user", parts=(Part.text_part(
+            "stop", provenance="user_authored", authority="user",
+        ),)),
+    )
+    report = pair(envelope)
+    assert len(report.pairs) == 1
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c2"]
+    assert not report.well_formed
+
+
+def test_open_call_with_only_tool_results_after_stays_pending() -> None:
+    # Parallel batch mid-flight: one result in, sibling still open, and only
+    # tool turns have followed — a legitimate live prefix, not corruption.
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"), _call("c2"))),
+        Message(role="tool", parts=(_result("c1"),)),
+    )
+    report = pair(envelope)
+    assert [ref.call_id for ref in report.calls_without_result] == ["c2"]
+    assert report.well_formed
+
+
+def test_to_wire_declines_unpaired_envelope() -> None:
+    # An abandoned call must not be emitted as wire from_wire would refuse.
+    envelope = _envelope(
+        Message(role="assistant", parts=(_call("c1"),)),
+        Message(role="user", parts=(Part.text_part(
+            "next", provenance="user_authored", authority="user",
+        ),)),
+    )
+    with pytest.raises(ValueError, match="pairing"):
+        to_wire(envelope)
+
+
+def test_to_wire_declines_parts_under_wrong_role() -> None:
+    envelope = _envelope(
+        Message(role="user", parts=(_result("c1"),)),
+        Message(role="assistant", parts=(_call("c1"),)),
+    )
+    with pytest.raises(ValueError, match="tool_result parts belong"):
+        to_wire(envelope)
 
 
 def test_mixed_authority_multimodal_parts() -> None:
@@ -99,12 +187,57 @@ def test_reasoning_opaque_requires_opaque_payload() -> None:
              authority="assistant")
 
 
+def test_authority_accepts_closed_wire_names() -> None:
+    for name in (
+        "system", "developer", "user_pin", "user",
+        "assistant", "tool", "observation", "observation_untrusted",
+    ):
+        Part.text_part("x", provenance="user_authored", authority=name)
+    with pytest.raises(ValueError):
+        Part.text_part("x", provenance="user_authored", authority="superuser")
+    with pytest.raises(ValueError):
+        Part.text_part("x", provenance="user_authored", authority="USER")
+
+
 def test_envelope_digest_is_content_stable() -> None:
     wire = [{"role": "user", "content": "hello"}]
     assert from_wire(wire).digest() == from_wire(wire).digest()
     assert from_wire(wire).digest() != from_wire(
         [{"role": "user", "content": "bye"}]
     ).digest()
+
+
+def test_digest_binds_part_boundaries_not_concatenation() -> None:
+    # The old digest hashed fields back-to-back, so "ab"+"c" and "a"+"bc"
+    # produced the same preimage. Canonical encoding keeps parts distinct.
+    def envelope_with(parts: tuple[Part, ...]) -> Envelope:
+        return _envelope(Message(role="user", parts=parts))
+
+    split_ab = envelope_with((
+        Part.text_part("ab", provenance="user_authored", authority="user"),
+        Part.text_part("c", provenance="user_authored", authority="user"),
+    ))
+    split_a = envelope_with((
+        Part.text_part("a", provenance="user_authored", authority="user"),
+        Part.text_part("bc", provenance="user_authored", authority="user"),
+    ))
+    assert split_ab.digest() != split_a.digest()
+
+
+def test_digest_binds_provenance_call_ids_and_provider() -> None:
+    base = Part.text_part("same", provenance="user_authored", authority="user")
+    env_a = _envelope(Message(role="user", parts=(base,)))
+    env_b = _envelope(Message(role="user", parts=(
+        Part.text_part("same", provenance="host_injected", authority="user"),
+    ),))
+    env_c = _envelope(Message(role="assistant", parts=(_call("c1"),)))
+    env_d = _envelope(Message(role="assistant", parts=(_call("c2"),)))
+    assert env_a.digest() != env_b.digest()  # provenance binds identity
+    assert env_c.digest() != env_d.digest()  # call_id binds identity
+    other_provider = Envelope(
+        messages=env_c.messages, provider="other-provider",
+    )
+    assert env_c.digest() != other_provider.digest()
 
 
 @pytest.mark.parametrize(

@@ -37,6 +37,7 @@ class PairingReport:
 
     pairs: tuple[tuple[ToolCallRef, ToolCallRef], ...]
     calls_without_result: tuple[ToolCallRef, ...]
+    abandoned_calls: tuple[ToolCallRef, ...]
     results_without_call: tuple[ToolCallRef, ...]
     duplicate_call_ids: tuple[str, ...]
 
@@ -44,11 +45,18 @@ class PairingReport:
     def well_formed(self) -> bool:
         """Structural viability: no orphans except trailing open calls.
 
-        A call whose result has not arrived yet is legitimate mid-turn (the
-        transcript is a prefix of a live session); a result with no call, or
-        a duplicated call id, is corruption and never legitimate.
+        A call whose result has not arrived yet is legitimate only while it
+        sits at the transcript's trailing edge — every later message must
+        still be delivering tool results. Once a user, assistant, system or
+        developer message continues the conversation, an unanswered call is
+        abandoned, not pending, and the structure is corruption. A result
+        with no call, or a duplicated call id, is never legitimate.
         """
-        return not self.results_without_call and not self.duplicate_call_ids
+        return (
+            not self.results_without_call
+            and not self.duplicate_call_ids
+            and not self.abandoned_calls
+        )
 
 
 def _collect(envelope: Envelope, kind: str) -> list[ToolCallRef]:
@@ -97,9 +105,21 @@ def pair(envelope: Envelope) -> PairingReport:
         else:
             pairs.append((ref, match))
 
+    # Trailing-prefix rule: an open call stays legitimate only while every
+    # later message is still a tool turn delivering results. The first
+    # non-tool message after it means the conversation moved on without the
+    # result — the call is abandoned, not pending.
+    abandoned: list[ToolCallRef] = []
+    for ref in open_calls:
+        for message in envelope.messages[ref.message_index + 1 :]:
+            if message.role != "tool":
+                abandoned.append(ref)
+                break
+
     return PairingReport(
         pairs=tuple(pairs),
         calls_without_result=tuple(open_calls),
+        abandoned_calls=tuple(abandoned),
         results_without_call=tuple(orphan_results),
         duplicate_call_ids=tuple(duplicates),
     )
