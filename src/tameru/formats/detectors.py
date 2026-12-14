@@ -117,13 +117,14 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # The two readings are genuinely ambiguous when the context
                 # body opens with a timestamp, so independent evidence decides:
                 # a match of the base file adjacent inside the same `--` group
-                # means a real context window; sibling rows of the rotated path
-                # inside that same group mean the file was really searched —
-                # rotated matches in a different `--` group are a separate
-                # search and cannot veto the local context reading. With
-                # neither, the row is left unparsed rather than given a source
-                # location it may not have — the adapter then preserves the
-                # input verbatim.
+                # supports the context reading; sibling rows of the rotated
+                # path support the rotated-file reading — same-group siblings
+                # for the ambiguity call, any-group siblings to keep the
+                # provisional match. Rotated matches in a different `--` group
+                # are a separate search and cannot veto the local context
+                # reading. With both readings supported, or neither, the row is
+                # left unparsed rather than given a source location it may not
+                # have — the adapter then preserves the input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
@@ -148,9 +149,10 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                         # Both readings carry independent evidence inside this
                         # `--` group — a base-file match near the year AND
                         # sibling rows of the rotated path — so the row is
-                        # genuinely ambiguous. Keep the rotated-file match
-                        # rather than refile it as base-file context at a
-                        # bogus line.
+                        # genuinely ambiguous. Leave it unparsed so the
+                        # adapter preserves the input verbatim rather than
+                        # inventing a source location.
+                        parsed[index] = None
                         break
                     if not adjacent:
                         if supported:
