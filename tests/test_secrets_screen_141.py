@@ -58,6 +58,22 @@ def test_code_expressions_are_not_unquoted_secrets():
         assert not contains_secret(text), text
 
 
+def test_semicolon_delimited_code_references_are_not_secrets():
+    """``;`` terminates a code reference exactly like ``,`` ``)`` ``]``
+    ``}`` do — ``api_key = fallback_api_key;`` names a variable, not a
+    credential."""
+    for text in (
+        "api_key = fallback_api_key;",
+        "const api_key = settings.service_api_key;",
+        "password = vault.get_password();",
+        "api_secret = self.config.service_secret_key;",
+    ):
+        assert not contains_secret(text), text
+    # a literal credential sharing the line still redacts
+    assert contains_secret(
+        "api_key = fallback_api_key; DB_PASSWORD=Xk9-2mQ_vL8+pR4/zT6=")
+
+
 def test_unquoted_credentials_with_punctuation_still_match():
     assert contains_secret("password=p@ss!word#2024xyz")
     assert contains_secret("DB_PASSWORD=Xk9-2mQ_vL8+pR4/zT6=")

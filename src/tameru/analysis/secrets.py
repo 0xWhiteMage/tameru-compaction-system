@@ -38,8 +38,8 @@ _SECRETS_RE = re.compile(
     # ``${...}`` / ``<...>`` placeholder, an attribute chain, a snake_case
     # variable such as ``api_key=fallback_api_key,``) names no credential.
     # The exclusions are bounded, as in ``_SECRET_NOT_CODE``.
-    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]}]))"
-    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]}]))"
+    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]};]))"
+    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]};]))"
     r"[^\s\"']{16,})"
     # 1.4.1 fix-all: the code exclusions above also let through unquoted
     # snake_case passphrases and dotted passwords. A whole-line ``.env`` /
@@ -70,8 +70,8 @@ _SECRET_NEW_KEYWORD = (
 )
 
 _SECRET_NOT_CODE = (
-    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]}]))"
-    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]}]))"
+    r"(?![^\s\"']{0,256}[(\[{<$])(?!(?:[A-Za-z_]\w{0,63}\.){1,8}[A-Za-z_]\w{0,63}(?![^\s,)\]};]))"
+    r"(?![a-z_](?=[a-z0-9_]{0,63}_)[a-z0-9_]{0,63}(?![^\s,)\]};]))"
 )
 _SECRETS_EXTRA_RE = re.compile(
     r"\bASIA[0-9A-Z]{16}\b"
