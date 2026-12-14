@@ -24,6 +24,14 @@ from .cost import MICRO as MICRO
 from .cost import PROFILES as PROFILES
 from .cost import CostProfile as CostProfile
 from .cost import transaction_cost as transaction_cost
+from .diagnostics import DIAGNOSTIC_ACTIONS as DIAGNOSTIC_ACTIONS
+from .diagnostics import SPLIT_ROLES as SPLIT_ROLES
+from .diagnostics import DiagnosticRule as DiagnosticRule
+from .diagnostics import HeldOutValidationReport as HeldOutValidationReport
+from .diagnostics import RegressionCandidate as RegressionCandidate
+from .diagnostics import SplitProvenance as SplitProvenance
+from .diagnostics import derive_diagnostics as derive_diagnostics
+from .diagnostics import validate_on_held_out as validate_on_held_out
 from .horizon import RemainingTurns as RemainingTurns
 from .horizon import amortized_cost as amortized_cost
 from .horizon import degenerate as degenerate

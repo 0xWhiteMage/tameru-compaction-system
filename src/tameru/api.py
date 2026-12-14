@@ -13,11 +13,19 @@ from __future__ import annotations
 
 from .context_planner.v2 import (
     ConfigKey as ConfigKey,
+    DIAGNOSTIC_ACTIONS as DIAGNOSTIC_ACTIONS,
+    DiagnosticRule as DiagnosticRule,
+    derive_diagnostics as derive_diagnostics,
+    HeldOutValidationReport as HeldOutValidationReport,
     PassiveTimingStore as PassiveTimingStore,
+    RegressionCandidate as RegressionCandidate,
+    SPLIT_ROLES as SPLIT_ROLES,
+    SplitProvenance as SplitProvenance,
     TIMING_OPERATIONS as TIMING_OPERATIONS,
     TimingPrior as TimingPrior,
     TimingSample as TimingSample,
     TimingSummary as TimingSummary,
+    validate_on_held_out as validate_on_held_out,
 )
 from .core.tokenizer import DEFAULT_TOKENIZER as DEFAULT_TOKENIZER
 from .core.tokenizer import TokenizerPort as TokenizerPort
@@ -68,11 +76,14 @@ __all__ = [
     "BlobRef",
     "ConfigKey",
     "ContextSession",
+    "DIAGNOSTIC_ACTIONS",
+    "DiagnosticRule",
     "ContextToolHandler",
     "DEFAULT_TOKENIZER",
     "EffectReceipt",
     "HandoffDecision",
     "HandoffPolicy",
+    "HeldOutValidationReport",
     "HostAdoptionReport",
     "HostCapabilities",
     "IngestEvent",
@@ -87,10 +98,13 @@ __all__ = [
     "PendingEffect",
     "PinRequest",
     "PolicySnapshot",
+    "RegressionCandidate",
     "Rejected",
     "RuntimeTriple",
+    "SPLIT_ROLES",
     "ScopeKey",
     "SessionDecision",
+    "SplitProvenance",
     "StoragePort",
     "TokenizerPort",
     "TIMING_OPERATIONS",
@@ -101,10 +115,12 @@ __all__ = [
     "ToolRequest",
     "ToolResponse",
     "TrustedIngestMeta",
+    "derive_diagnostics",
     "export_handoff_bundle",
     "import_handoff_bundle",
     "merge_handoff_lineage",
     "reset_process_state",
+    "validate_on_held_out",
 ]
 
 
