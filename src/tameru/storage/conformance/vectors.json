@@ -598,11 +598,11 @@
       "steps": [
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "revive-me", "policy": {"source_key": "k-revive"}, "save": "b1", "expect": {"type": "blob"}},
         {"op": "delete", "auth": "w", "ref": "$b1.ref_id", "expect": {"type": "bool", "value": true}},
-        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "revive-me", "policy": {"source_key": "k-revive"}, "expect": {"type": "blob", "ref_id": "$b1.ref_id"}},
-        {"op": "read_range", "auth": "w", "ref": "$b1.ref_id", "expect": {"type": "bytes", "data": "revive-me"}},
+        {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "revive-me", "policy": {"source_key": "k-revive"}, "expect": {"type": "rejected", "reason": "malformed", "detail": "tombstoned"}},
+        {"op": "read_range", "auth": "w", "ref": "$b1.ref_id", "expect": {"type": "rejected", "reason": "malformed", "detail": "tombstoned"}},
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "collect-me", "policy": {"source_key": "k-gone"}, "save": "b2", "expect": {"type": "blob"}},
         {"op": "delete", "auth": "w", "ref": "$b2.ref_id", "expect": {"type": "bool", "value": true}},
-        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 1}},
+        {"op": "gc", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 2}},
         {"op": "put_blob", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "collect-me", "policy": {"source_key": "k-gone"}, "expect": {"type": "blob", "ref_id": "$b2.ref_id"}},
         {"op": "read_range", "auth": "w", "ref": "$b2.ref_id", "expect": {"type": "bytes", "data": "collect-me"}}
       ]

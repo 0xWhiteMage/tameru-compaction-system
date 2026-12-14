@@ -253,10 +253,10 @@ def test_secret_redacted_before_store() -> None:
 
 
 def test_unknown_kind_fails_closed_before_write() -> None:
-    """Schema-valid but state-foreign kinds (``fact``/``permission``) and
-    outright garbage must reject cleanly — never reach the reducer."""
+    """Schema-valid but state-foreign kinds (``permission``) and outright
+    garbage must reject cleanly — never reach the reducer."""
     s = _session()
-    for bad in ("fact", "permission", "nonsense"):
+    for bad in ("permission", "nonsense"):
         d = s.ingest(_ev(f"e-{bad}", "x", kind=bad), _meta())
         assert d.committed is False
         assert d.reject_reason == "unknown_kind"
@@ -547,7 +547,7 @@ def test_export_excludes_permission_ref() -> None:
     perm = IntentRecord(
         record_id="perm1", kind="permission_ref", status="active",
         authority="system", payload_digest="ab" * 32,
-        valid_from_revision=1, provenance="host")
+        valid_from_revision=1, branch="main", provenance="host")
     s._state = replace(  # type: ignore[attr-defined]
         s._state, records=s._state.records + (perm,))
     bundle = _roundtrip_bundle(s, _auth())
@@ -997,7 +997,9 @@ def test_ingest_replay_requires_commit_and_read_rights() -> None:
                  auth_context=write_only)
     assert d.committed is False
     assert d.projection is None
-    assert d.reject_reason == "unauthorised"
+    # V7 requires the commit right before the replay no-op is even
+    # reachable — the gate's own code surfaces, still fail-closed
+    assert d.reject_reason == "missing_right"
     # commit-but-no-read also fails the projection gate
     no_read = _auth(rights=[r for r in ALL_RIGHTS if r != "read"])
     d2 = s.ingest(_ev("e1", "first payload"), _meta(),

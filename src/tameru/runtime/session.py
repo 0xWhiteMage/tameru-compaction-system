@@ -666,8 +666,11 @@ class ContextSession:
                 security=outcome.security_reject,
                 extra_codes=outcome.reason_codes)
 
-        # 6. C08 reduction with trusted context.
+        # 6. C08 reduction with trusted context. The reducer's evidence
+        # guard is deny-by-default: ``allowed_evidence_ids`` is the same
+        # resolvable universe C09 just verified against.
         trusted_ctx = TrustedContext(
+            allowed_evidence_ids=known_evidence,
             untrusted_only_evidence_ids=frozenset(self._untrusted_only_refs),
             host_permission_grant=trusted_meta.host_permission_grant,
             allow_derived_proposal=trusted_meta.allow_derived_proposal)
@@ -1671,7 +1674,8 @@ class ContextSession:
                 record_id=final_id, kind=kind, status=final_status,
                 authority="observation_untrusted",
                 payload_digest=str(rec.get("payload_digest", "")),
-                valid_from_revision=new_rev, valid_to_revision=None,
+                valid_from_revision=new_rev, branch=self._state.branch,
+                valid_to_revision=None,
                 pinned=False, evidence=evidence, provenance="derived")
             imported.append(record)
             orig_statuses[final_id] = status
