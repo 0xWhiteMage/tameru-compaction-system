@@ -1080,6 +1080,22 @@ def test_grouped_parser_rejects_indented_non_marker_prose():
     assert _grouped_grep_parsed(ok) is not None
 
 
+def test_grouped_parser_rejects_indented_marker_with_trailing_text():
+    # The indented non-row gate requires the omission marker to BE the
+    # line: a diagnostic that merely contains a marker-shaped span must
+    # fail the parse open rather than be consumed with the marker.
+    for bad in (
+        "  [... 2 matches omitted ...] ERROR: cache lookup failed\n",
+        "  note: [... 2 matches omitted ...]\n",
+    ):
+        text = (
+            "src/a.py  (7 matches)\n"
+            "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+            + bad
+        )
+        assert _grouped_grep_parsed(text) is None
+
+
 def test_grouped_parser_accepts_documented_ascii_dot_marker():
     # The documented ``gap_marker`` callback spells its dots ASCII —
     # ``[... N of M chars omitted ...]`` — so a re-fed extract carries that
@@ -1174,6 +1190,98 @@ def test_grouped_parser_keeps_bracketed_path_heading():
     assert res is not None
     assert "[... files/omitted ...]  (4 matches)" in res.text
     assert res.text.index("[... files/omitted ...]") < res.text.index("L20: special hit")
+
+
+def test_grouped_parser_accepts_slash_form_cross_marker():
+    # The documented ``gap_marker`` callback can spell counts as a fraction
+    # — ``[... 70/604 chars omitted ...]`` — and an uncounted custom shape
+    # is still a marker line. A whole-line omission summary with no rows
+    # beneath it is cross-file however its text reads; only bracketed text
+    # heading rows stays a heading.
+    for marker in (
+        "[... 70/604 chars omitted ...]",
+        "[... stuff omitted ...]",
+    ):
+        text = (
+            "src/a.py  (5 matches)\n"
+            "  L1: a1\n  L2: a2\n  L3: a3\n  L4: a4\n  L5: a5\n"
+            + marker + "\n"
+            "src/b.py  (5 matches)\n"
+            "  L1: b1\n  L2: b2\n  L3: b3\n  L4: b4\n  L5: b5\n"
+        )
+        meta = {}
+        parsed = _grouped_grep_parsed(text, meta)
+        assert parsed is not None
+        assert meta["cross"] == [(1, marker)]
+
+
+def test_adapt_reemits_prior_cross_marker_at_top_level():
+    # A prior cross-file marker recorded while indented must re-emit at top
+    # level: replayed with its old indentation it can be re-attributed to
+    # the preceding file while that file's declared count is still owed.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1: alpha one\n  L2: alpha two\n  L3: alpha three\n"
+        "  L4: alpha four\n  L5: alpha five\n"
+        "  [… 40 matches omitted …]\n"
+        "src/b.py  (3 matches)\n"
+        "  L1: beta one\n  L2: beta two\n  L3: beta three\n"
+    )
+    res = adapt_grep_lines(text, "alpha one", per_file_cap=2)
+    assert res is not None
+    assert "\n[… 40 matches omitted …]\n" in res.text
+    meta = {}
+    parsed = _grouped_grep_parsed(res.text, meta)
+    assert parsed is not None
+    assert meta["cross"] == [(1, "[… 40 matches omitted …]")]
+
+
+def test_adapt_keeps_prior_marker_when_dropped_run_has_no_matches():
+    # A prior marker anchored inside a dropped span that holds only context
+    # rows still owes its claim: ``flush`` must emit the buffered markers
+    # even though the run writes no new omission marker, or the heading's
+    # declared total stops reconciling on refeed.
+    text = (
+        "src/a.py  (13 matches)\n"
+        "  L1: alpha one\n  L2: alpha two\n  L3: alpha three\n  L4: alpha four\n"
+        "  L5: alpha five\n  L6: alpha six\n  L7: alpha seven\n  L8: alpha eight\n"
+        "  L10: alpha nine\n"
+        "  L20- gamma ctx\n"
+        "  [… 2 matches omitted …]\n"
+        "  L30: alpha ten\n  L31: alpha eleven\n"
+    )
+    res = adapt_grep_lines(text, "alpha", per_file_cap=8)
+    assert res is not None
+    assert "L20- gamma ctx" not in res.text
+    assert res.text.index("L10: alpha nine") < res.text.index("[… 2 matches omitted …]")
+    assert res.text.index("[… 2 matches omitted …]") < res.text.index("L30: alpha ten")
+    meta = {}
+    assert _grouped_grep_parsed(res.text, meta) is not None
+
+
+def test_inlined_cross_group_interleaves_prior_markers():
+    # When the inline decision restores a fully omitted file, its prior
+    # markers must keep their row positions — flattened ahead of every row
+    # they would claim omissions before lines that originally preceded
+    # them.
+    class _WideMarker:
+        inline_short = True
+
+        def __call__(self, omitted, total):
+            return "M" * 70
+
+    text = (
+        "src/hit.py  (4 matches)\n"
+        "  L1: needle a\n  L2: needle b\n  L3: needle c\n  L4: needle d\n"
+        "src/miss.py  (6 matches)\n"
+        "  L1: x\n  L2: x2\n"
+        "  [… 2 matches omitted …]\n"
+        "  L4: y\n  L5: y2\n"
+    )
+    res = adapt_grep_lines(text, "needle", gap_marker=_WideMarker(), per_file_cap=10)
+    assert res is not None
+    assert res.text.index("L2: x2") < res.text.index("[… 2 matches omitted …]")
+    assert res.text.index("[… 2 matches omitted …]") < res.text.index("L4: y")
 
 
 def test_adapt_preserves_input_on_repeated_file_headings():
