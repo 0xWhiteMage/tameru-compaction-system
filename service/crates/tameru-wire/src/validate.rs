@@ -1,0 +1,328 @@
+//! Closed-schema request validation mirroring
+//! `tameru/protocol/v4.py::validate_v4_request`: every op has a fixed field
+//! set, unknown fields are refused (`unknown_field`), unknown ops are
+//! `unknown_kind`, and v4 session ops require `"protocol": 4`.
+//!
+//! Validation is a *gate*, not a transform: callers keep the raw frame
+//! bytes for forwarding so pass-through stays byte-identical.
+
+use crate::ndjson::{member, scan_object, JsonKind, Member, WireError};
+use std::collections::HashSet;
+use thiserror::Error;
+
+pub const PROTOCOL_V4: u64 = 4;
+
+// v3 ALL_FIELDS (schema.py) unioned with the v4 compress extras.
+const V1_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "text",
+    "query",
+    "mode",
+    "budget_ratio",
+    "pin_recent",
+    "min_savings_ratio",
+    "derive_query",
+    "citations",
+];
+const V2_FIELDS: &[&str] = &[
+    "protocol",
+    "preset",
+    "content_hint",
+    "pin_patterns",
+    "anchor_errors",
+    "prose_brief",
+    "strategy",
+    "redact_secrets",
+    "inline_short_gaps",
+];
+const V3_FIELDS: &[&str] = &["selector_query", "derive_selector_query"];
+const V4_COMPRESS_EXTRA: &[&str] = &[
+    "pinned_lines",
+    "protected_errors",
+    "auth_context",
+    "delta_id",
+    "correlation_id",
+];
+
+fn field_set(parts: &[&'static [&'static str]]) -> HashSet<&'static str> {
+    let mut s = HashSet::new();
+    for p in parts {
+        for f in *p {
+            s.insert(*f);
+        }
+    }
+    s
+}
+
+static COMPRESS_FIELDS: std::sync::LazyLock<HashSet<&'static str>> =
+    std::sync::LazyLock::new(|| field_set(&[V1_FIELDS, V2_FIELDS, V3_FIELDS, V4_COMPRESS_EXTRA]));
+
+const CAPABILITIES_FIELDS: &[&str] = &["id", "op", "protocol"];
+const PLAN_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "event",
+    "host_mode",
+    "prompt_tokens",
+    "trigger_tokens",
+    "items",
+    "cache",
+    "policy",
+    "steps_since_last_act",
+    "K",
+    "H",
+    "steps_to_trigger",
+    "retained_budget_chars",
+    "growth_tokens_per_step",
+    "margin_steps",
+    "replace_compaction",
+];
+const INGEST_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "event_id",
+    "delta_id",
+    "correlation_id",
+    "role",
+    "text",
+    "kind",
+    "op_kind",
+    "record_id",
+    "pinned",
+    "evidence_refs",
+    "auth_context",
+];
+const STEP_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "event_kind",
+    "cache_state",
+    "lossy_compress",
+    "original_input",
+    "query",
+    "correlation_id",
+];
+const RESTORE_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "handle",
+    "ref_id",
+    "start",
+    "end",
+    "correlation_id",
+];
+const IMPORT_FIELDS: &[&str] = &["id", "op", "protocol", "bundle", "correlation_id"];
+// Mirrors engine `BARE_SESSION_FIELDS` (v4.py): session_state,
+// receipts and export_manifest share the bare envelope plus the
+// optional wire auth_context the engine vets itself.
+const BARE_SESSION_FIELDS: &[&str] = &["id", "op", "protocol", "correlation_id", "auth_context"];
+
+// Spike service ops layered on v4 (worker lifecycle + store-facing calls).
+const HELLO_FIELDS: &[&str] = &["id", "op", "protocol", "engine_src"];
+const RESET_FIELDS: &[&str] = &["id", "op", "protocol", "session", "session_config"];
+const VERIFY_PREPARE_FIELDS: &[&str] =
+    &["id", "op", "protocol", "commit_request", "correlation_id"];
+const PING_FIELDS: &[&str] = &["id", "op", "protocol"];
+const SHUTDOWN_FIELDS: &[&str] = &["id", "op", "protocol"];
+const VERSION_FIELDS: &[&str] = &["id", "op", "protocol"];
+const CANARY_FIELDS: &[&str] = &["id", "op", "protocol", "probe"];
+
+/// A validated request: op name plus borrowed member view of the frame.
+#[derive(Debug)]
+pub struct Validated<'a> {
+    pub op: &'a str,
+    pub members: Vec<Member<'a>>,
+    /// Frame index of the `op` member's value span (raw `"..."` bytes).
+    pub op_value: (usize, usize),
+}
+
+/// Error codes mirror the engine's closed `ProtocolError` vocabulary.
+#[derive(Debug, Error)]
+pub enum ValidateError {
+    #[error("unknown_kind")]
+    UnknownKind,
+    #[error("unknown_field")]
+    UnknownField,
+    #[error("unsupported_protocol")]
+    UnsupportedProtocol,
+    #[error("invalid_request")]
+    InvalidRequest,
+    #[error("wire: {0}")]
+    Wire(#[from] WireError),
+}
+
+impl ValidateError {
+    /// Fixed identifier safe to put on the wire (never echoes input).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownKind => "unknown_kind",
+            Self::UnknownField => "unknown_field",
+            Self::UnsupportedProtocol => "unsupported_protocol",
+            Self::InvalidRequest => "invalid_request",
+            Self::Wire(_) => "raw_json_invalid",
+        }
+    }
+}
+
+fn op_fields(op: &str) -> Option<HashSet<&'static str>> {
+    let set = match op {
+        "compress" => return Some(COMPRESS_FIELDS.clone()),
+        "capabilities" => field_set(&[CAPABILITIES_FIELDS]),
+        "plan" => field_set(&[PLAN_FIELDS]),
+        "ingest" => field_set(&[INGEST_FIELDS]),
+        "step" => field_set(&[STEP_FIELDS]),
+        "restore" => field_set(&[RESTORE_FIELDS]),
+        "import_manifest" => field_set(&[IMPORT_FIELDS]),
+        "export_manifest" | "session_state" | "receipts" => field_set(&[BARE_SESSION_FIELDS]),
+        "hello" => field_set(&[HELLO_FIELDS]),
+        "reset" => field_set(&[RESET_FIELDS]),
+        "verify_prepare" => field_set(&[VERIFY_PREPARE_FIELDS]),
+        "ping" => field_set(&[PING_FIELDS]),
+        "shutdown" => field_set(&[SHUTDOWN_FIELDS]),
+        "version" => field_set(&[VERSION_FIELDS]),
+        "canary" => field_set(&[CANARY_FIELDS]),
+        _ => return None,
+    };
+    Some(set)
+}
+
+/// Ops requiring `"protocol": 4` (everything except `version`, which is
+/// the pre-negotiation probe and `ping`/`shutdown` lifecycle calls that
+/// predate v4).
+fn requires_v4(op: &str) -> bool {
+    !matches!(op, "version" | "ping" | "shutdown")
+}
+
+/// Validate one NDJSON frame (no trailing newline) per the v4 closed
+/// schema plus the spike's service ops. Returns the op and member view.
+pub fn validate_frame(frame: &[u8]) -> Result<Validated<'_>, ValidateError> {
+    let members = scan_object(frame)?;
+    let op_member = member(&members, "op").ok_or(ValidateError::InvalidRequest)?;
+    if op_member.kind != JsonKind::String {
+        return Err(ValidateError::InvalidRequest);
+    }
+    let op_value = op_member.value_span;
+    // The op value span covers the quoted string; strip quotes and decode
+    // (op names are plain ASCII identifiers — escapes would be malformed).
+    let raw = &frame[op_value.0 + 1..op_value.1 - 1];
+    let op = std::str::from_utf8(raw).map_err(|_| ValidateError::InvalidRequest)?;
+    if op.is_empty()
+        || op.len() > 64
+        || op
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Err(ValidateError::InvalidRequest);
+    }
+    let allowed = op_fields(op).ok_or(ValidateError::UnknownKind)?;
+    for m in &members {
+        if !allowed.contains(m.key) {
+            return Err(ValidateError::UnknownField);
+        }
+    }
+    if requires_v4(op) {
+        match member(&members, "protocol") {
+            Some(pm) if pm.kind == JsonKind::Number => {
+                // Protocol must be the integer 4. The raw span is the
+                // number literal; anything but "4" is unsupported.
+                let lit = std::str::from_utf8(&frame[pm.value_span.0..pm.value_span.1])
+                    .map_err(|_| ValidateError::InvalidRequest)?;
+                if lit != "4" {
+                    return Err(ValidateError::UnsupportedProtocol);
+                }
+            }
+            _ => return Err(ValidateError::UnsupportedProtocol),
+        }
+    }
+    Ok(Validated {
+        op,
+        members,
+        op_value,
+    })
+}
+
+/// Convenience: does this validated request carry `correlation_id`, and
+/// what is its raw (still-escaped) string content? Used by the pool for
+/// correlation checks without decoding the payload.
+pub fn correlation_id_raw<'a>(v: &Validated<'a>, frame: &'a [u8]) -> Option<&'a [u8]> {
+    let m = member(&v.members, "correlation_id")?;
+    if m.kind != JsonKind::String {
+        return None;
+    }
+    Some(&frame[m.value_span.0 + 1..m.value_span.1 - 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_v4_accepts_full_field_set() {
+        let frame = br#"{"id":"r1","op":"compress","protocol":4,"text":"hi","query":"q","pinned_lines":["x"],"protected_errors":["e"],"auth_context":{"a":1},"delta_id":"d","correlation_id":"c","preset":"p","pin_patterns":["re"],"selector_query":"s","derive_selector_query":true,"mode":"adaptive","budget_ratio":0.5,"pin_recent":3,"min_savings_ratio":0.1,"derive_query":true,"citations":false,"content_hint":"code","anchor_errors":true,"prose_brief":false,"strategy":"extract","redact_secrets":true,"inline_short_gaps":false}"#;
+        let v = validate_frame(frame).unwrap();
+        assert_eq!(v.op, "compress");
+    }
+
+    #[test]
+    fn unknown_field_refused() {
+        let frame = br#"{"op":"compress","protocol":4,"bogus":1}"#;
+        assert!(matches!(
+            validate_frame(frame),
+            Err(ValidateError::UnknownField)
+        ));
+    }
+
+    #[test]
+    fn unknown_op_refused() {
+        let frame = br#"{"op":"teleport","protocol":4}"#;
+        assert!(matches!(
+            validate_frame(frame),
+            Err(ValidateError::UnknownKind)
+        ));
+    }
+
+    #[test]
+    fn protocol_gate() {
+        let bad = br#"{"op":"compress","protocol":3,"text":"x"}"#;
+        assert!(matches!(
+            validate_frame(bad),
+            Err(ValidateError::UnsupportedProtocol)
+        ));
+        let missing = br#"{"op":"compress","text":"x"}"#;
+        assert!(matches!(
+            validate_frame(missing),
+            Err(ValidateError::UnsupportedProtocol)
+        ));
+        // version/ping/shutdown exempt from the v4 gate
+        assert!(validate_frame(br#"{"op":"version"}"#).is_ok());
+        assert!(validate_frame(br#"{"op":"ping","protocol":4}"#).is_ok());
+    }
+
+    #[test]
+    fn lone_surrogate_in_text_passes_gate() {
+        let frame = br#"{"op":"compress","protocol":4,"text":"a \ud800 b","correlation_id":"c1"}"#;
+        let v = validate_frame(frame).unwrap();
+        assert_eq!(v.op, "compress");
+        assert!(correlation_id_raw(&v, frame).is_some());
+    }
+
+    #[test]
+    fn spike_ops_field_sets() {
+        assert!(validate_frame(br#"{"op":"hello","protocol":4,"engine_src":"/x"}"#).is_ok());
+        assert!(validate_frame(br#"{"op":"reset","protocol":4,"session":"s"}"#).is_ok());
+        assert!(validate_frame(
+            br#"{"op":"verify_prepare","protocol":4,"commit_request":{},"correlation_id":"c"}"#
+        )
+        .is_ok());
+        assert!(validate_frame(br#"{"op":"canary","protocol":4,"probe":"env"}"#).is_ok());
+        assert!(matches!(
+            validate_frame(br#"{"op":"reset","protocol":4,"session":"s","extra":1}"#),
+            Err(ValidateError::UnknownField)
+        ));
+    }
+}

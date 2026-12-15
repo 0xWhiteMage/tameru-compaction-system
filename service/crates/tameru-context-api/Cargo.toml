@@ -1,0 +1,25 @@
+[package]
+name = "tameru-context-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum Context API: authenticated session ops (ingest/step/compress/restore/state/receipts/export/import) over the worker pool with CAS commit mirroring."
+
+[dependencies]
+tameru-wire.workspace = true
+tameru-store.workspace = true
+tameru-workers.workspace = true
+tameru-auth.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tracing-subscriber.workspace = true

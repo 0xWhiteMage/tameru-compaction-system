@@ -1,0 +1,29 @@
+[package]
+name = "tameru-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "tameru-server: loopback service plane — Context API + provider gateway + CAS store + sandboxed workers."
+
+[[bin]]
+name = "tameru-server"
+path = "src/main.rs"
+
+[dependencies]
+tameru-wire.workspace = true
+tameru-store.workspace = true
+tameru-workers.workspace = true
+tameru-auth.workspace = true
+tameru-context-api.workspace = true
+tameru-gateway.workspace = true
+tokio.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

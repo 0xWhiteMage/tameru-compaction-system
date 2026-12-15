@@ -1,0 +1,78 @@
+# tameru-service
+
+Optional Rust HTTP service plane for the
+[Tameru](https://github.com/0xWhiteMage/tameru-compaction-system) context
+engine, living in `service/` on the `v2` branch. It exposes the engine's
+session protocol over loopback HTTP while keeping every trust boundary the
+engine defines: authority never comes from the wire, credentials never
+leave their configured upstream, and the CAS store stays the durable
+source of lineage.
+
+The plane bundles four cooperating pieces: the Context API (session
+ingest/step/compress/restore/state over HTTP), a byte-transparent
+provider gateway (OpenAI Chat/Responses + Anthropic Messages, SSE-safe),
+a SQLite WAL store (CAS commits, leases, idempotency, journal recovery),
+and a sandboxed Python v4 worker pool that runs the engine itself.
+
+## Layout
+
+| Crate | Role |
+|---|---|
+| `tameru-wire` | Protocol v4 NDJSON codec — byte-transparent frames, lone-surrogate-safe scanning, closed-schema validation, canonical-JSON digests |
+| `tameru-store` | Durable SQLite WAL `StoragePort` — CAS commits, lease fencing, idempotency dedup, content-addressed blobs, journal recovery, retention/GC |
+| `tameru-workers` | Sandboxed Python worker pool — identity handshake, per-tenant binding, poison refusal, fail-closed commit re-check |
+| `tameru-auth` | Bearer-token principal registry, loopback bind guard, SSRF-safe upstream validation |
+| `tameru-context-api` | Axum session API — ingest/step/compress/restore/state/receipts/export/import |
+| `tameru-gateway` | Byte-transparent provider gateway — OpenAI Chat/Responses + Anthropic Messages, SSE-safe |
+| `tameru-server` | `tameru-server` binary — combined router, CLI config, graceful shutdown |
+
+`python/run_worker.py` is the single-threaded v4 NDJSON worker the pool
+spawns (`python -I -B -P run_worker.py --engine-src <tree>`).
+`python/tameru_intent/` is the optional C17 intent extractor — pure
+stdlib, disabled by default, emits `model_proposal`-authority candidate
+deltas only.
+
+## Quickstart
+
+From the repository root or from `service/` — `--engine-src` and
+`--worker-script` auto-discover the in-repo `src/` engine tree and
+`service/python/run_worker.py` when not passed explicitly:
+
+```sh
+cd service
+cargo build --release
+./target/release/tameru-server \
+  --bind 127.0.0.1:8787 \
+  --db tameru.db \
+  --upstream-openai http://127.0.0.1:9100 \
+  --upstream-anthropic http://127.0.0.1:9200 \
+  --auth-token <caller-token>
+```
+
+Non-loopback binds are refused unless `--allow-non-loopback` is passed;
+with it, `--auth-token` (or `--auth-tokens-file`) is required.
+
+### Endpoints
+
+- `GET /healthz` — liveness + store reachability.
+- `POST /v1/context/sessions/{session}/{ingest,step,compress,restore,state,receipts,export,import}` — session ops, `Authorization: Bearer` required.
+- `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — provider passthrough (byte-transparent request/response, SSE streaming preserved).
+
+## Verification
+
+From the repository root or `service/`:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+pytest service/python/tests -q   # or python/tests -q from service/
+```
+
+Engine-backed worker tests auto-discover the sibling `src/` checkout;
+set `TAMERU_ENGINE_SRC` to override, or keep a `Tameru/src` checkout next
+to the repository. Without an engine tree they skip.
+
+See `COMPATIBILITY.md` in this directory and the repository-root
+`CONTRIBUTING.md`, `SECURITY.md`.
