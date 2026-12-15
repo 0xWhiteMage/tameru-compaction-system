@@ -1432,6 +1432,43 @@ def test_inlined_cross_group_interleaves_prior_markers():
 
 
 
+def test_prior_cross_marker_precedes_no_hit_group_output():
+    # A cross-file marker recorded before a group that joins the deferred
+    # no-hit run must emit before that run's replacement — the shared
+    # omission marker or the inlined heading+rows — or the filename-less
+    # claim shifts behind the file it originally preceded.
+    text = (
+        "src/hit.py  (4 matches)\n"
+        "  L1: needle a\n  L2: needle b\n  L3: needle c\n  L4: needle d\n"
+        "[… 9 matches omitted …]\n"
+        "src/miss.py  (5 matches)\n"
+        "  L1: x\n  L2: x2\n  L3: x3\n  L4: x4\n  L5: x5\n"
+        "src/other.py  (4 matches)\n"
+        "  L1: needle e\n  L2: needle f\n  L3: needle g\n  L4: needle h\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=10)
+    assert res is not None
+    prior = res.text.index("[… 9 matches omitted …]")
+    shared = res.text.index("[… 5 matches omitted …]")
+    assert prior < shared
+    assert "src/miss.py" not in res.text
+
+    class _WideMarker:
+        inline_short = True
+
+        def __call__(self, omitted, total):
+            return "M" * 100
+
+    res_inline = adapt_grep_lines(
+        text, "needle", gap_marker=_WideMarker(), per_file_cap=10
+    )
+    assert res_inline is not None
+    assert "src/miss.py  (5 matches)" in res_inline.text
+    assert res_inline.text.index("[… 9 matches omitted …]") < res_inline.text.index(
+        "src/miss.py"
+    )
+
+
 def test_adapt_preserves_grouped_extract_with_diagnostic_line():
     """An indented diagnostic that is not an omission marker fails the
     grouped parse open; the adapter preserves the extract verbatim instead

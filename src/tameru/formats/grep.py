@@ -496,6 +496,12 @@ def adapt_grep_lines(
                 matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                # Prior cross-file markers due before this group emit now,
+                # before it joins the deferred run: the run's shared marker
+                # or inlined rows carry no per-group position, so a summary
+                # that originally preceded this file must not land behind
+                # them — position is the claim's only attribution.
+                drain_prior_cross(group_index)
                 if compact_cross and compact_insert_at is None:
                     compact_insert_at = len(out)
                 cross.extend(recs)
