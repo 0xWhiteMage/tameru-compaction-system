@@ -480,18 +480,30 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
 
 
 def _grouped_grep_heading_positions(lines: list[str]) -> set[int]:
-    """Indices of ``path  (N matches)``-shaped lines immediately followed by an
-    indented ``N:``/``L<N>:`` row — grouped-grep headings. They are compressor
-    chrome with live provenance, never caller evidence, even when a rotated
+    """Indices of ``path  (N matches)``-shaped lines followed — past any
+    leading indented ``[…]`` omission markers — by an indented ``N:``/
+    ``L<N>:`` row — grouped-grep headings. They are compressor chrome with
+    live provenance, never caller evidence, even when a rotated
     ``-YYYY-MM-DD`` file name lets the flat parser read the heading as a
     ``path-N-text`` context record. Adjacency is the classifier: flat grep
     rows are never followed by indented rows, so a genuine ``path-N-text
-    (N matches)`` record keeps its evidence exemption."""
+    (N matches)`` record keeps its evidence exemption. The renderer can
+    emit a group's omission marker before its first kept row, so the row
+    check looks past consecutive indented markers; anything else — another
+    heading, a blank line, EOF — ends the group and leaves the heading
+    unclassified."""
     out: set[int] = set()
     for i, ln in enumerate(lines[:-1]):
-        if _GREP_GROUP_RE.search(strip_ansi(ln)) and _GROUPED_GREP_ROW_RE.match(
-            strip_ansi(lines[i + 1])
-        ):
+        if not _GREP_GROUP_RE.search(strip_ansi(ln)):
+            continue
+        j = i + 1
+        while j < len(lines):
+            probe = strip_ansi(lines[j])
+            if probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
+                j += 1
+                continue
+            break
+        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(strip_ansi(lines[j])):
             out.add(i)
     return out
 

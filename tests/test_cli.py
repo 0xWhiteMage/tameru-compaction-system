@@ -217,3 +217,27 @@ def test_cli_stdout_fallback_keeps_pretty_json_utf8_decodable(
     assert parsed["city"] == "Montréal"
     assert parsed["user"] == "ユーザー"
     assert parsed["note"] == "café"
+
+
+def test_cli_stdout_fallback_survives_deeply_nested_json(tmp_path):
+    # json.loads raises RecursionError — not ValueError — on input nested
+    # past its limit, so the complete-document probe used to escape the
+    # fallback entirely and the CLI exited with a traceback and empty
+    # stdout. Both probes now treat RecursionError as a failed JSON
+    # classification, and the line-wise escape path still emits the
+    # document with the unencodable value escaped.
+    depth = 4000
+    doc_lines = ["["] * depth + ['"東京"'] + ["]"] * depth
+    ctx = tmp_path / "deep.json"
+    ctx.write_text("\n".join(doc_lines) + "\n", encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-S", "-c",
+         "from tameru.cli import main; raise SystemExit(main())",
+         str(ctx), "zzzznomatch", "--no-ccr", "--no-citations"],
+        env=dict(os.environ, PYTHONPATH=str(ROOT / "src"),
+                 PYTHONIOENCODING="cp1252"),
+        capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr.decode("utf-8", errors="replace")
+    assert "Traceback" not in done.stderr.decode("utf-8", errors="replace")
+    assert "\\u6771\\u4eac" in done.stdout.decode("utf-8", errors="replace")

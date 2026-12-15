@@ -253,7 +253,7 @@ def _run_cli(args) -> int:
         if text.lstrip()[:1] in "{[\"":
             try:
                 _json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
             else:
                 return _escape(text, keep_representable=False)
@@ -264,7 +264,7 @@ def _run_cli(args) -> int:
                 return False
             try:
                 _json.loads(s)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return False
             return True
 
