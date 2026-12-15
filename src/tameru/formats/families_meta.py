@@ -1649,11 +1649,15 @@ def apply_agent_adapters(
             # Input rows defy safe selection (unparsed grep rows): a generic
             # keep-set could drop a row the query named, so claim the input
             # and keep every block instead of falling through to scoring.
+            # ``preserved`` marks this as verbatim preservation, not a
+            # completed reduction: no rows were removed, so envelope
+            # unwrapping must not count as savings downstream.
             return text, {
                 "name": result.format,
                 "total_records": result.total_records,
                 "kept_records": result.kept_records,
                 "reason": result.reason,
+                "preserved": True,
             }
         return text, None
     if result.kept_records < result.total_records:

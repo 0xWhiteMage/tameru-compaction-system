@@ -4198,6 +4198,22 @@ def _apply_cost_gates(
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
 
+    if (
+        not fail_open
+        and adapter_info is not None
+        and adapter_info.get("preserved")
+        and not trust_filtered
+    ):
+        # The adapter preserved its input verbatim: no rows were removed,
+        # so unwrapping a tool envelope must not pass as savings — the
+        # char-count drop is JSON unescaping, not compaction. Return the
+        # caller's original bytes, envelope and non-scalar metadata
+        # included, unless a safety policy already forced a change.
+        compressed = caller_text
+        kept = {b["id"] for b in scored}
+        fail_open = True
+        risk = "high"
+        kept_tokens = estimate_tokens(compressed)
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
     # the CCR marker add more tokens than the dropped blocks saved.
@@ -4208,7 +4224,7 @@ def _apply_cost_gates(
     # and the compression overhead may not be worth it. We model this
     # with a simple heuristic: if the savings are < 10%, the overhead of
     # citations + CCR marker likely exceeds the cache-read savings.
-    if (
+    elif (
         not fail_open
         and (
             kept_tokens > original_tokens

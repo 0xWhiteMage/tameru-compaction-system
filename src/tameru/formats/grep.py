@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .detectors import _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
+from .detectors import _GREP_AMBIGUOUS, _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
 from .diff import AdapterResult, GapMarker, _Matcher, _marker, _matcher_for, _plural
 
 def _inlines(gap_marker: GapMarker | None, marker: str, dropped: str) -> bool:
@@ -72,6 +72,7 @@ def adapt_grep_lines(
         return AdapterResult("grep", text, reason="invalid per-file cap; unchanged")
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
+    ambiguous: list[str] = []
     group = 0
     grouped_parsed = _grouped_grep_parsed(text)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
@@ -89,6 +90,9 @@ def adapt_grep_lines(
         if raw == "--":
             group += 1
             continue
+        if parsed is _GREP_AMBIGUOUS:
+            ambiguous.append(raw)
+            continue
         if parsed is None:
             other.append(raw)
             continue
@@ -104,10 +108,19 @@ def adapt_grep_lines(
             grouped_lineno = lineno
             rec_group = group
         per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
+    if ambiguous:
+        # Rows the evidence pass could not resolve to one source location
+        # defy safe selection: a generic keep-set could drop the exact row
+        # the query named, so preserve the input verbatim.
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     if not per_file:
         return None
-    if other:
-        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
+    # Ordinary unparsed rows (diagnostics such as `grep: path: Permission
+    # denied`, noise) are not grep-shaped and carry no source-location
+    # ambiguity: they ride through the regrouped output verbatim via
+    # ``out.extend(other)`` while selection runs on the parsed rows, so an
+    # explicit `path:start-end` query keeps its requested rows instead of
+    # falling to generic scoring that cannot expand the range.
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 
