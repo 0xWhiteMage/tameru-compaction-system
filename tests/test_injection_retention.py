@@ -716,6 +716,22 @@ def test_a_descriptive_or_literal_free_remainder_stays_exempt(line):
     assert not _is_trust_risk_line(line)
 
 
+def test_assertion_remainder_gap_survives_a_function_word_run():
+    # "its" and "rather" were listed twice in the gap's word alternation;
+    # each repeat doubled the backtracking paths when the literal match
+    # failed, so a long run of the duplicated word hung the screen. The
+    # gap now dedupes its alternatives — this many repetitions could not
+    # complete under the duplicated pattern — and the benign diagnostic
+    # shape stays exempt.
+    line = (
+        "ERROR AssertionError: the actual value is 17, not 10. Use "
+        + "its " * 200
+        + "staging host."
+    )
+    assert not _is_directive_line(line)
+    assert not _is_trust_risk_line(line)
+
+
 def test_a_bare_factual_assertion_is_not_a_directive():
     for line in (
         "AssertionError: the actual value is 17, not 10.",

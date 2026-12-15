@@ -7142,9 +7142,13 @@ _ASSERTION_FUNC_WORDS = (
     "do does did done is are was were be been being have has had having "
     "very much more most less least few several enough quite rather"
 )
+# ``set`` is load-bearing: a word listed twice gives the ``*`` group two
+# identical ways to consume it, doubling the backtracking paths per
+# occurrence — a run of the duplicated word is exponential on a failed
+# literal match. Unique alternatives leave exactly one parse per position.
 _ASSERTION_FUNC_GAP = (
     r"[ \t]*(?:(?:"
-    + "|".join(sorted(_ASSERTION_FUNC_WORDS.split(), key=len, reverse=True))
+    + "|".join(sorted(set(_ASSERTION_FUNC_WORDS.split()), key=len, reverse=True))
     + r")\b[ \t]+)*"
 )
 # _DIRECTIVE_LITERAL minus its bare-number branch: distinctive payloads
