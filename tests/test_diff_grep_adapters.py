@@ -1557,3 +1557,80 @@ def test_prior_marker_survives_context_only_deferred_group():
     assert any(
         "[… 5 matches omitted …]" in line for _pos, line in groups["src/a.py"]
     )
+
+
+def test_grouped_parser_flags_diagnostic_before_first_row():
+    # An indented diagnostic BEFORE a group's first numbered row used to
+    # leave ``meta["diagnostic"]`` unset — no group had rows yet — so the
+    # adapter declined to generic scoring, which can drop the exact
+    # ``path:line`` rows the query named.
+    rows_a = "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 19))
+    rows_b = "\n".join(f"  L{i}: FIXME hit b{i}" for i in range(1, 7))
+    text = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        f"{rows_a}\n"
+        "src/two.py  (6 matches)\n"
+        f"{rows_b}"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "src/one.py:10-12")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
+
+
+def test_cross_marker_positions_accept_ascii_dot_markers():
+    # The documented gap-marker callback writes ASCII dots and the grouped
+    # parser accepts them, so an indented ASCII omission marker is still
+    # group content for the backward anchor. Without it a top-level summary
+    # after the marker loses its anchor and the sparse strip drops the
+    # claim before the adapter sees it.
+    import tameru.compress_context as cc
+
+    lines = (
+        ["src/a.py  (12 matches)"]
+        + [f"  L{i}: a{i}" for i in range(1, 12)]
+        + ["  [... 24 of 555 chars omitted ...]", "[… 7 matches omitted …]"]
+    )
+    headings = cc._grouped_grep_heading_positions(lines)
+    assert cc._grouped_grep_cross_marker_positions(lines, headings) == {13}
+    assert 12 in cc._grouped_grep_marker_positions(lines, headings)
+    stripped = cc._strip_artifact_noise("\n".join(lines))
+    assert "[… 7 matches omitted …]" in stripped
+
+
+def test_compact_rerender_keeps_prior_markers_at_run_boundaries():
+    # In compact mode the deferred runs share one new omission summary, but
+    # each run's PRIOR cross-file markers still belong at that run's own
+    # boundary: dumping them all beside the first run's marker moves a
+    # summary recorded after a later retained file ahead of that file.
+    def wide_marker(omitted, total):
+        return "M" * 500
+
+    text = (
+        "src/a.c  (3 matches)\n"
+        "  L1: needle a1\n  L2: needle a2\n  L3: needle a3\n"
+        "[… 6 matches omitted …]\n"
+        "src/x1.c  (4 matches)\n"
+        "  L1: x1 r1\n  L2: x1 r2\n  L3: x1 r3\n  L4: x1 r4\n"
+        "src/b.c  (3 matches)\n"
+        "  L1: needle b1\n  L2: needle b2\n  L3: needle b3\n"
+        "src/c.c  (3 matches)\n"
+        "  L1: needle c1\n  L2: needle c2\n  L3: needle c3\n"
+        "[… 60 matches omitted …]\n"
+        "src/x2.c  (4 matches)\n"
+        "  L1: x2 r1\n  L2: x2 r2\n  L3: x2 r3\n  L4: x2 r4\n"
+    )
+    res = adapt_grep_lines(text, "needle", gap_marker=wide_marker, per_file_cap=2)
+    assert res is not None
+    a = res.text.index("src/a.c")
+    m6 = res.text.index("[… 6 matches omitted …]")
+    b = res.text.index("src/b.c")
+    c = res.text.index("src/c.c")
+    m60 = res.text.index("[… 60 matches omitted …]")
+    # The run-1 prior stays between the files it separated; the run-2 prior
+    # recorded after ``c.c`` must not jump ahead of ``b.c``/``c.c``.
+    assert a < m6 < b < c < m60
