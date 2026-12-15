@@ -15558,7 +15558,26 @@ def _reuse_probe_or_none(
     return None
 
 
-_SEQ_BARE_NUMBER_RE = re.compile(r"\x1e?\s*-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_SEQ_JSON_DECODER = json.JSONDecoder()
+_SEQ_JSON_WS = " \t"
+
+
+def _seq_eof_payload_complete(record: str) -> bool:
+    """True when an unchanged RFC 7464 EOF record is independently known
+    complete: a self-delimiting JSON value, or a number already closed by
+    JSON whitespace. A bare number flush against EOF may be clipped and a
+    malformed or partial value is ambiguous, so both stay unterminated."""
+    payload = record[1:] if record.startswith("\x1e") else record
+    payload = payload.lstrip(_SEQ_JSON_WS)
+    try:
+        value, end = _SEQ_JSON_DECODER.raw_decode(payload)
+    except ValueError:
+        return False
+    if payload[end:].strip(_SEQ_JSON_WS):
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return True
+    return end < len(payload)
 
 
 def _compress_context_impl(
@@ -16421,9 +16440,11 @@ def _compress_context_impl(
         # `jq --seq` would read a final top-level number as truncated.
         # Only synthesize a terminator the caller actually had: when the
         # source stream itself ended mid-record, appending LF would turn a
-        # clipped value into an apparently complete one. That hazard is
-        # limited to a bare number flush against EOF — a complete object or
-        # a whitespace-terminated number is not clipped and keeps its LF.
+        # clipped value into an apparently complete one. That hazard covers
+        # every ambiguous EOF payload — a bare number flush against EOF, a
+        # decimal clipped after the point, or a partial object, string or
+        # literal — while a self-delimiting value or a whitespace-terminated
+        # number is provably complete and keeps its LF.
         if caller_text.endswith(("\n", "\r")):
             result_text += "\n"
         else:
@@ -16431,7 +16452,7 @@ def _compress_context_impl(
             # linear time; the regex rescanned long non-final lines
             # quadratically.
             caller_tail = caller_text[max(caller_text.rfind("\r"), caller_text.rfind("\n")) + 1 :]
-            if last_line != caller_tail or _SEQ_BARE_NUMBER_RE.fullmatch(caller_tail) is None:
+            if last_line != caller_tail or _seq_eof_payload_complete(caller_tail):
                 result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert

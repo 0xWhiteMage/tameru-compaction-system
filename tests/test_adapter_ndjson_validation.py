@@ -163,6 +163,16 @@ def test_compress_context_preserves_unterminated_seq_tail():
     assert "987654" in result.compressed_text
 
 
+def test_compress_context_preserves_unterminated_seq_decimal_tail():
+    # `987654.` is not a syntactically complete bare number, but it is still
+    # an ambiguous EOF payload — a clipped `987654.567` looks exactly like
+    # this — so the finalizer must not append LF on the text fallback path.
+    text = '\x1e{"alpha": 1}\n\x1e987654.'
+    result = compress_context(text, "987654", ccr=False, citations=False)
+    assert "987654." in result.compressed_text
+    assert "987654.\n" not in result.compressed_text
+
+
 def test_unframed_jsonl_trailing_number_still_extracts():
     # Plain JSON Lines need no record terminator: a final `987654` at EOF is
     # a complete value, so the RFC 7464 truncation guard must not decline it.
