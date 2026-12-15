@@ -1115,3 +1115,105 @@ def test_adapt_keeps_prior_marker_at_its_original_gap():
     assert last_kept < prior < new_marker
     # And the marker did not jump to the top of the group.
     assert res.text.index("src/a.py") < res.text.index("L1: r1") < prior
+
+
+def test_grouped_parser_keeps_bracketed_path_heading():
+    # A whole-line ``[... files/omitted ...]`` is a bracketed path heading,
+    # not an omission summary: it carries a slash and no count, so the
+    # whole-line marker pattern must reject it or the rows beneath inherit
+    # the previous file's path.
+    text = (
+        "src/first.py\n"
+        "  L1: f1\n  L2: f2\n  L3: f3\n  L4: f4\n"
+        "[... files/omitted ...]\n"
+        "  L20: special hit\n  L21: x\n  L22: y\n  L23: z\n"
+        "src/last.py\n"
+        "  L1: l1\n  L2: l2\n  L3: l3\n  L4: l4\n"
+        "src/m1.py\n"
+        "  L1: m1\n  L2: m2\n  L3: m3\n  L4: m4\n"
+        "src/m2.py\n"
+        "  L1: n1\n  L2: n2\n  L3: n3\n  L4: n4\n"
+    )
+    meta = {}
+    parsed = _grouped_grep_parsed(text, meta)
+    assert parsed is not None
+    assert [entry[0] for entry in meta["groups"]] == [
+        "src/first.py",
+        "[... files/omitted ...]",
+        "src/last.py",
+        "src/m1.py",
+        "src/m2.py",
+    ]
+    assert meta["cross"] == []
+    assert "[... files/omitted ...]" in {parse[1] for _, _, parse in parsed}
+    res = adapt_grep_lines(text, "special", per_file_cap=2)
+    assert res is not None
+    assert "[... files/omitted ...]  (4 matches)" in res.text
+    assert res.text.index("[... files/omitted ...]") < res.text.index("L20: special hit")
+
+
+def test_adapt_preserves_input_on_repeated_file_headings():
+    # Two headings naming the same path would merge their rows under one
+    # heading's totals and markers, and separate searches can overlap so the
+    # sum would lie: the adapter fails open verbatim instead.
+    text = (
+        "src/a.py\n"
+        "  L1: one\n  L2: two\n  L3: three\n  L4: four\n"
+        "src/b.py\n"
+        "  L1: five\n  L2: six\n  L3: seven\n  L4: eight\n"
+        "src/a.py\n"
+        "  L10: nine\n  L11: ten\n  L12: eleven\n  L13: twelve\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=2)
+    assert res is not None
+    assert res.preserve_input
+    assert res.text == text
+
+
+def test_adapt_keeps_prior_cross_marker_at_group_boundary():
+    # A whole-file omission marker recorded between two groups re-emits at
+    # that boundary; trailing the whole extract would misattribute which
+    # files it covers.
+    text = (
+        "src/a.py\n"
+        "  L1: alpha hit\n  L2: beta\n  L3: gamma\n  L4: delta\n"
+        "[… 7 matches omitted …]\n"
+        "src/b.py\n"
+        "  L1: one\n  L2: two hit\n  L3: three\n  L4: four\n"
+        "src/c.py\n"
+        "  L1: five\n  L2: six hit\n  L3: seven\n  L4: eight\n"
+    )
+    res = adapt_grep_lines(text, "hit", per_file_cap=2)
+    assert res is not None
+    a = res.text.index("src/a.py")
+    marker = res.text.index("[… 7 matches omitted …]")
+    b = res.text.index("src/b.py")
+    assert a < marker < b
+
+
+def test_cross_run_inline_compares_prior_markers_on_both_sides():
+    # The shared-marker vs verbatim decision must price the prior marker
+    # lines the marker branch still emits: comparing the bare marker alone
+    # inlines a run whose real replacement costs more than the verbatim
+    # groups it drops.
+    class _WideMarker:
+        inline_short = True
+
+        def __call__(self, omitted, total):
+            return "M" * 100
+
+    text = (
+        "src/hit.py  (6 matches)\n"
+        "  L1: needle alpha\n  L2: r2\n  L3: r3\n  L4: r4\n  L5: r5\n  L6: r6\n"
+        "src/miss.py  (3 matches)\n"
+        "  [… 2 matches omitted …]\n"
+        "  L1: x\n"
+        "src/other.py  (4 matches)\n"
+        "  L1: o1\n  L2: o2\n  L3: o3\n  L4: o4\n"
+    )
+    res = adapt_grep_lines(text, "needle", gap_marker=_WideMarker(), per_file_cap=10)
+    assert res is not None
+    assert "src/miss.py  (3 matches)" in res.text
+    assert "src/other.py  (4 matches)" in res.text
+    assert "  L1: x" in res.text
+    assert "  L4: o4" in res.text
