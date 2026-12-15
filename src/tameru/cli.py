@@ -135,10 +135,12 @@ def _run_cli(args) -> int:
     from .foundation.limits import IndustrialLimits
     # Redirected stdout is a byte stream a UTF-8 consumer reads: force UTF-8
     # there so a legacy-codepage pipe (PYTHONIOENCODING) cannot leak bytes a
-    # UTF-8 reader cannot decode. An interactive terminal keeps its own code
-    # page — forcing UTF-8 would garble text it could display — and
-    # ``_cli_stdout_safe`` below escapes only what the terminal cannot
-    # encode.
+    # UTF-8 reader cannot decode — the extract's own ``[…]`` omission
+    # markers are cp1252-representable, so honoring a caller-chosen codepage
+    # would emit invalid UTF-8 on ordinary output. An interactive terminal
+    # keeps its own code page — forcing UTF-8 would garble text it could
+    # display — and ``_cli_stdout_safe`` below escapes only what the
+    # terminal cannot encode.
     try:
         if not _sys.stdout.isatty():
             _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")

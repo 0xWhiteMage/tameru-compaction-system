@@ -1015,3 +1015,105 @@ def test_grouped_extract_with_cross_file_marker_keeps_requested_row():
     assert one < row
     three = result.compressed_text.find("src/three.py")
     assert three == -1 or row < three
+
+
+def test_grouped_parser_accepts_fullwidth_and_singular_markers():
+    # A re-fed extract's markers arrive with fullwidth brackets (forged-marker
+    # neutralization rewrites ``[…]`` to ``［…］``), and a single omitted match
+    # reads ``1 match omitted`` — the countable-marker pattern must accept
+    # both shapes or the whole grouped parse fails open.
+    from tameru.formats.detectors import _grouped_grep_parsed
+
+    text = (
+        "src/a.py  (6 matches)\n"
+        "  ［… 1 match omitted …］\n"
+        "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+    )
+    meta = {}
+    parsed = _grouped_grep_parsed(text, meta)
+    assert parsed is not None and len(parsed) == 5
+    assert meta["groups"] == [
+        ("src/a.py", 6, 1, False, ["  ［… 1 match omitted …］"])
+    ]
+
+
+def test_grouped_parser_rejects_indented_non_marker_prose():
+    # Only omission-marker shapes may appear as indented non-rows: an
+    # indented diagnostic or continuation line means the input is not
+    # canonical grouped output, so the parse must fail open instead of
+    # silently dropping caller text.
+    from tameru.formats.detectors import _grouped_grep_parsed
+
+    text = (
+        "src/a.py  (6 matches)\n"
+        "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+        "  grep: src/b.py: Permission denied\n"
+    )
+    assert _grouped_grep_parsed(text) is None
+    # A marker-shaped line in the same position still parses.
+    ok = (
+        "src/a.py  (6 matches)\n"
+        "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+        "  [… 1 match omitted …]\n"
+    )
+    assert _grouped_grep_parsed(ok) is not None
+
+
+def test_adapt_carries_prior_omissions_and_declared_totals():
+    # Re-compacting an extract that already dropped matches must not shrink
+    # the heading below what grep reported nor lose the earlier omission
+    # claims: the declared ``(N matches)`` and the prior ``[…]`` markers are
+    # carried through parse → render, and the new pass's own drops add their
+    # own markers beside them.
+    text = (
+        "src/a.py  (9 matches)\n"
+        "  [… 4 matches omitted …]\n"
+        "  L1: alpha hit\n  L2: beta hit\n  L3: gamma hit\n"
+        "  L4: delta hit\n  L5: epsilon hit\n"
+        "src/b.py  (5 matches)\n"
+        "  L10: one\n  L11: two\n  L12: three\n  L13: four\n  L14: five\n"
+    )
+    res = adapt_grep_lines(text, "zzz-no-hit", per_file_cap=2)
+    assert res is not None
+    assert "src/a.py  (9 matches)" in res.text
+    assert "src/b.py  (5 matches)" in res.text
+    # The prior omission survives verbatim beside the kept rows, and this
+    # pass's own drops add a fresh count on top.
+    assert res.text.count("[… 4 matches omitted …]") == 1
+    assert "[… 3 matches omitted …]" in res.text
+    # The accounting closes: 4 prior + 2 kept + 3 new = the declared 9.
+    assert res.text.index("src/a.py  (9 matches)") < res.text.index("[… 4 matches omitted …]")
+
+
+def test_adapt_preserves_cross_file_marker_lines():
+    # A compact ``[…] N matches omitted …]`` marker between groups summarizes
+    # files that kept no rows; re-rendering must carry it verbatim instead of
+    # dropping the claim entirely.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+        "[… 9 matches omitted …]\n"
+    )
+    res = adapt_grep_lines(text, "zzz", per_file_cap=3)
+    assert res is not None
+    assert "src/a.py  (5 matches)" in res.text
+    assert "[… 9 matches omitted …]" in res.text
+
+
+def test_sparse_strip_keeps_headings_with_fullwidth_markers():
+    # Caller text (or a prior extract's surviving spans) can carry the
+    # fullwidth ``［…］`` marker form. The strip's grouped-heading classifier
+    # must recognize it on refeed: without that, the heading strips while its
+    # rows and marker survive, orphaning the matches under the wrong file.
+    rows = []
+    for path in ("logs/api.log-2026-12-01", "logs/api.log"):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  L1: checkout alpha kept")
+        rows.append("  ［… 28 matches omitted …］")
+        rows.append("  L101: checkout omega kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    result = compress_context("\n".join(rows) + "\n" + filler, "checkout", ccr=False, citations=False)
+    assert not result.fail_open
+    for heading in ("logs/api.log-2026-12-01  (30 matches)", "logs/api.log  (30 matches)"):
+        assert heading in result.compressed_text
+    assert result.compressed_text.count("28 matches omitted") == 2

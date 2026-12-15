@@ -51,6 +51,7 @@ from ..agent_formats import (
     rejects_table,
 )
 from ..analysis.fingerprints import (
+    _BRACKET_DENORM,
     _COUNT_PREFIX_RE,
     _FINGERPRINT_CAP,
     _RX_LINE_CAP,
@@ -498,12 +499,17 @@ def _grouped_grep_heading_positions(lines: list[str]) -> set[int]:
             continue
         j = i + 1
         while j < len(lines):
-            probe = strip_ansi(lines[j])
+            # Denormalize brackets for the probe only: a re-fed extract's
+            # markers arrive fullwidth (``［…］``) after forged-marker
+            # neutralization, and they must still read as omission markers.
+            probe = strip_ansi(lines[j]).translate(_BRACKET_DENORM)
             if probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
                 j += 1
                 continue
             break
-        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(strip_ansi(lines[j])):
+        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(
+            strip_ansi(lines[j]).translate(_BRACKET_DENORM)
+        ):
             out.add(i)
     return out
 
@@ -518,7 +524,9 @@ def _grouped_grep_marker_positions(lines: list[str], headings: set[int]) -> set[
     out: set[int] = set()
     in_group = False
     for index, ln in enumerate(lines):
-        clean = strip_ansi(ln)
+        # Same denormalized probe as the heading classifier: fullwidth
+        # ``［…］`` markers on refeed belong to the group they sit in.
+        clean = strip_ansi(ln).translate(_BRACKET_DENORM)
         if index in headings:
             in_group = True
             continue
