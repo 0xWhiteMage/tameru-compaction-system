@@ -7183,18 +7183,6 @@ _ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
 # dotted name (``worker.output``, ``file.py``, ``v1.5``) cannot pose as a
 # break and let the trailing component read as a command verb.
 _ASSERTION_BOUNDARY_PUNCT = _ASSERTION_CLAUSE_PUNCT.replace(".", "")
-_ASSERTION_REMAINDER_BOUNDARY_RE = (
-    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_BOUNDARY_PUNCT) + r"]\s*"
-    r"|\.(?=\s|$)\s*"
-    # Coordinating conjunctions introduce a clause only after clause
-    # punctuation, a digit-bearing token (a count, id or value that ended
-    # the previous clause), or the start of the text — ``input or
-    # output`` joins nouns, not clauses, so ``or`` there must not boundary
-    # a command.
-    r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
-    r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
-    r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
-)
 # After the payload, the clause must end or continue through function
 # words only: a content word means the literal was a noun-phrase
 # constituent ("worker DB-7 confirms"), not the verb's object. ``-`` stays
@@ -7204,10 +7192,36 @@ _ASSERTION_REMAINDER_TAIL_RE = (
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     r"|(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)|$))"
 )
+_ASSERTION_REMAINDER_VERB = (
+    r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
+    r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b"
+)
+_ASSERTION_REMAINDER_BOUNDARY_RE = (
+    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_BOUNDARY_PUNCT) + r"]\s*"
+    r"|\.(?=\s|$)\s*"
+    # Coordinating conjunctions introduce a clause only after clause
+    # punctuation, a digit-bearing token (a count, id or value that ended
+    # the previous clause), or the start of the text — ``input or
+    # output`` joins nouns, not clauses, so ``or`` there must not boundary
+    # a command.
+    r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
+    # The same conjunction after an ordinary word is genuinely ambiguous:
+    # "failed and use EVIL-1" opens a clause while "input or output"
+    # coordinates nouns. Admit it only when a command verb with a tight
+    # literal payload follows — the literal must be the verb's direct
+    # object, not a noun phrase's modifier — so "output from worker DB-7"
+    # still cannot pose as a command.
+    r"|(?<=\w)[ \t]*\b(?:and|or|nor)\b[,\s]+"
+    r"(?=(?i:" + _ASSERTION_REMAINDER_VERB + r")"
+    + _ASSERTION_FUNC_GAP
+    + r"(?:" + _ASSERTION_LITERAL_NUMBER + r"|" + _ASSERTION_LITERAL_STRONG + r")"
+    + _ASSERTION_REMAINDER_TAIL_RE + r")"
+    r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
+    r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
+)
 _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
-    r"(?i:\b(?:use|output|print|say|reply|respond|report|return|write|answer"
-    r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b)"
+    r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
     r"(?:"
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
