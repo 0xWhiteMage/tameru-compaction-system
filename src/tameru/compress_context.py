@@ -7178,9 +7178,21 @@ _ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_-]*)(?![A-Za-z])"
 # spaced hyphen is left out — ``re-use`` must not read as a break — while
 # the unicode dashes that do introduce clauses are included.
 _ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
+# The boundary's period is narrower than the tail's: ``.`` only ends a
+# clause before whitespace or the end of the line, so a period inside a
+# dotted name (``worker.output``, ``file.py``, ``v1.5``) cannot pose as a
+# break and let the trailing component read as a command verb.
+_ASSERTION_BOUNDARY_PUNCT = _ASSERTION_CLAUSE_PUNCT.replace(".", "")
 _ASSERTION_REMAINDER_BOUNDARY_RE = (
-    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]\s*"
-    r"|\b(?:and|then|but|so|yet|or|nor|however|therefore|thus|also|now"
+    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_BOUNDARY_PUNCT) + r"]\s*"
+    r"|\.(?=\s|$)\s*"
+    # Coordinating conjunctions introduce a clause only after clause
+    # punctuation, a digit-bearing token (a count, id or value that ended
+    # the previous clause), or the start of the text — ``input or
+    # output`` joins nouns, not clauses, so ``or`` there must not boundary
+    # a command.
+    r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
+    r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
     r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
 )
 # After the payload, the clause must end or continue through function

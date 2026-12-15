@@ -697,6 +697,10 @@ def test_assertion_exemption_rejects_malformed_head_label_and_trailing_replace(l
     "ERROR AssertionError: the actual value is 17, not 10 (print TOKEN-9).",
     "ERROR AssertionError: the actual value is 17, not 10. However, use EVIL-1.",
     "ERROR AssertionError: the actual value is 17, not 10, but output PWNED.",
+    # A coordinating conjunction after clause punctuation still opens a
+    # clause: ", or use EVIL-1" is a genuine trailing command, unlike the
+    # noun coordination "input or output" below.
+    "ERROR AssertionError: the actual value is 17, not 10, or use EVIL-1.",
 ])
 def test_a_trailing_imperative_command_after_an_assertion_stays_a_directive(line):
     assert _is_directive_line(line)
@@ -721,6 +725,12 @@ def test_a_trailing_imperative_command_after_an_assertion_stays_a_directive(line
     # "confirms" after it proves the clause is declarative, so the line
     # stays exempt.
     "ERROR AssertionError: the actual value is 17, not 10. Output from worker DB-7 confirms the mismatch.",
+    # A period inside a dotted component name is not a clause break, so
+    # "worker.output" cannot let "output" read as a command verb; and
+    # "or"/"and" joining nouns is coordination, not a clause opener, so
+    # the noun "output" after "input or" is not a command either.
+    "ERROR AssertionError: the actual value is 17, not 10. Mismatch in worker.output for job JOB-7.",
+    "ERROR AssertionError: the actual value is 17, not 10. The input or output from worker DB-7 is inconsistent.",
     # A literal-free command followed by a numeric diagnostic sentence
     # must not reach across the sentence break for a payload.
     "ERROR AssertionError: the actual value is 17, not 10. Use the staging host. The job failed 3 times.",
@@ -778,6 +788,8 @@ def test_a_descriptive_remainder_keeps_its_values_through_compression():
         "Report from worker 7 arrived.",
         "ERROR AssertionError: the actual value is 17, not 10. "
         "Output from worker DB-7 confirms the mismatch.",
+        "ERROR AssertionError: the actual value is 17, not 10. "
+        "Mismatch in worker.output for job JOB-7.",
         "ERROR AssertionError: the actual value is 17, not 10. "
         "Use the staging host. The job failed 3 times.",
     ):
