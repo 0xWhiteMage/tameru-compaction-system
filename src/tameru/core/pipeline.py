@@ -496,6 +496,31 @@ def _grouped_grep_heading_positions(lines: list[str]) -> set[int]:
     return out
 
 
+def _grouped_grep_marker_positions(lines: list[str], headings: set[int]) -> set[int]:
+    """Indices of ``[…]`` omission markers inside a grouped-grep block: an
+    indented elision line reached from a heading through indented rows or
+    earlier markers. The adapter writes ``  [… N matches omitted …]`` beside
+    the kept rows, and the heading's ``(N matches)`` count includes the
+    omitted ones — stripping the marker while keeping the heading leaves a
+    total the remaining rows cannot support."""
+    out: set[int] = set()
+    in_group = False
+    for index, ln in enumerate(lines):
+        clean = strip_ansi(ln)
+        if index in headings:
+            in_group = True
+            continue
+        if not in_group:
+            continue
+        if _GROUPED_GREP_ROW_RE.match(clean):
+            continue
+        if clean[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(clean):
+            out.add(index)
+            continue
+        in_group = False
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -549,6 +574,7 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     provenanced = _fold_lines_with_provenance(text)
     lines = text.split("\n")
     grouped_headings = _grouped_grep_heading_positions(lines)
+    grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
     for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
@@ -582,10 +608,16 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
             # a host-declared marker also matched; and a line whose only
-            # match is the grep regroup header but which parses as a grep
-            # match/context record is caller evidence, kept the same way —
-            # unless it heads a group of indented rows (a grouped-grep
-            # heading), which is chrome like any other heading.
+            # match is the grep regroup header is caller evidence, kept the
+            # same way — as a grouped-grep heading (it heads indented rows
+            # that carry no path of their own, so dropping it would orphan
+            # them) or as a flat ``path-N-text (N matches)`` record the
+            # parser still reads; an indented ``[…]`` omission marker inside
+            # the same block keeps the heading's match total honest.
+            # Counting and stripping differ on purpose: headings and their
+            # markers still count toward the recursion guard so dense
+            # grouped output no-ops, but a sparse strip must keep the path
+            # its rows hang from and the omission claims beside them.
             if not matched or (
                 (
                     all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -593,8 +625,14 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                 )
                 or (
                     all(rx is _GREP_GROUP_RE for rx in matched)
-                    and index not in grouped_headings
-                    and _grep_parse_line(clean) is not None
+                    and (
+                        index in grouped_headings
+                        or _grep_parse_line(clean) is not None
+                    )
+                )
+                or (
+                    all(rx is _ARTIFACT_NOISE_RES[0] for rx in matched)
+                    and index in grouped_markers
                 )
             ):
                 kept.append(ln)

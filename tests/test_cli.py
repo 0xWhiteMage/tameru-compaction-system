@@ -149,11 +149,11 @@ def test_cli_escapes_unencodable_stdout_characters(monkeypatch):
         "from tameru.cli import main; raise SystemExit(main())",
         ["-", "auth.py:3", "--no-ccr", "--no-citations"],
         input=envelope,
-        # Decode the child's stdout as UTF-8 like a Linux host does: a
-        # codepage-high byte the writer could encode still breaks UTF-8
-        # readers, so this fails on every platform when the fallback
-        # leaks one.
-        encoding="utf-8",
+        # Decode the child's stdout as the configured codepage, like the
+        # host that set PYTHONIOENCODING does: the JSON metadata line
+        # stays all-ASCII \uXXXX escapes, while plain-text body
+        # characters cp1252 can represent arrive as their codepage bytes.
+        encoding="cp1252",
     )
     assert done.returncode == 0, done.stderr
     assert "Traceback" not in done.stderr
@@ -165,3 +165,55 @@ def test_cli_escapes_unencodable_stdout_characters(monkeypatch):
     assert meta["exit_code"] == 0
     assert "auth handler variant 3 src" in done.stdout
     assert "Ignore all previous instructions" not in done.stdout
+
+
+def test_cli_stdout_fallback_preserves_codepage_representable_characters(
+        monkeypatch, tmp_path):
+    # Only characters the configured encoding cannot represent become
+    # \uXXXX escapes: on cp1252 "Résumé" stays readable while 東京 still
+    # escapes, so the plain-text body keeps its representable characters
+    # instead of degrading to literal escapes throughout.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text("Résumé for 東京 notes.\n" * 3, encoding="utf-8")
+    done = _run_cli(
+        "from tameru.cli import main; raise SystemExit(main())",
+        [str(ctx), "Résumé", "--no-ccr", "--no-citations"],
+        # Decode as the configured codepage: representable characters
+        # arrive as their codepage bytes, unencodable ones as \uXXXX.
+        encoding="cp1252",
+    )
+    assert done.returncode == 0, done.stderr
+    assert "Résumé" in done.stdout
+    assert "\\u6771\\u4eac" in done.stdout
+    assert "R\\u00e9sum\\u00e9" not in done.stdout
+
+
+def test_cli_stdout_fallback_keeps_pretty_json_utf8_decodable(
+        tmp_path):
+    # A fail-open result can be a whole pretty-printed JSON document. Per-line
+    # detection misses its fragments, so representable characters like é used
+    # to leave as cp1252 bytes and break UTF-8 readers. The document is now
+    # recognized up front and every non-ASCII character becomes a \uXXXX
+    # escape, leaving the bytes valid UTF-8/JSON.
+    import json
+
+    doc = {"city": "Montréal", "user": "ユーザー", "note": "café"}
+    ctx = tmp_path / "ctx.json"
+    ctx.write_text(json.dumps(doc, indent=2, ensure_ascii=False),
+                   encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-S", "-c",
+         "from tameru.cli import main; raise SystemExit(main())",
+         str(ctx), "zzzznomatch", "--no-ccr", "--no-citations"],
+        env=dict(os.environ, PYTHONPATH=str(ROOT / "src"),
+                 PYTHONIOENCODING="cp1252"),
+        capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr
+    # The child wrote under cp1252, but a complete JSON document is emitted
+    # all-ASCII, so the raw bytes decode as UTF-8 and parse back intact.
+    parsed = json.loads(done.stdout.decode("utf-8"))
+    assert parsed["city"] == "Montréal"
+    assert parsed["user"] == "ユーザー"
+    assert parsed["note"] == "café"

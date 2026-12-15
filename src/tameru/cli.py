@@ -244,9 +244,23 @@ def _run_cli(args) -> int:
                     parts.append("\\u%04x" % cp)
             return "".join(parts)
 
+        # A complete JSON document — pretty-printed or single-line, object,
+        # array or string root — keeps the all-ASCII ``\uXXXX`` treatment
+        # for every non-ASCII character: valid JSON holds non-ASCII only
+        # inside string literals, where the escape round-trips through any
+        # transport encoding, while a raw codepage byte would break
+        # UTF-8-assuming JSON consumers.
+        if text.lstrip()[:1] in "{[\"":
+            try:
+                _json.loads(text)
+            except ValueError:
+                pass
+            else:
+                return _escape(text, keep_representable=False)
+
         def _is_json_line(s: str) -> bool:
             s = s.strip()
-            if not s or s[0] not in "{[":
+            if not s or s[0] not in "{[\"":
                 return False
             try:
                 _json.loads(s)
@@ -254,9 +268,14 @@ def _run_cli(args) -> int:
                 return False
             return True
 
+        # JSON records in mixed output are single-line; split only on real
+        # line feeds — ``splitlines`` also breaks on U+2028/U+2029 and
+        # other boundaries that can sit inside a JSON string.
+        lines = text.split("\n")
         return "".join(
-            _escape(line, keep_representable=not _is_json_line(line))
-            for line in text.splitlines(keepends=True)
+            _escape(part, keep_representable=not _is_json_line(part))
+            + ("\n" if i < len(lines) - 1 else "")
+            for i, part in enumerate(lines)
         )
 
     try:
