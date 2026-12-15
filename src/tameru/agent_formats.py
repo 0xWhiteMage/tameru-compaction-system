@@ -1091,18 +1091,21 @@ def adapt_grep_lines(
             or ref.endswith("\\" + candidate)
         )
 
-    def line_ref_paths(reference: str) -> list[str]:
+    def line_ref_paths(reference: str) -> list[str] | None:
         # Exact path equality settles the reference before any alias guess:
         # `src/auth.py` is `src/auth.py` even when `nested/src/auth.py` is
         # also present. Suffix/normalized aliases count only when they
-        # identify a single file — several candidates are ambiguous, not a
-        # reason to hand the line request to the wrong file.
+        # identify a single file — several candidates are ambiguous (None),
+        # not a reason to hand the line request to the wrong file, and not
+        # the same as a reference that matches nothing ([]).
         ref = reference.strip("'\"`(),;[]<>")
         exact = [path for path in per_file if path == ref]
         if exact:
             return exact
         aliased = [path for path in per_file if path_alias_matches(reference, path)]
-        return aliased if len(aliased) == 1 else []
+        if len(aliased) == 1:
+            return aliased
+        return None if aliased else []
 
     query_text = query or ""
     reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
@@ -1111,6 +1114,12 @@ def adapt_grep_lines(
             break
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
+        if matched_paths is None:
+            # An ambiguous `path:line` alias cannot pick a file: decline
+            # selective adaptation outright, as ambiguous unbound line
+            # references below already do, instead of silently dropping the
+            # line constraint and reporting an orientation cut as a hit.
+            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
         if matched_paths:
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
 
@@ -1277,7 +1286,11 @@ def adapt_grep_lines(
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
-                    if path_hit and orient:
+                    # Orientation rows satisfy a path-name query, never a
+                    # line-specific one: when this file carried explicit
+                    # `path:line` requests and none of them hit, the opening
+                    # sample is not evidence the requested lines survived.
+                    if path_hit and orient and not line_refs.get(path):
                         any_hit[0] = True
                 for i, r in enumerate(recs):
                     if r.raw in protected_originals:

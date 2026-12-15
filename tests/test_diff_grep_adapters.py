@@ -713,3 +713,36 @@ def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     headers = [line for line in result.text.split("\n") if line and not line.startswith(" ")]
     assert headers == ["dated/app-2026-11-22.log  (4 matches)"]
     assert "  L12- 10:00:12 INFO  job step 12" in result.text
+
+
+def test_flat_ambiguous_path_line_alias_is_declined_not_oriented():
+    # `auth.py:25` suffix-matches both `src/auth.py` and `tests/auth.py`, so
+    # the line request is ambiguous: the adapter must decline unchanged
+    # rather than count opening orientation rows as a hit while the
+    # requested line survives in neither file.
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:alpha hit")
+        rows.append(f"tests/auth.py:{i}:beta hit")
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "auth.py:25", gap_marker=None)
+    assert res is not None
+    assert res.reason == "ambiguous line reference; unchanged"
+    assert res.text == text
+
+
+def test_flat_unique_alias_line_reference_keeps_the_requested_row():
+    rows = [f"src/auth.py:{i}:alpha hit" for i in range(1, 31)]
+    res = adapt_grep_lines("\n".join(rows), "auth.py:25", gap_marker=None)
+    assert res is not None
+    assert "L25: alpha hit" in res.text
+
+
+def test_flat_line_reference_hit_requires_the_requested_row():
+    # A resolved `path:line` request whose row is absent must not be
+    # satisfied by the per-file orientation sample: the result reports no
+    # hit instead of claiming one on the path name alone.
+    rows = [f"src/auth.py:{i}:alpha hit" for i in range(1, 21)]
+    res = adapt_grep_lines("\n".join(rows), "src/auth.py:99", gap_marker=None)
+    assert res is not None
+    assert res.hit is False
