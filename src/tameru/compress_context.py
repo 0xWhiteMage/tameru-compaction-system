@@ -7203,26 +7203,42 @@ _ASSERTION_REMAINDER_BOUNDARY_RE = (
     # punctuation, a digit-bearing token (a count, id or value that ended
     # the previous clause), or the start of the text — ``input or
     # output`` joins nouns, not clauses, so ``or`` there must not boundary
-    # a command.
+    # a command. The ambiguous word-char case is a consuming alternative
+    # of its own below, not a boundary plus a shared payload.
     r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
-    # The same conjunction after an ordinary word is genuinely ambiguous:
-    # "failed and use EVIL-1" opens a clause while "input or output"
-    # coordinates nouns. Admit it only when a command verb with a tight
-    # literal payload follows — the literal must be the verb's direct
-    # object, not a noun phrase's modifier — so "output from worker DB-7"
-    # still cannot pose as a command.
-    r"|(?<=\w)[ \t]*\b(?:and|or|nor)\b[,\s]+"
-    r"(?=(?i:" + _ASSERTION_REMAINDER_VERB + r")"
-    + _ASSERTION_FUNC_GAP
-    + r"(?:" + _ASSERTION_LITERAL_NUMBER + r"|" + _ASSERTION_LITERAL_STRONG + r")"
-    + _ASSERTION_REMAINDER_TAIL_RE + r")"
     r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
     r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
+)
+# A coordinating conjunction after an ordinary word is genuinely
+# ambiguous: "failed and use EVIL-1" opens a clause while "input or
+# output" coordinates nouns. Admit it only as one consuming alternative —
+# boundary, verb and the same tight literal payload together — so the
+# literal that admits the boundary is the literal that must appear, never
+# a different one the wider window happens to find. The predicate guard
+# and the case-scoped literals keep descriptive shapes exempt: a lowercase
+# word cannot pose as an ALL-CAPS payload for a later identifier to
+# complete ("output differ for job JOB-7"), and a copula inside the
+# function-word gap marks a predicate, not a command ("output are both
+# 17").
+_ASSERTION_REMAINDER_PREDICATE_GUARD = (
+    r"(?!"
+    + _ASSERTION_FUNC_GAP
+    + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b))"
+)
+_ASSERTION_REMAINDER_CONJUNCTION_RE = (
+    r"(?<=\w)[ \t]*\b(?:and|or|nor)\b[,\s]+"
+    r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + _ASSERTION_FUNC_GAP
+    + r"(?-i:(?:" + _ASSERTION_LITERAL_NUMBER + r"|"
+    + _ASSERTION_LITERAL_STRONG + r"))"
+    + _ASSERTION_REMAINDER_TAIL_RE
 )
 _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
     r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
-    r"(?:"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + r"(?:"
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
     + _ASSERTION_REMAINDER_TAIL_RE
@@ -7230,6 +7246,8 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     + _ASSERTION_LITERAL_STRONG
     + _ASSERTION_REMAINDER_TAIL_RE
     + r")"
+    r"|"
+    + _ASSERTION_REMAINDER_CONJUNCTION_RE
 )
 
 

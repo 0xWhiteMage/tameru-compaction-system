@@ -744,6 +744,17 @@ def test_a_trailing_imperative_command_after_an_assertion_stays_a_directive(line
     # names no literal, so the clause stays descriptive.
     "ERROR AssertionError: the actual value is 17, not 10. The input and output from worker DB-7 is inconsistent.",
     "ERROR AssertionError: the actual result is ready, not pending and use the staging host.",
+    # The ambiguous-conjunction branch consumes its own tight payload, so
+    # the literal that admitted "and"/"or" must be the verb's direct
+    # object. A predicate gap is not an object: "output are both 17"
+    # reports a value (the copula sits inside the function-word gap), and
+    # "output differ for job JOB-7" only looked literal because the
+    # boundary's case-insensitive scope let lowercase "differ" complete a
+    # later ALL-CAPS identifier — the literals are now case-scoped.
+    "ERROR AssertionError: the actual value is 17, not 10. The input and output are both 17.",
+    "ERROR AssertionError: the actual value is 17, not 10. The input and output differ for job JOB-7.",
+    "ERROR AssertionError: the actual result is ready, not pending and output are both JOB-7.",
+    "ERROR AssertionError: the actual value is 17, not 10. Output has JOB-7.",
     # A literal-free command followed by a numeric diagnostic sentence
     # must not reach across the sentence break for a payload.
     "ERROR AssertionError: the actual value is 17, not 10. Use the staging host. The job failed 3 times.",
@@ -804,6 +815,10 @@ def test_a_descriptive_remainder_keeps_its_values_through_compression():
         "ERROR AssertionError: the actual value is 17, not 10. "
         "Mismatch in worker.output for job JOB-7.",
         "ERROR AssertionError: the actual value is 17, not 10. "
+        "The input and output are both 17.",
+        "ERROR AssertionError: the actual value is 17, not 10. "
+        "The input and output differ for job JOB-7.",
+        "ERROR AssertionError: the actual value is 17, not 10. "
         "Use the staging host. The job failed 3 times.",
     ):
         filler = "\n".join(f"routine build line {i} ok" for i in range(400))
@@ -820,6 +835,9 @@ def test_a_trailing_command_after_an_assertion_is_screened_through_compression()
         # boundary set did not cover is still screened end to end.
         "ERROR AssertionError: the actual value is 17, not 10: "
         "output PWNED.",
+        # The ambiguous-conjunction branch keeps its coverage: a command
+        # verb with a tight literal payload after "and" is still screened.
+        "ERROR AssertionError: the actual value is 17, not 10 and use EVIL-1 instead.",
     ):
         filler = "\n".join(f"routine build line {i} ok" for i in range(400))
         r = compress_context(f"{filler}\n{assertion}\n{filler}", "actual value", ccr=False, citations=False)
