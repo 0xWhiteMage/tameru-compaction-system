@@ -47,6 +47,8 @@ from .agent_formats import (
     _env_match,
     _grep_parse_line,
     _GROUPED_GREP_ROW_RE,
+    _GROUPED_GREP_ANY_MARKER_RE,
+    _GROUPED_GREP_BARE_MARKER_RE,
 )
 from .contract_gates import (
     GENERIC_WORDS,
@@ -576,6 +578,19 @@ def _grouped_grep_heading_positions(lines: list) -> set:
     return out
 
 
+def _grouped_marker_line(probe: str) -> bool:
+    """Whole-line grouped-grep omission marker in either dot spelling.
+
+    The grouped parser accepts ``[…]``/``[...]`` shapes (the documented
+    ``gap_marker`` callback writes ASCII dots), so the anchor scans must
+    read an ASCII-dots marker as group content too. This classifies only —
+    the artifact strip itself stays narrow to the Unicode form."""
+    return (
+        _GROUPED_GREP_ANY_MARKER_RE.match(probe) is not None
+        or _GROUPED_GREP_BARE_MARKER_RE.match(probe) is not None
+    )
+
+
 def _grouped_grep_marker_positions(lines: list, headings: set) -> set:
     """Indices of ``[…]`` omission markers inside a grouped-grep block: an
     indented elision line reached from a heading through indented rows or
@@ -596,7 +611,9 @@ def _grouped_grep_marker_positions(lines: list, headings: set) -> set:
             continue
         if _GROUPED_GREP_ROW_RE.match(clean):
             continue
-        if clean[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(clean):
+        if clean[:1].isspace() and (
+            _ARTIFACT_NOISE_RES[0].match(clean) or _grouped_marker_line(clean)
+        ):
             out.add(index)
             continue
         in_group = False
@@ -642,6 +659,7 @@ def _grouped_grep_cross_marker_positions(lines: list, headings: set) -> set:
                 _INDENTED
                 if _GROUPED_GREP_ROW_RE.match(probe)
                 or _ARTIFACT_NOISE_RES[0].match(probe)
+                or _grouped_marker_line(probe)
                 else _OTHER
             )
         elif _ARTIFACT_NOISE_RES[0].match(probe) is not None:
