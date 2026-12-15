@@ -659,8 +659,12 @@ def _grouped_grep_parsed(
             # Indented non-row: acceptable only as an omission marker.
             # Diagnostics or continuation prose mean this is not canonical
             # grouped output — the parse fails open rather than silently
-            # dropping caller text.
+            # dropping caller text. With groups already open the flag lets
+            # the adapter preserve the extract verbatim: declining to
+            # generic scoring would drop the rows a file:line query named.
             if not _GROUPED_GREP_ANY_MARKER_RE.search(line):
+                if meta is not None and grouped:
+                    meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
             # heading's ``(N matches)`` is still owed; a marker past that
@@ -1164,6 +1168,12 @@ def adapt_grep_lines(
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
+    grouped_meta: dict = {}
+    grouped_parsed = _grouped_grep_parsed(text, grouped_meta)
+    if grouped_parsed is None and grouped_meta.get("diagnostic"):
+        return AdapterResult(
+            "grep", text, reason="grouped diagnostics; unchanged", preserve_input=True
+        )
     if not detect_grep_lines(text):
         return None
     if type(per_file_cap) is not int or per_file_cap < 1:
@@ -1171,8 +1181,6 @@ def adapt_grep_lines(
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
     group = 0
-    grouped_meta: dict = {}
-    grouped_parsed = _grouped_grep_parsed(text, grouped_meta)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
     rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
