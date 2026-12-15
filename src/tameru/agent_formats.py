@@ -670,16 +670,21 @@ def _grouped_grep_parsed(
             # dropping caller text. With groups already open the flag lets
             # the adapter preserve the extract verbatim: declining to
             # generic scoring would drop the rows a file:line query named.
-            # The flag waits for the first numbered row: a path heading
-            # over indented source text (``rg --heading --no-line-number``,
-            # a filename introducing prose) has no grep rows at all, so
-            # generic scoring — not verbatim preservation — is the honest
-            # fallback there.
+            # The flag waits for a numbered row — already seen or still
+            # ahead: a path heading over indented source text
+            # (``rg --heading --no-line-number``, a filename introducing
+            # prose) has no grep rows at all, so generic scoring — not
+            # verbatim preservation — is the honest fallback there. A
+            # diagnostic ahead of a group's first row still flags: those
+            # rows exist, the parse just cannot reach them.
             if not (
                 _GROUPED_GREP_ANY_MARKER_RE.search(line)
                 or _GROUPED_GREP_BARE_MARKER_RE.match(line)
             ):
-                if meta is not None and any(entry[2] for entry in grouped):
+                if meta is not None and grouped and (
+                    any(entry[2] for entry in grouped)
+                    or _grouped_rows_follow(lines, index + 1)
+                ):
                     meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
@@ -1476,7 +1481,6 @@ def adapt_grep_lines(
         cross_emitted = False
         compact_matches = 0
         compact_chars = 0
-        compact_prior: list[str] = []
         # Prior cross-file markers record how many groups preceded them;
         # drain them into ``out`` at that boundary among the groups this
         # pass keeps instead of trailing the whole extract.
@@ -1501,22 +1505,39 @@ def adapt_grep_lines(
 
         def flush_cross() -> None:
             nonlocal cross, cross_groups, cross_show_marker, cross_emitted
-            nonlocal compact_matches, compact_chars, kept_total, compact_prior
+            nonlocal compact_matches, compact_chars, kept_total
             n_match = sum(1 for r in cross if r.kind == "m")
-            if n_match:
+            # A deferred group whose visible rows are all context
+            # (``L<n>-``) contributes no match rows, but its carried prior
+            # markers — per-file ``pseq`` claims and ``pre`` cross-file
+            # summaries — are still owed. Skipping the body would reset the
+            # run and silently drop them, so the guard counts owed markers
+            # as work even when ``n_match`` is zero.
+            owed = any(pre or pseq for _p, _n, pseq, _g, pre in cross_groups)
+            if n_match or owed:
                 omitted = len("\n".join(r.raw for r in cross))
                 if compact_cross:
                     compact_matches += n_match
                     compact_chars += omitted
+                    # Prior markers keep their own run's boundary even in
+                    # compact mode: only the NEW omissions aggregate into
+                    # the shared summary. Buffering them for the first
+                    # run's insertion point would move a summary recorded
+                    # after a later retained file ahead of that file.
                     for _p, _n, pseq, _g, pre in cross_groups:
-                        compact_prior.extend(pre)
-                        compact_prior.extend(
+                        out.extend(pre)
+                        out.extend(
                             line.strip()
                             for _pos, line in pseq
                         )
                 else:
                     default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
-                    marker = "  " + _marker(gap_marker, omitted, len(text), default, "matches")
+                    # The shared run summary covers files with no heading of
+                    # their own, so it emits at top level like other
+                    # cross-file claims: indented, the sparse strip's group
+                    # classifier ends the preceding group at any replayed
+                    # top-level summary and drops the count on refeed.
+                    marker = _marker(gap_marker, omitted, len(text), default, "matches")
                     # The inlining decision belongs to the whole consecutive
                     # run: one shared marker vs every group's heading plus
                     # rows verbatim. Per-file checks would inline a tiny
@@ -1547,13 +1568,17 @@ def adapt_grep_lines(
                             )
                         ]
                     )
-                    if cross_groups and _inlines(gap_marker, marker_run, verbatim):
+                    # ``n_match == 0`` never takes the shared-marker branch:
+                    # its ``[… 0 matches omitted …]`` would be a false claim.
+                    # Owed prior markers force the verbatim emission instead,
+                    # which writes no new omission marker at all.
+                    if cross_groups and (not n_match or _inlines(gap_marker, marker_run, verbatim)):
                         for p, n_m, pseq, glines, pre in cross_groups:
                             out.extend(pre)
                             out.append(heading(p, n_m))
                             out.extend(interleave_markers(glines, pseq))
                             kept_total += n_m
-                    else:
+                    elif n_match:
                         # The run's first group's prior markers precede the
                         # whole deferred run, so they emit before the shared
                         # marker; later groups' markers keep their boundary
@@ -1728,7 +1753,7 @@ def adapt_grep_lines(
         if compact_cross and compact_matches:
             default = f"[… {_plural(compact_matches, 'match')} omitted …]"
             marker = _marker(gap_marker, compact_chars, len(text), default, "matches")
-            tail = [marker, *compact_prior]
+            tail = [marker]
             if compact_insert_at is None or compact_insert_at >= len(out):
                 out.extend(tail)
             else:
