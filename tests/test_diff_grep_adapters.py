@@ -843,6 +843,14 @@ def test_repeated_compaction_keeps_rotated_and_active_log_provenance():
     rows.append("logs/api.log  (2 matches)")
     rows.append("  3: active entry alpha")
     rows.append("  4: active entry beta")
+    # A genuine ``path-N-text`` context row that ends in ``  (N matches)``
+    # is caller evidence, not a grouped heading: it is not followed by an
+    # indented row, so it keeps the flat-parser exemption beside the dated
+    # grouped headings above.
+    dash_row = (
+        "logs/api.log-100-ERROR checkout failed on the fallback endpoint  (7 matches)"
+    )
+    rows.append(dash_row)
     text = "\n".join(rows)
     first = compress_context(text, "alpha", ccr=False, citations=False)
     assert first.compressed_text == text
@@ -856,3 +864,4 @@ def test_repeated_compaction_keeps_rotated_and_active_log_provenance():
         "logs/api.log  (2 matches)",
     ):
         assert heading in second.compressed_text
+    assert dash_row in second.compressed_text
