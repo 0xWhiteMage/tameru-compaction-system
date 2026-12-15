@@ -253,9 +253,14 @@ _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # ordinary diagnostic can end in the same parenthesized count, and stripping
 # that sentence would defeat an explicit pin. Space-free filenames and paths
 # (including paths whose interior after a separator contains spaces) still
-# match; prose without a path slash or file extension does not.
+# match; prose without a path slash or file extension does not. The path part
+# is colon-free apart from an optional drive prefix — the same grammar the
+# grep parser uses — so a real ``path:line:text`` record whose text happens
+# to end in ``  (N matches)`` is evidence, not compressor chrome.
 _GREP_GROUP_BODY = (
-    r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+    r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+    r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} matches?\)"
 )
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
