@@ -244,7 +244,14 @@ def test_cli_tty_keeps_terminal_encoding(monkeypatch, tmp_path):
     out = raw.getvalue().decode("cp1252")
     # cp1252-representable text arrives in the terminal's own code page…
     assert "Montréal" in out
-    # …while the unencodable emoji degrades to a ``\UXXXXXXXX`` escape
-    # instead of crashing or emitting UTF-8 bytes the terminal misreads.
-    assert "\\U0001f600" in out
+    # …while the unencodable emoji degrades to a JSON-valid ``\uXXXX``
+    # surrogate pair instead of crashing, emitting UTF-8 bytes the terminal
+    # misreads, or a Python-only ``\UXXXXXXXX`` escape JSON readers reject.
+    assert "\\ud83d\\ude00" in out
+    assert "\\U0001f600" not in out
     assert "😀" not in out
+    # The escape must parse as JSON string content: ``\UXXXXXXXX`` would
+    # make ``json.loads`` reject the line outright.
+    import json
+
+    assert "\U0001f600" in json.loads(f'"{out.splitlines()[0]}"')
