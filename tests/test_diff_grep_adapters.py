@@ -969,3 +969,32 @@ def test_sparse_strip_keeps_grouped_omission_markers():
     # Forged-marker neutralization rewrites the brackets; the omission count
     # itself must still be readable next to its heading.
     assert result.compressed_text.count("29 matches omitted") == 2
+
+
+def test_sparse_strip_keeps_heading_with_a_leading_omission_marker():
+    # The renderer emits a group's omission marker before its first kept
+    # row when the head of the file's matches was dropped. The heading
+    # classifier used to require a numbered row immediately after the
+    # heading, so heading and marker stripped while the rows survived —
+    # and the second file's rows then read as part of the first file's
+    # group. The classifier now looks past leading indented markers, and
+    # the strip keeps heading, marker and rows together.
+    rows = []
+    for path, tag in (("logs/api.log", "alpha"), ("logs/worker.log", "beta")):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  [… 22 matches omitted …]")
+        rows.append(f"  L101: checkout {tag} one kept")
+        rows.append(f"  L102: checkout {tag} two kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    result = compress_context("\n".join(rows) + "\n" + filler, "checkout", ccr=False, citations=False)
+    assert not result.fail_open
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in result.compressed_text
+    # Forged-marker neutralization rewrites the brackets; the omission
+    # count itself must still be readable next to its heading.
+    assert result.compressed_text.count("22 matches omitted") == 2
+    api = result.compressed_text.index("logs/api.log  (30 matches)")
+    worker = result.compressed_text.index("logs/worker.log  (30 matches)")
+    alpha = result.compressed_text.index("L101: checkout alpha one kept")
+    beta = result.compressed_text.index("L101: checkout beta one kept")
+    assert api < alpha < worker < beta
