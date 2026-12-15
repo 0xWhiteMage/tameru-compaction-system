@@ -450,7 +450,21 @@ def _grep_parse_line(line: str) -> tuple[str, str, int, str] | None:
     return None
 
 
-def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None]:
+class _AmbiguousGrepRow:
+    """Marker for a grep-shaped row whose source location stayed ambiguous
+    after the evidence pass — distinct from ``None`` (not grep-shaped at
+    all), so the adapter preserves such input verbatim while ordinary
+    diagnostics stay eligible for the generic fallback."""
+
+    __slots__ = ()
+
+
+_GREP_AMBIGUOUS = _AmbiguousGrepRow()
+
+
+def _grep_parse_lines(
+    lines: list[str],
+) -> list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]:
     """Parse grep output line by line, then give each context line back to
     the file it belongs to.
 
@@ -510,8 +524,8 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # provisional match. Rotated matches in a different `--` group
                 # are a separate search and cannot veto the local context
                 # reading. With both readings supported, or neither, the row is
-                # left unparsed rather than given a source location it may not
-                # have — the adapter then preserves the input verbatim.
+                # marked ambiguous rather than given a source location it may
+                # not have — the adapter then preserves the input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
@@ -535,15 +549,15 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                         # Both readings carry independent evidence inside this
                         # `--` group — a base-file match near the year AND
                         # sibling rows of the rotated path — so the row is
-                        # genuinely ambiguous. Leave it unparsed so the
-                        # adapter preserves the input verbatim rather than
-                        # inventing a source location.
-                        parsed[index] = None
+                        # genuinely ambiguous. Mark it so the adapter
+                        # preserves the input verbatim rather than inventing
+                        # a source location.
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                     if not adjacent:
                         if supported:
                             break
-                        parsed[index] = None
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
@@ -643,12 +657,12 @@ def detect_grep_lines(text: str) -> bool:
     for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
             ok += 1
-        elif parsed is not None:
+        elif parsed is None or parsed is _GREP_AMBIGUOUS:
+            unresolved.append(raw)
+        else:
             ok += 1
             if parsed[0] == "m":
                 real += 1
-        else:
-            unresolved.append(raw)
     if unresolved and ok / total < 0.70:
         # A row the ambiguity pass left unresolved still has grep shape —
         # count it so dated-rotation output is not misrouted to a table
@@ -1046,6 +1060,7 @@ def adapt_grep_lines(
         return AdapterResult("grep", text, reason="invalid per-file cap; unchanged")
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
+    ambiguous: list[str] = []
     group = 0
     grouped_parsed = _grouped_grep_parsed(text)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
@@ -1063,6 +1078,9 @@ def adapt_grep_lines(
         if raw == "--":
             group += 1
             continue
+        if parsed is _GREP_AMBIGUOUS:
+            ambiguous.append(raw)
+            continue
         if parsed is None:
             other.append(raw)
             continue
@@ -1078,10 +1096,17 @@ def adapt_grep_lines(
             grouped_lineno = lineno
             rec_group = group
         per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
-    if not per_file:
-        return None
-    if other:
+    if ambiguous:
+        # Rows the evidence pass could not resolve to one source location
+        # defy safe selection: a generic keep-set could drop the exact row
+        # the query named, so preserve the input verbatim.
         return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
+    if not per_file or other:
+        # Ordinary unparsed rows (diagnostics, noise) are not grep rows and
+        # carry no source-location ambiguity: decline so the generic
+        # fallback keeps whatever the query actually named instead of
+        # pinning every match verbatim.
+        return None
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 

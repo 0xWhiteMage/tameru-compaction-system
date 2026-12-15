@@ -691,6 +691,24 @@ def test_unparsed_grep_rows_preserve_input_through_compress_context():
     result = compress_context(text, query, ccr=False, citations=False)
     assert "logs/api.log-2026-11-22:11:request id=x11 ok" in result.compressed_text
 
+def test_grep_diagnostic_rows_do_not_pin_every_match_verbatim():
+    # A `grep: path: Permission denied` diagnostic is an ordinary parse
+    # failure, not an unresolved source location: the adapter declines and
+    # the generic fallback keeps the matching row and the diagnostic instead
+    # of preserving all 149 unrelated matches verbatim.
+    rows = [f"logs/api.log:{n}:request id=r{n} status=ok payload=ordinary" for n in range(1, 150)]
+    rows[74] = "logs/api.log:75:request id=customer_orange status=ok payload=hit"
+    rows.append("grep: logs/private.log: Permission denied")
+    text = "\n".join(rows)
+    assert adapt_grep_lines(text, "customer_orange", gap_marker=None) is None
+    result = compress_context(text, "customer_orange", ccr=False, citations=False)
+    assert not result.fail_open
+    assert "customer_orange" in result.compressed_text
+    assert "Permission denied" in result.compressed_text
+    assert "id=r42" not in result.compressed_text
+    assert len(result.compressed_text) < len(text) // 4
+
+
 def test_cross_group_base_match_does_not_veto_rotated_reading():
     # The base-file match that would evidence the context reading sits in a
     # different `--` group — a separate search — so the same-group rotated
