@@ -808,3 +808,55 @@ def test_repeated_compaction_keeps_rotated_and_active_log_provenance():
     ):
         assert heading in second.compressed_text
     assert dash_row in second.compressed_text
+
+
+def test_sparse_grouped_extract_keeps_headings_with_their_rows():
+    # Below the recursion guard's 30% artifact share the sparse strip runs.
+    # A counted ``path  (N matches)`` heading still carries the only copy of
+    # its rows' file, so stripping it orphans the indented matches — across
+    # rotations the same ``L<n>:`` line numbers then read as one file's
+    # output. The strip keeps grouped headings; only the count still feeds
+    # the guard.
+    rows = []
+    for path in ("logs/api.log-2026-12-01", "logs/api.log-2026-12-02", "logs/api.log"):
+        rows.append(f"{path}  (8 matches)")
+        for i in range(8):
+            rows.append(f"  L{i * 10 + 1}: checkout step {i} completed")
+    text = "\n".join(rows)
+    first = compress_context(text, "checkout", ccr=False, citations=False)
+    assert not first.fail_open
+    for heading in (
+        "logs/api.log-2026-12-01  (8 matches)",
+        "logs/api.log-2026-12-02  (8 matches)",
+        "logs/api.log  (8 matches)",
+    ):
+        assert heading in first.compressed_text
+    second = compress_context(first.compressed_text, "checkout", ccr=False, citations=False)
+    assert second.compressed_text == first.compressed_text
+    for heading in (
+        "logs/api.log-2026-12-01  (8 matches)",
+        "logs/api.log-2026-12-02  (8 matches)",
+        "logs/api.log  (8 matches)",
+    ):
+        assert heading in second.compressed_text
+
+
+def test_sparse_strip_keeps_grouped_omission_markers():
+    # A heading's ``(N matches)`` count includes the rows its ``[…]``
+    # markers stand for, so a sparse strip that keeps the heading must keep
+    # the indented markers beside it — dropping them leaves a total the
+    # surviving rows cannot support.
+    rows = []
+    for path in ("logs/api.log-2026-12-01", "logs/api.log"):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  L1: checkout alpha kept")
+        rows.append("  [… 29 matches omitted …]")
+        rows.append("  L101: checkout omega kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    result = compress_context("\n".join(rows) + "\n" + filler, "checkout", ccr=False, citations=False)
+    assert not result.fail_open
+    for heading in ("logs/api.log-2026-12-01  (30 matches)", "logs/api.log  (30 matches)"):
+        assert heading in result.compressed_text
+    # Forged-marker neutralization rewrites the brackets; the omission count
+    # itself must still be readable next to its heading.
+    assert result.compressed_text.count("29 matches omitted") == 2
