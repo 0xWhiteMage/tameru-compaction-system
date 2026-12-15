@@ -1397,3 +1397,178 @@ def test_adapt_preserves_grouped_extract_with_diagnostic_line():
     assert result is not None
     assert result.preserve_input
     assert result.text == text
+
+
+def test_grouped_parser_accepts_bare_cross_marker():
+    # The generic renderer's bare ``[…]`` gap marks elided content with no
+    # count. The sparse strip preserves it beside group structure, so the
+    # parser must read it as an uncounted cross-file claim — rejecting it
+    # would drop the grouped parse and let generic scoring re-file the
+    # kept rows under the wrong file.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1: a1\n  L2: a2\n  L3: a3\n  L4: a4\n  L5: a5\n"
+        "[…]\n"
+        "src/b.py  (5 matches)\n"
+        "  L1: b1\n  L2: b2\n  L3: b3\n  L4: b4\n  L5: b5\n"
+    )
+    meta = {}
+    parsed = _grouped_grep_parsed(text, meta)
+    assert parsed is not None and len(parsed) == 10
+    assert meta["cross"] == [(1, "[…]")]
+
+
+def test_adapt_keeps_bare_cross_marker_between_groups():
+    # End to end: a bare gap between two groups survives re-compaction as a
+    # cross-file claim at its original boundary instead of being eaten or
+    # re-attributed to the preceding file.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1: alpha one\n  L2: alpha two\n  L3: alpha three\n"
+        "  L4: alpha four\n  L5: alpha five\n"
+        "[…]\n"
+        "src/b.py  (5 matches)\n"
+        "  L1: beta one\n  L2: beta two\n  L3: beta three\n"
+        "  L4: beta four\n  L5: beta five\n"
+    )
+    res = adapt_grep_lines(text, "alpha", per_file_cap=2)
+    assert res is not None
+    assert "[…]" in res.text
+    meta = {}
+    parsed = _grouped_grep_parsed(res.text, meta)
+    assert parsed is not None
+    assert any(line == "[…]" for _pos, line in meta["cross"])
+
+
+def test_grouped_parser_bare_marker_inside_group_is_unparsed_claim():
+    # An indented bare ``[…]`` inside a group still owes the heading's
+    # count: it lands as an uncounted marker claim, not a parse failure.
+    text = (
+        "src/a.py  (6 matches)\n"
+        "  L1: a1\n  L2: a2\n  L3: a3\n  L4: a4\n  L5: a5\n"
+        "  […]\n"
+    )
+    meta = {}
+    parsed = _grouped_grep_parsed(text, meta)
+    assert parsed is not None and len(parsed) == 5
+    assert meta["groups"][0][3] is True
+    assert meta["groups"][0][4] == [(5, "  […]")]
+
+
+def test_grouped_parser_unnumbered_rows_do_not_flag_diagnostic():
+    # ``rg --heading --no-line-number`` prints a path heading over bare
+    # source text; an indented line before any numbered row must not flag
+    # the grouped diagnostic — there are no grep rows to protect, so
+    # generic scoring stays the honest fallback.
+    text = (
+        "src/a.py\n"
+        "    indented source line one\n"
+        "    indented source line two\n"
+        "    indented source line three\n"
+        "    indented source line four\n"
+        "    indented source line five\n"
+        "    indented source line six\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert "diagnostic" not in meta
+
+
+def test_adapt_does_not_preserve_filename_over_indented_prose():
+    # A filename introducing indented prose is not grouped grep: without a
+    # single numbered row the diagnostic flag stays unset, so the adapter
+    # declines instead of preserving the whole document verbatim.
+    text = (
+        "build-report.txt\n"
+        "    first note about the build\n"
+        "    second note about the build\n"
+        "    third note about the build\n"
+        "    fourth note about the build\n"
+        "    fifth note about the build\n"
+        "    sixth note about the build\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=2)
+    assert res is None or not res.preserve_input
+
+
+def test_cross_marker_positions_probe_each_line_once(monkeypatch):
+    # Consecutive top-level summaries used to rescan the whole run per
+    # marker — quadratic on re-fed extracts. The classifier now probes
+    # each line exactly once and resolves anchors by nearest-real lookups.
+    import tameru.compress_context as cc
+
+    probes = 0
+    real_strip = cc.strip_ansi
+
+    def counting_strip(value):
+        nonlocal probes
+        probes += 1
+        return real_strip(value)
+
+    monkeypatch.setattr(cc, "strip_ansi", counting_strip)
+    lines = [
+        "src/a.py  (5 matches)",
+        "  L1: a1",
+        "  L2: a2",
+        "  L3: a3",
+        "  L4: a4",
+        "  L5: a5",
+    ]
+    lines += ["[… 1 match omitted …]"] * 200
+    kept = cc._grouped_grep_cross_marker_positions(lines, {0})
+    assert probes == len(lines)
+    assert kept == set(range(6, len(lines)))
+
+
+def test_cross_marker_positions_ignore_unrelated_indented_prose():
+    # In mixed output an old omission summary must not survive just because
+    # a grep heading exists elsewhere: the backward anchor only accepts
+    # indented grep content (rows or ``[…]`` markers), so unrelated prose
+    # between the grep block and the summary ends the boundary.
+    import tameru.compress_context as cc
+
+    lines = [
+        "src/a.py  (5 matches)",
+        "  L1: a1",
+        "  L2: a2",
+        "  L3: a3",
+        "  L4: a4",
+        "  L5: a5",
+        "unrelated top-level section",
+        "    indented prose note, not a grep row",
+        "[… 9 matches omitted …]",
+    ]
+    headings = cc._grouped_grep_heading_positions(lines)
+    assert cc._grouped_grep_cross_marker_positions(lines, headings) == set()
+    # Control: the same summary beside real group content still survives.
+    lines2 = lines[:6] + ["[… 9 matches omitted …]"]
+    headings2 = cc._grouped_grep_heading_positions(lines2)
+    assert cc._grouped_grep_cross_marker_positions(lines2, headings2) == {6}
+
+
+def test_prior_cross_marker_stays_between_deferred_groups():
+    # A cross-file marker recorded between two groups that BOTH drop into
+    # the deferred no-hit run must keep its position: emitting it before
+    # the run would land it ahead of the first file's rows instead of
+    # between the files it separates.
+    class _WideMarker:
+        inline_short = True
+
+        def __call__(self, omitted, total):
+            return "M" * 500
+
+    text = (
+        "src/hit.py  (4 matches)\n"
+        "  L1: needle a\n  L2: needle b\n  L3: needle c\n  L4: needle d\n"
+        "src/miss1.py  (3 matches)\n"
+        "  L1: x1\n  L2: x2\n  L3: x3\n"
+        "[… 6 matches omitted …]\n"
+        "src/miss2.py  (3 matches)\n"
+        "  L1: y1\n  L2: y2\n  L3: y3\n"
+    )
+    res = adapt_grep_lines(text, "needle", gap_marker=_WideMarker(), per_file_cap=10)
+    assert res is not None
+    m1 = res.text.index("src/miss1.py")
+    marker = res.text.index("[… 6 matches omitted …]")
+    m2 = res.text.index("src/miss2.py")
+    assert m1 < marker < m2

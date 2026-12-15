@@ -615,21 +615,64 @@ def _grouped_grep_cross_marker_positions(lines: list, headings: set) -> set:
     ordinary text stays noise."""
     if not headings:
         return set()
-    out: set = set()
     total = len(lines)
+    # Probe every line once up front: the anchor scans used to re-strip and
+    # re-translate each line they crossed, so a run of consecutive top-level
+    # summaries made detection quadratic on re-fed extracts.
+    probes = [strip_ansi(ln).translate(_BRACKET_DENORM) for ln in lines]
 
-    def probe_at(index: int) -> str:
-        return strip_ansi(lines[index]).translate(_BRACKET_DENORM)
+    # Boundary kinds for the anchor scans. Transparent lines — blanks and
+    # top-level ``[…] … omitted …]`` summaries that are not headings — are
+    # skipped; each scan stops at the first real line. A heading anchors in
+    # both directions, indented GROUP CONTENT anchors only the backward scan
+    # (forward it ends the lookahead, which is what tells a summary from a
+    # bracketed path heading), and any other line ends both. Group content
+    # means grep rows and ``[…]`` omission markers, not arbitrary indented
+    # prose: unrelated indented text in mixed output must not anchor an old
+    # summary into the new extract.
+    _TRANSPARENT, _HEADING, _INDENTED, _OTHER = range(4)
+    kinds = [0] * total
+    for i, probe in enumerate(probes):
+        if not probe.strip():
+            kinds[i] = _TRANSPARENT
+        elif i in headings:
+            kinds[i] = _HEADING
+        elif probe[:1].isspace():
+            kinds[i] = (
+                _INDENTED
+                if _GROUPED_GREP_ROW_RE.match(probe)
+                or _ARTIFACT_NOISE_RES[0].match(probe)
+                else _OTHER
+            )
+        elif _ARTIFACT_NOISE_RES[0].match(probe) is not None:
+            kinds[i] = _TRANSPARENT
+        else:
+            kinds[i] = _OTHER
 
-    for i, ln in enumerate(lines):
-        clean = probe_at(i)
+    # Nearest non-transparent line on each side, so every marker's anchor
+    # lookup is O(1) instead of rescanning the marker run around it.
+    prev_real = [-1] * total
+    last = -1
+    for i in range(total):
+        prev_real[i] = last
+        if kinds[i] != _TRANSPARENT:
+            last = i
+    next_real = [-1] * total
+    following = -1
+    for i in range(total - 1, -1, -1):
+        next_real[i] = following
+        if kinds[i] != _TRANSPARENT:
+            following = i
+
+    out: set = set()
+    for i, clean in enumerate(probes):
         if not clean.strip() or clean[:1].isspace():
             continue
         if _ARTIFACT_NOISE_RES[0].match(clean) is None:
             continue
         rows_below = False
         for j in range(i + 1, total):
-            probe = probe_at(j)
+            probe = probes[j]
             if not probe.strip() or not probe[:1].isspace():
                 break
             if _GROUPED_GREP_ROW_RE.match(probe):
@@ -637,31 +680,17 @@ def _grouped_grep_cross_marker_positions(lines: list, headings: set) -> set:
                 break
         if rows_below:
             continue
-        # Anchor: group content (any indented line — rows and markers of
-        # every dot/bracket shape) or a heading reachable past other
-        # top-level summaries, in either direction.
+        # Anchor: group content (indented rows and ``[…]`` markers) or a
+        # heading reachable past other top-level summaries, in either
+        # direction the original scans allowed.
         anchored = False
-        for j in range(i - 1, -1, -1):
-            probe = probe_at(j)
-            if not probe.strip():
-                continue
-            if probe[:1].isspace() or j in headings:
+        j = prev_real[i]
+        if j >= 0 and kinds[j] in (_HEADING, _INDENTED):
+            anchored = True
+        else:
+            j = next_real[i]
+            if j >= 0 and kinds[j] == _HEADING:
                 anchored = True
-                break
-            if _ARTIFACT_NOISE_RES[0].match(probe):
-                continue
-            break
-        if not anchored:
-            for j in range(i + 1, total):
-                probe = probe_at(j)
-                if not probe.strip():
-                    continue
-                if j in headings:
-                    anchored = True
-                    break
-                if not probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
-                    continue
-                break
         if anchored:
             out.add(i)
     return out
