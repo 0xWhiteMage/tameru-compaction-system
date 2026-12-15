@@ -746,13 +746,15 @@ def test_lone_rotated_match_collision_fails_open_end_to_end():
 def test_collision_row_counts_as_grep_shaped_on_short_output():
     # A lone collision row must not push a short search result under the
     # grep-detection threshold: the row is grep-shaped even though its
-    # source location stayed unresolved.
+    # source location stayed unresolved — for the detector and for the
+    # public format classifier alike.
     rows = [
         "logs/app.log:2024:needle base value",
         "logs/app.log-2024-03-01:17:needle rotation hit",
     ]
     text = "\n".join(rows)
     assert detect_grep_lines(text)
+    assert detect_format(text) == "grep"
 
 
 def test_context_row_at_a_line_without_a_match_still_regroups():
