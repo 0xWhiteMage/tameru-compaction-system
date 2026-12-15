@@ -952,7 +952,7 @@ def test_grouped_parser_accepts_fullwidth_and_singular_markers():
     parsed = _grouped_grep_parsed(text, meta)
     assert parsed is not None and len(parsed) == 5
     assert meta["groups"] == [
-        ("src/a.py", 6, 1, False, ["  ［… 1 match omitted …］"])
+        ("src/a.py", 6, 1, False, [(0, "  ［… 1 match omitted …］")])
     ]
 
 
@@ -1034,3 +1034,61 @@ def test_grouped_parser_rejects_indented_non_marker_prose():
         "  [… 1 match omitted …]\n"
     )
     assert _grouped_grep_parsed(ok) is not None
+
+
+def test_grouped_parser_accepts_documented_ascii_dot_marker():
+    # The documented ``gap_marker`` callback spells its dots ASCII —
+    # ``[... N of M chars omitted ...]`` — so a re-fed extract carries that
+    # shape. It is not a ``N matches`` count, so it stays an uncounted
+    # marker claim rather than a verified omission sum.
+    text = (
+        "src/m6.py  (14 matches)\n"
+        "  [... 5 of 640 chars omitted ...]\n"
+        "  L1: alpha\n  L2: beta\n  L3: gamma\n  L4: delta\n  L5: eps\n"
+        "  L6: zeta\n  L7: eta\n  L8: theta\n  L9: iota\n"
+    )
+    meta = {}
+    parsed = _grouped_grep_parsed(text, meta)
+    assert parsed is not None and len(parsed) == 9
+    assert meta["groups"][0][3] is True
+    assert meta["groups"][0][4] == [(0, "  [... 5 of 640 chars omitted ...]")]
+
+
+def test_adapt_recompacts_extract_with_ascii_dot_marker():
+    # End to end: an extract written with the documented callback's marker
+    # still detects as grouped grep, keeps the requested range, and carries
+    # the ASCII-dot claim verbatim.
+    text = (
+        "src/m6.py  (14 matches)\n"
+        "  [... 5 of 640 chars omitted ...]\n"
+        "  L1: alpha\n  L2: beta hit\n  L3: gamma\n  L4: delta\n  L5: eps hit\n"
+        "  L6: zeta\n  L7: eta\n  L8: theta\n  L9: iota\n"
+        "src/other.py  (6 matches)\n"
+        "  L1: one\n  L2: two\n  L3: three\n  L4: four\n  L5: five\n  L6: six\n"
+    )
+    res = adapt_grep_lines(text, "src/m6.py:2-5", per_file_cap=3)
+    assert res is not None
+    assert "L2: beta hit" in res.text
+    assert "L5: eps hit" in res.text
+    assert "[... 5 of 640 chars omitted ...]" in res.text
+
+
+def test_adapt_keeps_prior_marker_at_its_original_gap():
+    # A trailing ``[… N matches omitted …]`` describes the gap after the
+    # last row. Re-compacting for a range that includes line 1 must not
+    # move that claim ahead of the kept rows: it stays at the end, beside
+    # this pass's own omission marker for the newly dropped rows.
+    text = (
+        "src/a.py  (30 matches)\n"
+        "  L1: r1\n  L2: r2\n  L3: r3\n  L4: r4\n  L5: r5\n"
+        "  L6: r6\n  L7: r7\n  L8: r8\n  L9: r9\n"
+        "  [… 21 matches omitted …]\n"
+    )
+    res = adapt_grep_lines(text, "src/a.py:1-5")
+    assert res is not None
+    prior = res.text.index("[… 21 matches omitted …]")
+    last_kept = res.text.index("L5: r5")
+    new_marker = res.text.index("[… 4 matches omitted …]")
+    assert last_kept < prior < new_marker
+    # And the marker did not jump to the top of the group.
+    assert res.text.index("src/a.py") < res.text.index("L1: r1") < prior
