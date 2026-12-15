@@ -1101,12 +1101,14 @@ def adapt_grep_lines(
         # defy safe selection: a generic keep-set could drop the exact row
         # the query named, so preserve the input verbatim.
         return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
-    if not per_file or other:
-        # Ordinary unparsed rows (diagnostics, noise) are not grep rows and
-        # carry no source-location ambiguity: decline so the generic
-        # fallback keeps whatever the query actually named instead of
-        # pinning every match verbatim.
+    if not per_file:
         return None
+    # Ordinary unparsed rows (diagnostics such as `grep: path: Permission
+    # denied`, noise) are not grep-shaped and carry no source-location
+    # ambiguity: they ride through the regrouped output verbatim via
+    # ``out.extend(other)`` while selection runs on the parsed rows, so an
+    # explicit `path:start-end` query keeps its requested rows instead of
+    # falling to generic scoring that cannot expand the range.
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 
@@ -4843,11 +4845,15 @@ def apply_agent_adapters(
             # Input rows defy safe selection (unparsed grep rows): a generic
             # keep-set could drop a row the query named, so claim the input
             # and keep every block instead of falling through to scoring.
+            # ``preserved`` marks this as verbatim preservation, not a
+            # completed reduction: no rows were removed, so envelope
+            # unwrapping must not count as savings downstream.
             return text, {
                 "name": result.format,
                 "total_records": result.total_records,
                 "kept_records": result.kept_records,
                 "reason": result.reason,
+                "preserved": True,
             }
         return text, None
     if result.kept_records < result.total_records:

@@ -231,6 +231,35 @@ def test_meta_is_counted_in_the_token_accounting():
     assert result.tokens_saved_pct > 0
 
 
+def test_preserved_grep_payload_returns_the_full_envelope():
+    # Ambiguous rotation rows make the grep adapter preserve its input
+    # verbatim — that is not a completed reduction, so unwrapping the JSON
+    # envelope must not count as savings and drop non-scalar metadata such
+    # as matches_by_file. The caller's original bytes come back whole.
+    rows = [
+        'logs/api.log:2025:{"request":"needle","ts":"2026-11-22T10:00:00Z"}',
+        'logs/api.log-2026-11-22:5:{"request":"needle","ts":"2026-11-22T10:00:01Z"}',
+        'logs/api.log-2026-11-22:6:{"request":"needle","ts":"2026-11-22T10:00:02Z"}',
+    ]
+    rows += [
+        f'logs/api.log:{n}:{{"request":"ok","id":{n}}}' for n in range(100, 110)
+    ]
+    raw = json.dumps(
+        {
+            "output": "\n".join(rows),
+            "exit_code": 0,
+            "matches_by_file": {
+                "logs/api.log": list(range(100, 110)) + [2025],
+                "logs/api.log-2026-11-22": [5, 6],
+            },
+        },
+        ensure_ascii=False,
+    )
+    result = _compress(raw, "needle")
+    assert result.fail_open
+    assert result.compressed_text == raw
+
+
 def test_auto_strategy_keeps_the_envelope():
     result = compress_context(
         _terminal(exit_code=4),
