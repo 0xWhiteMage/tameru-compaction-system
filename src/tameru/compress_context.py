@@ -558,6 +558,31 @@ def _grouped_grep_heading_positions(lines: list) -> set:
     return out
 
 
+def _grouped_grep_marker_positions(lines: list, headings: set) -> set:
+    """Indices of ``[…]`` omission markers inside a grouped-grep block: an
+    indented elision line reached from a heading through indented rows or
+    earlier markers. The adapter writes ``  [… N matches omitted …]`` beside
+    the kept rows, and the heading's ``(N matches)`` count includes the
+    omitted ones — stripping the marker while keeping the heading leaves a
+    total the remaining rows cannot support."""
+    out: set = set()
+    in_group = False
+    for index, ln in enumerate(lines):
+        clean = strip_ansi(ln)
+        if index in headings:
+            in_group = True
+            continue
+        if not in_group:
+            continue
+        if _GROUPED_GREP_ROW_RE.match(clean):
+            continue
+        if clean[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(clean):
+            out.add(index)
+            continue
+        in_group = False
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -611,6 +636,7 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     provenanced = _fold_lines_with_provenance(text)
     lines = text.split("\n")
     grouped_headings = _grouped_grep_heading_positions(lines)
+    grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
     for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
@@ -644,10 +670,16 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
             # a host-declared marker also matched; and a line whose only
-            # match is the grep regroup header but which parses as a grep
-            # match/context record is caller evidence, kept the same way —
-            # unless it heads a group of indented rows (a grouped-grep
-            # heading), which is chrome like any other heading.
+            # match is the grep regroup header is caller evidence, kept the
+            # same way — as a grouped-grep heading (it heads indented rows
+            # that carry no path of their own, so dropping it would orphan
+            # them) or as a flat ``path-N-text (N matches)`` record the
+            # parser still reads; an indented ``[…]`` omission marker inside
+            # the same block keeps the heading's match total honest.
+            # Counting and stripping differ on purpose: headings and their
+            # markers still count toward the recursion guard so dense
+            # grouped output no-ops, but a sparse strip must keep the path
+            # its rows hang from and the omission claims beside them.
             if not matched or (
                 (
                     all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -655,8 +687,14 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
                 )
                 or (
                     all(rx is _GREP_GROUP_RE for rx in matched)
-                    and index not in grouped_headings
-                    and _grep_parse_line(clean) is not None
+                    and (
+                        index in grouped_headings
+                        or _grep_parse_line(clean) is not None
+                    )
+                )
+                or (
+                    all(rx is _ARTIFACT_NOISE_RES[0] for rx in matched)
+                    and index in grouped_markers
                 )
             ):
                 kept.append(ln)
@@ -17515,39 +17553,19 @@ def _cli_read(stream) -> str:
     return stream.read()
 
 
-def _cli_stdout_safe(text: str) -> str:
-    """``text`` made safe for a legacy-codepage stdout: every non-ASCII
-    character becomes a JSON ``\\uXXXX`` escape — surrogate pairs for
-    astral code points. A character the codepage *can* represent still
-    emits a high byte that a UTF-8 reader cannot decode, so the fallback
-    escapes the whole non-ASCII range: the pipe stays decodable under
-    UTF-8, ASCII or the writer's own codepage, and ``\\uXXXX`` inside
-    JSON strings round-trips to the original characters."""
-    import sys as _sys
-
-    encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except UnicodeEncodeError:
-        pass
-    parts: list = []
-    for ch in text:
-        cp = ord(ch)
-        if cp < 0x80:
-            parts.append(ch)
-        elif cp > 0xFFFF:
-            cp -= 0x10000
-            parts.append(
-                "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
-            )
-        else:
-            parts.append("\\u%04x" % cp)
-    return "".join(parts)
-
-
 def _run_cli(args) -> int:
     import sys as _sys
+    # The extract is UTF-8 text. A legacy-codepage stdout (a cp1252 console
+    # or PYTHONIOENCODING) either crashes on unencodable characters or leaks
+    # codepage bytes a UTF-8 reader cannot decode — and escaping non-ASCII
+    # as ``\uXXXX`` corrupts plain-text paths and values, which have no JSON
+    # decoder on the other side. Reconfiguring keeps every emitted byte
+    # valid UTF-8: JSON stays parseable and plain text stays lossless,
+    # while ASCII output is byte-identical either way.
+    try:
+        _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, ValueError):
+        pass
     if args.context_file == "-":
         try:
             ctx = _cli_read(_sys.stdin)
@@ -17616,10 +17634,16 @@ def _run_cli(args) -> int:
     try:
         print(out.compressed_text)
     except UnicodeEncodeError:
-        # stdout's encoding cannot represent the result (a legacy
-        # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
-        # the unencodable characters instead of crashing with no output.
-        print(_cli_stdout_safe(out.compressed_text))
+        # stdout could not be reconfigured (a replaced stream) and still
+        # cannot encode the result: write UTF-8 bytes directly so the
+        # extract stays lossless instead of crashing with no output.
+        buffer = getattr(_sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        buffer.write(
+            out.compressed_text.encode("utf-8", "backslashreplace") + b"\n"
+        )
+        buffer.flush()
     # Persist decision cache if provided
     if args.decision_cache and decision_cache is not None:
         dc_path = Path(args.decision_cache)
