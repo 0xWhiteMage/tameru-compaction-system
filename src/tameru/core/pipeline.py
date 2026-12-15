@@ -1813,16 +1813,20 @@ def _preserved_tool_envelope(
     line hid the envelope in the raw caller bytes, so reparsing
     ``caller_text`` would fail where the unwrap succeeded. The caller's
     original bytes still come back unchanged when no envelope value needs
-    screening. When one does, only the unsafe or overlong scalar values
-    are transformed — a directive-shaped string becomes the omitted
-    marker, an overlong string is truncated — inside the original JSON
-    object: shape, key order, the payload field re-emitted as the sanitized
-    body and every unrelated scalar or nested value survive, with
-    equivalent screening applied inside nested metadata so nesting is not
-    a bypass. The rewrite uses an ASCII-escaping serializer so escaped
-    lone surrogates in metadata cannot emit an unencodable raw code
-    point. ``fallback`` (the screened meta line plus sanitized payload
-    body) covers the case where the original object cannot be rebuilt.
+    screening. When one does, only genuinely unsafe values are transformed
+    — a directive-shaped string becomes the omitted marker and
+    marker-shaped spans inside string values are neutralized — inside the
+    original JSON object: shape, key order, the payload field re-emitted
+    as the sanitized body and every value that needs no screening survives,
+    with equivalent screening applied inside nested metadata so nesting is
+    not a bypass. Screening runs per string value before serialization, so
+    structural JSON delimiters and metadata keys are never rewritten;
+    benign values keep their full length because the envelope is the
+    caller's tool result, not a summary line. The rewrite uses an
+    ASCII-escaping serializer so escaped lone surrogates in metadata cannot
+    emit an unencodable raw code point. ``fallback`` (the screened meta
+    line plus sanitized payload body) covers the case where the original
+    object cannot be rebuilt.
     """
     if not isinstance(source_text, str):
         source_text = caller_text
@@ -1840,9 +1844,10 @@ def _preserved_tool_envelope(
             if _tool_meta_value_is_directive(value):
                 changed = True
                 return _TOOL_META_OMITTED
-            if len(value) > _TOOL_META_MAX_VALUE_CHARS:
+            neutralized = _neutralize_forged_markers(value)
+            if neutralized != value:
                 changed = True
-                return value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
+                return neutralized
             return value
         if isinstance(value, dict):
             return {key: screen(item) for key, item in value.items()}
@@ -4283,7 +4288,7 @@ def _apply_cost_gates(
         # char-count drop is JSON unescaping, not compaction. Return the
         # caller's original bytes unless a safety policy already forced a
         # change; when envelope metadata does need screening, only the
-        # unsafe or overlong values are transformed inside the original
+        # unsafe values are transformed inside the original
         # object — shape, unrelated scalar and nested metadata survive and
         # the payload is re-emitted as the sanitized body.
         if tool_payload is not None and tool_payload.wrapped:
