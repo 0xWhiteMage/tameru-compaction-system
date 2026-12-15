@@ -358,22 +358,46 @@ class Worker:
             if op in SESSION_OPS:
                 if self._v4 is None:
                     return _error(req_id, "no_session")
-                if (op in _REPLAYABLE_OPS
-                        and self._has_unredactable_secret(request, op)):
-                    # A credential-shaped string outside the fields the
-                    # engine redacts itself can never be masked without
-                    # diverging replay — refuse before the engine
-                    # commits it to memory or storage.
-                    return _error(req_id, "invalid_request")
-                reply = self._v4.handle_request(request)
+                screened_request = request
+                if op in _REPLAYABLE_OPS:
+                    if self._has_unredactable_secret(request, op):
+                        # A credential-shaped string outside the fields
+                        # the engine redacts itself can never be masked
+                        # without diverging replay — refuse before the
+                        # engine commits it to memory or storage.
+                        return _error(req_id, "invalid_request")
+                    # Redact the engine-redactable fields BEFORE the
+                    # engine runs: live and replay then hash identical
+                    # screened text (receipt input_digest parity, no
+                    # plaintext secret ever hashed), and a redaction
+                    # that expands a field past the v4 text cap is
+                    # rejected live instead of committing a frame that
+                    # replay could never reproduce.
+                    screened_request = dict(request)
+                    for key in _REDACTABLE_FIELDS.get(op, ()):
+                        if key in screened_request:
+                            screened_request[key] = self._redact_value(
+                                screened_request[key])
+                reply = self._v4.handle_request(screened_request)
                 if (isinstance(reply, dict) and reply.get("ok") is True
                         and op in _REPLAYABLE_OPS
                         and self._persistable(reply, op)):
+                    # Non-lossy steps never read `query` — drop it so
+                    # the persisted frame carries only what the engine
+                    # consumed. screened_request is already fully
+                    # redacted, so no second _redact_value pass.
+                    replay_obj = screened_request
+                    if (op == "step"
+                            and screened_request.get("lossy_compress")
+                            is not True
+                            and "query" in screened_request):
+                        replay_obj = {
+                            k: v for k, v in screened_request.items()
+                            if k != "query"}
                     # ensure_ascii=False keeps multibyte scalars literal
                     # (the frame must fit the 2 MiB v4 cap on replay);
                     # lone surrogates stay escaped.
-                    reply["_replay_frame"] = _encode_replay_frame(
-                        self._redact_value(request))
+                    reply["_replay_frame"] = _encode_replay_frame(replay_obj)
             else:
                 handler = {
                     "hello": self._hello,

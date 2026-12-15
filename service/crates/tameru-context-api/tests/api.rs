@@ -1187,6 +1187,142 @@ async fn step_receipt_ids_preserved_across_recovery() {
 }
 
 #[tokio::test]
+async fn pre_screened_redaction_bounds_and_receipt_digest_parity() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("prescreen");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // 15 chars -> "[tameru:redacted]" (17): redaction EXPANDS by 2.
+    // Built dynamically so no credential-shaped literal lands in git.
+    let secret = format!("{}-{}", "xoxb", "a".repeat(10));
+    assert_eq!(secret.len(), 15);
+
+    // Case A: original_input at exactly _MAX_TEXT_CHARS (1_048_576)
+    // containing the secret redacts to 1_048_578 — over the v4 cap —
+    // so the LIVE request must be rejected invalid_request rather than
+    // committing a replay frame the engine could never re-validate.
+    let oversized = format!("{secret}\n{}", "x".repeat(1_048_560));
+    assert_eq!(oversized.len(), 1_048_576);
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-prescreen/step",
+        Some(TOKEN),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": oversized,
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "invalid_request", "{v}");
+
+    // The rejected op wrote zero bytes — the mirror scope was never
+    // even allocated.
+    let scope = tameru_store::types::ScopeKey {
+        tenant: None,
+        branch: tameru_context_api::mirror_branch_name("main", "s-prescreen"),
+        session: "s-prescreen".to_string(),
+    };
+    assert!(
+        !api1.state.store.scope_exists(&scope).unwrap(),
+        "rejected oversized step allocated a durable scope"
+    );
+
+    // Case B: a credential-shaped string in original_input is screened
+    // BEFORE the engine hashes it — the live receipt's input_digest
+    // must equal the post-restart replayed receipt's byte-for-byte.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-prescreen/step",
+        Some(TOKEN),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": format!("build output with {secret} inside"),
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let live_receipt_id = v["receipt_id"].as_str().expect("receipt_id").to_string();
+
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-prescreen/receipts",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let receipts = v["receipts"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), 1, "{v}");
+    let live_digest = receipts[0]["input_digest"]
+        .as_str()
+        .expect("input_digest")
+        .to_string();
+    assert_eq!(
+        receipts[0]["receipt_id"].as_str(),
+        Some(live_receipt_id.as_str())
+    );
+    api1._task.abort();
+    drop(api1);
+
+    // Restart: replay must mint the identical receipt — same id, same
+    // input_digest — proving live and replay hash the same screened
+    // text and the plaintext secret never entered the digest.
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store.clone(), auth.clone())
+        .await
+        .expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-prescreen/receipts",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let receipts = v["receipts"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), 1, "{v}");
+    assert_eq!(
+        receipts[0]["receipt_id"].as_str(),
+        Some(live_receipt_id.as_str()),
+        "{v}"
+    );
+    assert_eq!(
+        receipts[0]["input_digest"].as_str(),
+        Some(live_digest.as_str()),
+        "{v}"
+    );
+
+    // The plaintext secret never reached SQLite in any form.
+    for suffix in ["", "-wal", "-shm"] {
+        let path = tmp.0.join(format!("store.db{suffix}"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "secret leaked into {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn restore_handle_survives_restart() {
     let Some(_src) = engine_src() else {
         eprintln!("skip: no engine src");
