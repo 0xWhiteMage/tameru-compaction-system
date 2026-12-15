@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import array
 import bisect
+import codecs
 import collections
 import contextvars
 import functools
@@ -45,6 +46,7 @@ from .agent_formats import (
     _env_is_sensitive,
     _env_match,
     _grep_parse_line,
+    _GROUPED_GREP_ROW_RE,
 )
 from .contract_gates import (
     GENERIC_WORDS,
@@ -540,6 +542,23 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     }
 
 
+def _grouped_grep_heading_positions(lines: list) -> set:
+    """Indices of ``path  (N matches)``-shaped lines immediately followed by an
+    indented ``N:``/``L<N>:`` row — grouped-grep headings. They are compressor
+    chrome with live provenance, never caller evidence, even when a rotated
+    ``-YYYY-MM-DD`` file name lets the flat parser read the heading as a
+    ``path-N-text`` context record. Adjacency is the classifier: flat grep
+    rows are never followed by indented rows, so a genuine ``path-N-text
+    (N matches)`` record keeps its evidence exemption."""
+    out: set = set()
+    for i, ln in enumerate(lines[:-1]):
+        if _GREP_GROUP_RE.search(strip_ansi(ln)) and _GROUPED_GREP_ROW_RE.match(
+            strip_ansi(lines[i + 1])
+        ):
+            out.add(i)
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -553,10 +572,14 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     span on the same line still strips. A line whose only match is the
     grep regroup header but which parses as a grep match/context record
     (``path-N-text`` has no colon for the body grammar to exclude) is
-    caller evidence, not chrome, and survives."""
+    caller evidence, not chrome, and survives — unless it heads a group of
+    indented rows, in which case it is a grouped-grep heading and counts
+    as chrome like any other."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    for index, ln in enumerate(lines):
         clean = strip_ansi(ln)
         if index in provenanced:
             continue  # a fold whose claim the text supports survives
@@ -568,6 +591,7 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
             )
             or (
                 all(rx is _GREP_GROUP_RE for rx in matched)
+                and index not in grouped_headings
                 and _grep_parse_line(clean) is not None
             )
         ):
@@ -586,7 +610,9 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
         if in_fence is not None:
@@ -620,7 +646,9 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
             # never report failures — so it is kept unless an engine span or
             # a host-declared marker also matched; and a line whose only
             # match is the grep regroup header but which parses as a grep
-            # match/context record is caller evidence, kept the same way.
+            # match/context record is caller evidence, kept the same way —
+            # unless it heads a group of indented rows (a grouped-grep
+            # heading), which is chrome like any other heading.
             if not matched or (
                 (
                     all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -628,6 +656,7 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
                 )
                 or (
                     all(rx is _GREP_GROUP_RE for rx in matched)
+                    and index not in grouped_headings
                     and _grep_parse_line(clean) is not None
                 )
             ):
@@ -17488,6 +17517,59 @@ def _cli_read(stream) -> str:
     return stream.read()
 
 
+_CLI_UNENCODED_SPANS: contextvars.ContextVar = contextvars.ContextVar(
+    "cli_unencoded_spans", default=None
+)
+
+
+def _record_unencodable(exc: UnicodeError):
+    spans = _CLI_UNENCODED_SPANS.get()
+    if spans is not None:
+        spans.append((exc.start, exc.end))
+    return "", exc.end
+
+
+codecs.register_error("tameru-cli-unencodable", _record_unencodable)
+
+
+def _cli_stdout_safe(text: str) -> str:
+    """``text`` with every character the stdout encoding cannot represent
+    rewritten as a JSON ``\\uXXXX`` escape — surrogate pairs for astral code
+    points — so a legacy-codepage pipe still receives parseable output
+    instead of a ``UnicodeEncodeError``. String values keep their meaning:
+    the escapes sit inside JSON strings exactly where the characters were."""
+    import sys as _sys
+
+    encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    spans: list = []
+    token = _CLI_UNENCODED_SPANS.set(spans)
+    try:
+        text.encode(encoding, "tameru-cli-unencodable")
+    finally:
+        _CLI_UNENCODED_SPANS.reset(token)
+    parts: list = []
+    pos = 0
+    for start, end in spans:
+        parts.append(text[pos:start])
+        for ch in text[start:end]:
+            cp = ord(ch)
+            if cp > 0xFFFF:
+                cp -= 0x10000
+                parts.append(
+                    "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+                )
+            else:
+                parts.append("\\u%04x" % cp)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _run_cli(args) -> int:
     import sys as _sys
     if args.context_file == "-":
@@ -17555,7 +17637,13 @@ def _run_cli(args) -> int:
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
-    print(out.compressed_text)
+    try:
+        print(out.compressed_text)
+    except UnicodeEncodeError:
+        # stdout's encoding cannot represent the result (a legacy
+        # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
+        # the unencodable characters instead of crashing with no output.
+        print(_cli_stdout_safe(out.compressed_text))
     # Persist decision cache if provided
     if args.decision_cache and decision_cache is not None:
         dc_path = Path(args.decision_cache)
