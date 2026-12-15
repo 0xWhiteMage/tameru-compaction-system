@@ -826,3 +826,33 @@ def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     headers = [line for line in result.text.split("\n") if line and not line.startswith(" ")]
     assert headers == ["dated/app-2026-11-22.log  (4 matches)"]
     assert "  L12- 10:00:12 INFO  job step 12" in result.text
+def test_repeated_compaction_keeps_rotated_and_active_log_provenance():
+    # Grouped ``path  (N matches)`` headings are chrome, but a rotated
+    # ``-YYYY-MM-DD`` name flat-parses as a ``path-N-text`` context row, so
+    # the artifact-noise exemption used to count only the active log's
+    # heading: below the recursion threshold the strip removed it and its
+    # rows re-attached to the preceding rotation. Headings followed by
+    # indented rows classify as chrome structurally — counting and
+    # stripping agree — so the guard no-ops and refeeding preserves every
+    # path.
+    rows = []
+    for day in ("2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"):
+        rows.append(f"logs/api.log-{day}  (2 matches)")
+        rows.append(f"  3: rotated entry {day} alpha")
+        rows.append(f"  4: rotated entry {day} beta")
+    rows.append("logs/api.log  (2 matches)")
+    rows.append("  3: active entry alpha")
+    rows.append("  4: active entry beta")
+    text = "\n".join(rows)
+    first = compress_context(text, "alpha", ccr=False, citations=False)
+    assert first.compressed_text == text
+    second = compress_context(first.compressed_text, "alpha", ccr=False, citations=False)
+    assert second.compressed_text == text
+    for heading in (
+        "logs/api.log-2026-12-01  (2 matches)",
+        "logs/api.log-2026-12-02  (2 matches)",
+        "logs/api.log-2026-12-03  (2 matches)",
+        "logs/api.log-2026-12-04  (2 matches)",
+        "logs/api.log  (2 matches)",
+    ):
+        assert heading in second.compressed_text
