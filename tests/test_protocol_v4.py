@@ -837,6 +837,66 @@ def test_projection_reply_frame_survives_escape_expansion() -> None:
     assert reply["projection"]["messages"]
 
 
+def test_step_result_budgets_ahead_of_history_on_the_wire() -> None:
+    """Raw-frame regression: history beyond the wire budget must not
+    crowd out the transient compacted input — the step result is
+    budgeted first, so the reply still carries it with ``truncated``
+    honestly marking the cut history."""
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+    from tameru.transcript.envelope import Message, Part
+
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req("d1", "hello"))
+    # ~2.4 MB of escaped wire bytes — over the reply cap on its own
+    session._recent_messages.append(  # type: ignore[attr-defined]
+        Message("user", (Part.text_part(
+            "€" * 400_000, provenance="user_authored",
+            authority="user"),)))
+    original = "KEEP-THIS unique anchor\n" + "filler noise line\n" * 300
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    assert proj["truncated"] is True
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    assert "KEEP-THIS" in joined
+    assert original not in joined
+
+
+def test_projection_dict_fails_open_when_step_result_cannot_fit() -> None:
+    """A transient step result larger than every reply cap has no honest
+    bounded form — ``_projection_dict`` declines so the worker can fail
+    open instead of reporting success on history alone."""
+    from tameru.projection import PrefixInputs, Projection, RenderTarget
+    from tameru.protocol.worker import (
+        _MAX_PROJECTION_TEXT_CHARS,
+        _projection_dict,
+    )
+    from tameru.transcript.envelope import Message, Part
+
+    target = RenderTarget(
+        provider="prov-a", model="m", chat_template_id="t",
+        tokenizer_id="tok")
+    prefix = PrefixInputs(
+        system_prompt="", tool_schemas=(),
+        chat_template_id="t", tokenizer_id="tok")
+    oversized = Message("user", (Part.text_part(
+        "x" * (_MAX_PROJECTION_TEXT_CHARS + 1),
+        provenance="user_authored", authority="user",
+        wire_meta=(("tameru.step_result", "1"),)),))
+    proj = Projection(
+        messages=(oversized,), digest="ab" * 32, layout_map=(),
+        prefix_inputs=prefix, target=target,
+        checkpoint_id="cp", branch="main", consolidated_revision=0)
+    assert _projection_dict(proj) is None
+
+
 # ------------------------------------------------------- negotiation schema
 
 

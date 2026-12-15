@@ -940,7 +940,8 @@ class ContextSession:
             lossy = compressed
             extra = (Message("user", (Part.text_part(
                 lossy[0], provenance="user_authored",
-                authority="user"),)),)
+                authority="user",
+                wire_meta=(("tameru.step_result", "1"),)),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
         # forces re-preparation — never serve a stale candidate.

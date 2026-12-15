@@ -206,9 +206,14 @@ def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
     if decision.projection is not None:
         # a step's rendered result (e.g. lossy-compressed input) exists only
         # on the decision — without this the compacted text never reaches
-        # the wire. ``_projection_dict`` bounds messages, chars and wire
-        # bytes; ``handle_raw_frame`` fails closed past the frame cap.
-        reply["projection"] = _projection_dict(decision.projection)
+        # the wire. ``_projection_dict`` budgets that transient result
+        # ahead of older history and returns ``None`` when even it cannot
+        # fit; the reply then fails open instead of handing back a
+        # success that contains only history.
+        projected = _projection_dict(decision.projection)
+        if projected is None:
+            return _error(req_id, "projection_too_large")
+        reply["projection"] = projected
     return reply
 
 
@@ -218,34 +223,61 @@ def _v4_marked(request: Mapping[str, Any]) -> bool:
     )
 
 
-def _projection_dict(projection: Projection) -> dict[str, Any]:
+_STEP_RESULT_META = "tameru.step_result"
+
+
+def _projection_dict(projection: Projection) -> dict[str, Any] | None:
     """Bounded wire form of the committed projection.
 
     Messages serialize through the renderer's canonical ``_message_doc``
     (opaque parts contribute digests, never blobs). The reply is capped at
     ``_MAX_PROJECTION_MESSAGES`` messages, ``_MAX_PROJECTION_TEXT_CHARS``
     of part text and ``_MAX_PROJECTION_WIRE_BYTES`` of ASCII-escaped wire
-    bytes; ``truncated`` marks an incomplete prefix while ``digest``
-    still names the FULL projection, so a caller can never mistake a cut
-    context for the whole one.
+    bytes; ``truncated`` marks an incomplete in-order selection while
+    ``digest`` still names the FULL projection, so a caller can never
+    mistake a cut context for the whole one.
+
+    A transient step result — the compacted input a lossy ``step`` appends
+    after history — is budgeted FIRST, independently of older messages:
+    it is the payload the reply exists to carry. When even it exceeds a
+    cap the function returns ``None`` and the caller fails open rather
+    than report success on a history-only reply.
     """
-    messages: list[dict[str, Any]] = []
-    chars = 0
-    wire_bytes = 0
-    truncated = False
+    entries: list[tuple[dict[str, Any], int, int, bool]] = []
+    transient_count = transient_chars = transient_bytes = 0
     for message in projection.messages:
         doc = _message_doc(message)
         size = sum(len(p["text"] or "") for p in doc["parts"])
         doc_bytes = len(json.dumps(
             doc, ensure_ascii=True, separators=(",", ":")))
-        if len(messages) >= _MAX_PROJECTION_MESSAGES \
-                or chars + size > _MAX_PROJECTION_TEXT_CHARS \
-                or wire_bytes + doc_bytes > _MAX_PROJECTION_WIRE_BYTES:
+        transient = any(
+            part.meta(_STEP_RESULT_META) == "1" for part in message.parts)
+        entries.append((doc, size, doc_bytes, transient))
+        if transient:
+            transient_count += 1
+            transient_chars += size
+            transient_bytes += doc_bytes
+    if (transient_count > _MAX_PROJECTION_MESSAGES
+            or transient_chars > _MAX_PROJECTION_TEXT_CHARS
+            or transient_bytes > _MAX_PROJECTION_WIRE_BYTES):
+        return None
+    messages: list[dict[str, Any]] = []
+    count = transient_count
+    chars = transient_chars
+    wire_bytes = transient_bytes
+    truncated = False
+    for doc, size, doc_bytes, transient in entries:
+        if transient or (
+                count < _MAX_PROJECTION_MESSAGES
+                and chars + size <= _MAX_PROJECTION_TEXT_CHARS
+                and wire_bytes + doc_bytes <= _MAX_PROJECTION_WIRE_BYTES):
+            messages.append(doc)
+            if not transient:
+                count += 1
+                chars += size
+                wire_bytes += doc_bytes
+        else:
             truncated = True
-            break
-        messages.append(doc)
-        chars += size
-        wire_bytes += doc_bytes
     return {
         "messages": messages,
         "truncated": truncated,
@@ -380,12 +412,11 @@ class WorkerV4:
             err = self._session.check_read_auth(auth, "read")
             if err is not None:
                 return _error(req_id, err.reason or "unauthorised")
-            return {
-                "id": req_id,
-                "ok": True,
-                "projection": _projection_dict(
-                    self._session.render_committed()),
-            }
+            projected = _projection_dict(
+                self._session.render_committed())
+            if projected is None:
+                return _error(req_id, "projection_too_large")
+            return {"id": req_id, "ok": True, "projection": projected}
         # plan/stats are unreachable here (routing keeps them on v3) but
         # validate_v4_request supports them — stay consistent if reached.
         return self._v3.handle_request(request)
