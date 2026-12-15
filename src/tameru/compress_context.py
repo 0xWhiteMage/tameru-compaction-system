@@ -7223,7 +7223,11 @@ _ASSERTION_REMAINDER_BOUNDARY_RE = (
 _ASSERTION_REMAINDER_PREDICATE_GUARD = (
     r"(?!"
     + _ASSERTION_FUNC_GAP
-    + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b))"
+    # A copula glued to ``-`` or a word character is part of a hyphenated
+    # operand (``is-17``), not a predicate: the boundary alone cannot see
+    # the dash, so the guard would suppress a real trailing directive.
+    + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b(?![\w-]))"
+    + r")"
 )
 _ASSERTION_REMAINDER_CONJUNCTION_RE = (
     r"(?<=\w)[ \t]*\b(?:and|or|nor)\b[,\s]+"
