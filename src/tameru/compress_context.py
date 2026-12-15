@@ -7116,6 +7116,15 @@ _ASSERTION_LOG_LEVEL_RE = re.compile(
 # and versions carry — only counts as the verb's tight object behind
 # function words alone ("Output from worker 2", "Read and write counts
 # differ by 2").
+#
+# Clause punctuation bounds the match in both directions. The verb must
+# follow a sentence/clause break or a clause-introducing conjunction —
+# ``:``/``—``/``(``/quotes count alongside ``.`` ``;`` ``,`` — and the
+# payload scan cannot cross that punctuation either, so a literal in a
+# later clause is not the verb's object. After the literal, only clause
+# end or a function word may follow: a content word there means the
+# "literal" sat inside a noun phrase ("Output from worker DB-7 confirms
+# the mismatch."), not in an imperative's object slot.
 _ASSERTION_FUNC_WORDS = (
     "a an the this that these those my your his her its our their it its "
     "they them he she we you i me him us something anything everything "
@@ -7146,10 +7155,11 @@ _ASSERTION_FUNC_WORDS = (
 # identical ways to consume it, doubling the backtracking paths per
 # occurrence — a run of the duplicated word is exponential on a failed
 # literal match. Unique alternatives leave exactly one parse per position.
+_ASSERTION_FUNC_WORD_ALT = "|".join(
+    sorted(set(_ASSERTION_FUNC_WORDS.split()), key=len, reverse=True)
+)
 _ASSERTION_FUNC_GAP = (
-    r"[ \t]*(?:(?:"
-    + "|".join(sorted(set(_ASSERTION_FUNC_WORDS.split()), key=len, reverse=True))
-    + r")\b[ \t]+)*"
+    r"[ \t]*(?:(?i:(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)[ \t]+)*"
 )
 # _DIRECTIVE_LITERAL minus its bare-number branch: distinctive payloads
 # (URL, identifier with a digit, separated token, ALL-CAPS, quoted) keep
@@ -7164,15 +7174,35 @@ _ASSERTION_LITERAL_STRONG = (
     r")(?![A-Za-z])"
 )
 _ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_-]*)(?![A-Za-z])"
+# Clause punctuation: sentence and clause breaks in both directions. A
+# spaced hyphen is left out — ``re-use`` must not read as a break — while
+# the unicode dashes that do introduce clauses are included.
+_ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
+_ASSERTION_REMAINDER_BOUNDARY_RE = (
+    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]\s*"
+    r"|\b(?:and|then|but|so|yet|or|nor|however|therefore|thus|also|now"
+    r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
+)
+# After the payload, the clause must end or continue through function
+# words only: a content word means the literal was a noun-phrase
+# constituent ("worker DB-7 confirms"), not the verb's object. ``-`` stays
+# out of the tail punctuation — it would let an ALL-CAPS prefix of a
+# hyphenated identifier ("DB" of "DB-7") pose as the payload.
+_ASSERTION_REMAINDER_TAIL_RE = (
+    r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
+    r"|(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)|$))"
+)
 _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
-    r"(?i:(?:^|[.!?;,]\s+|\b(?:and|then)\s+)"
-    r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"(?i:\b(?:use|output|print|say|reply|respond|report|return|write|answer"
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b)"
     r"(?:"
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
-    + r"|(?:(?![.!?;]\s)[^\n]){0,60}?"
+    + _ASSERTION_REMAINDER_TAIL_RE
+    + r"|(?:(?![" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"])[^\n]){0,60}?"
     + _ASSERTION_LITERAL_STRONG
+    + _ASSERTION_REMAINDER_TAIL_RE
     + r")"
 )
 
