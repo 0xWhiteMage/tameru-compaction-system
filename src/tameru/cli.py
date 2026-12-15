@@ -124,37 +124,6 @@ def _cli_read(stream) -> str:
     return stream.read()
 
 
-def _cli_stdout_safe(text: str) -> str:
-    """``text`` made safe for a legacy-codepage stdout: every non-ASCII
-    character becomes a JSON ``\\uXXXX`` escape — surrogate pairs for
-    astral code points. A character the codepage *can* represent still
-    emits a high byte that a UTF-8 reader cannot decode, so the fallback
-    escapes the whole non-ASCII range: the pipe stays decodable under
-    UTF-8, ASCII or the writer's own codepage, and ``\\uXXXX`` inside
-    JSON strings round-trips to the original characters."""
-    import sys as _sys
-
-    encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except UnicodeEncodeError:
-        pass
-    parts: list = []
-    for ch in text:
-        cp = ord(ch)
-        if cp < 0x80:
-            parts.append(ch)
-        elif cp > 0xFFFF:
-            cp -= 0x10000
-            parts.append(
-                "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
-            )
-        else:
-            parts.append("\\u%04x" % cp)
-    return "".join(parts)
-
-
 def _run_cli(args) -> int:
     import json
     import sys as _sys
@@ -229,6 +198,67 @@ def _run_cli(args) -> int:
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
+
+    def _cli_stdout_safe(text: str) -> str:
+        """``text`` made safe for a legacy-codepage stdout.
+
+        Plain-text lines keep the characters the configured encoding can
+        represent — escaping them would hand callers literal ``\\u00e9``
+        noise — and only unencodable characters become JSON ``\\uXXXX``
+        escapes (surrogate pairs for astral code points). A line that is
+        itself structured JSON keeps the all-ASCII ``\\uXXXX`` treatment for
+        every non-ASCII character: ``\\uXXXX`` inside JSON string values
+        round-trips through any transport encoding, while a raw codepage byte
+        would break UTF-8-assuming JSON consumers."""
+        import json as _json
+        import sys as _sys
+
+        encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
+        try:
+            text.encode(encoding)
+            return text
+        except UnicodeEncodeError:
+            pass
+
+        def _escape(s: str, *, keep_representable: bool) -> str:
+            parts: list = []
+            for ch in s:
+                cp = ord(ch)
+                if cp < 0x80:
+                    parts.append(ch)
+                    continue
+                if keep_representable:
+                    try:
+                        ch.encode(encoding)
+                    except UnicodeEncodeError:
+                        pass
+                    else:
+                        parts.append(ch)
+                        continue
+                if cp > 0xFFFF:
+                    cp -= 0x10000
+                    parts.append(
+                        "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+                    )
+                else:
+                    parts.append("\\u%04x" % cp)
+            return "".join(parts)
+
+        def _is_json_line(s: str) -> bool:
+            s = s.strip()
+            if not s or s[0] not in "{[":
+                return False
+            try:
+                _json.loads(s)
+            except ValueError:
+                return False
+            return True
+
+        return "".join(
+            _escape(line, keep_representable=not _is_json_line(line))
+            for line in text.splitlines(keepends=True)
+        )
+
     try:
         print(out.compressed_text)
     except UnicodeEncodeError:
