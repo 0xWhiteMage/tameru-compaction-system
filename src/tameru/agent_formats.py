@@ -996,10 +996,17 @@ _GREP_PATH_LINE_REF_RE = re.compile(
     r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
-    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
+    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+)
+# A line reference that looks like a range but cannot parse (``L100-L``,
+# ``L100-XY``) must not degrade to a filename-only orientation sample that
+# can drop the requested rows — dash forms only; ``to`` phrasing stays
+# with the word/token patterns above.
+_GREP_DANGLING_LINE_REF_RE = re.compile(
+    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*(?!L?\d)"
 )
 
 
@@ -1127,6 +1134,12 @@ def adapt_grep_lines(
             return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
         if len(path_hits) == 1:
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
+    if _GREP_DANGLING_LINE_REF_RE.search(query_text):
+        # The query carries line-reference syntax that no pattern could
+        # bind: declining is safer than letting a filename hit keep only
+        # the orientation sample and silently drop the requested rows.
+        return AdapterResult(
+            "grep", text, reason="unparsed line reference; unchanged")
 
     def line_ref_hit(path: str, lineno: int) -> bool:
         return any(start <= lineno <= end for start, end in line_refs.get(path, ()))

@@ -452,6 +452,29 @@ class TestGrep:
         columned = adapt_grep_lines("\n".join(rows), "src/auth.py:19:3", gap_marker=None)
         assert "L19: alpha beta" in columned.text
 
+    def test_token_range_with_repeated_l_keeps_requested_rows(self):
+        # `auth.py L100-L102`: the upper endpoint repeats the L prefix —
+        # the range must bind so rows past the orientation cap survive.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        result = compress_context(
+            "\n".join(rows), "auth.py L100-L102", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text
+        assert "L94:" not in result.compressed_text
+        assert "L99:" not in result.compressed_text
+
+    def test_unparsed_line_reference_does_not_keep_orientation_sample(self):
+        # `L100-XY` looks like a range but cannot parse: the adapter
+        # declines rather than letting the filename hit keep only the
+        # first per-file sample and silently drop requested rows.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        result = adapt_grep_lines("\n".join(rows), "auth.py L100-XY", gap_marker=None)
+        assert result.reason == "unparsed line reference; unchanged"
+        assert result.text == "\n".join(rows)
+
     def test_comma_separated_path_line_references_still_bind(self):
         rows = []
         for path in ("src/auth.py", "src/cache.py"):
