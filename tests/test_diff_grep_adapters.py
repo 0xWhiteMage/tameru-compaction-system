@@ -2,6 +2,8 @@
 import re
 import time
 
+import pytest
+
 from tameru.agent_formats import (
     _grep_parse_lines,
     adapt_grep_lines,
@@ -548,6 +550,56 @@ class TestGrep:
         assert result.fail_open
         assert result.compressed_text == "\n".join(rows)
 
+    @pytest.mark.parametrize("query", [
+        # The word form binds its lower endpoint before a dash the token
+        # guards never saw: `lines 100-XY` and `lines 100 to XY` must take
+        # the same preserved decline as `L100-XY`, not keep only line 100.
+        "auth.py lines 100-XY",
+        "auth.py lines 100 to XY",
+        "auth.py lines 100-200abc",
+        "auth.py lines 100 to 200abc",
+    ])
+    def test_malformed_word_form_range_preserves_the_input(self, query):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 118))
+        text = "\n".join(rows)
+        adapter = adapt_grep_lines(text, query, gap_marker=None)
+        assert adapter.reason == "unparsed line reference; unchanged"
+        assert adapter.preserve_input
+        result = compress_context(text, query, ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    @pytest.mark.parametrize("query", [
+        # Well-formed word-form ranges still bind both endpoints.
+        "auth.py lines 100-102",
+        "auth.py lines 100 to 102",
+        "auth.py lines 100 - 102",
+    ])
+    def test_well_formed_word_form_range_still_binds(self, query):
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 118))
+        result = compress_context("\n".join(rows), query, ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text
+        assert "L99:" not in result.compressed_text
+        assert "L103:" not in result.compressed_text
+
+    def test_unparsed_rows_without_a_line_reference_decline_plainly(self):
+        # Ordinary unparsed rows mixed into grep output are not an unsafe
+        # reference: the adapter declines without claiming preservation so
+        # mixed grep/plain output still reaches generic selection.
+        rows = [
+            f"src/auth.py:{n}: request id=r{n} status=ok" for n in range(94, 103)
+        ]
+        rows.append("Release \"shop\" does not exist. Installing it now.")
+        rows.append("Error: INSTALLATION FAILED: timed out waiting")
+        text = "\n".join(rows)
+        adapter = adapt_grep_lines(text, "request id", gap_marker=None)
+        assert adapter.reason == "unparsed lines; unchanged"
+        assert not adapter.preserve_input
+
     def test_reversed_line_range_is_declined_not_sampled(self):
         # `lines 115-L113` parses as a range but binds nothing: it takes the
         # same preserved fail-open path as other unbindable references
@@ -583,7 +635,10 @@ class TestGrep:
         assert "L19- context row" in result.text
         assert "L20- context row" in result.text
 
-    def test_ambiguous_file_line_comparison_fails_open_to_generic_extraction(self):
+    def test_ambiguous_file_line_comparison_preserves_the_input(self):
+        # Two files hit the query words, so `line 10`/`line 20` cannot be
+        # bound to one path: the adapter declines with preservation rather
+        # than letting generic scoring drop rows the query named.
         rows = []
         for path in ("src/auth.py", "src/cache.py"):
             rows.append(path)
@@ -591,11 +646,12 @@ class TestGrep:
                 rows.append(f"  {line_no}: alpha beta")
         text = "\n".join(rows)
         query = "compare src/auth.py line 10 with src/cache.py line 20"
-        assert adapt_grep_lines(text, query, gap_marker=None).text == text
+        adapter = adapt_grep_lines(text, query, gap_marker=None)
+        assert adapter.text == text
+        assert adapter.preserve_input
         result = compress_context(text, query, ccr=False, citations=False)
-        assert result.receipt.get("adapter") is None
-        assert "  10: alpha beta" in result.compressed_text
-        assert "  20: alpha beta" in result.compressed_text
+        assert result.fail_open
+        assert result.compressed_text == text
 
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []

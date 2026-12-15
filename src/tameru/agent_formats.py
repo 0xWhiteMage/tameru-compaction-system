@@ -1003,11 +1003,13 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
     r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]]|\.(?=\s|$))"
 )
 # A line reference that looks like a range but cannot parse (``L100-L``,
-# ``L100-XY``) must not degrade to a filename-only orientation sample that
-# can drop the requested rows — dash forms only; ``to`` phrasing stays
-# with the word/token patterns above.
+# ``L100-XY``, ``lines 100-XY``) must not degrade to a filename-only
+# orientation sample that can drop the requested rows — the word form
+# ``lines N`` binds its lower endpoint before a dangling dash the same
+# way the ``L`` token does. ``to`` phrasing is a range separator in both
+# patterns, so a malformed ``to`` endpoint is guarded identically.
 _GREP_DANGLING_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L\d{1,10}\s*[-–—](?!\s*L?\d)"
+    r"(?:^|\s)(?:L\d{1,10}|(?i:lines?\s+\d{1,10}))\s*(?:[-–—]|(?i:\bto\b))\s*(?!\s*L?\d)"
 )
 # A range-shaped reference whose endpoint starts with digits but fails the
 # token parser's boundary (``L100 - 102abc``) must not fall back to the
@@ -1016,9 +1018,15 @@ _GREP_DANGLING_LINE_REF_RE = re.compile(
 # rejected is always caught by this guard. ``\d`` inside the negated class
 # keeps ``\d{1,10}`` from backtracking into a shorter match that would
 # leave a digit as the "bad" follower (``L100-L102`` at end-of-query used
-# to fire on the ``2`` of ``102``).
+# to fire on the ``2`` of ``102``). The word form ``lines N`` parses
+# against ``(?!\w)`` instead, so its guard fires on a non-digit word
+# follower — ``[^\W\d]`` cannot be satisfied by backtracking into a
+# shorter digit run the way ``(?=\w)`` could, and it does not fire on
+# punctuation the word parser accepts as an endpoint boundary.
 _GREP_UNBOUND_RANGE_RE = re.compile(
-    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*L?\d{1,10}(?![\s\d,;!?\)\]]|$|\.(?=\s|$))"
+    r"(?:^|\s)L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10}"
+    r"(?![\s\d,;!?\)\]]|$|\.(?=\s|$))"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10})(?=[^\W\d])"
 )
 
 
@@ -1088,8 +1096,6 @@ def adapt_grep_lines(
         per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
     if not per_file:
         return None
-    if other:
-        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 
@@ -1158,7 +1164,9 @@ def adapt_grep_lines(
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
         if len(path_hits) > 1:
-            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
+            return AdapterResult(
+                "grep", text, reason="ambiguous line reference; unchanged",
+                preserve_input=True)
         if len(path_hits) == 1:
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
     if _GREP_DANGLING_LINE_REF_RE.search(query_text) or _GREP_UNBOUND_RANGE_RE.search(
@@ -1170,6 +1178,13 @@ def adapt_grep_lines(
         return AdapterResult(
             "grep", text, reason="unparsed line reference; unchanged",
             preserve_input=True)
+    if other:
+        # Ordinary unparsed rows are not an unsafe line reference: they
+        # take the same plain decline the adapter always gave them so
+        # mixed grep/plain output still reaches generic selection. Only
+        # the unbindable/reversed/ambiguous reference paths above claim
+        # verbatim preservation.
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged")
 
     def line_ref_hit(path: str, lineno: int) -> bool:
         return any(start <= lineno <= end for start, end in line_refs.get(path, ()))
