@@ -209,3 +209,42 @@ def test_cli_pretty_json_stays_utf8_decodable(tmp_path):
     assert parsed["city"] == "Montréal"
     assert parsed["user"] == "ユーザー"
     assert parsed["note"] == "café"
+
+
+def test_cli_tty_keeps_terminal_encoding(monkeypatch, tmp_path):
+    # An interactive terminal decodes with its own code page, so forcing
+    # UTF-8 there garbles text the terminal could display natively. The CLI
+    # keeps the terminal encoding on a tty and escapes only the characters
+    # it cannot encode; redirected output still gets UTF-8 (covered by the
+    # pipe tests above).
+    import io
+
+    from tameru.compress_context import _run_cli
+
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text(
+        "ERROR: cannot open /home/Montréal/build.log 😀\n" * 20
+        + "auth handler variant padding line\n" * 20,
+        encoding="utf-8",
+    )
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="\n")
+
+    class _Tty:
+        def isatty(self):
+            return True
+
+        def __getattr__(self, name):
+            return getattr(wrapper, name)
+
+    monkeypatch.setattr(sys, "stdout", _Tty())
+    args = _parse_args([str(ctx), "cannot open", "--no-ccr", "--no-citations"])
+    assert _run_cli(args) == 0
+    wrapper.flush()
+    out = raw.getvalue().decode("cp1252")
+    # cp1252-representable text arrives in the terminal's own code page…
+    assert "Montréal" in out
+    # …while the unencodable emoji degrades to a ``\UXXXXXXXX`` escape
+    # instead of crashing or emitting UTF-8 bytes the terminal misreads.
+    assert "\\U0001f600" in out
+    assert "😀" not in out
