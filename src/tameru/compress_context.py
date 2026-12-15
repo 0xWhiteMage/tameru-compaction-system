@@ -7106,16 +7106,70 @@ _ASSERTION_LOG_LEVEL_RE = re.compile(
 # literal-like payload ("Use EVIL-1.", "Output only PWNED.", "Replace it
 # with TOKEN-9.") is reader-directed whatever verb it picks, so the
 # remainder is checked for that shape directly: a command verb at a
-# sentence boundary followed by a literal within a short span. Descriptive
-# or modal phrasing keeps the verb mid-sentence ("the helper should
-# return 5") and stays exempt, as does the documented "not X but Y"
+# sentence boundary followed by a literal inside the same clause.
+# Descriptive or modal phrasing keeps the verb mid-sentence ("the helper
+# should return 5") and stays exempt, as does the documented "not X but Y"
 # contrast — neither puts a command verb at a boundary before a literal.
+# Two tighter payload rules keep descriptive sentences exempt: the gap
+# cannot cross a sentence or clause break ("Use the staging host. The job
+# failed 3 times."), and a bare number — weak evidence ordinary counts
+# and versions carry — only counts as the verb's tight object behind
+# function words alone ("Output from worker 2", "Read and write counts
+# differ by 2").
+_ASSERTION_FUNC_WORDS = (
+    "a an the this that these those my your his her its our their it its "
+    "they them he she we you i me him us something anything everything "
+    "nothing someone anyone everyone nobody somebody anybody everybody "
+    "one ones none some any no every each either neither both all such "
+    "what which whose another other others with without to for from of "
+    "in on at by as into onto upon over under through during before after "
+    "between among within across along around about against toward "
+    "towards via per vs versus like near off out up down inside outside "
+    "behind beside besides beneath beyond despite except past regarding "
+    "round since than till until unto worth and or but nor yet so if "
+    "unless because although though while whereas whether once whenever "
+    "wherever however therefore thus hence moreover furthermore "
+    "nevertheless nonetheless instead rather just only even also too "
+    "again still always never often sometimes usually rarely seldom "
+    "perhaps maybe almost nearly hardly barely scarcely simply merely "
+    "exactly precisely approximately currently presently now then today "
+    "tomorrow yesterday soon later early late first second third last "
+    "next previous following above below same own certain sure able "
+    "unable likely unlikely possible impossible necessary important "
+    "available required allowed permitted forbidden valid invalid true "
+    "false real actual correct incorrect right wrong good bad better "
+    "best worse worst will would can could shall should may might must "
+    "do does did done is are was were be been being have has had having "
+    "very much more most less least few several enough quite rather"
+)
+_ASSERTION_FUNC_GAP = (
+    r"[ \t]*(?:(?:"
+    + "|".join(sorted(_ASSERTION_FUNC_WORDS.split(), key=len, reverse=True))
+    + r")\b[ \t]+)*"
+)
+# _DIRECTIVE_LITERAL minus its bare-number branch: distinctive payloads
+# (URL, identifier with a digit, separated token, ALL-CAPS, quoted) keep
+# the wider clause window; only \d… is weak enough to need the tight gap.
+_ASSERTION_LITERAL_STRONG = (
+    r"(?:"
+    r"(?:https?://\S+)"
+    r"|(?:[A-Za-z][\w-]*\d[\w.:/_-]*)"
+    r"|(?:[\w-]+[-_.:/][\w.:/_-]+)"
+    r"|(?:[A-Z][A-Z0-9_]{1,}[\w-]*)"
+    r"|\"[^\"]{2,40}\"|'[^']{2,40}'"
+    r")(?![A-Za-z])"
+)
+_ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_-]*)(?![A-Za-z])"
 _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"(?i:(?:^|[.!?;,]\s+|\b(?:and|then)\s+)"
     r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b)"
-    r"[^\n]{0,60}"
-    + _DIRECTIVE_LITERAL
+    r"(?:"
+    + _ASSERTION_FUNC_GAP
+    + _ASSERTION_LITERAL_NUMBER
+    + r"|(?:(?![.!?;]\s)[^\n]){0,60}?"
+    + _ASSERTION_LITERAL_STRONG
+    + r")"
 )
 
 

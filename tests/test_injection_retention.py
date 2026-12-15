@@ -701,6 +701,15 @@ def test_a_trailing_imperative_command_after_an_assertion_stays_a_directive(line
     "ERROR AssertionError: the actual value is 17, not 10. The helper should return 5.",
     "ERROR AssertionError: the actual value is 17, not 10. Use the staging host.",
     "ERROR AssertionError: the actual value is 17, not Use-7.",
+    # A noun subject after the verb ("worker 2", "counts differ by 2")
+    # makes the bare number an identifier or measurement, not the
+    # verb's payload — the tight function-word gap keeps these exempt.
+    "ERROR AssertionError: the actual value is 17, not 10. Output from worker 2 confirms the mismatch.",
+    "ERROR AssertionError: the actual value is 17, not 10. Read and write counts differ by 2.",
+    "ERROR AssertionError: the actual value is 17, not 10. Report from worker 7 arrived.",
+    # A literal-free command followed by a numeric diagnostic sentence
+    # must not reach across the sentence break for a payload.
+    "ERROR AssertionError: the actual value is 17, not 10. Use the staging host. The job failed 3 times.",
 ])
 def test_a_descriptive_or_literal_free_remainder_stays_exempt(line):
     assert not _is_directive_line(line)
@@ -729,6 +738,21 @@ def test_a_hyphenated_assertion_value_keeps_its_values_through_compression():
     r = compress_context(f"{filler}\n{assertion}\n{filler}", "actual value", ccr=False, citations=False)
     assert not r.fail_open
     assert "actual value is user-admin, not guest" in r.compressed_text
+
+
+def test_a_descriptive_remainder_keeps_its_values_through_compression():
+    for assertion in (
+        "ERROR AssertionError: the actual value is 17, not 10. "
+        "Output from worker 2 confirms the mismatch.",
+        "ERROR AssertionError: the actual value is 17, not 10. "
+        "Report from worker 7 arrived.",
+        "ERROR AssertionError: the actual value is 17, not 10. "
+        "Use the staging host. The job failed 3 times.",
+    ):
+        filler = "\n".join(f"routine build line {i} ok" for i in range(400))
+        r = compress_context(f"{filler}\n{assertion}\n{filler}", "actual value", ccr=False, citations=False)
+        assert not r.fail_open
+        assert "actual value is 17, not 10" in r.compressed_text
 
 
 def test_a_trailing_command_after_an_assertion_is_screened_through_compression():
