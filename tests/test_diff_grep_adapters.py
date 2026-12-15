@@ -1378,3 +1378,22 @@ def test_prior_marker_stays_at_row_position_when_run_inlines():
     assert res2 is not None
     assert "[… 7 matches omitted …]" in res2.text
     assert "[… 2 matches omitted …]" in res2.text
+
+
+
+def test_adapt_preserves_grouped_extract_with_diagnostic_line():
+    """An indented diagnostic that is not an omission marker fails the
+    grouped parse open; the adapter preserves the extract verbatim instead
+    of declining to generic scoring, which would drop the rows a file:line
+    query named."""
+    rows_a = "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 9))
+    rows_b = "\n".join(f"  L{i}: FIXME hit b{i}" for i in range(1, 7))
+    text = (
+        f"a.py  (8 matches)\n{rows_a}\n"
+        "  note: [... 2 matches omitted ...]\n"
+        f"b.py  (6 matches)\n{rows_b}"
+    )
+    result = adapt_grep_lines(text, "a.py:10-12")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
