@@ -1892,6 +1892,13 @@ def _preserved_tool_envelope(
         payload_out = payload_value
     else:
         payload_out = inner_text
+        # The payload itself was transformed — a screened body, stripped
+        # ANSI, removed noise lines or neutralized markers — so the
+        # rebuild counts as a change even when every sibling value
+        # screened clean. Without this the caller's unscreened bytes
+        # would come back verbatim, restoring exactly what the pipeline
+        # rewrote.
+        changed = True
     try:
         out = {
             key: payload_out if key == field else screen(value)
