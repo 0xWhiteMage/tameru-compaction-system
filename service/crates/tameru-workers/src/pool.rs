@@ -183,7 +183,9 @@ struct PoolState {
     last_reset_cleared: Option<u64>,
     /// Successful session resets observed (warm-path observability).
     reset_count: u64,
-    last_spawn: Instant,
+    /// Last spawn instant — None until the first spawn (a freshly booted
+    /// Windows Instant can underflow when subtracting a fixed offset).
+    last_spawn: Option<Instant>,
 }
 
 struct WorkerSlot {
@@ -409,7 +411,7 @@ impl Pool {
                 spawn_times: Vec::new(),
                 last_reset_cleared: None,
                 reset_count: 0,
-                last_spawn: Instant::now() - Duration::from_secs(3600),
+                last_spawn: None,
             }),
             seq: AtomicU64::new(0),
             now,
@@ -1036,17 +1038,15 @@ impl Pool {
             let wait = {
                 let st = self.state.lock().unwrap();
                 let now = (self.now)();
-                let earliest = st.last_spawn + self.cfg.spawn_min_interval;
-                if now < earliest {
-                    Some(earliest - now)
-                } else {
-                    None
-                }
+                st.last_spawn.and_then(|prev| {
+                    let earliest = prev + self.cfg.spawn_min_interval;
+                    (now < earliest).then(|| earliest - now)
+                })
             };
             if let Some(wait) = wait {
                 tokio::time::sleep(wait).await;
             }
-            self.state.lock().unwrap().last_spawn = (self.now)();
+            self.state.lock().unwrap().last_spawn = Some((self.now)());
         }
         // Bound concurrent spawns; queue briefly rather than fail.
         let _sg = self
