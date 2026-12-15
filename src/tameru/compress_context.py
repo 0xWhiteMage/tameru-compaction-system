@@ -17568,15 +17568,18 @@ def _cli_read(stream) -> str:
 
 def _run_cli(args) -> int:
     import sys as _sys
-    # The extract is UTF-8 text. A legacy-codepage stdout (a cp1252 console
-    # or PYTHONIOENCODING) either crashes on unencodable characters or leaks
-    # codepage bytes a UTF-8 reader cannot decode — and escaping non-ASCII
-    # as ``\uXXXX`` corrupts plain-text paths and values, which have no JSON
-    # decoder on the other side. Reconfiguring keeps every emitted byte
-    # valid UTF-8: JSON stays parseable and plain text stays lossless,
-    # while ASCII output is byte-identical either way.
+    # The extract is UTF-8 text. A redirected stdout is a byte stream a
+    # UTF-8 consumer reads, so force UTF-8 there: a legacy-codepage pipe
+    # (PYTHONIOENCODING) would otherwise leak codepage bytes a UTF-8 reader
+    # cannot decode. An interactive terminal keeps its own code page —
+    # forcing UTF-8 there garbles text the terminal could display — and
+    # only needs protection for characters it cannot encode. ASCII output
+    # is byte-identical either way.
     try:
-        _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+        if _sys.stdout.isatty():
+            _sys.stdout.reconfigure(errors="backslashreplace")
+        else:
+            _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     except (AttributeError, OSError, ValueError):
         pass
     if args.context_file == "-":
