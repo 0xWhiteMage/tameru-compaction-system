@@ -7223,10 +7223,14 @@ _ASSERTION_REMAINDER_BOUNDARY_RE = (
 _ASSERTION_REMAINDER_PREDICATE_GUARD = (
     r"(?!"
     + _ASSERTION_FUNC_GAP
-    # A copula glued to ``-`` or a word character is part of a hyphenated
-    # operand (``is-17``), not a predicate: the boundary alone cannot see
-    # the dash, so the guard would suppress a real trailing directive.
-    + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b(?![\w-]))"
+    # A copula glued to a word character or a single ``-`` is part of a
+    # hyphenated operand (``is-17``), not a predicate: the boundary alone
+    # cannot see the dash, so the guard would suppress a real trailing
+    # directive. A paired ``--`` aside (``is--as expected--17``) is
+    # punctuation instead — the copula still marks a predicate there —
+    # while an unpaired ``--`` stays operand-shaped and unsuppressed.
+    + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b"
+    + r"(?![\w]|-(?!-)|--(?![\s\S]*--)))"
     + r")"
 )
 _ASSERTION_REMAINDER_CONJUNCTION_RE = (
