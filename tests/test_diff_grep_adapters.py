@@ -665,6 +665,32 @@ def test_rotated_matches_with_evidence_on_both_readings_stay_verbatim():
     assert res.reason == "unparsed lines; unchanged"
     assert res.text == text
 
+def test_unparsed_grep_rows_are_still_grep_for_detection():
+    # Ambiguous rotation rows keep their grep shape even though their source
+    # location is unresolved: they must count toward detection or comma-bearing
+    # messages get misrouted to the CSV adapter.
+    rows = ["logs/api.log:2025:request,api,INFO,customer_orange"]
+    rows += [
+        f"logs/api.log-2026-11-22:{n}:request,api,INFO,customer_violet"
+        for n in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    assert detect_grep_lines(text)
+    assert detect_format(text) == "grep"
+
+def test_unparsed_grep_rows_preserve_input_through_compress_context():
+    # The verbatim-preserve decision must reach the pipeline: generic scoring
+    # does not know `path-YYYY-MM-DD:N:` semantics and can drop the exact row
+    # the query names.
+    rows = [f"logs/api.log:{n}:request id=r{n} ok" for n in range(1946, 2026)]
+    rows += [
+        f"logs/api.log-2026-11-22:{n}:request id=x{n} ok" for n in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    query = "show logs/api.log-2026-11-22:11"
+    result = compress_context(text, query, ccr=False, citations=False)
+    assert "logs/api.log-2026-11-22:11:request id=x11 ok" in result.compressed_text
+
 def test_cross_group_base_match_does_not_veto_rotated_reading():
     # The base-file match that would evidence the context reading sits in a
     # different `--` group — a separate search — so the same-group rotated

@@ -107,7 +107,7 @@ def adapt_grep_lines(
     if not per_file:
         return None
     if other:
-        return AdapterResult("grep", text, reason="unparsed lines; unchanged")
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 

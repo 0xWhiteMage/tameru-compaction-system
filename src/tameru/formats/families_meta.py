@@ -1642,7 +1642,19 @@ def apply_agent_adapters(
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
         result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (unparsed grep rows): a generic
+            # keep-set could drop a row the query named, so claim the input
+            # and keep every block instead of falling through to scoring.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty

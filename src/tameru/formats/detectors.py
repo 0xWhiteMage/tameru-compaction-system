@@ -245,6 +245,7 @@ def detect_grep_lines(text: str) -> bool:
     rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
+    unresolved: list[str] = []
     if grouped_parsed is not None:
         parsed_input = [parse for _, _, parse in grouped_parsed]
     else:
@@ -256,4 +257,11 @@ def detect_grep_lines(text: str) -> bool:
             ok += 1
             if parsed[0] == "m":
                 real += 1
+        else:
+            unresolved.append(raw)
+    if unresolved and ok / total < 0.70:
+        # A row the ambiguity pass left unresolved still has grep shape —
+        # count it so dated-rotation output is not misrouted to a table
+        # adapter. It never counts as a match: its location is unknown.
+        ok += sum(1 for raw in unresolved if _grep_parse_line(raw) is not None)
     return total >= 2 and real >= 1 and ok / total >= 0.70
