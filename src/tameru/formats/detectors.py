@@ -44,6 +44,15 @@ _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 
 _GROUPED_GREP_MIN_ROWS = 5
 
+# ``[… N matches omitted …]`` is the countable omission marker the grouped
+# renderer writes for dropped match runs (``gap_marker`` output in any other
+# shape is still a marker line, it just carries no verifiable count).
+_GROUPED_GREP_OMISSION_RE = re.compile(r"\[…\s*(\d{1,12})\s+matches?\s+omitted\s*…\]")
+
+# A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
+# cross-file summary the renderer emits instead of per-group headings.
+_GROUPED_GREP_MARKER_LINE_RE = re.compile(r"^\s*\[…[^\]\n]*\bomitted\b[^\]\n]*…\]\s*$")
+
 def _pathish(path: str) -> bool:
     """A file path, not a clock ("12:00:00") or a date ("2026-03-14 12")."""
     if not ("." in path or "/" in path or "\\" in path):
@@ -200,44 +209,78 @@ def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int,
     and the row would be filed under a different file.
 
     Hosts and marker-free adapter output may group matches as a path heading followed by
-    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
-    shape: every line is a heading or row, every heading has rows, and there are enough
-    rows that ordinary indented prose is not mistaken for search output.
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Adapter output can also
+    carry indented ``[…] N matches omitted …]`` markers for dropped runs, and a compact
+    cross-file marker for files that kept no rows at all. Accept the whole shape — every
+    line a heading, row or omission marker, every heading has rows, enough rows that
+    ordinary indented prose is not mistaken for search output — and keep marker
+    accounting apart from the rows: a marker reached while its group still owes matches
+    is that group's own omission (its ``N`` joins the heading's count check); once the
+    group is complete, or before the first heading, the marker summarizes files with no
+    heading and is kept out of every group's rows.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
         return None
-    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    # Each entry: [path, declared count, rows, kept match rows, parsed omissions,
+    # unparsed-marker flag]. ``kept``/``omitted`` track the group's accounted matches
+    # so a marker can be told apart as per-file (count still owed) or cross-file.
+    grouped: list[list] = []
     current_rows: list[re.Match[str]] | None = None
     row_style = None
     for line in lines:
         if not line.strip():
             return None
         row = _GROUPED_GREP_ROW_RE.match(line)
-        if row is not None and current_rows is not None:
+        if row is not None:
+            if current_rows is None:
+                return None
             style = row.group(0).lstrip().startswith("L")
             if row_style is None:
                 row_style = style
             elif row_style != style:
                 return None
             current_rows.append(row)
+            if row.group(2) == ":":
+                grouped[-1][3] += 1
             continue
-        if line[:1].isspace() or line.endswith(":"):
+        if line[:1].isspace():
+            # Indented non-row: an omission marker. Attribute its count to the
+            # current group only while the heading's ``(N matches)`` is still
+            # owed; a marker past that point — or ahead of the first heading —
+            # covers files with no heading of their own.
+            if grouped:
+                entry = grouped[-1]
+                if entry[1] is None or entry[3] + entry[4] < entry[1]:
+                    counted = _GROUPED_GREP_OMISSION_RE.search(line)
+                    if counted is None:
+                        entry[5] = True
+                    else:
+                        entry[4] += int(counted.group(1))
+            continue
+        if line.endswith(":"):
             return None
+        if _GROUPED_GREP_MARKER_LINE_RE.match(line):
+            continue
         heading = _grouped_grep_heading(line)
         if heading is None or (current_rows is not None and not current_rows):
             return None
-        grouped.append((heading[0], heading[1], []))
+        grouped.append([heading[0], heading[1], [], 0, 0, False])
         current_rows = grouped[-1][2]
-    total_rows = sum(len(rows) for _, _, rows in grouped)
-    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+    total_rows = sum(len(entry[2]) for entry in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not entry[2] for entry in grouped):
         return None
 
     out: list[tuple[str, str, tuple[str, str, int, str] | None]] = []
-    for path, count, rows in grouped:
-        match_rows = sum(1 for row in rows if row.group(2) == ":")
-        if count is not None and count != match_rows:
-            return None
+    for path, count, rows, kept, omitted, unparsed in grouped:
+        if count is not None:
+            if unparsed:
+                # A marker without a verifiable ``N matches`` count still means
+                # omissions exist; the kept rows can never exceed the total.
+                if count < kept:
+                    return None
+            elif count != kept + omitted:
+                return None
         for row in rows:
             sep = ":" if row.group(2) == ":" else "-"
             kind = "m" if sep == ":" else "c"

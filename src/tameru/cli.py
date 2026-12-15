@@ -133,6 +133,17 @@ def _run_cli(args) -> int:
     from .core.legacy_ccr import _write_private_atomic
     from .core.pipeline import compress_context
     from .foundation.limits import IndustrialLimits
+    # Redirected stdout is a byte stream a UTF-8 consumer reads: force UTF-8
+    # there so a legacy-codepage pipe (PYTHONIOENCODING) cannot leak bytes a
+    # UTF-8 reader cannot decode. An interactive terminal keeps its own code
+    # page — forcing UTF-8 would garble text it could display — and
+    # ``_cli_stdout_safe`` below escapes only what the terminal cannot
+    # encode.
+    try:
+        if not _sys.stdout.isatty():
+            _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, ValueError):
+        pass
     if args.context_file == "-":
         try:
             ctx = _cli_read(_sys.stdin)
