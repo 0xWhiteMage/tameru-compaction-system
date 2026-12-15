@@ -49,6 +49,7 @@ class AdapterResult:
     kept_records: int = 0
     reason: str = ""
     hit: bool = True  # False: a distinctive query selected nothing (orientation cut only)
+    preserve_input: bool = False  # True: input rows defy safe selection; keep everything
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -1115,11 +1116,13 @@ def adapt_grep_lines(
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths is None:
-            # An ambiguous `path:line` alias cannot pick a file: decline
-            # selective adaptation outright, as ambiguous unbound line
-            # references below already do, instead of silently dropping the
-            # line constraint and reporting an orientation cut as a hit.
-            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
+            # An ambiguous `path:line` alias cannot pick a file: preserve
+            # the input verbatim rather than report an orientation cut
+            # as a hit and let generic scoring drop rows the line
+            # reference named.
+            return AdapterResult(
+                "grep", text, reason="ambiguous line reference; unchanged",
+                preserve_input=True)
         if matched_paths:
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
 
@@ -4813,7 +4816,22 @@ def apply_agent_adapters(
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
         result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (ambiguous grep line
+            # references): a generic keep-set could drop a row the query
+            # named, so claim the input and keep every block instead of
+            # falling through to scoring. ``preserved`` marks this as
+            # verbatim preservation, not a completed reduction.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty

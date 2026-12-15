@@ -717,9 +717,9 @@ def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
 
 def test_flat_ambiguous_path_line_alias_is_declined_not_oriented():
     # `auth.py:25` suffix-matches both `src/auth.py` and `tests/auth.py`, so
-    # the line request is ambiguous: the adapter must decline unchanged
-    # rather than count opening orientation rows as a hit while the
-    # requested line survives in neither file.
+    # the line request is ambiguous: the adapter must preserve the input
+    # verbatim rather than count opening orientation rows as a hit while
+    # the requested line survives in neither file.
     rows = []
     for i in range(1, 31):
         rows.append(f"src/auth.py:{i}:alpha hit")
@@ -728,7 +728,22 @@ def test_flat_ambiguous_path_line_alias_is_declined_not_oriented():
     res = adapt_grep_lines(text, "auth.py:25", gap_marker=None)
     assert res is not None
     assert res.reason == "ambiguous line reference; unchanged"
+    assert res.preserve_input
     assert res.text == text
+
+
+def test_flat_ambiguous_path_line_alias_fails_open_end_to_end():
+    # The preserved outcome must reach compress_context: generic scoring
+    # cannot expand `auth.py:3` into grep rows, so the exact search output
+    # comes back unchanged instead of a narrowed extract.
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:auth handler variant {i} src")
+        rows.append(f"tests/auth.py:{i}:auth handler variant {i} tests")
+    text = "\n".join(rows)
+    result = compress_context(text, "auth.py:3", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
 
 
 def test_flat_unique_alias_line_reference_keeps_the_requested_row():

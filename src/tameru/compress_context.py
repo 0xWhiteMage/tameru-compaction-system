@@ -14374,6 +14374,23 @@ def _apply_cost_gates(
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
 
+    if (
+        not fail_open
+        and adapter_info is not None
+        and adapter_info.get("preserved")
+        and not trust_filtered
+    ):
+        # The adapter preserved its input verbatim because the query
+        # named rows it could not safely select (ambiguous grep line
+        # references): no rows were removed, so any apparent savings is
+        # envelope unwrapping or scoring noise, not compaction. Return
+        # the caller's original bytes unless a safety policy already
+        # forced a change.
+        compressed = caller_text
+        kept = {b["id"] for b in scored}
+        fail_open = True
+        risk = "high"
+        kept_tokens = estimate_tokens(compressed)
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
     # the CCR marker add more tokens than the dropped blocks saved.
