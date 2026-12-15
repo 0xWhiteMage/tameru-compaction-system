@@ -41,6 +41,7 @@ from ..agent_formats import (
     _env_is_sensitive,
     _env_match,
     _grep_parse_line,
+    _GROUPED_GREP_ROW_RE,
     apply_agent_adapters,
     detect_grep_lines,
     detect_test_runner,
@@ -478,6 +479,23 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     }
 
 
+def _grouped_grep_heading_positions(lines: list[str]) -> set[int]:
+    """Indices of ``path  (N matches)``-shaped lines immediately followed by an
+    indented ``N:``/``L<N>:`` row — grouped-grep headings. They are compressor
+    chrome with live provenance, never caller evidence, even when a rotated
+    ``-YYYY-MM-DD`` file name lets the flat parser read the heading as a
+    ``path-N-text`` context record. Adjacency is the classifier: flat grep
+    rows are never followed by indented rows, so a genuine ``path-N-text
+    (N matches)`` record keeps its evidence exemption."""
+    out: set[int] = set()
+    for i, ln in enumerate(lines[:-1]):
+        if _GREP_GROUP_RE.search(strip_ansi(ln)) and _GROUPED_GREP_ROW_RE.match(
+            strip_ansi(lines[i + 1])
+        ):
+            out.add(i)
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -491,10 +509,14 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     span on the same line still strips. A line whose only match is the
     grep regroup header but which parses as a grep match/context record
     (``path-N-text`` has no colon for the body grammar to exclude) is
-    caller evidence, not chrome, and survives."""
+    caller evidence, not chrome, and survives — unless it heads a group of
+    indented rows, in which case it is a grouped-grep heading and counts
+    as chrome like any other."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    for index, ln in enumerate(lines):
         clean = strip_ansi(ln)
         if index in provenanced:
             continue  # a fold whose claim the text supports survives
@@ -506,6 +528,7 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
             )
             or (
                 all(rx is _GREP_GROUP_RE for rx in matched)
+                and index not in grouped_headings
                 and _grep_parse_line(clean) is not None
             )
         ):
@@ -524,7 +547,9 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
         if in_fence is not None:
@@ -558,7 +583,9 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
             # never report failures — so it is kept unless an engine span or
             # a host-declared marker also matched; and a line whose only
             # match is the grep regroup header but which parses as a grep
-            # match/context record is caller evidence, kept the same way.
+            # match/context record is caller evidence, kept the same way —
+            # unless it heads a group of indented rows (a grouped-grep
+            # heading), which is chrome like any other heading.
             if not matched or (
                 (
                     all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -566,6 +593,7 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                 )
                 or (
                     all(rx is _GREP_GROUP_RE for rx in matched)
+                    and index not in grouped_headings
                     and _grep_parse_line(clean) is not None
                 )
             ):

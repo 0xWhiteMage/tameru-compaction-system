@@ -856,3 +856,48 @@ def test_query_bearing_context_row_keeps_its_window_match():
     assert "setup alpha notes" in result.compressed_text
     assert "beta other handler" in result.compressed_text
     assert "epsilon zeta" not in result.compressed_text
+
+
+def test_repeated_compaction_keeps_mixed_grouped_grep_provenance():
+    # A rotated ``-YYYY-MM-DD`` heading flat-parses as a ``path-N-text``
+    # context row, so the artifact-noise exemption used to count only the
+    # ordinary heading: the fraction stayed under the recursion guard, the
+    # ordinary heading stripped, and its indented rows survived without
+    # the path that gives them provenance. Grouped headings are chrome
+    # structurally — indented rows beneath them make the classification —
+    # so both count, the guard no-ops, and a second pass changes nothing.
+    text = "\n".join(
+        [
+            "logs/api.log  (2 matches)",
+            "  5: alpha needle one padding",
+            "  6: alpha needle two padding",
+            "logs/api.log-2026-11-22  (2 matches)",
+            "  5: beta needle three padding",
+            "  6: beta needle four padding",
+        ]
+    )
+    first = compress_context(text, "needle", ccr=False, citations=False)
+    assert first.compressed_text == text
+    second = compress_context(first.compressed_text, "needle", ccr=False, citations=False)
+    assert second.compressed_text == text
+    for heading in ("logs/api.log  (2 matches)", "logs/api.log-2026-11-22  (2 matches)"):
+        assert heading in second.compressed_text
+
+
+def test_window_reinforcement_scales_with_many_context_rows():
+    # One ``--``-less window: every context row is a direct query hit while
+    # the match rows are not, so the keep-set is dense and every window
+    # match needs reinforcing. Collecting the windows first and marking
+    # rows second stays linear; rescanning the window per context row is
+    # quadratic on hostile input. The size makes a quadratic scan
+    # impractical — assert the regrouped output keeps every row rather
+    # than timing the run.
+    rows = []
+    for i in range(1, 20001):
+        rows.append(f"src/big.py:{i}:filler match body {i}")
+        rows.append(f"src/big.py-{i}-needle context body {i}")
+    result = adapt_grep_lines("\n".join(rows), "needle", per_file_cap=100000)
+    assert result is not None
+    assert result.kept_records == 20000
+    assert result.text.count("needle") == 20000
+    assert result.text.count("match body") == 20000

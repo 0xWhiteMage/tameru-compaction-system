@@ -350,14 +350,16 @@ def adapt_grep_lines(
                 # that produced it: pull every match in the same `--`
                 # window so a query-bearing context line cannot survive
                 # while its anchoring match is replaced by an omission
-                # marker. Never crosses a window boundary.
-                window_matches: dict[int, list[int]] = {}
-                for j, r in enumerate(recs):
-                    if r.kind == "m":
-                        window_matches.setdefault(r.group, []).append(j)
-                for i, r in enumerate(recs):
-                    if keep[i] and r.kind == "c":
-                        for j in window_matches.get(r.group, ()):
+                # marker. Never crosses a window boundary. Two passes keep
+                # this O(rows): collect the windows a kept context row
+                # anchors, then mark their matches — rescanning every match
+                # per context row is quadratic on hostile input.
+                reinforced = {
+                    r.group for i, r in enumerate(recs) if keep[i] and r.kind == "c"
+                }
+                if reinforced:
+                    for j, r in enumerate(recs):
+                        if r.kind == "m" and r.group in reinforced:
                             keep[j] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
