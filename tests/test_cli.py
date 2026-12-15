@@ -151,6 +151,11 @@ def test_cli_escapes_unencodable_stdout_characters(monkeypatch):
         "from tameru.cli import main; raise SystemExit(main())",
         ["-", "auth.py:3", "--no-ccr", "--no-citations"],
         input=envelope,
+        # Decode the child's stdout as UTF-8 like a Linux host does: a
+        # codepage-high byte the writer could encode still breaks UTF-8
+        # readers, so this fails on every platform when the fallback
+        # leaks one.
+        encoding="utf-8",
     )
     assert done.returncode == 0, done.stderr
     assert "Traceback" not in done.stderr
