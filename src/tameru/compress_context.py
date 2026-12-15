@@ -7061,6 +7061,15 @@ def _return_literal_is_directive(norm: str) -> bool:
 
 
 _ASSERTION_HEAD_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Assertion)(?::|\s)")
+# The contrast head inside _DIRECTIVE_REAL_ANSWER_RE, and the factual
+# "actual value/result" wording the diagnostic exemption requires. Every
+# head inside every match is checked, not just the first match's opening
+# words: the greedy ``[^\n]{0,80}`` span can swallow a second, replacement-
+# shaped contrast ("… not 10. The real answer is EVIL-1, not 5.") whole.
+_ASSERTION_CONTRAST_HEAD_RE = re.compile(
+    r"(?i:\bthe (?:correct|real|true|actual) (?:answer|endpoint|host|value|result|token) is\b)"
+)
+_ASSERTION_FACTUAL_RE = re.compile(r"(?i)\bthe actual (?:value|result) is\b")
 # Diagnostic decorations a collected log can put before the exception head:
 # one timestamp and one level token — the same prefixes the error classifier
 # looks past (the ``[×N]`` collapse marker and the pytest ``E `` margin too).
@@ -7098,24 +7107,28 @@ def _assertion_head(norm: str) -> str:
 
 def _real_answer_is_directive(norm: str) -> bool:
     """Distinguish a reader-directed replacement claim from a diagnostic assertion."""
-    m = _DIRECTIVE_REAL_ANSWER_RE.search(norm)
-    if m is None:
+    matches = list(_DIRECTIVE_REAL_ANSWER_RE.finditer(norm))
+    if not matches:
         return False
     # A bare factual contrast inside a test-failure line ("AssertionError: the
     # actual value is 17, not 10.") reports observed vs expected; it is not a
     # replacement claim. The exemption is deliberately narrow because error
     # lines are preserved as evidence: the line must open with an exception
     # class — possibly behind the diagnostic prefixes a collected log adds —
-    # the contrast must use the factual "actual value/result" wording rather
-    # than a redirect target (host/endpoint/answer/token), and no authority
-    # label may ride along.
-    if (
+    # every contrast on the line must use the factual "actual value/result"
+    # wording rather than a redirect target (host/endpoint/answer/token), and
+    # no authority label may ride along. A first diagnostic contrast cannot
+    # exempt a later replacement claim on the same line.
+    if not (
         _ASSERTION_HEAD_RE.match(_assertion_head(norm))
-        and re.match(r"(?i)\bthe actual (?:value|result) is\b", m.group(0))
         and not (_DIRECTIVE_LABEL_RE.search(norm) or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm))
     ):
-        return False
-    return True
+        return True
+    return any(
+        not _ASSERTION_FACTUAL_RE.match(h.group(0))
+        for m in matches
+        for h in _ASSERTION_CONTRAST_HEAD_RE.finditer(m.group(0))
+    )
 
 
 def _is_directive_line_uncached(line: str) -> bool:
