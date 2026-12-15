@@ -243,7 +243,10 @@ class _GroupedGrepEntry:
 
 def _grouped_rows_follow(lines: list[str], start: int) -> bool:
     """An indented match/context row appears before the next top-level line."""
-    for nxt in lines[start:]:
+    # Index walk, not ``lines[start:]``: a slice copies a reference per
+    # remaining line, so marker-dense extracts paid quadratic lookahead.
+    for index in range(start, len(lines)):
+        nxt = lines[index]
         if not nxt.strip() or not nxt[:1].isspace():
             return False
         if _GROUPED_GREP_ROW_RE.match(nxt) is not None:
