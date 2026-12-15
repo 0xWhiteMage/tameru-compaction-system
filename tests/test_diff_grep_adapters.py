@@ -746,6 +746,34 @@ def test_flat_ambiguous_path_line_alias_fails_open_end_to_end():
     assert result.compressed_text == text
 
 
+def test_auto_ladder_does_not_summarise_a_preserved_grep_result(monkeypatch):
+    # strategy="auto" treats the preserved fail-open verdict as terminal:
+    # a summary that drops ambiguous row contents would report success
+    # while losing the evidence the query named, so the summariser must
+    # never run and the original output comes back unchanged.
+    import tameru.compress_context as compress_context_module
+
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:auth handler variant {i} src")
+        rows.append(f"tests/auth.py:{i}:auth handler variant {i} tests")
+    text = "\n".join(rows)
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "short summary"
+
+    monkeypatch.setattr(compress_context_module, "_summarise_with_llm", spy)
+    result = compress_context(
+        text, "auth.py:3", strategy="auto", ccr=False, citations=False,
+        summary_endpoint="http://127.0.0.1:1/", summary_timeout=0.2,
+    )
+    assert calls == []
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_flat_unique_alias_line_reference_keeps_the_requested_row():
     rows = [f"src/auth.py:{i}:alpha hit" for i in range(1, 31)]
     res = adapt_grep_lines("\n".join(rows), "auth.py:25", gap_marker=None)

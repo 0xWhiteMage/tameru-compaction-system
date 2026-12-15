@@ -14341,6 +14341,9 @@ def _apply_cost_gates(
     savings_gate,
     scored,
     source_pin_texts,
+    tool_payload=None,
+    tool_meta_line="",
+    tool_inner_text="",
     body_empty=False,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
@@ -14374,6 +14377,7 @@ def _apply_cost_gates(
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
 
+    screened_preserved = False
     if (
         not fail_open
         and adapter_info is not None
@@ -14385,8 +14389,22 @@ def _apply_cost_gates(
         # references): no rows were removed, so any apparent savings is
         # envelope unwrapping or scoring noise, not compaction. Return
         # the caller's original bytes unless a safety policy already
-        # forced a change.
-        compressed = caller_text
+        # forced a change; the screened-metadata transform applies only
+        # when a meta field was actually withheld, and it re-emits the
+        # sanitized payload body rather than the raw decoded inner.
+        if (
+            tool_payload is not None
+            and tool_payload.wrapped
+            and tool_payload.meta
+            and any(
+                _tool_meta_value_is_directive(value)
+                for value in tool_payload.meta.values()
+            )
+        ):
+            compressed = tool_meta_line + tool_inner_text
+            screened_preserved = True
+        else:
+            compressed = caller_text
         kept = {b["id"] for b in scored}
         fail_open = True
         risk = "high"
@@ -14454,7 +14472,12 @@ def _apply_cost_gates(
         recall = 0.0
         kept_tokens = estimate_tokens(compressed)
 
-    if fail_open and compressed != caller_text and not trust_filtered:
+    if (
+        fail_open
+        and compressed != caller_text
+        and not trust_filtered
+        and not screened_preserved
+    ):
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
     return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
@@ -15215,6 +15238,12 @@ def _compress_auto_ladder(
     )
     base = compress_context(caller_text, query_as_given, strategy="extract", **ladder_kwargs)
     if not base.fail_open:
+        return base
+    if ((base.receipt or {}).get("adapter") or {}).get("preserved"):
+        # Verbatim preservation is terminal, not a failed reduction: the
+        # adapter already decided every row must survive (ambiguous grep
+        # line references), so a summary that drops row contents would
+        # report success while losing the evidence the query named.
         return base
     return compress_context(
         caller_text,
@@ -16067,6 +16096,10 @@ def _compress_context_impl(
     # v1.4.0 (E5): diff and grep/rg output get their own adapters (whole hunks,
     # grouped matches) ahead of generic segmentation. The adapter's output is
     # the selection: scoring below must not undo it (see `adapter_info`).
+    # ``tool_inner_text`` snapshots the sanitized payload body the adapter
+    # sees: a preserved decline inside a JSON envelope re-emits this screened
+    # body, never the raw decoded inner.
+    tool_inner_text = text
     text, adapter_info = _select_format_adapter(
         adapter_gap=adapter_gap, caller_text=caller_text, content_hint=content_hint,
         industrial=industrial, payload_industrial=payload_industrial, query=gated_query,
@@ -16394,6 +16427,8 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
+        tool_payload=tool_payload, tool_meta_line=tool_meta_line,
+        tool_inner_text=tool_inner_text,
         body_empty=body_empty,
     )
 
