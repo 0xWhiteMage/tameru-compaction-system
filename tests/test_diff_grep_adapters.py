@@ -1133,7 +1133,10 @@ def test_adapt_keeps_prior_marker_at_its_original_gap():
     prior = res.text.index("[… 21 matches omitted …]")
     last_kept = res.text.index("L5: r5")
     new_marker = res.text.index("[… 4 matches omitted …]")
-    assert last_kept < prior < new_marker
+    # The trailing claim followed every original row — including the ones
+    # this pass now drops — so it emits after their omission marker, not
+    # ahead of rows it originally came after.
+    assert last_kept < new_marker < prior
     # And the marker did not jump to the top of the group.
     assert res.text.index("src/a.py") < res.text.index("L1: r1") < prior
 
@@ -1238,3 +1241,32 @@ def test_cross_run_inline_compares_prior_markers_on_both_sides():
     assert "src/other.py  (4 matches)" in res.text
     assert "  L1: x" in res.text
     assert "  L4: o4" in res.text
+
+
+def test_prior_marker_stays_at_row_position_when_run_inlines():
+    # A prior omission marker anchored inside a dropped span must keep its
+    # row position when ``flush`` inlines those rows: emitting it before
+    # the buffered rows would claim omissions ahead of lines that
+    # originally preceded it.
+    class _WideMarker:
+        inline_short = True
+
+        def __call__(self, omitted, total):
+            return "M" * 70
+
+    text = (
+        "src/a.py  (10 matches)\n"
+        "  L1: r1\n  L2: r2\n  L3: r3\n  L4: r4\n  L5: r5\n"
+        "  [… 2 matches omitted …]\n"
+        "  L6: r6\n  L7: r7\n  L8: r8\n"
+    )
+    res = adapt_grep_lines(text, "r8", gap_marker=_WideMarker(), per_file_cap=10)
+    assert res is not None
+    assert res.text.index("L5: r5") < res.text.index("[… 2 matches omitted …]")
+    assert res.text.index("[… 2 matches omitted …]") < res.text.index("L6: r6")
+    # Without inlining the prior claim still survives beside this pass's
+    # own omission marker inside the same gap.
+    res2 = adapt_grep_lines(text, "r8", per_file_cap=10)
+    assert res2 is not None
+    assert "[… 7 matches omitted …]" in res2.text
+    assert "[… 2 matches omitted …]" in res2.text
