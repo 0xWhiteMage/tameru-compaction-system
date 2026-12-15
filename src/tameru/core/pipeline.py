@@ -1843,9 +1843,12 @@ def _preserved_tool_envelope(
     not a bypass. Screening runs per string value before serialization, so
     structural JSON delimiters and metadata keys are never rewritten;
     benign values keep their full length because the envelope is the
-    caller's tool result, not a summary line. The rewrite uses an
-    ASCII-escaping serializer so escaped lone surrogates in metadata cannot
-    emit an unencodable raw code point. ``fallback`` (the screened meta
+    caller's tool result, not a summary line. When the payload itself
+    needed no transformation the caller's original string (line endings
+    and non-ASCII text included) is re-emitted rather than the normalized
+    snapshot. Serialization keeps ordinary Unicode compact and re-escapes
+    only lone surrogates, so the CLI never receives an unencodable string
+    or a serialization-only size increase. ``fallback`` (the screened meta
     line plus sanitized payload body) covers the case where the original
     object cannot be rebuilt.
     """
@@ -1876,16 +1879,37 @@ def _preserved_tool_envelope(
             return [screen(item) for item in value]
         return value
 
+    payload_value = parsed.get(field)
+    if (
+        isinstance(payload_value, str)
+        and payload_value == strip_ansi(payload_value)
+        and _norm_newlines(payload_value) == inner_text
+    ):
+        # Only sibling metadata needed screening — the payload itself is
+        # the sanitized snapshot of the caller's original string, so
+        # re-emit that original: its CRLF endings and non-ASCII text
+        # survive byte-faithfully instead of the normalized copy.
+        payload_out = payload_value
+    else:
+        payload_out = inner_text
     try:
         out = {
-            key: inner_text if key == field else screen(value)
+            key: payload_out if key == field else screen(value)
             for key, value in parsed.items()
         }
     except RecursionError:
         return fallback
     if not changed:
         return caller_text
-    return json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+    serialized = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        # ensure_ascii=False keeps ordinary Unicode compact but emits lone
+        # surrogates raw; backslashreplace re-escapes exactly those as
+        # \uXXXX so the re-emitted object stays UTF-8 encodable.
+        serialized = serialized.encode("utf-8", "backslashreplace").decode("utf-8")
+    return serialized
 
 
 _DERIVE_MIN_TERMS = 3
