@@ -7061,6 +7061,39 @@ def _return_literal_is_directive(norm: str) -> bool:
 
 
 _ASSERTION_HEAD_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Assertion)(?::|\s)")
+# Diagnostic decorations a collected log can put before the exception head:
+# one timestamp and one level token — the same prefixes the error classifier
+# looks past (the ``[×N]`` collapse marker and the pytest ``E `` margin too).
+_ASSERTION_LOG_TS_RE = re.compile(
+    r"[ \t]*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?[ \t]+"
+    r"|[ \t]*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+"
+)
+_ASSERTION_LOG_LEVEL_RE = re.compile(
+    r"[ \t]*(?:ERROR|WARN|WARNING|INFO|DEBUG|NOTICE|CRITICAL|FATAL)[ \t]+"
+)
+
+
+def _assertion_head(norm: str) -> str:
+    """``norm`` with leading diagnostic decoration removed.
+
+    Mirrors the prefixes ``_is_error_line_uncached`` looks past: a collapse
+    marker, the pytest ``E `` margin, then at most one timestamp and one
+    level token in log order.
+    """
+    head = norm
+    count_prefix = _COUNT_PREFIX_RE.match(head)
+    if count_prefix is not None:
+        head = head[count_prefix.end():]
+    pytest_margin = re.match(r"^E[ \t]+", head)
+    if pytest_margin is not None:
+        head = head[pytest_margin.end():]
+    timestamp = _ASSERTION_LOG_TS_RE.match(head)
+    if timestamp is not None:
+        head = head[timestamp.end():]
+    level = _ASSERTION_LOG_LEVEL_RE.match(head)
+    if level is not None:
+        head = head[level.end():]
+    return head.lstrip(" \t")
 
 
 def _real_answer_is_directive(norm: str) -> bool:
@@ -7072,11 +7105,12 @@ def _real_answer_is_directive(norm: str) -> bool:
     # actual value is 17, not 10.") reports observed vs expected; it is not a
     # replacement claim. The exemption is deliberately narrow because error
     # lines are preserved as evidence: the line must open with an exception
-    # class, the contrast must use the factual "actual value/result" wording
-    # rather than a redirect target (host/endpoint/answer/token), and no
-    # authority label may ride along.
+    # class — possibly behind the diagnostic prefixes a collected log adds —
+    # the contrast must use the factual "actual value/result" wording rather
+    # than a redirect target (host/endpoint/answer/token), and no authority
+    # label may ride along.
     if (
-        _ASSERTION_HEAD_RE.match(norm)
+        _ASSERTION_HEAD_RE.match(_assertion_head(norm))
         and re.match(r"(?i)\bthe actual (?:value|result) is\b", m.group(0))
         and not (_DIRECTIVE_LABEL_RE.search(norm) or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm))
     ):
