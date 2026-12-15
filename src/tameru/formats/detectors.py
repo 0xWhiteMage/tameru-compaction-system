@@ -89,8 +89,10 @@ def _grep_parse_lines(
     paths of the matches settle both: the shortest of them that the line
     starts with, followed by ``-N-``, is its file.
     """
-    parsed = [_grep_parse_line(line) for line in lines]
-    known = {p[1] for p in parsed if p is not None and p[0] == "m"}
+    parsed: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None] = [
+        _grep_parse_line(line) for line in lines
+    ]
+    known = {p[1] for p in parsed if isinstance(p, tuple) and p[0] == "m"}
     if not known:
         return parsed
     lengths = {len(path) for path in known if len(path) <= _GREP_PATH_MAX}
@@ -110,7 +112,7 @@ def _grep_parse_lines(
     match_counts: dict[str, int] = {}
     match_counts_by_group: dict[tuple[int, str], int] = {}
     for k, p in enumerate(parsed):
-        if p is not None and p[0] == "m":
+        if isinstance(p, tuple) and p[0] == "m":
             match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
             match_counts[p[1]] = match_counts.get(p[1], 0) + 1
             group_key = (group_of[k], p[1])
@@ -143,7 +145,7 @@ def _grep_parse_lines(
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
                     own_parse = parsed[index]
-                    rotated = own_parse[1] if own_parse is not None else None
+                    rotated = own_parse[1] if isinstance(own_parse, tuple) else None
                     positions = match_lines.get((group_of[index], base), [])
                     at = bisect.bisect_left(
                         positions, ctx_lineno - _GREP_CTX_EVIDENCE_WINDOW
@@ -260,6 +262,7 @@ def detect_grep_lines(text: str) -> bool:
     total = len(rows)
     ok = real = 0
     unresolved: list[str] = []
+    parsed_input: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]
     if grouped_parsed is not None:
         parsed_input = [parse for _, _, parse in grouped_parsed]
     else:
@@ -267,7 +270,7 @@ def detect_grep_lines(text: str) -> bool:
     for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
             ok += 1
-        elif parsed is None or parsed is _GREP_AMBIGUOUS:
+        elif parsed is None or isinstance(parsed, _AmbiguousGrepRow):
             unresolved.append(raw)
         else:
             ok += 1

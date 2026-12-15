@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .detectors import _GREP_AMBIGUOUS, _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
+from .detectors import _AmbiguousGrepRow, _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
 from .diff import AdapterResult, GapMarker, _Matcher, _marker, _matcher_for, _plural
 
 def _inlines(gap_marker: GapMarker | None, marker: str, dropped: str) -> bool:
@@ -80,6 +80,7 @@ def adapt_grep_lines(
     original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
     grouped_path = None
     grouped_lineno = 0
+    parsed_rows: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]
     if grouped_parsed is not None:
         parsed_rows = [parse for _, _, parse in grouped_parsed]
     else:
@@ -90,7 +91,7 @@ def adapt_grep_lines(
         if raw == "--":
             group += 1
             continue
-        if parsed is _GREP_AMBIGUOUS:
+        if isinstance(parsed, _AmbiguousGrepRow):
             ambiguous.append(raw)
             continue
         if parsed is None:

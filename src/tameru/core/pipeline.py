@@ -4166,6 +4166,8 @@ def _apply_cost_gates(
     savings_gate: Any,
     scored: Any,
     source_pin_texts: Any,
+    tool_payload: Any=None,
+    tool_meta_line: Any="",
     body_empty: Any=False) -> Any:
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
     # An empty extract is the worst possible outcome: the agent is handed
@@ -4197,6 +4199,7 @@ def _apply_cost_gates(
         recall = 0.0
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
+    screened_preserved = False
 
     if (
         not fail_open
@@ -4204,12 +4207,18 @@ def _apply_cost_gates(
         and adapter_info.get("preserved")
         and not trust_filtered
     ):
-        # The adapter preserved its input verbatim: no rows were removed,
+        # The adapter preserved its payload verbatim: no rows were removed,
         # so unwrapping a tool envelope must not pass as savings — the
-        # char-count drop is JSON unescaping, not compaction. Return the
-        # caller's original bytes, envelope and non-scalar metadata
-        # included, unless a safety policy already forced a change.
-        compressed = caller_text
+        # char-count drop is JSON unescaping, not compaction. Decline
+        # compaction but keep the screened metadata transformation: the
+        # caller's raw envelope would restore directive-shaped field
+        # values that ``_bounded_tool_meta`` withheld, and fail-open must
+        # not undo a safety transformation.
+        if tool_payload is not None and tool_payload.wrapped:
+            compressed = tool_meta_line + tool_payload.inner
+            screened_preserved = True
+        else:
+            compressed = caller_text
         kept = {b["id"] for b in scored}
         fail_open = True
         risk = "high"
@@ -4277,7 +4286,12 @@ def _apply_cost_gates(
         recall = 0.0
         kept_tokens = estimate_tokens(compressed)
 
-    if fail_open and compressed != caller_text and not trust_filtered:
+    if (
+        fail_open
+        and compressed != caller_text
+        and not trust_filtered
+        and not screened_preserved
+    ):
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
     return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
@@ -6316,6 +6330,7 @@ def _compress_context_impl(
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
+        tool_payload=tool_payload, tool_meta_line=tool_meta_line,
         body_empty=body_empty,
     )
 
