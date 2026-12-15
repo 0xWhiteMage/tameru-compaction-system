@@ -562,9 +562,12 @@ def _grouped_grep_cross_marker_positions(lines: list[str], headings: set[int]) -
     # Boundary kinds for the anchor scans. Transparent lines — blanks and
     # top-level ``[…] … omitted …]`` summaries that are not headings — are
     # skipped; each scan stops at the first real line. A heading anchors in
-    # both directions, indented group content anchors only the backward scan
+    # both directions, indented GROUP CONTENT anchors only the backward scan
     # (forward it ends the lookahead, which is what tells a summary from a
-    # bracketed path heading), and any other top-level line ends both.
+    # bracketed path heading), and any other line ends both. Group content
+    # means grep rows and ``[…]`` omission markers, not arbitrary indented
+    # prose: unrelated indented text in mixed output must not anchor an old
+    # summary into the new extract.
     _TRANSPARENT, _HEADING, _INDENTED, _OTHER = range(4)
     kinds = [0] * total
     for i, probe in enumerate(probes):
@@ -573,7 +576,12 @@ def _grouped_grep_cross_marker_positions(lines: list[str], headings: set[int]) -
         elif i in headings:
             kinds[i] = _HEADING
         elif probe[:1].isspace():
-            kinds[i] = _INDENTED
+            kinds[i] = (
+                _INDENTED
+                if _GROUPED_GREP_ROW_RE.match(probe)
+                or _ARTIFACT_NOISE_RES[0].match(probe)
+                else _OTHER
+            )
         elif _ARTIFACT_NOISE_RES[0].match(probe) is not None:
             kinds[i] = _TRANSPARENT
         else:
@@ -610,9 +618,9 @@ def _grouped_grep_cross_marker_positions(lines: list[str], headings: set[int]) -
                 break
         if rows_below:
             continue
-        # Anchor: group content (any indented line — rows and markers of
-        # every dot/bracket shape) or a heading reachable past other
-        # top-level summaries, in either direction.
+        # Anchor: group content (indented rows and ``[…]`` markers) or a
+        # heading reachable past other top-level summaries, in either
+        # direction the original scans allowed.
         anchored = False
         j = prev_real[i]
         if j >= 0 and kinds[j] in (_HEADING, _INDENTED):

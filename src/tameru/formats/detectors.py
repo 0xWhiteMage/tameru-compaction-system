@@ -71,6 +71,14 @@ _GROUPED_GREP_ANY_MARKER_RE = re.compile(
     r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
     + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
+# The generic renderer's bare gap — ``[…]`` with nothing inside — carries no
+# count but still marks elided content. The sparse strip preserves it beside
+# group structure, so the parser must read it as an uncounted marker claim
+# rather than fail the whole grouped parse into generic scoring, which can
+# re-file the kept rows under the wrong file.
+_GROUPED_GREP_BARE_MARKER_RE = re.compile(
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
+)
 
 def _pathish(path: str) -> bool:
     """A file path, not a clock ("12:00:00") or a date ("2026-03-14 12")."""
@@ -311,8 +319,16 @@ def _grouped_grep_parsed(
             # dropping caller text. With groups already open the flag lets
             # the adapter preserve the extract verbatim: declining to
             # generic scoring would drop the rows a file:line query named.
-            if not _GROUPED_GREP_ANY_MARKER_RE.search(line):
-                if meta is not None and grouped:
+            # The flag waits for the first numbered row: a path heading
+            # over indented source text (``rg --heading --no-line-number``,
+            # a filename introducing prose) has no grep rows at all, so
+            # generic scoring — not verbatim preservation — is the honest
+            # fallback there.
+            if not (
+                _GROUPED_GREP_ANY_MARKER_RE.search(line)
+                or _GROUPED_GREP_BARE_MARKER_RE.match(line)
+            ):
+                if meta is not None and any(entry.rows for entry in grouped):
                     meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
@@ -335,7 +351,10 @@ def _grouped_grep_parsed(
         if line.endswith(":"):
             return None
         if (
-            _GROUPED_GREP_ANY_MARKER_RE.match(line) is not None
+            (
+                _GROUPED_GREP_ANY_MARKER_RE.match(line) is not None
+                or _GROUPED_GREP_BARE_MARKER_RE.match(line) is not None
+            )
             and not _grouped_rows_follow(lines, index + 1)
         ):
             # A whole-line ``[… … omitted …]`` summary with no rows beneath
