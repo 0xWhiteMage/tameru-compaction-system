@@ -860,3 +860,101 @@ def test_sparse_strip_keeps_grouped_omission_markers():
     # Forged-marker neutralization rewrites the brackets; the omission count
     # itself must still be readable next to its heading.
     assert result.compressed_text.count("29 matches omitted") == 2
+
+
+def test_sparse_strip_keeps_heading_with_a_leading_omission_marker():
+    # The renderer emits a group's omission marker before its first kept
+    # row when the head of the file's matches was dropped. The heading
+    # classifier used to require a numbered row immediately after the
+    # heading, so heading and marker stripped while the rows survived —
+    # and the second file's rows then read as part of the first file's
+    # group. The classifier now looks past leading indented markers, and
+    # the strip keeps heading, marker and rows together.
+    rows = []
+    for path, tag in (("logs/api.log", "alpha"), ("logs/worker.log", "beta")):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  [… 22 matches omitted …]")
+        rows.append(f"  L101: checkout {tag} one kept")
+        rows.append(f"  L102: checkout {tag} two kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    result = compress_context("\n".join(rows) + "\n" + filler, "checkout", ccr=False, citations=False)
+    assert not result.fail_open
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in result.compressed_text
+    # Forged-marker neutralization rewrites the brackets; the omission
+    # count itself must still be readable next to its heading.
+    assert result.compressed_text.count("22 matches omitted") == 2
+    api = result.compressed_text.index("logs/api.log  (30 matches)")
+    worker = result.compressed_text.index("logs/worker.log  (30 matches)")
+    alpha = result.compressed_text.index("L101: checkout alpha one kept")
+    beta = result.compressed_text.index("L101: checkout beta one kept")
+    assert api < alpha < worker < beta
+
+
+def _marked_three_group_extract() -> str:
+    rows = []
+    for f, tag in (("src/a.py", "alpha"), ("src/b.py", "beta"), ("src/c.py", "gamma")):
+        rows.append(f"{f}  (30 matches)")
+        for i in range(1, 21):
+            body = f"checkout step {i} {tag}" + (" failed" if 13 <= i <= 20 else "") + " tail"
+            rows.append(f"  L{i}: {body}")
+        rows.append("  [… 10 matches omitted …]")
+    return "\n".join(rows)
+
+
+def test_marked_grouped_extract_keeps_headings_with_their_rows():
+    # Retained ``[…]`` omission markers used to make the grouped parser
+    # decline the whole extract, after which generic block scoring could
+    # keep a file's rows but drop its heading — the rows then read as
+    # another file's output. The parser now reads markers as chrome, so
+    # every surviving group keeps its heading and its own rows.
+    result = compress_context(
+        _marked_three_group_extract(), "checkout failed", ccr=False, citations=False
+    )
+    assert not result.fail_open
+    for f, tag in (("src/a.py", "alpha"), ("src/b.py", "beta"), ("src/c.py", "gamma")):
+        heading = result.compressed_text.index(f"{f}  (")
+        first_failed = result.compressed_text.index(f"L13: checkout step 13 {tag} failed tail")
+        # The file's matching rows sit after its own heading and before the
+        # next file's heading — never orphaned under a sibling's group.
+        next_heading = result.compressed_text.find("src/", heading + 1)
+        later = [
+            result.compressed_text.index(f"src/{name}  (")
+            for name in ("a.py", "b.py", "c.py")
+            if result.compressed_text.find(f"src/{name}  (") > heading
+        ]
+        boundary = min(later) if later else len(result.compressed_text)
+        assert heading < first_failed < boundary
+
+
+def test_grouped_extract_with_cross_file_marker_keeps_requested_row():
+    # A grouped refeed can leave an indented ``[…] N matches omitted …]``
+    # marker between groups for files whose rows were all omitted. The
+    # grouped parser used to reject that line, so the whole extract fell
+    # back to generic scoring — which could drop the requested ``path:line``
+    # row and leave another file's rows under the surviving heading. The
+    # parser now reads marker lines as chrome: per-file markers join their
+    # heading's count, cross-file markers stay unattributed.
+    rows = []
+    for path, tag in (("src/one.py", "alpha"), ("src/two.py", "beta"), ("src/three.py", "gamma")):
+        for i in range(1, 10):
+            hit = " needle " if path != "src/two.py" else " plain "
+            rows.append(f"{path}:{i * 10}:step {tag} {i}{hit}done")
+    grouped_once = adapt_grep_lines("\n".join(rows), "needle", gap_marker=None)
+    assert grouped_once is not None
+    grouped_twice = adapt_grep_lines(grouped_once.text, "needle", gap_marker=None)
+    assert grouped_twice is not None
+    extract = grouped_twice.text if hasattr(grouped_twice, "text") else grouped_twice
+    # Sanity: the middle file kept no rows, so its matches ride a cross-file
+    # marker between the two surviving groups.
+    assert "[… 8 matches omitted …]" in extract
+    result = compress_context(extract, "src/one.py:20", ccr=False, citations=False)
+    assert not result.fail_open
+    assert "src/one.py  (9 matches)" in result.compressed_text
+    one = result.compressed_text.index("src/one.py  (9 matches)")
+    row = result.compressed_text.index("L20: step alpha 2 needle done")
+    # The requested row must sit under its own file's heading — not orphaned
+    # beneath another file's group or dropped by generic scoring.
+    assert one < row
+    three = result.compressed_text.find("src/three.py")
+    assert three == -1 or row < three
