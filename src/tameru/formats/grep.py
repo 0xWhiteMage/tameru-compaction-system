@@ -125,9 +125,18 @@ def adapt_grep_lines(
     # them forward so a second compaction neither shrinks ``(N matches)`` below
     # what grep reported nor drops the omission claims themselves.
     prior_groups: dict[str, tuple[int | None, int, bool, list[tuple[int, str]]]] = {}
-    prior_cross: list[str] = []
+    prior_cross: list[tuple[int, str]] = []
     if grouped is not None:
-        for _path, _declared, _omitted, _unparsed, _markers in grouped_meta.get("groups", ()):
+        _prior_meta = grouped_meta.get("groups", ())
+        _prior_paths = [entry[0] for entry in _prior_meta]
+        if len(_prior_paths) != len(set(_prior_paths)):
+            # Two headings for one path would merge their rows under the
+            # last heading's totals and markers, and separate searches can
+            # overlap so summing totals would lie. Fail open verbatim.
+            return AdapterResult(
+                "grep", text, reason="repeated file headings; unchanged", preserve_input=True
+            )
+        for _path, _declared, _omitted, _unparsed, _markers in _prior_meta:
             prior_groups[_path] = (_declared, _omitted, _unparsed, _markers)
         prior_cross = list(grouped_meta.get("cross", ()))
     # Ordinary unparsed rows (diagnostics such as `grep: path: Permission
@@ -319,6 +328,20 @@ def adapt_grep_lines(
         compact_matches = 0
         compact_chars = 0
         compact_prior: list[str] = []
+        # Prior cross-file markers record how many groups preceded them;
+        # drain them into ``out`` at that boundary among the groups this
+        # pass keeps instead of trailing the whole extract.
+        prior_cross_seq = sorted(prior_cross, key=lambda item: item[0])
+        prior_cross_i = 0
+
+        def drain_prior_cross(upto: int) -> None:
+            nonlocal prior_cross_i
+            while (
+                prior_cross_i < len(prior_cross_seq)
+                and prior_cross_seq[prior_cross_i][0] <= upto
+            ):
+                out.append(prior_cross_seq[prior_cross_i][1])
+                prior_cross_i += 1
 
         def flush_cross() -> None:
             nonlocal cross, cross_groups, cross_show_marker, cross_emitted
@@ -345,7 +368,20 @@ def adapt_grep_lines(
                         for p, n_m, plines, glines in cross_groups
                         for line in (heading(p, n_m), *plines, *glines)
                     )
-                    if cross_groups and _inlines(gap_marker, marker, verbatim):
+                    # Both candidates pay for the prior markers they carry:
+                    # the shared marker plus every group's prior lines vs the
+                    # verbatim headings, rows and prior lines. Comparing the
+                    # bare marker would inline a run whose real replacement
+                    # costs more than what it drops.
+                    marker_run = "\n".join(
+                        [marker]
+                        + [
+                            line
+                            for _p, _n_m, plines, _glines in cross_groups
+                            for line in plines
+                        ]
+                    )
+                    if cross_groups and _inlines(gap_marker, marker_run, verbatim):
                         for p, n_m, plines, glines in cross_groups:
                             out.append(heading(p, n_m))
                             out.extend(plines)
@@ -361,7 +397,7 @@ def adapt_grep_lines(
             cross_show_marker = False
 
         compact_insert_at: int | None = None
-        for path, recs in per_file.items():
+        for group_index, (path, recs) in enumerate(per_file.items()):
             matches = [i for i, r in enumerate(recs) if r.kind == "m"]
             keep = [True] * len(recs)
             if not keep_all:
@@ -440,11 +476,13 @@ def adapt_grep_lines(
                 cross_show_marker = True
                 continue
             if gap_marker is not None and not any(keep):
+                drain_prior_cross(group_index)
                 out.append(heading(path, len(matches)))
                 out.extend(prior_markers(path))
                 cross.extend(recs)
                 continue
             flush_cross()
+            drain_prior_cross(group_index)
             out.append(heading(path, len(matches)))
             pending_prior = prior_marker_seq(path)
             prior_i = 0
@@ -488,6 +526,7 @@ def adapt_grep_lines(
                 prior_i += 1
             flush()
         flush_cross()
+        drain_prior_cross(len(per_file))
         if compact_cross and compact_matches:
             default = f"[… {_plural(compact_matches, 'match')} omitted …]"
             marker = _marker(gap_marker, compact_chars, len(text), default, "matches")
@@ -496,7 +535,6 @@ def adapt_grep_lines(
                 out.extend(tail)
             else:
                 out[compact_insert_at:compact_insert_at] = tail
-        out.extend(prior_cross)
         out.extend(other)
         rendered = "\n".join(out)
         if not compact_cross and cross_emitted and len(rendered) >= len(text):

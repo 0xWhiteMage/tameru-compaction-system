@@ -67,9 +67,13 @@ _GROUPED_GREP_ANY_MARKER_RE = re.compile(
 )
 
 # A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
-# cross-file summary the renderer emits instead of per-group headings.
+# cross-file summary the renderer emits instead of per-group headings. It
+# must carry a count and no path separators, so a bracketed heading such as
+# ``[... files/omitted ...]`` still parses as a heading instead of being
+# eaten as a summary and orphaning the rows beneath it.
 _GROUPED_GREP_MARKER_LINE_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b[^\]］\n]*"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS
+    + r"(?=[^\]］\n/\\]*\d)[^\]］\n/\\]*\bomitted\b[^\]］\n/\\]*"
     + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 
@@ -265,14 +269,15 @@ def _grouped_grep_parsed(
     ``meta``, when given, receives the provenance a re-render needs to keep the
     counts honest: ``groups`` lists ``(path, declared count, parsed omissions,
     unparsed-marker flag, (rows-seen, raw marker line) pairs)`` per heading in
-    order, and ``cross`` the raw omission-marker lines that belonged to no
-    group. Without it the parse is unchanged for detection callers.
+    order, and ``cross`` the ``(groups-preceding, raw marker line)`` pairs that
+    belonged to no group. Without it the parse is unchanged for detection
+    callers.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
         return None
     grouped: list[_GroupedGrepEntry] = []
-    cross_markers: list[str] = []
+    cross_markers: list[tuple[int, str]] = []
     current: _GroupedGrepEntry | None = None
     row_style = None
     for line in lines:
@@ -313,12 +318,12 @@ def _grouped_grep_parsed(
                     current.omitted += int(counted.group(1))
                 current.markers.append((len(current.rows), line))
                 continue
-            cross_markers.append(line)
+            cross_markers.append((len(grouped), line))
             continue
         if line.endswith(":"):
             return None
         if _GROUPED_GREP_MARKER_LINE_RE.match(line):
-            cross_markers.append(line)
+            cross_markers.append((len(grouped), line))
             continue
         heading = _grouped_grep_heading(line)
         if heading is None or (current is not None and not current.rows):
