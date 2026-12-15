@@ -774,10 +774,23 @@ impl Pool {
                         }) {
                         digest.map(str::to_string)
                     } else if !reply_committed && frame_is_step {
-                        // Non-committing step: the durable head is
-                        // unchanged — the op log records the head digest
-                        // (genesis sha256 when the log is still empty).
-                        Some(want_hydrated.clone().unwrap_or_else(|| sha256_bytes(b"")))
+                        // Non-committing step: the worker attaches
+                        // `_replay_frame` exactly when the step is
+                        // persistable (acted or pinned lossy evidence,
+                        // never denied/rejected/no-op) — that presence
+                        // is the same signal lib.rs and run_worker.py
+                        // use, so all three stay in lockstep. The
+                        // durable head is unchanged, so the op log
+                        // records the head digest (genesis sha256 when
+                        // the log is still empty).
+                        let has_replay = v.get("_replay_frame").and_then(|x| x.as_str()).is_some();
+                        let rejected = v.get("reject_reason").and_then(|x| x.as_str()).is_some()
+                            || v.get("security_reject").and_then(|x| x.as_bool()) == Some(true);
+                        if has_replay && !rejected {
+                            Some(want_hydrated.clone().unwrap_or_else(|| sha256_bytes(b"")))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };

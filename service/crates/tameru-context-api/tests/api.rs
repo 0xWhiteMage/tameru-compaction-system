@@ -1024,9 +1024,10 @@ async fn step_evidence_survives_restart() {
         .await
         .expect("api1");
 
-    // A lossy step pins the screened original in the worker's
-    // MemoryStore and cites it in the receipt's `selected` refs —
-    // committed:false, yet durably meaningful evidence.
+    // A lossy step on an EMPTY session pins the screened original in
+    // the worker's MemoryStore and cites it in the receipt's `selected`
+    // refs — committed:false and acted:false, yet durably meaningful
+    // evidence that must survive restart.
     let build_log = (0..40)
         .map(|i| format!("[build {i:02}] rustc --crate-name crate{i} src/lib.rs"))
         .collect::<Vec<_>>()
@@ -1232,4 +1233,304 @@ async fn reads_do_not_allocate_scopes() {
             "read allocated a scope for {sess}"
         );
     }
+}
+
+#[tokio::test]
+async fn unicode_emoji_ingest_survives_cold_recovery() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // ~720 KiB of literal 4-byte UTF-8 emoji. An ensure_ascii=True
+    // replay frame would inflate this to ~2.16 MiB — over the v4 frame
+    // cap — so the durable frame MUST keep literal UTF-8.
+    let text = "🚀".repeat(180_000);
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-emoji/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-emoji-1", &text)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+    assert_eq!(v["revision"], 1, "{v}");
+    api1._task.abort();
+    drop(api1);
+
+    // Cold recovery: the stored frame replays byte-exact and the
+    // session comes back at revision 1.
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let st = session_state(&api2, "s-emoji").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"]["revision"], 1, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(1),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn credential_shaped_record_id_rejected_fail_closed() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("cred-id");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store, auth).await.expect("api");
+
+    // A credential-shaped identifier can never be redacted without
+    // diverging replay — the worker refuses it before the engine runs.
+    let secret_id = format!("{}_{}", "ghp", "B".repeat(36));
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-credid/ingest",
+        Some(TOKEN),
+        Some(json!({
+            "event_id": "ev-cred-1",
+            "text": "a fact with a credential-shaped record id",
+            "kind": "fact",
+            "record_id": secret_id,
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "invalid_request", "{v}");
+
+    // Same fail-closed rule inside nested lists: a credential-shaped
+    // evidence ref is committed verbatim too, so it is refused the same
+    // way — before the engine runs.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-credid/ingest",
+        Some(TOKEN),
+        Some(json!({
+            "event_id": "ev-cred-2",
+            "text": "a fact citing credential-shaped evidence",
+            "kind": "fact",
+            "evidence_refs": [secret_id],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "invalid_request", "{v}");
+
+    // Nothing was committed: the session stays empty at revision 0.
+    let st = session_state(&api, "s-credid").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"]["revision"], 0, "{st}");
+
+    // And the identifier never reached SQLite in any form.
+    for suffix in ["", "-wal", "-shm"] {
+        let path = tmp.0.join(format!("store.db{suffix}"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !bytes
+                    .windows(secret_id.len())
+                    .any(|w| w == secret_id.as_bytes()),
+                "credential-shaped id leaked into {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn many_steps_grow_linearly_not_quadratically() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("oplog3");
+    let db = tmp.0.join("store.db");
+    let clock: tameru_store::Clock = Arc::new(|| 1_700_000_000.0);
+    // 512 KiB quota: 150 ops × ~1 KiB (frame + linked node) ≈ 150 KiB
+    // fits; the old cumulative svc-oplog/2 manifests would need
+    // ~4+ MiB and blow the quota — proving O(1) per-op metadata.
+    let store = Arc::new(SqliteStore::open_with(&db, clock, 512 * 1024, 8, 4).expect("store"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store.clone(), auth.clone())
+        .await
+        .expect("api");
+
+    for i in 0..150 {
+        let (s, v) = call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-linear/ingest",
+            Some(TOKEN),
+            Some(ingest_body(
+                &format!("ev-lin-{i}"),
+                &format!("linear fact {i}"),
+            )),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "ingest {i}: {v}");
+        assert_eq!(v["ok"], true, "ingest {i}: {v}");
+        assert_eq!(v["committed"], true, "ingest {i}: {v}");
+        assert_eq!(v["revision"].as_i64(), Some(i + 1), "ingest {i}: {v}");
+    }
+
+    // The 512 KiB quota IS the O(1) proof: it bounds live blob bytes,
+    // and the old cumulative svc-oplog/2 manifests (~1 KiB per entry,
+    // rewritten every op) would need ~11 MiB across 150 ops and hit
+    // quota_exceeded around op ~30. Linked svc-oplog/3 nodes pin two
+    // small blobs per commit, so all 150 fit under the quota. (Raw
+    // file size is NOT asserted: WAL checkpointing makes it noisy.)
+
+    // Restart: the linked chain must walk cleanly back to genesis and
+    // rehydrate the full 150-op history.
+    api._task.abort();
+    drop(api);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let st = session_state(&api2, "s-linear").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"]["revision"], 150, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(150),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn denied_step_does_not_write_to_store() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A principal with commit but no read right: the engine's step
+    // read-gate denies it — a rejected decision must leave ZERO bytes
+    // in the durable store.
+    let specs = vec![tameru_auth::PrincipalSpec {
+        token: "tok-noread".into(),
+        principal: "p-noread".into(),
+        tenant: None,
+        branch: "main".into(),
+        rights: vec!["commit".into()],
+        epoch: 1,
+    }];
+    let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let api = build_api_with(pool, store.clone(), auth)
+        .await
+        .expect("api");
+
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-denied/step",
+        Some("tok-noread"),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "some build output",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], false, "{v}");
+    assert_eq!(v["reject_reason"], "unauthorised", "{v}");
+    assert_eq!(v["security_reject"], true, "{v}");
+    // A non-persistable step carries no replay material at all.
+    assert!(v.get("_replay_frame").is_none(), "{v}");
+
+    // Zero durable footprint: the mirror scope was never even created.
+    let principal = api
+        .state
+        .auth
+        .authenticate(Some("Bearer tok-noread"))
+        .unwrap();
+    let auth_ctx = api.state.auth.auth_context(&principal);
+    let scope = tameru_store::types::ScopeKey {
+        tenant: auth_ctx.tenant.clone(),
+        branch: tameru_context_api::mirror_branch_name("main", "s-denied"),
+        session: "s-denied".to_string(),
+    };
+    assert!(
+        !api.state.store.scope_exists(&scope).unwrap(),
+        "denied step allocated a durable scope"
+    );
+}
+
+#[tokio::test]
+async fn stalled_upload_times_out_and_releases_admission() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // One admission slot + a 150 ms body-read budget: a stalled
+    // authenticated upload must 408 and release the permit.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let mut state = ApiState::new(pool, store, auth, SessionDefaults::default());
+    state.body_read_timeout = Duration::from_millis(150);
+    let api = serve(Arc::new(state)).await;
+
+    // Headers only, then stall — never send the declared body.
+    let mut s = tokio::net::TcpStream::connect(api.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/context/sessions/s-stall/compress HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Authorization: Bearer {TOKEN}\r\n\
+         Content-Length: 1024\r\n\
+         Connection: close\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before response");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(buf.len() < 65536, "response headers too large");
+        }
+    })
+    .await
+    .expect("timed out waiting for 408");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
+
+    // The permit was released: the single-slot pool still serves.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-after/compress",
+        Some(TOKEN),
+        Some(json!({"text": "hi", "query": "hi"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
 }

@@ -41,10 +41,25 @@ SESSION_OPS = frozenset({
     "session_state", "receipts", "projection",
 })
 
-# Ops whose frames the service plane durably replays: every ok reply
-# carries ``_replay_frame`` — the request re-serialized with credential-
-# shaped strings redacted, so the op log never persists secrets.
+# Ops whose frames the service plane durably replays. ``_replay_frame``
+# is attached only when the op actually changed durable state: a commit,
+# or a step that acted or pinned lossy evidence without rejection
+# (denied/rejected/no-op steps persist nothing and must never diverge
+# on replay).
 _REPLAYABLE_OPS = frozenset({"ingest", "step", "import_manifest"})
+
+# The exact top-level fields `ContextSession` itself redacts before
+# writing — the ONLY places `_redact_value` may differ from the live
+# request. Every other string is screened fail-closed instead, so live
+# commit and replay can never diverge. `import_manifest` redacts
+# nothing (its bundle is integrity-sealed), so ANY credential-shaped
+# string in it refuses the request.
+_REDACTABLE_FIELDS = {
+    "ingest": frozenset({"text"}),
+    "step": frozenset({"original_input", "query"}),
+    "import_manifest": frozenset(),
+}
+_SECRET_SCAN_MAX_DEPTH = 64
 
 # Bounds for the host-minted session_config — fail closed on anything
 # outside them (the config is service-generated, so a violation is a bug,
@@ -77,6 +92,22 @@ def bundle_digest(engine_src: str) -> str:
 
 def _error(req_id, code: str) -> dict:
     return {"id": req_id, "ok": False, "error": code}
+
+
+def _encode_replay_frame(obj) -> str:
+    """Serialize a replayable request for durable storage.
+
+    ``ensure_ascii=False`` keeps multi-byte scalars (emoji, CJK) as
+    literal UTF-8 — an ``ensure_ascii=True`` frame would inflate ~3x and
+    can breach the 2 MiB v4 frame cap on replay. Lone surrogates cannot
+    be UTF-8 encoded, so they are escaped explicitly as ``\\uXXXX``;
+    ``decode_raw_json_frame`` restores them untouched on replay.
+    """
+    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return "".join(
+        ch if not 0xD800 <= ord(ch) <= 0xDFFF
+        else f"\\u{ord(ch):04x}"
+        for ch in text)
 
 
 def _bounded_str(value, cap: int) -> str | None:
@@ -227,6 +258,56 @@ class Worker:
             return [self._redact_value(v) for v in val]
         return val
 
+    @staticmethod
+    def _persistable(reply: dict, op: str, request: dict) -> bool:
+        """Whether an ok reply represents durable state worth replaying:
+        a commit, or a step that acted or pinned lossy evidence without
+        rejection. Denied, rejected and evidence-free no-op steps
+        persist nothing."""
+        if reply.get("committed") is True:
+            return True
+        if op != "step":
+            return False
+        if (reply.get("reject_reason") is not None
+                or reply.get("security_reject") is True):
+            return False
+        if reply.get("acted") is True:
+            return True
+        # An authorized lossy_compress step pins its screened original
+        # and cites it in receipt.selected even when the planner no-ops
+        # (acted=False on an empty session) — that evidence is durable.
+        return (request.get("lossy_compress") is True
+                and isinstance(request.get("original_input"), str))
+
+    def _contains_secret_deep(self, val, depth: int) -> bool:
+        """Recursive credential screen over a request subtree."""
+        if depth > _SECRET_SCAN_MAX_DEPTH:
+            return False
+        if isinstance(val, str):
+            return self._contains_secret(val)
+        if isinstance(val, dict):
+            return any(
+                self._contains_secret_deep(v, depth + 1)
+                for v in val.values())
+        if isinstance(val, list):
+            return any(
+                self._contains_secret_deep(v, depth + 1) for v in val)
+        return False
+
+    def _has_unredactable_secret(self, request: dict, op: str) -> bool:
+        """Fail-closed screen for every field the engine does NOT redact
+        itself: record/event/delta ids, evidence refs, correlation ids,
+        import bundles — anywhere a credential-shaped string would be
+        committed verbatim and could never be masked without diverging
+        the replay digest."""
+        redactable = _REDACTABLE_FIELDS.get(op, frozenset())
+        for key, val in request.items():
+            if key in redactable:
+                continue
+            if self._contains_secret_deep(val, 0):
+                return True
+        return False
+
     def _build_session(self, cfg: dict) -> None:
         """(Re)build the engine ContextSession + WorkerV4 from a validated
         host-minted session_config. Ingest content is always screened at
@@ -278,14 +359,22 @@ class Worker:
             if op in SESSION_OPS:
                 if self._v4 is None:
                     return _error(req_id, "no_session")
+                if (op in _REPLAYABLE_OPS
+                        and self._has_unredactable_secret(request, op)):
+                    # A credential-shaped string outside the fields the
+                    # engine redacts itself can never be masked without
+                    # diverging replay — refuse before the engine
+                    # commits it to memory or storage.
+                    return _error(req_id, "invalid_request")
                 reply = self._v4.handle_request(request)
                 if (isinstance(reply, dict) and reply.get("ok") is True
-                        and op in _REPLAYABLE_OPS):
-                    # ensure_ascii keeps \ud800-class escapes intact, so
-                    # the persisted frame replays byte-transparent.
-                    reply["_replay_frame"] = json.dumps(
-                        self._redact_value(request),
-                        ensure_ascii=True, separators=(",", ":"))
+                        and op in _REPLAYABLE_OPS
+                        and self._persistable(reply, op, request)):
+                    # ensure_ascii=False keeps multibyte scalars literal
+                    # (the frame must fit the 2 MiB v4 cap on replay);
+                    # lone surrogates stay escaped.
+                    reply["_replay_frame"] = _encode_replay_frame(
+                        self._redact_value(request))
             else:
                 handler = {
                     "hello": self._hello,

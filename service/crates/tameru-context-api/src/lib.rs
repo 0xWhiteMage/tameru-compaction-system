@@ -52,8 +52,8 @@ use tameru_store::types::{
 };
 use tameru_store::SqliteStore;
 use tameru_wire::{
-    exceeds_json_depth, member_bytes, scan_object, sha256_bytes, MAX_V4_FRAME_BYTES,
-    MAX_V4_JSON_DEPTH,
+    exceeds_json_depth, member_bytes, scan_object, sha256_bytes, validate_frame,
+    MAX_V4_FRAME_BYTES, MAX_V4_JSON_DEPTH,
 };
 use tameru_workers::{CommittedOp, OpKind, Pool, PoolError, SessionIdentity};
 
@@ -107,6 +107,9 @@ pub struct ApiState {
     /// loaded from (or first written to) the durable store so opaque
     /// handles survive restarts and worker evictions.
     signing_key: [u8; 32],
+    /// Max time an authenticated request body may take to arrive while
+    /// holding an admission permit — stalled uploads release the slot.
+    pub body_read_timeout: std::time::Duration,
     seq: AtomicU64,
     /// scope_id → (lease_epoch, holder_expiry_unix) for mirror commits.
     mirror_leases: Mutex<HashMap<String, (i64, f64)>>,
@@ -129,6 +132,7 @@ impl ApiState {
             defaults,
             mirror_lease_ttl_seconds: 300.0,
             signing_key: load_or_create_signing_key(&store),
+            body_read_timeout: std::time::Duration::from_secs(10),
             seq: AtomicU64::new(0),
             mirror_leases: Mutex::new(HashMap::new()),
             session_locks: Mutex::new(HashMap::new()),
@@ -208,9 +212,17 @@ async fn session_op(
         Ok(p) => p,
         Err(_) => return err(StatusCode::TOO_MANY_REQUESTS, "queue_saturated"),
     };
-    let body = match axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES).await {
-        Ok(b) => b,
-        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+    // Bounded body read: a stalled authenticated upload must not hold
+    // the admission permit (and starve unrelated sessions) forever.
+    let body = match tokio::time::timeout(
+        st.body_read_timeout,
+        axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+        Err(_) => return err(StatusCode::REQUEST_TIMEOUT, "request_timeout"),
     };
     // Depth pre-scan BEFORE the member scanner: scan_object descends
     // recursively, so a nesting bomb must be refused while still flat.
@@ -450,11 +462,9 @@ pub fn mirror_branch_name(branch: &str, session: &str) -> String {
 struct SessionLog {
     /// Durable ops, oldest first — replayed to rehydrate.
     entries: Vec<CommittedOp>,
-    /// Manifest-ready metadata per entry (`seq`/`kind`/`revision`/
-    /// `state_digest`/`session_config`/`frame_ref`), parallel to
-    /// `entries` — re-emitted verbatim on the next persist so frames
-    /// are stored once, never copied into every manifest.
-    metas: Vec<Value>,
+    /// Content address of the head op-log node (or legacy manifest) —
+    /// the next `svc-oplog/3` node links `prev` to it.
+    head_node_ref: Option<String>,
     /// Current mirror head checkpoint id (parent link for the next commit).
     head_checkpoint_id: Option<String>,
     /// Store-assigned head revision + state digest (CAS parent tuple).
@@ -466,7 +476,7 @@ impl SessionLog {
     fn empty() -> Self {
         Self {
             entries: Vec::new(),
-            metas: Vec::new(),
+            head_node_ref: None,
             head_checkpoint_id: None,
             head_revision: None,
             head_digest: None,
@@ -525,96 +535,128 @@ fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<Sessi
         .map(|(r, d)| (Some(*r), Some(d.clone())))
         .unwrap_or((None, None));
     let mut entries = Vec::new();
-    let mut metas = Vec::new();
+    let mut head_node_ref = None;
     if let Some(cp) = &head_cp {
         if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
             // checkpoint_id = "oplog:<ref_id>:s<seq>"; ref_id is the
             // 64-hex content address before the last ':'.
             let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
             if is_hex64(ref_id) {
-                let manifest = st
-                    .store
-                    .read_range(&auth, ref_id, 0, None, None)
-                    .map_err(|e| e.to_string())?;
-                let parsed = parse_oplog(st, &auth, &manifest)?;
-                entries = parsed.0;
-                metas = parsed.1;
+                entries = load_oplog_chain(st, &auth, ref_id)?;
+                head_node_ref = Some(ref_id.to_string());
             }
         }
         // A head without an `oplog:` checkpoint (pre-oplog lineage or a
         // foreign commit) yields an empty log — the next commit writes
-        // the first oplog manifest and the lineage self-heals.
+        // the first node and the lineage self-heals.
     }
     Ok(SessionLog {
         entries,
-        metas,
+        head_node_ref,
         head_checkpoint_id: head_cp.map(|c| c.checkpoint_id),
         head_revision,
         head_digest,
     })
 }
 
-/// Parse an op-log manifest blob (`svc-oplog/2`): `{"schema":"svc-oplog/2",
-/// "entries":[{seq,kind,revision,state_digest,session_config,frame_ref}]}`.
-/// Each entry's `frame_ref` blob is fetched so replay sees the exact
-/// worker-redacted frame bytes. Legacy `svc-oplog/1` entries (inline
-/// `frame_b64`, no `kind`) parse as commits and are migrated to blobs
-/// on the next persist.
-fn parse_oplog(
+/// Walk the `svc-oplog/3` linked-node chain from the head ref back to
+/// the genesis node, returning entries oldest-first. A `prev` pointer
+/// may legitimately name a terminal legacy manifest (`svc-oplog/2` with
+/// per-entry `frame_ref`s, or `svc-oplog/1` with inline `frame_b64`),
+/// which is expanded in place after a format upgrade. A repeated ref
+/// (cycle) or malformed node fails closed.
+fn load_oplog_chain(
     st: &ApiState,
     auth: &AuthContext,
-    manifest: &[u8],
-) -> Result<(Vec<CommittedOp>, Vec<Value>), String> {
-    let v: Value = serde_json::from_slice(manifest).map_err(|e| e.to_string())?;
-    let entries = v
-        .get("entries")
-        .and_then(|e| e.as_array())
-        .ok_or("bad_oplog")?;
-    let mut ops = Vec::with_capacity(entries.len());
-    let mut metas = Vec::with_capacity(entries.len());
-    for e in entries {
-        let revision = e
-            .get("revision")
-            .and_then(|x| x.as_i64())
-            .ok_or("bad_oplog")?;
-        let state_digest = e
-            .get("state_digest")
-            .and_then(|x| x.as_str())
-            .ok_or("bad_oplog")?
-            .to_string();
-        let session_config = e.get("session_config").cloned().ok_or("bad_oplog")?;
-        let kind = if e.get("kind").and_then(|x| x.as_str()) == Some("step") {
-            OpKind::Step
+    head_ref: &str,
+) -> Result<Vec<CommittedOp>, String> {
+    // Newest-first accumulator of raw entry objects.
+    let mut rev_entries: Vec<Value> = Vec::new();
+    let mut cur = Some(head_ref.to_string());
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(r) = cur {
+        if !visited.insert(r.clone()) {
+            return Err("bad_oplog".into());
+        }
+        let blob = st
+            .store
+            .read_range(auth, &r, 0, None, None)
+            .map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_slice(&blob).map_err(|e| e.to_string())?;
+        let schema = v.get("schema").and_then(|x| x.as_str()).unwrap_or("");
+        if schema == "svc-oplog/3" {
+            let entry = v.get("entry").cloned().ok_or("bad_oplog")?;
+            rev_entries.push(entry);
+            cur = match v.get("prev") {
+                Some(Value::Null) | None => None,
+                Some(Value::String(p)) if is_hex64(p) => Some(p.clone()),
+                _ => return Err("bad_oplog".into()),
+            };
         } else {
-            OpKind::Commit
-        };
-        let frame = if let Some(frame_ref) = e.get("frame_ref").and_then(|x| x.as_str()) {
-            if !is_hex64(frame_ref) {
-                return Err("bad_oplog".into());
-            }
-            st.store
-                .read_range(auth, frame_ref, 0, None, None)
-                .map_err(|err| err.to_string())?
-        } else {
-            // Legacy svc-oplog/1 inline frame.
-            let frame_b64 = e
-                .get("frame_b64")
-                .and_then(|x| x.as_str())
+            // Terminal legacy manifest: its entries are already
+            // oldest-first inside the blob — push them reversed so the
+            // global reverse below restores chronological order.
+            let arr = v
+                .get("entries")
+                .and_then(|x| x.as_array())
                 .ok_or("bad_oplog")?;
-            base64::engine::general_purpose::STANDARD
-                .decode(frame_b64)
-                .map_err(|_| "bad_oplog".to_string())?
-        };
-        ops.push(CommittedOp {
-            kind,
-            revision,
-            state_digest,
-            session_config,
-            frame,
-        });
-        metas.push(e.clone());
+            for e in arr.iter().rev() {
+                rev_entries.push(e.clone());
+            }
+            break;
+        }
     }
-    Ok((ops, metas))
+    rev_entries.reverse();
+    rev_entries
+        .iter()
+        .map(|e| oplog_entry_to_op(st, auth, e))
+        .collect()
+}
+
+/// Convert one op-log entry (`svc-oplog/3` node entry or a legacy
+/// manifest entry) into a `CommittedOp`, fetching the replay frame from
+/// its CAS blob (`frame_ref`) or decoding inline `frame_b64`
+/// (`svc-oplog/1`).
+fn oplog_entry_to_op(st: &ApiState, auth: &AuthContext, e: &Value) -> Result<CommittedOp, String> {
+    let revision = e
+        .get("revision")
+        .and_then(|x| x.as_i64())
+        .ok_or("bad_oplog")?;
+    let state_digest = e
+        .get("state_digest")
+        .and_then(|x| x.as_str())
+        .ok_or("bad_oplog")?
+        .to_string();
+    let session_config = e.get("session_config").cloned().ok_or("bad_oplog")?;
+    let kind = if e.get("kind").and_then(|x| x.as_str()) == Some("step") {
+        OpKind::Step
+    } else {
+        OpKind::Commit
+    };
+    let frame = if let Some(frame_ref) = e.get("frame_ref").and_then(|x| x.as_str()) {
+        if !is_hex64(frame_ref) {
+            return Err("bad_oplog".into());
+        }
+        st.store
+            .read_range(auth, frame_ref, 0, None, None)
+            .map_err(|err| err.to_string())?
+    } else {
+        // Legacy svc-oplog/1 inline frame.
+        let frame_b64 = e
+            .get("frame_b64")
+            .and_then(|x| x.as_str())
+            .ok_or("bad_oplog")?;
+        base64::engine::general_purpose::STANDARD
+            .decode(frame_b64)
+            .map_err(|_| "bad_oplog".to_string())?
+    };
+    Ok(CommittedOp {
+        kind,
+        revision,
+        state_digest,
+        session_config,
+        frame,
+    })
 }
 
 /// Map a store failure to the HTTP error the caller must see — durable
@@ -629,10 +671,10 @@ fn store_persist_error(e: &StoreError) -> (StatusCode, &'static str) {
     }
 }
 
-/// Persist one durable op (commit OR non-committing step) and CAS-mirror
+/// Persist one durable op (commit OR qualifying step) and CAS-mirror
 /// it. Each op's worker-redacted replay frame is stored ONCE as its own
-/// content-addressed blob; the manifest blob carries only lightweight
-/// per-entry metadata, so storage grows O(N) — never O(N²) frame copies.
+/// content-addressed blob plus a tiny `svc-oplog/3` linked node —
+/// O(1) metadata and storage per op, never cumulative manifests.
 /// Returns `Err((status, code))` on any durable-write failure — the
 /// caller refuses the 200 and the next request self-heals by
 /// rehydrating from the authoritative store head.
@@ -658,10 +700,18 @@ fn persist_session_op(
     let commit_ok = committed && reply_revision > 0 && is_hex64(&reply_digest);
     // A committing op records its own (revision, state_digest); a
     // non-committing step records the durable head it was pinned under
-    // (genesis digest before the first commit).
+    // (genesis digest before the first commit) — but ONLY when the
+    // worker attached replay material, which it does exactly for
+    // persistable steps (acted or pinned lossy evidence, never
+    // denied/rejected/no-op). Anything else writes zero bytes.
     let (kind, revision, state_digest) = if commit_ok {
         (OpKind::Commit, reply_revision, reply_digest)
     } else if op == "step" && ok {
+        let rejected = reply.get("reject_reason").is_some_and(|x| !x.is_null())
+            || reply.get("security_reject").and_then(|x| x.as_bool()) == Some(true);
+        if rejected || replay_frame.is_none() {
+            return Ok(());
+        }
         (
             OpKind::Step,
             log.head_revision.unwrap_or(0),
@@ -671,10 +721,18 @@ fn persist_session_op(
         return Ok(());
     };
     // The durable frame MUST be the worker-redacted replay form — raw
-    // caller bytes are never persisted.
+    // caller bytes are never persisted — and it must still fit the v4
+    // decoder limits, or replay would fail on a frame we wrote.
     let Some(frame_str) = replay_frame else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"));
     };
+    let frame_bytes = frame_str.as_bytes();
+    if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
+    }
+    if validate_frame(frame_bytes).is_err() {
+        return Err((StatusCode::BAD_GATEWAY, "protocol_violation"));
+    }
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
@@ -687,7 +745,6 @@ fn persist_session_op(
     }
 
     // 1. This op's replay frame as its own content-addressed blob.
-    let frame_bytes = frame_str.as_bytes();
     let frame_sha = sha256_bytes(frame_bytes);
     let frame_ref = st
         .store
@@ -706,81 +763,46 @@ fn persist_session_op(
         )
         .map_err(|e| store_persist_error(&e))?;
 
-    // 2. Manifest metadata: carry prior entries' refs forward; legacy
-    //    svc-oplog/1 entries (inline frame_b64, no frame_ref) are
-    //    migrated to blobs once, here.
-    let mut metas = Vec::with_capacity(log.metas.len() + 1);
-    let mut referenced: Vec<String> = Vec::with_capacity(log.metas.len() + 2);
-    for (i, (m, e)) in log.metas.iter().zip(log.entries.iter()).enumerate() {
-        if let Some(fr) = m.get("frame_ref").and_then(|x| x.as_str()) {
-            referenced.push(fr.to_string());
-            metas.push(m.clone());
-        } else {
-            let fb = st
-                .store
-                .put_blob(
-                    &auth,
-                    &scope,
-                    &e.frame,
-                    Some(&BlobPolicy {
-                        source_key: Some(format!("svc-op:{mirror_branch}:seq:{}:legacy", i + 1)),
-                        retention_class: "default".to_string(),
-                        ..BlobPolicy::default()
-                    }),
-                )
-                .map_err(|err| store_persist_error(&err))?;
-            referenced.push(fb.ref_id.clone());
-            metas.push(json!({
-                "seq": i + 1,
-                "kind": "commit",
-                "revision": e.revision,
-                "state_digest": e.state_digest,
-                "session_config": e.session_config,
-                "frame_ref": fb.ref_id,
-            }));
-        }
-    }
-    metas.push(json!({
-        "seq": seq,
-        "kind": if kind == OpKind::Commit { "commit" } else { "step" },
-        "revision": revision,
-        "state_digest": state_digest,
-        "session_config": stored_config,
-        "frame_ref": frame_ref.ref_id,
-    }));
-    referenced.push(frame_ref.ref_id.clone());
-
-    // 3. Manifest blob: metadata only — a few hundred bytes per entry.
-    let manifest_value = json!({
-        "schema": "svc-oplog/2",
-        "entries": metas,
+    // 2. The linked node: ~400 bytes naming this op and pointing at the
+    //    previous head — the only per-op metadata ever written.
+    let node_value = json!({
+        "schema": "svc-oplog/3",
+        "prev": log.head_node_ref,
+        "entry": {
+            "seq": seq,
+            "kind": if kind == OpKind::Commit { "commit" } else { "step" },
+            "revision": revision,
+            "state_digest": state_digest,
+            "session_config": stored_config,
+            "frame_ref": frame_ref.ref_id,
+        },
     });
-    let manifest_bytes = serde_json::to_vec(&manifest_value)
+    let node_bytes = serde_json::to_vec(&node_value)
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"))?;
-    let manifest_sha = sha256_bytes(&manifest_bytes);
-    let manifest_ref = st
+    let node_sha = sha256_bytes(&node_bytes);
+    let node_ref = st
         .store
         .put_blob(
             &auth,
             &scope,
-            &manifest_bytes,
+            &node_bytes,
             Some(&BlobPolicy {
                 source_key: Some(format!(
                     "svc-oplog:{mirror_branch}:seq:{seq}:{}",
-                    &manifest_sha[..16]
+                    &node_sha[..16]
                 )),
                 retention_class: "default".to_string(),
                 ..BlobPolicy::default()
             }),
         )
         .map_err(|e| store_persist_error(&e))?;
-    referenced.insert(0, manifest_ref.ref_id.clone());
 
-    // 4. CAS checkpoint pinning the manifest AND every live frame blob;
-    //    superseded manifests/frames become evictable once a newer head
-    //    replaces them. commit_id binds seq + manifest digest — a retry
-    //    of the identical persist dedups, a different one never collides.
-    let checkpoint_id = format!("oplog:{}:s{seq}", manifest_ref.ref_id);
+    // 3. CAS checkpoint pinning ONLY this node + its frame — two blobs
+    //    per commit, so storage and metadata stay O(1) per op. Every
+    //    historical node and frame was pinned by its own commit's
+    //    referenced_blobs, so the whole `prev` chain stays protected
+    //    while per-op storage stays O(1).
+    let checkpoint_id = format!("oplog:{}:s{seq}", node_ref.ref_id);
     let checkpoint = Checkpoint {
         checkpoint_id,
         branch: mirror_branch.clone(),
@@ -791,8 +813,9 @@ fn persist_session_op(
         authority_floor: None,
     };
     let payload_digest = checkpoint.payload_digest();
-    let commit_id = format!("{mirror_branch}-s{seq}-{}", &manifest_sha[..16]);
-    let idempotency_key = format!("{mirror_branch}-idem-s{seq}-{}", &manifest_sha[..16]);
+    let commit_id = format!("{mirror_branch}-s{seq}-{}", &node_sha[..16]);
+    let idempotency_key = format!("{mirror_branch}-idem-s{seq}-{}", &node_sha[..16]);
+    let referenced = vec![node_ref.ref_id.clone(), frame_ref.ref_id.clone()];
 
     // Parent + lease, with one retry on stale_lease_epoch.
     for attempt in 0..2 {
