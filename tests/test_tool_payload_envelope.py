@@ -219,6 +219,26 @@ def test_fail_open_returns_the_callers_wrapper_untouched():
     assert result.compressed_text == raw
 
 
+def test_preserved_grep_envelope_returns_the_callers_json_untouched():
+    # An unparseable line reference makes the grep adapter preserve its
+    # payload verbatim: with no meta field needing screening the fail-open
+    # result is the caller's original JSON object byte for byte — nested
+    # fields like ``matches_by_file`` must not be dropped.
+    rows = "\n".join(
+        f"src/foo.py:{n}:def f{n}(): return {n}" for n in range(1, 60)
+    )
+    raw = json.dumps(
+        {
+            "output": rows,
+            "exit_code": 0,
+            "matches_by_file": {"src/foo.py": [1, 2, 3]},
+        }
+    )
+    result = _compress(raw, "show src/foo.py L100-XY")
+    assert result.fail_open
+    assert result.compressed_text == raw
+
+
 def test_unwrapped_text_gets_no_meta_line():
     result = _compress(_body())
     assert not result.fail_open

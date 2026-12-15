@@ -475,6 +475,43 @@ class TestGrep:
         assert result.reason == "unparsed line reference; unchanged"
         assert result.text == "\n".join(rows)
 
+    def test_spaced_line_range_binds_requested_rows(self):
+        # `L100 - 102` and `L100 - L102` are valid ranges: whitespace around
+        # the dash must not let the dangling-reference guard backtrack into
+        # it and reject the endpoint.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        for query in ("auth.py L100 - 102", "auth.py L100 - L102"):
+            result = compress_context("\n".join(rows), query, ccr=False, citations=False)
+            assert result.receipt["adapter"]["name"] == "grep"
+            for n in (100, 101, 102):
+                assert f"L{n}:" in result.compressed_text
+            assert "L94:" not in result.compressed_text
+            assert "L99:" not in result.compressed_text
+
+    def test_unparsed_line_reference_fails_open_end_to_end(self):
+        # The decline must reach the engine's preserved path: an explicit
+        # unbindable reference keeps every row with a fail-open verdict
+        # instead of dropping to generic extraction's orientation sample.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        result = compress_context("\n".join(rows), "auth.py L100-XY", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == "\n".join(rows)
+
+    def test_reversed_line_range_is_declined_not_sampled(self):
+        # `lines 115-L113` parses as a range but binds nothing: it takes the
+        # same preserved fail-open path as other unbindable references
+        # rather than silently keeping the capped sample.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 118))
+        adapter = adapt_grep_lines("\n".join(rows), "auth.py lines 115-L113", gap_marker=None)
+        assert adapter.reason == "reversed line range; unchanged"
+        assert adapter.preserve_input
+        result = compress_context("\n".join(rows), "auth.py lines 115-L113", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == "\n".join(rows)
+
     def test_comma_separated_path_line_references_still_bind(self):
         rows = []
         for path in ("src/auth.py", "src/cache.py"):

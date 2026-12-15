@@ -49,6 +49,7 @@ class AdapterResult:
     kept_records: int = 0
     reason: str = ""
     hit: bool = True  # False: a distinctive query selected nothing (orientation cut only)
+    preserve_input: bool = False  # True: input rows defy safe selection; keep everything
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -1006,7 +1007,7 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 # can drop the requested rows — dash forms only; ``to`` phrasing stays
 # with the word/token patterns above.
 _GREP_DANGLING_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*(?!L?\d)"
+    r"(?:^|\s)L\d{1,10}\s*[-–—](?!\s*L?\d)"
 )
 
 
@@ -1077,7 +1078,7 @@ def adapt_grep_lines(
     if not per_file:
         return None
     if other:
-        return AdapterResult("grep", text, reason="unparsed lines; unchanged")
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 
@@ -1119,14 +1120,29 @@ def adapt_grep_lines(
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths:
-            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+            end = match.group("end")
+            if end is not None and int(end) < int(match.group("start")):
+                # A descending range binds nothing: declining keeps every
+                # row instead of letting the filename fallback drop both
+                # endpoints the query named.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
+            add_line_ref(matched_paths[0], match.group("start"), end)
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         for match in pattern.finditer(query_text):
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
-            if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
+            if last < first:
+                # Same terminal path as the dangling-reference guard: a
+                # descending range cannot bind, so preserve the input
+                # rather than silently dropping both endpoints.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
+            if len(unbound_refs) < _GREP_LINE_REF_CAP:
                 unbound_refs.append((first, last))
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
@@ -1139,7 +1155,8 @@ def adapt_grep_lines(
         # bind: declining is safer than letting a filename hit keep only
         # the orientation sample and silently drop the requested rows.
         return AdapterResult(
-            "grep", text, reason="unparsed line reference; unchanged")
+            "grep", text, reason="unparsed line reference; unchanged",
+            preserve_input=True)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
         return any(start <= lineno <= end for start, end in line_refs.get(path, ()))
@@ -4813,7 +4830,24 @@ def apply_agent_adapters(
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
         result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (unparsed or reversed grep line
+            # references): a generic keep-set could drop a row the query
+            # named, so claim the input and keep every block instead of
+            # falling through to scoring. ``preserved`` marks this as
+            # verbatim preservation, not a completed reduction: no rows were
+            # removed, so envelope unwrapping must not count as savings
+            # downstream.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty
