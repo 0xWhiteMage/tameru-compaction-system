@@ -918,7 +918,6 @@ def test_marked_grouped_extract_keeps_headings_with_their_rows():
         first_failed = result.compressed_text.index(f"L13: checkout step 13 {tag} failed tail")
         # The file's matching rows sit after its own heading and before the
         # next file's heading — never orphaned under a sibling's group.
-        next_heading = result.compressed_text.find("src/", heading + 1)
         later = [
             result.compressed_text.index(f"src/{name}  (")
             for name in ("a.py", "b.py", "c.py")
