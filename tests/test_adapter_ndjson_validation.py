@@ -173,6 +173,21 @@ def test_compress_context_preserves_unterminated_seq_decimal_tail():
     assert "987654.\n" not in result.compressed_text
 
 
+def test_compress_context_deeply_nested_seq_tail_stays_unterminated():
+    # A tail nested past the interpreter recursion limit is ambiguous like
+    # any other unparseable EOF payload: the completeness probe must treat
+    # RecursionError as "not provably complete" instead of crashing out of
+    # compress_context on the text fallback path.
+    # 5000-deep nesting exceeds the interpreter limit on every supported
+    # Python (3.12 raises RecursionError already near 1100; 3.13's scanner
+    # goes iterative further), so the probe is version-proof.
+    text = ("job output\n" * 100 + '\x1e{"alpha": 1}\n\x1e'
+            + "[" * 5000 + "987654")
+    result = compress_context(text, "987654", ccr=False, citations=False)
+    assert "987654" in result.compressed_text
+    assert "987654\n" not in result.compressed_text
+
+
 def test_unframed_jsonl_trailing_number_still_extracts():
     # Plain JSON Lines need no record terminator: a final `987654` at EOF is
     # a complete value, so the RFC 7464 truncation guard must not decline it.

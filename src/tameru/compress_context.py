@@ -15571,7 +15571,9 @@ def _seq_eof_payload_complete(record: str) -> bool:
     payload = payload.lstrip(_SEQ_JSON_WS)
     try:
         value, end = _SEQ_JSON_DECODER.raw_decode(payload)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # a payload nested past the interpreter limit is ambiguous too —
+        # treat it like any other unparseable tail, never crash.
         return False
     if payload[end:].strip(_SEQ_JSON_WS):
         return False
