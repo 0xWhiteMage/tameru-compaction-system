@@ -40,6 +40,7 @@ from typing import (
 from ..agent_formats import (
     _env_is_sensitive,
     _env_match,
+    _grep_parse_line,
     apply_agent_adapters,
     detect_grep_lines,
     detect_test_runner,
@@ -329,13 +330,16 @@ _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # The path part is colon-free apart from an optional drive prefix — the
 # same grammar the grep parser uses — so a real ``path:line:text`` record
 # whose text happens to end in ``  (N matches)`` is evidence, not
-# compressor chrome.
+# compressor chrome. A dash-delimited context record (``path-N-text``) has
+# no colon to exclude, so the line-level strip exempts any line that still
+# parses as a grep match/context record (``_GREP_GROUP_RE`` below).
 _GREP_GROUP_BODY = (
     r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
     r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
     r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} matches?\)"
 )
+_GREP_GROUP_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 
 
 _ARTIFACT_NOISE_RES = (
@@ -376,7 +380,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL),
+    _GREP_GROUP_RE,
 )
 
 
@@ -482,9 +486,12 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     (``⟪DATABASE-CONNECTION-FAILED: …⟫``) is ambiguous — banners never look
     like failures — so keeping it costs one banner but never drops a
     reported error. Engine-authored spans (``[tameru:…]``, ``[…]``) stay
-    unconditional, and the exemption applies only when the foreign banner
-    is the SOLE reason the line matched — a host-declared marker or an
-    engine span on the same line still strips."""
+    unconditional, and each shape exemption applies only when it is the
+    SOLE reason the line matched — a host-declared marker or an engine
+    span on the same line still strips. A line whose only match is the
+    grep regroup header but which parses as a grep match/context record
+    (``path-N-text`` has no colon for the body grammar to exclude) is
+    caller evidence, not chrome, and survives."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
     for index, ln in enumerate(text.split("\n")):
@@ -493,8 +500,14 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
             continue  # a fold whose claim the text supports survives
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
-            all(rx is _FOREIGN_BANNER_RE for rx in matched)
-            and _is_error_line(clean)
+            (
+                all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                and _is_error_line(clean)
+            )
+            or (
+                all(rx is _GREP_GROUP_RE for rx in matched)
+                and _grep_parse_line(clean) is not None
+            )
         ):
             out.append(ln)
     return out
@@ -540,13 +553,21 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                 kept.append(ln)
                 continue
             matched = [rx for rx in res if rx.search(clean)]
-            # Same exemption _artifact_noise_lines applies: a foreign-banner
+            # Same exemptions _artifact_noise_lines applies: a foreign-banner
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
-            # a host-declared marker also matched.
+            # a host-declared marker also matched; and a line whose only
+            # match is the grep regroup header but which parses as a grep
+            # match/context record is caller evidence, kept the same way.
             if not matched or (
-                all(rx is _FOREIGN_BANNER_RE for rx in matched)
-                and _is_error_line(clean)
+                (
+                    all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                    and _is_error_line(clean)
+                )
+                or (
+                    all(rx is _GREP_GROUP_RE for rx in matched)
+                    and _grep_parse_line(clean) is not None
+                )
             ):
                 kept.append(ln)
     return "\n".join(kept)
