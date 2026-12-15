@@ -243,14 +243,13 @@ def _ambiguous_grep_rows() -> list[str]:
     return rows
 
 
-def test_preserved_grep_payload_returns_the_screened_envelope():
+def test_preserved_grep_envelope_returns_the_callers_json_untouched():
     # Ambiguous rotation rows make the grep adapter preserve its payload
     # verbatim — that is not a completed reduction, so unwrapping the JSON
-    # envelope must not count as savings. Fail-open declines compaction
-    # but keeps the screened metadata transformation: the bounded scalar
-    # meta line plus the payload verbatim. The caller's raw envelope is
-    # not restored — it would bring back non-scalar metadata the normal
-    # path never emits.
+    # envelope must not count as savings. With no meta field needing
+    # screening the fail-open result is the caller's original JSON object
+    # byte for byte: nested fields like ``matches_by_file`` must not be
+    # dropped by the scalar-only metadata view.
     inner = "\n".join(_ambiguous_grep_rows())
     raw = json.dumps(
         {
@@ -265,9 +264,7 @@ def test_preserved_grep_payload_returns_the_screened_envelope():
     )
     result = _compress(raw, "needle")
     assert result.fail_open
-    meta_line, _, payload = result.compressed_text.partition("\n")
-    assert json.loads(meta_line) == {"exit_code": 0}
-    assert payload == inner
+    assert result.compressed_text == raw
 
 
 def test_preserved_envelope_keeps_screened_metadata():
