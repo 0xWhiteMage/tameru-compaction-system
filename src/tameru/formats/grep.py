@@ -124,7 +124,7 @@ def adapt_grep_lines(
     # marker lines, plus the marker lines no group owned. Re-rendering carries
     # them forward so a second compaction neither shrinks ``(N matches)`` below
     # what grep reported nor drops the omission claims themselves.
-    prior_groups: dict[str, tuple[int | None, int, bool, list[str]]] = {}
+    prior_groups: dict[str, tuple[int | None, int, bool, list[tuple[int, str]]]] = {}
     prior_cross: list[str] = []
     if grouped is not None:
         for _path, _declared, _omitted, _unparsed, _markers in grouped_meta.get("groups", ()):
@@ -303,9 +303,17 @@ def adapt_grep_lines(
                 total = visible + (entry[1] if entry is not None else 0)
             return f"{path}  ({_plural(total, 'match')})"
 
-        def prior_markers(path: str) -> list[str]:
+        def prior_marker_seq(path: str) -> list[tuple[int, str]]:
+            # ``(rows seen, raw line)`` pairs in input order: a marker with
+            # ``pos`` rows before it belongs between kept rows ``pos-1``
+            # and ``pos``, never ahead of every kept row.
             entry = prior_groups.get(path)
             return list(entry[3]) if entry is not None else []
+
+        def prior_markers(path: str) -> list[str]:
+            # Whole-file-omitted paths show no rows, so every prior marker
+            # keeps its claim in order; positioned groups interleave theirs.
+            return [line for _pos, line in prior_marker_seq(path)]
 
         cross_emitted = False
         compact_matches = 0
@@ -438,7 +446,8 @@ def adapt_grep_lines(
                 continue
             flush_cross()
             out.append(heading(path, len(matches)))
-            out.extend(prior_markers(path))
+            pending_prior = prior_marker_seq(path)
+            prior_i = 0
             run: list[_GrepRec] = []
 
             def flush() -> None:
@@ -462,12 +471,21 @@ def adapt_grep_lines(
                 run = []
 
             for i, r in enumerate(recs):
+                # A prior marker sits before the first kept row at or after
+                # its recorded position; markers anchored inside a dropped
+                # span merge adjacent to this pass's own omission marker.
+                while prior_i < len(pending_prior) and pending_prior[prior_i][0] <= i:
+                    out.append(pending_prior[prior_i][1])
+                    prior_i += 1
                 if keep[i]:
                     flush()
                     out.append(line_of(r))
                     kept_total += r.kind == "m"
                 else:
                     run.append(r)
+            while prior_i < len(pending_prior):
+                out.append(pending_prior[prior_i][1])
+                prior_i += 1
             flush()
         flush_cross()
         if compact_cross and compact_matches:

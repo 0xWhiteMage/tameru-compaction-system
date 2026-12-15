@@ -50,21 +50,27 @@ _GROUPED_GREP_MIN_ROWS = 5
 # renderer writes for dropped match runs (``gap_marker`` output in any other
 # shape is still a marker line, it just carries no verifiable count). The
 # brackets may arrive fullwidth — caller text is neutralized to ``［…］``
-# before adapters run, so a re-fed extract carries that form — and the
-# count is singular when one match was omitted.
+# before adapters run, so a re-fed extract carries that form — the count is
+# singular when one match was omitted, and the documented ``gap_marker``
+# callback spells the dots ASCII (``[... N of M chars omitted ...]``).
+_GROUPED_GREP_DOTS = r"(?:…|\.\.\.)"
 _GROUPED_GREP_OMISSION_RE = re.compile(
-    r"[\[［]…\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*…[\]］]"
+    r"[\[［]" + _GROUPED_GREP_DOTS + r"\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*"
+    + _GROUPED_GREP_DOTS + r"[\]］]"
 )
 
 # Any ``[… … omitted …]``-shaped span, counted or not: decides whether an
 # indented line unattributed to a group is an omission claim worth carrying
 # through re-rendering rather than dropped noise.
-_GROUPED_GREP_ANY_MARKER_RE = re.compile(r"[\[［]…[^\]］\n]*\bomitted\b")
+_GROUPED_GREP_ANY_MARKER_RE = re.compile(
+    r"[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
+)
 
 # A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
 # cross-file summary the renderer emits instead of per-group headings.
 _GROUPED_GREP_MARKER_LINE_RE = re.compile(
-    r"^\s*[\[［]…[^\]］\n]*\bomitted\b[^\]］\n]*…[\]］]\s*$"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b[^\]］\n]*"
+    + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 
 def _pathish(path: str) -> bool:
@@ -222,8 +228,9 @@ class _GroupedGrepEntry:
     ``kept``/``omitted`` track the group's accounted matches so a marker can
     be told apart as per-file (count still owed) or cross-file;
     ``unparsed_marker`` records a marker without a verifiable ``N matches``
-    count, and ``markers`` preserves the raw lines so re-rendering can carry
-    prior omissions forward instead of undercounting.
+    count, and ``markers`` preserves ``(rows seen, raw line)`` pairs so
+    re-rendering can carry prior omissions forward at their original
+    position instead of undercounting or moving a claim across a kept row.
     """
 
     path: str
@@ -232,7 +239,7 @@ class _GroupedGrepEntry:
     kept: int = 0
     omitted: int = 0
     unparsed_marker: bool = False
-    markers: list[str] = field(default_factory=list)
+    markers: list[tuple[int, str]] = field(default_factory=list)
 
 
 def _grouped_grep_parsed(
@@ -257,9 +264,9 @@ def _grouped_grep_parsed(
 
     ``meta``, when given, receives the provenance a re-render needs to keep the
     counts honest: ``groups`` lists ``(path, declared count, parsed omissions,
-    unparsed-marker flag, raw marker lines)`` per heading in order, and ``cross``
-    the raw omission-marker lines that belonged to no group. Without it the
-    parse is unchanged for detection callers.
+    unparsed-marker flag, (rows-seen, raw marker line) pairs)`` per heading in
+    order, and ``cross`` the raw omission-marker lines that belonged to no
+    group. Without it the parse is unchanged for detection callers.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
@@ -304,7 +311,7 @@ def _grouped_grep_parsed(
                     current.unparsed_marker = True
                 else:
                     current.omitted += int(counted.group(1))
-                current.markers.append(line)
+                current.markers.append((len(current.rows), line))
                 continue
             cross_markers.append(line)
             continue
