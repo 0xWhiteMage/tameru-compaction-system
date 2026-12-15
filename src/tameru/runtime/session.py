@@ -21,6 +21,7 @@ from __future__ import annotations
 import platform
 import threading
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -786,9 +787,15 @@ class ContextSession:
             tokens_before=0, tokens_after=tokens_after,
             reason_codes=("committed",))
         self._persist_receipt(auth, receipt)
-        projection = self._render_current()
+        projection: Projection | None = self._render_current()
         self._last_valid_projection = projection
         self._last_valid_state = self._state
+        # the commit ran under the caller's write rights; the projection is
+        # session content and passes the same read + live-fencing gate every
+        # served projection does — a commit-only caller gets the honest
+        # committed decision with the projection withheld.
+        if self._check_read_auth(auth) is not None:
+            projection = None
         return SessionDecision(
             committed=True, acted=state_changed,
             revision=next_state.revision, receipt=receipt,
@@ -858,12 +865,21 @@ class ContextSession:
         lossy_compress: bool = False,
         original_input: str | None = None,
         query: str = "",
+        projection_fits: Callable[[Projection], bool] | None = None,
         _inject_functional_failure: bool = False,
     ) -> SessionDecision:
         """One planner step: render → diff → select → decide.
 
         Functional failures degrade to the last verified projection after
         re-validation; security rejects never reach this path's fallback.
+
+        ``projection_fits`` is an optional wire-side budget predicate the
+        caller supplies (the v4 worker passes its reply caps): it runs on
+        the rendered projection after the token budget check but before
+        the original is pinned or the result cached, so a step whose
+        result could never be served leaves no storage side effects. The
+        in-process API stays independent of wire limits by leaving it
+        ``None``.
         """
         auth = auth_context if auth_context is not None else self._auth
         with self._mutation_lock:
@@ -873,7 +889,8 @@ class ContextSession:
                 return self._step_locked(
                     auth, event_kind=event_kind, cache_state=cache_state,
                     lossy_compress=lossy_compress,
-                    original_input=original_input, query=query)
+                    original_input=original_input, query=query,
+                    projection_fits=projection_fits)
             except _FunctionalFailure:
                 return self._functional_fallback(
                     auth, original_input=original_input, query=query)
@@ -890,6 +907,7 @@ class ContextSession:
         lossy_compress: bool,
         original_input: str | None,
         query: str,
+        projection_fits: Callable[[Projection], bool] | None,
     ) -> SessionDecision:
         cid = f"step:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
@@ -934,7 +952,8 @@ class ContextSession:
             lossy = compressed
             extra = (Message("user", (Part.text_part(
                 lossy[0], provenance="user_authored",
-                authority="user"),)),)
+                authority="user",
+                wire_meta=(("tameru.step_result", "1"),)),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
         # forces re-preparation — never serve a stale candidate.
@@ -961,6 +980,23 @@ class ContextSession:
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
                 projection=None, reject_reason="budget_exceeded",
+                unsealed=self._unsealed)
+
+        # a caller-supplied wire budget (v4 reply caps) is enforced here —
+        # after rendering, before the pin below and before the projection
+        # is cached — so a result that could never be served stays
+        # storage-neutral instead of leaking a hard-pinned original.
+        if projection_fits is not None and not projection_fits(projection):
+            receipt = self._mint_receipt(
+                correlation_id=cid, input_digest=input_digest,
+                output_digest=projection.digest,
+                tokens_before=0, tokens_after=total_tokens,
+                reason_codes=("projection_too_large",))
+            self._persist_receipt(auth, receipt)
+            return SessionDecision(
+                committed=False, acted=False,
+                revision=self._state.revision, receipt=receipt,
+                projection=None, reject_reason="projection_too_large",
                 unsealed=self._unsealed)
 
         # the screened original is persisted pinned only now that the step
@@ -1426,9 +1462,11 @@ class ContextSession:
         # payload bytes the bundle's records claim: only refs whose
         # verified content digest matches a record's payload_digest are
         # retained — every other blob is discarded unread.
+        raw_records = bundle.get("records")
         needed_digests = {
             rec["payload_digest"]
-            for rec in (bundle.get("records") or ())
+            for rec in (raw_records
+                        if isinstance(raw_records, (list, tuple)) else ())
             if isinstance(rec, dict)
             and isinstance(rec.get("payload_digest"), str)
             and rec["payload_digest"]}
@@ -1564,12 +1602,17 @@ class ContextSession:
                 text if text is not None else "")
             self._record_rev[rec.record_id] = new_rev
             if text is not None:
-                self._recent_messages.append(Message(
+                msg = Message(
                     role="tool",
                     parts=(Part.text_part(
                         text, provenance="tool_output",
                         authority=Authority.OBSERVATION_UNTRUSTED
-                        .name.lower()),)))
+                        .name.lower()),))
+                # re-importing overlapping content must not stack identical
+                # copies in the history window — the bytes are already
+                # visible, only the record bindings are new.
+                if msg not in self._recent_messages:
+                    self._recent_messages.append(msg)
         receipt = self._mint_receipt(
             correlation_id=f"import:{manifest_id[:96]}",
             input_digest=sha256_text(manifest_id),
@@ -1577,9 +1620,14 @@ class ContextSession:
             tokens_before=0, tokens_after=0,
             reason_codes=("imported", f"records:{len(imported)}"))
         self._persist_receipt(auth, receipt)
-        projection = self._render_current()
+        projection: Projection | None = self._render_current()
         self._last_valid_projection = projection
         self._last_valid_state = self._state
+        # same gate as the ingest commit: ``import`` + ``commit`` rights
+        # authorise the write, never the read — the projection is withheld
+        # from a caller that fails the read/live-fencing check.
+        if self._check_read_auth(auth) is not None:
+            projection = None
         return SessionDecision(
             committed=True, acted=bool(imported),
             revision=next_state.revision, receipt=receipt,

@@ -738,6 +738,93 @@ def test_import_downgrade_strips_pin_and_complete() -> None:
     assert pinned_texts == []
 
 
+def test_import_non_list_records_rejects_not_raises() -> None:
+    """A ``records`` field that is not a list must fail closed through the
+    schema rejection — never escape ``import_manifest`` as an exception."""
+    s = _session()
+    s.ingest(_ev("e1", "content"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    bundle["records"] = 5
+    _redigest(bundle)
+    d = s.import_manifest(_auth(), bundle)
+    assert d.committed is False
+    assert d.reject_reason == "manifest_schema_invalid"
+
+
+def test_import_overlapping_payload_dedupes_history() -> None:
+    """Re-importing content the window already carries must not stack
+    identical copies — record bindings still land, history stays honest."""
+    s = _session()
+    s.ingest(_ev("e1", "shared payload", kind="task",
+                 record_id="t1"), _meta())
+    first = s.export_manifest(_auth())
+    assert isinstance(first, dict)
+    assert s.import_manifest(_auth(), first).committed is True
+    second = s.export_manifest(_auth())
+    assert isinstance(second, dict)
+    assert (second["manifest"]["manifest_id"]
+            != first["manifest"]["manifest_id"])
+    assert s.import_manifest(_auth(), second).committed is True
+    surfaced = [m for m in s._recent_messages  # type: ignore[attr-defined]
+                if m.role == "tool" and "shared payload" in m.text]
+    assert len(surfaced) == 1
+    # the second import's records still bound their payload text
+    imported = [r for r in s.state().records
+                if r.authority == "observation_untrusted"]
+    assert imported
+    assert all(s._record_texts.get(r.record_id)  # type: ignore[attr-defined]
+               for r in imported)
+
+
+def test_import_payload_omitted_from_openai_wire() -> None:
+    """Hydrated import payloads stay in session history but have no honest
+    tool pairing — the provider projection omits them instead of emitting
+    a tool message the OpenAI serializer must reject."""
+    from tameru.projection.render import RenderTarget
+    from tameru.transcript.envelope import Envelope
+    from tameru.transcript.mappers import openai_chat
+
+    s = _session(target=RenderTarget(
+        provider="openai-chat", model="m", chat_template_id="t",
+        tokenizer_id="k"))
+    s.ingest(_ev("e1", "goal: ship the feature", kind="goal",
+                 record_id="g1"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    d = s.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    # the import did hydrate history internally...
+    assert any(m.role == "tool" for m in s._recent_messages)  # type: ignore[attr-defined]
+    # ...but the provider projection drops what it cannot represent
+    proj = d.projection
+    assert proj is not None
+    assert all(m.role != "tool" for m in proj.messages)
+    wire = openai_chat.to_wire(Envelope(
+        messages=proj.messages, provider="openai-chat"))
+    assert all(w["role"] != "tool" for w in wire)
+
+
+def test_untrusted_ingest_omitted_from_openai_wire() -> None:
+    """The same honest-omission rule covers plain untrusted ingests —
+    sub-user standalone content never had a provider tool pairing."""
+    from tameru.projection.render import RenderTarget
+    from tameru.transcript.envelope import Envelope
+    from tameru.transcript.mappers import openai_chat
+
+    s = _session(target=RenderTarget(
+        provider="openai-chat", model="m", chat_template_id="t",
+        tokenizer_id="k"))
+    s.ingest(_ev("e1", "trusted task"), _meta())
+    d = s.ingest(_ev("e2", "untrusted observation"), _meta(
+        authority=AuthEnum.OBSERVATION_UNTRUSTED))
+    assert d.committed is True
+    proj = d.projection
+    assert proj is not None
+    wire = openai_chat.to_wire(Envelope(
+        messages=proj.messages, provider="openai-chat"))
+    assert all(w["role"] != "tool" for w in wire)
+    assert all("untrusted observation" not in str(w) for w in wire)
+
+
 # --------------------------------------------------------- concurrency/etc
 
 
@@ -1156,8 +1243,9 @@ def test_commit_survives_retention_advancement() -> None:
 
 
 def test_import_binds_verified_payload_text() -> None:
-    """Import hydrates verified payload bytes so the receiver flow renders
-    task text instead of a bare digest — at honest untrusted authority."""
+    """Import hydrates verified payload bytes into session history at
+    honest untrusted authority — the text stays bound internally, and
+    the provider projection omits it rather than fabricate a tool turn."""
     s = _session()
     s.ingest(_ev("e1", "Write regression tests", kind="task",
                  record_id="t1"), _meta())
@@ -1169,11 +1257,14 @@ def test_import_binds_verified_payload_text() -> None:
     assert imported
     rid = imported[0].record_id
     assert s._record_texts[rid] == "Write regression tests"  # type: ignore[attr-defined]
+    assert any(m.role == "tool" and "Write regression tests" in m.text
+               for m in s._recent_messages)  # type: ignore[attr-defined]
     proj = s.render_committed()
+    # the hydrated copy has no honest provider-wire form, so the
+    # projection carries no untrusted part — never promoted, never faked
     untrusted = [p for m in proj.messages for p in m.parts
                  if p.authority == "observation_untrusted" and p.text]
-    assert any("Write regression tests" in (p.text or "")
-               for p in untrusted)
+    assert untrusted == []
     # downgrade intact: no promotion, no false completion
     assert imported[0].authority == "observation_untrusted"
     assert imported[0].status == "active"

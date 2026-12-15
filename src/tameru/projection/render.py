@@ -236,6 +236,28 @@ def _section_digest(messages: tuple[_envelope.Message, ...]) -> str:
     return sha256_canonical([_message_doc(m) for m in messages])
 
 
+def _wire_representable(message: _envelope.Message, provider: str) -> bool:
+    """Whether ``message`` has an honest provider-wire form.
+
+    A ``tool`` turn exists to carry call results; standalone text parked
+    under the tool role has no provider pairing to ride and every wire
+    mapper declines it. Chat Completions' strictest form is exactly one
+    ``tool_result`` part and nothing else; OpenAI Responses instead emits
+    one ``function_call_output`` item per result part, so parallel
+    results grouped in a single tool turn ARE its native wire shape.
+    Every other provider keeps the strictest rule. Such content stays in
+    session history and state — the projection omits it rather than
+    fabricate a call.
+    """
+    if message.role != "tool":
+        return True
+    if provider == "openai-responses":
+        return bool(message.parts) and all(
+            part.kind == "tool_result" for part in message.parts)
+    return (len(message.parts) == 1
+            and message.parts[0].kind == "tool_result")
+
+
 def _validated_history(
     recent_turns: _envelope.Envelope, target: RenderTarget
 ) -> tuple[_envelope.Message, ...]:
@@ -253,7 +275,24 @@ def _validated_history(
             if part.kind == "reasoning_opaque" and part.opaque is not None:
                 # the single transfer checkpoint: same provider or decline
                 part.opaque.for_provider(target.provider)
-    return recent_turns.messages
+    filtered = tuple(
+        m for m in recent_turns.messages
+        if _wire_representable(m, target.provider))
+    if len(filtered) != len(recent_turns.messages):
+        # Omitting a message must never strand a paired call: re-check
+        # pairing on what actually renders and decline rather than emit
+        # an exchange whose results silently never arrived.
+        after = _pairing.pair(_envelope.Envelope(
+            messages=filtered, provider=recent_turns.provider))
+        answered = {call.call_id for call, _ in report.pairs}
+        still_open = {ref.call_id for ref in after.calls_without_result}
+        if (still_open & answered
+                or after.results_without_call
+                or after.duplicate_call_ids):
+            raise ValueError(
+                "projection cannot represent a paired tool result — "
+                "decline rather than emit an abandoned call")
+    return filtered
 
 
 def render(
