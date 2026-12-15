@@ -1000,7 +1000,7 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[.,;!?\)\]])"
 )
 # A line reference that looks like a range but cannot parse (``L100-L``,
 # ``L100-XY``) must not degrade to a filename-only orientation sample that
@@ -1008,6 +1008,17 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 # with the word/token patterns above.
 _GREP_DANGLING_LINE_REF_RE = re.compile(
     r"(?:^|\s)L\d{1,10}\s*[-–—](?!\s*L?\d)"
+)
+# A range-shaped reference whose endpoint starts with digits but fails the
+# token parser's boundary (``L100 - 102abc``) must not fall back to the
+# standalone lower endpoint either. The endpoint boundary here is the same
+# one ``_GREP_TOKEN_LINE_REF_RE`` parses against, so a range the parser
+# rejected is always caught by this guard. ``\d`` inside the negated class
+# keeps ``\d{1,10}`` from backtracking into a shorter match that would
+# leave a digit as the "bad" follower (``L100-L102`` at end-of-query used
+# to fire on the ``2`` of ``102``).
+_GREP_UNBOUND_RANGE_RE = re.compile(
+    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*L?\d{1,10}(?![\s\d.,;!?\)\]]|$)"
 )
 
 
@@ -1150,7 +1161,9 @@ def adapt_grep_lines(
             return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
         if len(path_hits) == 1:
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
-    if _GREP_DANGLING_LINE_REF_RE.search(query_text):
+    if _GREP_DANGLING_LINE_REF_RE.search(query_text) or _GREP_UNBOUND_RANGE_RE.search(
+        query_text
+    ):
         # The query carries line-reference syntax that no pattern could
         # bind: declining is safer than letting a filename hit keep only
         # the orientation sample and silently drop the requested rows.

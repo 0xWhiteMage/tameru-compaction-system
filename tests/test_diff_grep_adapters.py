@@ -489,6 +489,31 @@ class TestGrep:
             assert "L94:" not in result.compressed_text
             assert "L99:" not in result.compressed_text
 
+    def test_trailing_period_after_spaced_range_binds(self):
+        # `auth.py L100 - L102.` — sentence-final punctuation must not make
+        # the parser drop the upper endpoint and keep only line 100.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        result = compress_context(
+            "\n".join(rows), "auth.py L100 - L102.", ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text
+        assert "L99:" not in result.compressed_text
+
+    def test_malformed_digit_endpoint_declines_instead_of_binding_lower(self):
+        # `L100 - 102abc` starts like a range but the endpoint fails the
+        # boundary: decline rather than silently keeping only line 100.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        text = "\n".join(rows)
+        adapter = adapt_grep_lines(text, "auth.py L100 - 102abc", gap_marker=None)
+        assert adapter.reason == "unparsed line reference; unchanged"
+        assert adapter.preserve_input
+        result = compress_context(text, "auth.py L100 - 102abc", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
     def test_unparsed_line_reference_fails_open_end_to_end(self):
         # The decline must reach the engine's preserved path: an explicit
         # unbindable reference keeps every row with a fail-open verdict
