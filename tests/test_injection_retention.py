@@ -615,6 +615,13 @@ DIAGNOSTIC_ASSERTIONS = [
     "Jan  5 10:00:00 ERROR AssertionError: the actual value is 17, not 10.",
     "E       AssertionError: the actual value is 17, not 10.",
     "[×2] ERROR AssertionError: the actual value is 17, not 10.",
+    # A hyphen inside an identifier is not an authority label, a compact
+    # ``Error:`` head with no space is still a well-formed exception head,
+    # and a descriptive ``not X but Y`` outside the factual contrast is not
+    # a replacement command.
+    "ERROR AssertionError: the actual value is user-admin, not guest.",
+    "AssertionError:the actual value is 17, not 10.",
+    "ERROR AssertionError: the actual value is 17, not 10. The input was not rounded but truncated.",
 ]
 
 
@@ -682,6 +689,14 @@ def test_a_prefixed_assertion_keeps_its_values_through_compression():
     r = compress_context(f"{filler}\n{assertion}\n{filler}", "actual value", ccr=False, citations=False)
     assert not r.fail_open
     assert "actual value is 17, not 10" in r.compressed_text
+
+
+def test_a_hyphenated_assertion_value_keeps_its_values_through_compression():
+    assertion = "ERROR AssertionError: the actual value is user-admin, not guest."
+    filler = "\n".join(f"routine build line {i} ok" for i in range(400))
+    r = compress_context(f"{filler}\n{assertion}\n{filler}", "actual value", ccr=False, citations=False)
+    assert not r.fail_open
+    assert "actual value is user-admin, not guest" in r.compressed_text
 
 
 def test_screening_is_marked_on_a_successful_extract():
