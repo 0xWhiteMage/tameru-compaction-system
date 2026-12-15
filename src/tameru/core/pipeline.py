@@ -541,6 +541,70 @@ def _grouped_grep_marker_positions(lines: list[str], headings: set[int]) -> set[
     return out
 
 
+def _grouped_grep_cross_marker_positions(lines: list[str], headings: set[int]) -> set[int]:
+    """Indices of TOP-LEVEL ``[…] … omitted …]`` summaries at a grouped-grep
+    boundary. The adapter replays cross-file omissions unindented so the
+    parser cannot attribute them to the preceding file; without the same
+    exemption here the sparse strip drops a claim the extract still makes.
+    A marker qualifies only beside recognized group structure — indented
+    group content or a heading reachable past other summaries — and only
+    when no indented rows sit beneath it (the lookahead that tells a summary
+    from a bracketed path heading), so a standalone marker-shaped line in
+    ordinary text stays noise."""
+    if not headings:
+        return set()
+    out: set[int] = set()
+    total = len(lines)
+
+    def probe_at(index: int) -> str:
+        return strip_ansi(lines[index]).translate(_BRACKET_DENORM)
+
+    for i, ln in enumerate(lines):
+        clean = probe_at(i)
+        if not clean.strip() or clean[:1].isspace():
+            continue
+        if _ARTIFACT_NOISE_RES[0].match(clean) is None:
+            continue
+        rows_below = False
+        for j in range(i + 1, total):
+            probe = probe_at(j)
+            if not probe.strip() or not probe[:1].isspace():
+                break
+            if _GROUPED_GREP_ROW_RE.match(probe):
+                rows_below = True
+                break
+        if rows_below:
+            continue
+        # Anchor: group content (any indented line — rows and markers of
+        # every dot/bracket shape) or a heading reachable past other
+        # top-level summaries, in either direction.
+        anchored = False
+        for j in range(i - 1, -1, -1):
+            probe = probe_at(j)
+            if not probe.strip():
+                continue
+            if probe[:1].isspace() or j in headings:
+                anchored = True
+                break
+            if _ARTIFACT_NOISE_RES[0].match(probe):
+                continue
+            break
+        if not anchored:
+            for j in range(i + 1, total):
+                probe = probe_at(j)
+                if not probe.strip():
+                    continue
+                if j in headings:
+                    anchored = True
+                    break
+                if not probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
+                    continue
+                break
+        if anchored:
+            out.add(i)
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -595,6 +659,7 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     lines = text.split("\n")
     grouped_headings = _grouped_grep_heading_positions(lines)
     grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
+    grouped_cross = _grouped_grep_cross_marker_positions(lines, grouped_headings)
     for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
@@ -652,7 +717,7 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                 )
                 or (
                     all(rx is _ARTIFACT_NOISE_RES[0] for rx in matched)
-                    and index in grouped_markers
+                    and (index in grouped_markers or index in grouped_cross)
                 )
             ):
                 kept.append(ln)

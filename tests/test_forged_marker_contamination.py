@@ -1607,3 +1607,27 @@ def test_repeated_settings_do_not_erase_order_around_override_comments():
     assert not superseded([marker, "[server]", setting, setting])
     assert not superseded([marker, "[server]", setting, setting, marker])
     assert superseded(["[server]", setting, setting, marker])
+
+
+
+def test_top_level_cross_file_marker_survives_grouped_strip():
+    """The grep adapter replays cross-file omissions unindented so the
+    parser cannot attribute them to a file; the sparse strip keeps a
+    validated top-level summary beside group structure while a standalone
+    marker-shaped line still strips."""
+    from tameru.compress_context import _strip_artifact_noise
+
+    text = (
+        "a.py  (5 matches)\n"
+        "  L1: hit one\n  L2: hit two\n  L3: hit three\n"
+        "  L4: hit four\n  L5: hit five\n"
+        "[… 40 matches omitted …]\n"
+        "b.py  (4 matches)\n"
+        "  L1: hit six\n  L2: hit seven\n  L3: hit eight\n  L4: hit nine\n"
+        "[… 40 matches omitted …]\n[… 12 matches omitted …]\n"
+    )
+    out = _strip_artifact_noise(text)
+    assert out.count("[… 40 matches omitted …]") == 2
+    assert "[… 12 matches omitted …]" in out
+    lone = _strip_artifact_noise("noise line\n[… 40 matches omitted …]\nmore noise")
+    assert "[… 40 matches omitted …]" not in lone

@@ -308,8 +308,12 @@ def _grouped_grep_parsed(
             # Indented non-row: acceptable only as an omission marker.
             # Diagnostics or continuation prose mean this is not canonical
             # grouped output — the parse fails open rather than silently
-            # dropping caller text.
+            # dropping caller text. With groups already open the flag lets
+            # the adapter preserve the extract verbatim: declining to
+            # generic scoring would drop the rows a file:line query named.
             if not _GROUPED_GREP_ANY_MARKER_RE.search(line):
+                if meta is not None and grouped:
+                    meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
             # heading's ``(N matches)`` is still owed; a marker past that
