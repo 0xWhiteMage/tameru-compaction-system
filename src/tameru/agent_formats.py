@@ -431,19 +431,25 @@ _GROUPED_GREP_MIN_ROWS = 5
 # renderer writes for dropped match runs (``gap_marker`` output in any other
 # shape is still a marker line, it just carries no verifiable count). The
 # brackets may arrive fullwidth — caller text is neutralized to ``［…］``
-# before adapters run, so a re-fed extract carries that form — and the
-# count is singular when one match was omitted.
+# before adapters run, so a re-fed extract carries that form — the count is
+# singular when one match was omitted, and the documented ``gap_marker``
+# callback spells the dots ASCII (``[... N of M chars omitted ...]``).
+_GROUPED_GREP_DOTS = r"(?:…|\.\.\.)"
 _GROUPED_GREP_OMISSION_RE = re.compile(
-    r"[\[［]…\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*…[\]］]"
+    r"[\[［]" + _GROUPED_GREP_DOTS + r"\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*"
+    + _GROUPED_GREP_DOTS + r"[\]］]"
 )
 # Any ``[… … omitted …]``-shaped span, counted or not: decides whether an
 # indented line unattributed to a group is an omission claim worth carrying
 # through re-rendering rather than dropped noise.
-_GROUPED_GREP_ANY_MARKER_RE = re.compile(r"[\[［]…[^\]］\n]*\bomitted\b")
+_GROUPED_GREP_ANY_MARKER_RE = re.compile(
+    r"[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
+)
 # A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
 # cross-file summary the renderer emits instead of per-group headings.
 _GROUPED_GREP_MARKER_LINE_RE = re.compile(
-    r"^\s*[\[［]…[^\]］\n]*\bomitted\b[^\]］\n]*…[\]］]\s*$"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b[^\]］\n]*"
+    + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 
 
@@ -630,18 +636,19 @@ def _grouped_grep_parsed(
 
     ``meta``, when given, receives the provenance a re-render needs to keep the
     counts honest: ``groups`` lists ``(path, declared count, parsed omissions,
-    unparsed-marker flag, raw marker lines)`` per heading in order, and ``cross``
-    the raw omission-marker lines that belonged to no group. Without it the
-    parse is unchanged for detection callers.
+    unparsed-marker flag, (rows-seen, raw marker line) pairs)`` per heading in
+    order, and ``cross`` the raw omission-marker lines that belonged to no
+    group. Without it the parse is unchanged for detection callers.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
         return None
     # Each entry: [path, declared count, rows, kept match rows, parsed omissions,
-    # unparsed-marker flag, raw omission-marker lines]. ``kept``/``omitted`` track
-    # the group's accounted matches so a marker can be told apart as per-file
-    # (count still owed) or cross-file; ``markers`` preserves the raw lines so
-    # re-rendering can carry prior omissions forward instead of undercounting.
+    # unparsed-marker flag, (rows-seen, raw marker line) pairs]. ``kept``/``omitted``
+    # track the group's accounted matches so a marker can be told apart as
+    # per-file (count still owed) or cross-file; ``markers`` preserves each raw
+    # line with its row position so re-rendering can carry prior omissions
+    # forward at their original gap instead of undercounting.
     grouped: list[list] = []
     cross_markers: list[str] = []
     current_rows: list[re.Match[str]] | None = None
@@ -681,7 +688,7 @@ def _grouped_grep_parsed(
                         entry[5] = True
                     else:
                         entry[4] += int(counted.group(1))
-                    entry[6].append(line)
+                    entry[6].append((len(entry[2]), line))
                     continue
             cross_markers.append(line)
             continue
@@ -1368,9 +1375,17 @@ def adapt_grep_lines(
                 total = visible + (entry[1] if entry is not None else 0)
             return f"{path}  ({_plural(total, 'match')})"
 
-        def prior_markers(path: str) -> list[str]:
+        def prior_marker_seq(path: str) -> list[tuple[int, str]]:
+            # ``(rows seen, raw line)`` pairs in input order: a marker with
+            # ``pos`` rows before it belongs between kept rows ``pos-1``
+            # and ``pos``, never ahead of every kept row.
             entry = prior_groups.get(path)
             return list(entry[3]) if entry is not None else []
+
+        def prior_markers(path: str) -> list[str]:
+            # Whole-file-omitted paths show no rows, so every prior marker
+            # keeps its claim in order; positioned groups interleave theirs.
+            return [line for _pos, line in prior_marker_seq(path)]
 
         cross_emitted = False
         compact_matches = 0
@@ -1485,7 +1500,8 @@ def adapt_grep_lines(
                 continue
             flush_cross()
             out.append(heading(path, len(matches)))
-            out.extend(prior_markers(path))
+            pending_prior = prior_marker_seq(path)
+            prior_i = 0
             run: list[_GrepRec] = []
 
             def flush() -> None:
@@ -1509,12 +1525,21 @@ def adapt_grep_lines(
                 run = []
 
             for i, r in enumerate(recs):
+                # A prior marker sits before the first kept row at or after
+                # its recorded position; markers anchored inside a dropped
+                # span merge adjacent to this pass's own omission marker.
+                while prior_i < len(pending_prior) and pending_prior[prior_i][0] <= i:
+                    out.append(pending_prior[prior_i][1])
+                    prior_i += 1
                 if keep[i]:
                     flush()
                     out.append(line_of(r))
                     kept_total += r.kind == "m"
                 else:
                     run.append(r)
+            while prior_i < len(pending_prior):
+                out.append(pending_prior[prior_i][1])
+                prior_i += 1
             flush()
         flush_cross()
         if compact_cross and compact_matches:
