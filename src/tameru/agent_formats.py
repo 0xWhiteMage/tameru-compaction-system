@@ -49,6 +49,7 @@ class AdapterResult:
     kept_records: int = 0
     reason: str = ""
     hit: bool = True  # False: a distinctive query selected nothing (orientation cut only)
+    preserve_input: bool = False  # True: input rows defy safe selection; keep everything
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -449,7 +450,21 @@ def _grep_parse_line(line: str) -> tuple[str, str, int, str] | None:
     return None
 
 
-def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None]:
+class _AmbiguousGrepRow:
+    """Marker for a grep-shaped row whose source location stayed ambiguous
+    after the evidence pass — distinct from ``None`` (not grep-shaped at
+    all), so the adapter preserves such input verbatim while ordinary
+    diagnostics stay eligible for the generic fallback."""
+
+    __slots__ = ()
+
+
+_GREP_AMBIGUOUS = _AmbiguousGrepRow()
+
+
+def _grep_parse_lines(
+    lines: list[str],
+) -> list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]:
     """Parse grep output line by line, then give each context line back to
     the file it belongs to.
 
@@ -461,8 +476,10 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     paths of the matches settle both: the shortest of them that the line
     starts with, followed by ``-N-``, is its file.
     """
-    parsed = [_grep_parse_line(line) for line in lines]
-    known = {p[1] for p in parsed if p is not None and p[0] == "m"}
+    parsed: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None] = [
+        _grep_parse_line(line) for line in lines
+    ]
+    known = {p[1] for p in parsed if isinstance(p, tuple) and p[0] == "m"}
     if not known:
         return parsed
     lengths = {len(path) for path in known if len(path) <= _GREP_PATH_MAX}
@@ -482,7 +499,7 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
     match_counts: dict[str, int] = {}
     match_counts_by_group: dict[tuple[int, str], int] = {}
     for k, p in enumerate(parsed):
-        if p is not None and p[0] == "m":
+        if isinstance(p, tuple) and p[0] == "m":
             match_lines.setdefault((group_of[k], p[1]), []).append(p[2])
             match_counts[p[1]] = match_counts.get(p[1], 0) + 1
             group_key = (group_of[k], p[1])
@@ -513,7 +530,7 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
-                    rotated = parsed[index][1] if parsed[index] is not None else None
+                    rotated = parsed[index][1] if isinstance(parsed[index], tuple) else None
                     positions = match_lines.get((group_of[index], base), [])
                     at = bisect.bisect_left(
                         positions, ctx_lineno - _GREP_CTX_EVIDENCE_WINDOW
@@ -540,7 +557,7 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                     if not adjacent:
                         if supported:
                             break
-                        parsed[index] = None
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                     # A match row and a context row cannot share a line
                     # number: when the base file already has a match AT the
@@ -552,7 +569,7 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                     # row at a line that is already a match.
                     at_line = bisect.bisect_left(positions, ctx_lineno)
                     if at_line < len(positions) and positions[at_line] == ctx_lineno:
-                        parsed[index] = None
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
@@ -645,11 +662,19 @@ def detect_grep_lines(text: str) -> bool:
     total = len(rows)
     ok = real = 0
     if grouped_parsed is not None:
-        parsed_input = [parse for _, _, parse in grouped_parsed]
+        parsed_input: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None] = [
+            parse for _, _, parse in grouped_parsed
+        ]
     else:
         parsed_input = _grep_parse_lines(rows)
     for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
+            ok += 1
+        elif parsed is _GREP_AMBIGUOUS:
+            # An unresolved rotation/context row still has grep shape —
+            # count it so short dated-rotation output is not misrouted to
+            # a table adapter. It never counts as a match: its location
+            # is unknown.
             ok += 1
         elif parsed is not None:
             ok += 1
@@ -1047,6 +1072,7 @@ def adapt_grep_lines(
         return AdapterResult("grep", text, reason="invalid per-file cap; unchanged")
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
+    ambiguous: list[str] = []
     group = 0
     grouped_parsed = _grouped_grep_parsed(text)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
@@ -1054,6 +1080,7 @@ def adapt_grep_lines(
     original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
     grouped_path = None
     grouped_lineno = 0
+    parsed_rows: list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]
     if grouped_parsed is not None:
         parsed_rows = [parse for _, _, parse in grouped_parsed]
     else:
@@ -1063,6 +1090,9 @@ def adapt_grep_lines(
         original_raw = original_rows[index]
         if raw == "--":
             group += 1
+            continue
+        if parsed is _GREP_AMBIGUOUS:
+            ambiguous.append(raw)
             continue
         if parsed is None:
             other.append(raw)
@@ -1079,6 +1109,11 @@ def adapt_grep_lines(
             grouped_lineno = lineno
             rec_group = group
         per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
+    if ambiguous:
+        # Rows the evidence pass could not resolve to one source location
+        # defy safe selection: a generic keep-set could drop the exact row
+        # the query named, so preserve the input verbatim.
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     if not per_file:
         return None
     if other:
@@ -4812,7 +4847,22 @@ def apply_agent_adapters(
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
         result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (unresolved grep source
+            # locations): a generic keep-set could drop a row the query
+            # named, so claim the input and keep every block instead of
+            # falling through to scoring. ``preserved`` marks this as
+            # verbatim preservation, not a completed reduction.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty

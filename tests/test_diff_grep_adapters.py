@@ -727,7 +727,32 @@ def test_lone_rotated_match_at_a_claimed_context_line_stays_verbatim():
     res = adapt_grep_lines(text, "logs/app.log needle", gap_marker=None)
     assert res is not None
     assert res.reason == "unparsed lines; unchanged"
+    assert res.preserve_input
     assert res.text == text
+
+
+def test_lone_rotated_match_collision_fails_open_end_to_end():
+    # The preserve-original decision must reach compress_context: generic
+    # scoring does not know the rotation row's line number collides with a
+    # base match, so the exact search output comes back unchanged.
+    rows = [f"logs/app.log:{n}:needle base value {n}" for n in range(2000, 2030)]
+    rows.append("logs/app.log-2024-03-01:17:needle rotation hit")
+    text = "\n".join(rows)
+    result = compress_context(text, "logs/app.log needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_collision_row_counts_as_grep_shaped_on_short_output():
+    # A lone collision row must not push a short search result under the
+    # grep-detection threshold: the row is grep-shaped even though its
+    # source location stayed unresolved.
+    rows = [
+        "logs/app.log:2024:needle base value",
+        "logs/app.log-2024-03-01:17:needle rotation hit",
+    ]
+    text = "\n".join(rows)
+    assert detect_grep_lines(text)
 
 
 def test_context_row_at_a_line_without_a_match_still_regroups():
