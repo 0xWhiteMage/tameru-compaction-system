@@ -1109,6 +1109,84 @@ async fn step_evidence_survives_restart() {
 }
 
 #[tokio::test]
+async fn step_receipt_ids_preserved_across_recovery() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("rcpt-ids");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // A non-lossy no-op step still mints a receipt (receipt ids derive
+    // from the engine's receipt count), so it MUST be persisted —
+    // skipping it would shift every later receipt id on replay.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-rcpt/step",
+        Some(TOKEN),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "noop check",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["reject_reason"].is_null(), "{v}");
+    let rcpt1 = v["receipt_id"].as_str().expect("receipt_id").to_string();
+
+    // A following lossy step mints the NEXT receipt id.
+    let lossy = "line1\nline2\nERROR boom\n".repeat(20);
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-rcpt/step",
+        Some(TOKEN),
+        Some(json!({
+            "lossy_compress": true,
+            "original_input": lossy,
+            "query": "boom",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let rcpt2 = v["receipt_id"].as_str().expect("receipt_id").to_string();
+    assert_ne!(rcpt1, rcpt2, "receipt ids must advance: {rcpt1} vs {rcpt2}");
+    api1._task.abort();
+    drop(api1);
+
+    // After restart + op-log replay BOTH receipts must come back with
+    // identical ids in identical order.
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-rcpt/receipts",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["receipts"]
+        .as_array()
+        .expect("receipts array")
+        .iter()
+        .filter_map(|r| r["receipt_id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![rcpt1.as_str(), rcpt2.as_str()], "{v}");
+}
+
+#[tokio::test]
 async fn restore_handle_survives_restart() {
     let Some(_src) = engine_src() else {
         eprintln!("skip: no engine src");

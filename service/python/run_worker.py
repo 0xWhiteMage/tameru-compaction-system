@@ -231,6 +231,9 @@ class Worker:
         self._unidata_version = unicodedata.unidata_version
         # The live session worker, installed by `reset` + session_config.
         self._v4 = None
+        # Whether the active principal holds a write right — only then
+        # may a non-committing step leave durable replay state.
+        self._auth_can_write = False
         # Ops this worker actually dispatches — capabilities must not
         # advertise anything else.
         self._supported_ops = [
@@ -258,26 +261,20 @@ class Worker:
             return [self._redact_value(v) for v in val]
         return val
 
-    @staticmethod
-    def _persistable(reply: dict, op: str, request: dict) -> bool:
+    def _persistable(self, reply: dict, op: str) -> bool:
         """Whether an ok reply represents durable state worth replaying:
-        a commit, or a step that acted or pinned lossy evidence without
-        rejection. Denied, rejected and evidence-free no-op steps
-        persist nothing."""
+        a commit, or ANY non-rejected step by a principal with write
+        rights. Receipt ids derive from the engine's receipt count, so
+        skipping even a no-op step would shift every later receipt id
+        on replay — every writer step must be replayed in order.
+        Read-only principals and denied/rejected steps still persist
+        nothing."""
         if reply.get("committed") is True:
             return True
-        if op != "step":
-            return False
-        if (reply.get("reject_reason") is not None
-                or reply.get("security_reject") is True):
-            return False
-        if reply.get("acted") is True:
-            return True
-        # An authorized lossy_compress step pins its screened original
-        # and cites it in receipt.selected even when the planner no-ops
-        # (acted=False on an empty session) — that evidence is durable.
-        return (request.get("lossy_compress") is True
-                and isinstance(request.get("original_input"), str))
+        return (op == "step"
+                and reply.get("reject_reason") is None
+                and reply.get("security_reject") is not True
+                and self._auth_can_write)
 
     def _contains_secret_deep(self, val, depth: int) -> bool:
         """Recursive credential screen over a request subtree."""
@@ -345,6 +342,8 @@ class Worker:
         self._v4 = self._WorkerV4(
             session, auth, trusted_meta=meta, trust_wire_auth=False,
             handle_key=handle_key)
+        self._auth_can_write = any(
+            r in ("blob_write", "commit") for r in cfg["rights"])
 
     # ------------------------------------------------------------ dispatch
 
@@ -369,7 +368,7 @@ class Worker:
                 reply = self._v4.handle_request(request)
                 if (isinstance(reply, dict) and reply.get("ok") is True
                         and op in _REPLAYABLE_OPS
-                        and self._persistable(reply, op, request)):
+                        and self._persistable(reply, op)):
                     # ensure_ascii=False keeps multibyte scalars literal
                     # (the frame must fit the 2 MiB v4 cap on replay);
                     # lone surrogates stay escaped.
@@ -555,6 +554,8 @@ class Worker:
         )
         self._v4._auth = auth
         self._v4._session._auth = auth
+        self._auth_can_write = any(
+            r in ("blob_write", "commit") for r in rights)
         return {"id": req_id, "ok": True}
 
     def _canary(self, req: dict, req_id) -> dict:
