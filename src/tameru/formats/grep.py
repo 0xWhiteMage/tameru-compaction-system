@@ -49,8 +49,9 @@ def adapt_grep_lines(
     protected_lines: tuple[str, ...] = (),
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
-    ``  L<line>: <text>`` for the kept matches. Matches that mention the query
-    are kept; a file with none keeps its first ``per_file_cap`` in ordinary
+    ``  L<line>: <text>`` for the kept matches. Matches and context rows
+    that mention the query are kept; a file with none keeps its first
+    ``per_file_cap`` in ordinary
     grep rows. In input already grouped by path, a file with no hit is omitted
     once another file hits: its orientation sample cannot justify hiding the
     hit's source path. One marker per
@@ -226,6 +227,12 @@ def adapt_grep_lines(
                     for i, r in enumerate(recs):
                         if r.kind == "m" and other_matcher.hit(r.text):
                             selected.add(i)
+                    # Same direct-hit rule as the unsaturated path: a
+                    # context row bearing a discriminating query word is
+                    # evidence the selection must not drop.
+                    for i, r in enumerate(recs):
+                        if r.kind == "c" and other_matcher.hit(r.text):
+                            selected.add(i)
                 distinct_kept = 0
                 for i, r in enumerate(recs):
                     if r.kind != "m":
@@ -249,8 +256,11 @@ def adapt_grep_lines(
                 saturated_keep[path] = selected
 
     any_hit = [False]
+    # Query-bearing rows count as hits whatever their kind: with `grep -C`
+    # output a context line in a separate `--` window can carry the
+    # requested term even when no match row does.
     query_hit_anywhere = not matcher.empty and any(
-        matcher.hit(path) or any(r.kind == "m" and matcher.hit(r.text) for r in recs)
+        matcher.hit(path) or any(matcher.hit(r.text) for r in recs)
         for path, recs in per_file.items()
     )
 
@@ -318,11 +328,14 @@ def adapt_grep_lines(
                         keep[i] = True
                 else:
                     path_hit = not matcher.empty and matcher.hit(path)
+                    # Context rows are direct hits too: the compaction
+                    # query can differ from the original grep pattern, so
+                    # a `--` window's context line may be the only row
+                    # bearing the requested term.
                     hits = [
                         i
                         for i, r in enumerate(recs)
-                        if (r.kind == "m" and matcher.hit(r.text))
-                        or line_ref_hit(path, r.lineno)
+                        if matcher.hit(r.text) or line_ref_hit(path, r.lineno)
                     ] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
@@ -356,7 +369,7 @@ def adapt_grep_lines(
                     elif near:
                         keep[i] = True
             file_hit = not matcher.empty and any(
-                r.kind == "m" and matcher.hit(r.text) for r in recs
+                matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
                 if compact_cross and compact_insert_at is None:

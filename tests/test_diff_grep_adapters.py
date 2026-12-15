@@ -792,3 +792,37 @@ def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     headers = [line for line in result.text.split("\n") if line and not line.startswith(" ")]
     assert headers == ["dated/app-2026-11-22.log  (4 matches)"]
     assert "  L12- 10:00:12 INFO  job step 12" in result.text
+
+
+def test_query_bearing_context_rows_are_direct_hits():
+    # `grep -C` windows: the compaction query can differ from the original
+    # grep pattern, so a context row in a separate `--` window may be the
+    # only row bearing the requested term. It must count as a direct hit
+    # instead of being dropped once any match row hits, while unrelated
+    # windows still compact and diagnostics ride through.
+    text = "\n".join([
+        "src/auth.py-1-import os",
+        "src/auth.py:2:alpha needle handler",
+        "src/auth.py-3-return token",
+        "--",
+        "src/auth.py-10-setup alpha notes",
+        "src/auth.py:11:beta other handler",
+        "src/auth.py-12-tail noise",
+        "--",
+        "src/auth.py-20-gamma delta",
+        "src/auth.py:21:epsilon zeta",
+        "src/auth.py-22-eta theta",
+        "grep: src/private.py: Permission denied",
+    ])
+    adapted = adapt_grep_lines(text, "needle alpha", gap_marker=None)
+    assert adapted is not None
+    assert "L2: alpha needle handler" in adapted.text
+    assert "L10- setup alpha notes" in adapted.text
+    assert "epsilon zeta" not in adapted.text
+    assert "Permission denied" in adapted.text
+    result = compress_context(text, "needle alpha", ccr=False, citations=False)
+    assert not result.fail_open
+    assert "alpha needle handler" in result.compressed_text
+    assert "setup alpha notes" in result.compressed_text
+    assert "epsilon zeta" not in result.compressed_text
+    assert "Permission denied" in result.compressed_text

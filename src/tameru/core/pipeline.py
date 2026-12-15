@@ -1793,6 +1793,57 @@ def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
     return out
 
 
+def _preserved_tool_envelope(
+    caller_text: str, field: str | None, inner_text: str, fallback: str
+) -> str:
+    """Fail-open output for a preserved tool envelope.
+
+    The caller's original bytes come back unchanged when no envelope value
+    needs screening. When one does, only the unsafe or overlong scalar
+    values are transformed — a directive-shaped string becomes the omitted
+    marker, an overlong string is truncated — inside the original JSON
+    object: shape, key order, the payload field re-emitted as the sanitized
+    body and every unrelated scalar or nested value survive, with
+    equivalent screening applied inside nested metadata so nesting is not
+    a bypass. ``fallback`` (the screened meta line plus sanitized payload
+    body) covers the case where the original object cannot be rebuilt.
+    """
+    try:
+        parsed = loads_for_rewrite(caller_text.strip())
+    except (ValueError, RecursionError):
+        return fallback
+    if not isinstance(parsed, dict) or not isinstance(field, str) or field not in parsed:
+        return fallback
+    changed = False
+
+    def screen(value: Any) -> Any:
+        nonlocal changed
+        if isinstance(value, str):
+            if _tool_meta_value_is_directive(value):
+                changed = True
+                return _TOOL_META_OMITTED
+            if len(value) > _TOOL_META_MAX_VALUE_CHARS:
+                changed = True
+                return value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
+            return value
+        if isinstance(value, dict):
+            return {key: screen(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [screen(item) for item in value]
+        return value
+
+    try:
+        out = {
+            key: inner_text if key == field else screen(value)
+            for key, value in parsed.items()
+        }
+    except RecursionError:
+        return fallback
+    if not changed:
+        return caller_text
+    return _compact_json(out)
+
+
 _DERIVE_MIN_TERMS = 3
 
 
@@ -4212,20 +4263,18 @@ def _apply_cost_gates(
         # so unwrapping a tool envelope must not pass as savings — the
         # char-count drop is JSON unescaping, not compaction. Return the
         # caller's original bytes unless a safety policy already forced a
-        # change; the screened-metadata transform applies only when a meta
-        # field was actually withheld, and it re-emits the sanitized
-        # payload body rather than the raw decoded inner.
-        if (
-            tool_payload is not None
-            and tool_payload.wrapped
-            and tool_payload.meta
-            and any(
-                _tool_meta_value_is_directive(value)
-                for value in tool_payload.meta.values()
+        # change; when envelope metadata does need screening, only the
+        # unsafe or overlong values are transformed inside the original
+        # object — shape, unrelated scalar and nested metadata survive and
+        # the payload is re-emitted as the sanitized body.
+        if tool_payload is not None and tool_payload.wrapped:
+            compressed = _preserved_tool_envelope(
+                caller_text,
+                tool_payload.field,
+                tool_inner_text,
+                tool_meta_line + tool_inner_text,
             )
-        ):
-            compressed = tool_meta_line + tool_inner_text
-            screened_preserved = True
+            screened_preserved = compressed != caller_text
         else:
             compressed = caller_text
         kept = {b["id"] for b in scored}
