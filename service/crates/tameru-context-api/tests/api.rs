@@ -761,3 +761,65 @@ async fn lone_surrogate_passes_through_byte_transparent() {
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["sanitized"], true, "{v}");
 }
+
+#[tokio::test]
+async fn duplicate_keys_rejected_and_warm_session_skips_reset() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Duplicate top-level keys fail closed — v4's strict decoder
+    // refuses them rather than silently keeping the last value.
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-dup/compress",
+        Some(TOKEN),
+        br#"{"text":"a","text":"b","query":"q"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request", "{v}");
+
+    // Two consecutive committed ops on one session: the second must hit
+    // the warm fast path — the first commit stamped hydrated_digest on
+    // the binding, so no worker reset/replay happens in between.
+    let r0 = api.state.pool.reset_count();
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-warm/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-w1", "warm path fact one")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+    let r1 = api.state.pool.reset_count();
+    assert!(r1 > r0, "first op must build the session via reset");
+
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-warm/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-w2", "warm path fact two")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["revision"].as_i64(), Some(2), "{v}");
+    assert_eq!(
+        api.state.pool.reset_count(),
+        r1,
+        "second committed op must hit the warm fast path — no reset"
+    );
+
+    let st = session_state(&api, "s-warm").await;
+    assert_eq!(st["state"]["revision"], 2, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(2),
+        "{st}"
+    );
+}

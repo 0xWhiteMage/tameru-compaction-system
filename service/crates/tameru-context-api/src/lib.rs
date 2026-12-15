@@ -43,7 +43,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tameru_auth::{AuthError, Principal, TokenRegistry};
@@ -227,8 +227,8 @@ async fn session_op(
         }
     };
     // Decode each key (escaped reserved keys like \u006f\u0070 decode to
-    // "op" and are caught), drop earlier duplicates (JSON last-wins),
-    // then reject reserved envelope fields.
+    // "op" and are caught), reject duplicate keys fail-closed — v4's
+    // strict decoder refuses them — then reject reserved envelope fields.
     let mut decoded: Vec<(String, &tameru_wire::Member<'_>)> = Vec::with_capacity(members.len());
     for m in &members {
         let quoted = format!("\"{}\"", m.key);
@@ -237,18 +237,15 @@ async fn session_op(
             Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
         }
     }
-    let mut last_of: HashMap<&str, usize> = HashMap::with_capacity(decoded.len());
-    for (i, (k, _)) in decoded.iter().enumerate() {
-        last_of.insert(k.as_str(), i);
-    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(decoded.len());
     let mut kept: Vec<&tameru_wire::Member<'_>> = Vec::with_capacity(decoded.len());
     let mut has_correlation = false;
-    for (i, (k, m)) in decoded.iter().enumerate() {
-        if last_of.get(k.as_str()) != Some(&i) {
-            continue;
-        }
+    for (k, m) in &decoded {
         if k == "op" || k == "protocol" || k == "id" {
             return err(StatusCode::BAD_REQUEST, "reserved_field");
+        }
+        if !seen.insert(k.as_str()) {
+            return err(StatusCode::BAD_REQUEST, "bad_request");
         }
         if k == "correlation_id" {
             has_correlation = true;

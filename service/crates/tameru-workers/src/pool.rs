@@ -181,6 +181,8 @@ struct PoolState {
     spawn_times: Vec<Duration>,
     /// `cleared` count from the most recent session-switch reset.
     last_reset_cleared: Option<u64>,
+    /// Successful session resets observed (warm-path observability).
+    reset_count: u64,
     last_spawn: Instant,
 }
 
@@ -406,6 +408,7 @@ impl Pool {
                 pending_prepares: HashMap::new(),
                 spawn_times: Vec::new(),
                 last_reset_cleared: None,
+                reset_count: 0,
                 last_spawn: Instant::now() - Duration::from_secs(3600),
             }),
             seq: AtomicU64::new(0),
@@ -448,6 +451,12 @@ impl Pool {
     /// `cleared` count reported by the last session-switch reset, if any.
     pub fn last_reset_cleared(&self) -> Option<u64> {
         self.state.lock().unwrap().last_reset_cleared
+    }
+
+    /// Number of successful session resets so far (test observability —
+    /// a warm `call_scoped_session` must not bump this).
+    pub fn reset_count(&self) -> u64 {
+        self.state.lock().unwrap().reset_count
     }
 
     /// Kill every IDLE worker (optionally one tenant's). Returns how many
@@ -566,8 +575,10 @@ impl Pool {
                         if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
                             return Err(PoolError::ProtocolViolation("reset_rejected".into()));
                         }
+                        let mut st = self.state.lock().unwrap();
+                        st.reset_count += 1;
                         if let Some(cleared) = v.get("cleared").and_then(|x| x.as_u64()) {
-                            self.state.lock().unwrap().last_reset_cleared = Some(cleared);
+                            st.last_reset_cleared = Some(cleared);
                         }
                     }
                     slot.session_tag = Some(SessionBinding {
@@ -683,8 +694,28 @@ impl Pool {
             if let Some(want) = auth_triple(session_config) {
                 pool.maybe_set_auth(&mut slot, &want).await?;
             }
-            pool.roundtrip(&mut slot, frame, id_span, corr.as_deref())
-                .await
+            let reply = pool
+                .roundtrip(&mut slot, frame, id_span, corr.as_deref())
+                .await?;
+            // A committed decision advances the durable head: stamp it on
+            // the warm binding so the NEXT call fast-paths instead of
+            // rehydrating. If the service-side store commit fails, the
+            // next call's want_hydrated (old store digest) mismatches
+            // this digest and self-heals by replaying the op log.
+            if let Ok(v) = serde_json::from_slice::<Value>(&reply) {
+                let committed = v.get("committed").and_then(|x| x.as_bool()) == Some(true);
+                let digest = v.get("state_digest").and_then(|x| x.as_str());
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                    && committed
+                    && digest
+                        .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    if let Some(b) = slot.session_tag.as_mut() {
+                        b.hydrated_digest = Some(digest.unwrap().to_string());
+                    }
+                }
+            }
+            Ok(reply)
         })
         .await;
 
@@ -727,21 +758,26 @@ impl Pool {
             if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
                 return Err(PoolError::ProtocolViolation("reset_rejected".into()));
             }
+            let mut st = self.state.lock().unwrap();
+            st.reset_count += 1;
             if let Some(cleared) = v.get("cleared").and_then(|x| x.as_u64()) {
-                self.state.lock().unwrap().last_reset_cleared = Some(cleared);
+                st.last_reset_cleared = Some(cleared);
             }
         }
-        let mut binding = SessionBinding {
+        // Bind the slot to the NEW session right after reset — replayed
+        // ops must diff auth against this session's binding, never the
+        // stale previous one, and each validated replay advances
+        // hydrated_digest so the tail state is what the store recorded.
+        slot.session_tag = Some(SessionBinding {
             tag: identity.tag.clone(),
             hydrated_digest: None,
             auth: auth_triple(session_config),
-        };
+        });
         for op in committed {
             // Replayed ops ran under their own principal — re-mint that
             // auth before the frame so rights/epoch match the commit.
             if let Some(triple) = auth_triple(&op.session_config) {
                 self.maybe_set_auth(slot, &triple).await?;
-                binding.auth = Some(triple);
             }
             let reply = self.roundtrip_internal(slot, &op.frame, None, None).await?;
             let v: Value = serde_json::from_slice(&reply)
@@ -754,15 +790,19 @@ impl Pool {
             {
                 return Err(PoolError::ProtocolViolation("replay_diverged".into()));
             }
-            binding.hydrated_digest = Some(op.state_digest.clone());
-            binding.auth = auth_triple(&op.session_config).or(binding.auth);
+            if let Some(b) = slot.session_tag.as_mut() {
+                b.hydrated_digest = Some(op.state_digest.clone());
+            }
         }
         // The durable head revision must equal what replay reproduced —
         // catches a truncated or reordered op log.
-        if want_revision.is_some() && binding.hydrated_digest.is_none() {
+        let hydrated = slot
+            .session_tag
+            .as_ref()
+            .and_then(|b| b.hydrated_digest.as_ref());
+        if want_revision.is_some() && hydrated.is_none() {
             return Err(PoolError::ProtocolViolation("replay_empty".into()));
         }
-        slot.session_tag = Some(binding);
         Ok(())
     }
 
