@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import array
 import bisect
+import codecs
 import collections
 import contextvars
 import functools
@@ -560,12 +561,17 @@ def _grouped_grep_heading_positions(lines: list) -> set:
             continue
         j = i + 1
         while j < len(lines):
-            probe = strip_ansi(lines[j])
+            # Denormalize brackets for the probe only: a re-fed extract's
+            # markers arrive fullwidth (``［…］``) after forged-marker
+            # neutralization, and they must still read as omission markers.
+            probe = strip_ansi(lines[j]).translate(_BRACKET_DENORM)
             if probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
                 j += 1
                 continue
             break
-        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(strip_ansi(lines[j])):
+        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(
+            strip_ansi(lines[j]).translate(_BRACKET_DENORM)
+        ):
             out.add(i)
     return out
 
@@ -580,7 +586,9 @@ def _grouped_grep_marker_positions(lines: list, headings: set) -> set:
     out: set = set()
     in_group = False
     for index, ln in enumerate(lines):
-        clean = strip_ansi(ln)
+        # Same denormalized probe as the heading classifier: fullwidth
+        # ``［…］`` markers on refeed belong to the group they sit in.
+        clean = strip_ansi(ln).translate(_BRACKET_DENORM)
         if index in headings:
             in_group = True
             continue
@@ -17555,6 +17563,25 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     return _run_cli(_parse_args(argv))
 
 
+def _cli_json_escape(exc: UnicodeEncodeError):
+    """Error-handler replacement for characters the output encoding cannot
+    represent: ``\\uXXXX`` escapes — surrogate pairs for astral code points —
+    which stay valid inside JSON strings. ``backslashreplace`` would emit
+    Python-only ``\\UXXXXXXXX``/``\\xNN`` forms that a JSON reader rejects."""
+    out = []
+    for ch in exc.object[exc.start : exc.end]:
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            out.append("\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)))
+        else:
+            out.append("\\u%04x" % cp)
+    return "".join(out), exc.end
+
+
+codecs.register_error("tameru-json-escape", _cli_json_escape)
+
+
 def _cli_read(stream) -> str:
     """Read a text ``stream`` to completion. Text mode keeps the
     stream's configured encoding (``PYTHONIOENCODING`` on stdin) and
@@ -17568,17 +17595,20 @@ def _cli_read(stream) -> str:
 def _run_cli(args) -> int:
     import sys as _sys
     # The extract is UTF-8 text. A redirected stdout is a byte stream a
-    # UTF-8 consumer reads, so force UTF-8 there: a legacy-codepage pipe
-    # (PYTHONIOENCODING) would otherwise leak codepage bytes a UTF-8 reader
-    # cannot decode. An interactive terminal keeps its own code page —
-    # forcing UTF-8 there garbles text the terminal could display — and
-    # only needs protection for characters it cannot encode. ASCII output
-    # is byte-identical either way.
+    # UTF-8 consumer reads, so force UTF-8 there even when PYTHONIOENCODING
+    # picked a legacy code page for the pipe: codepage bytes would be
+    # undecodable to the UTF-8 reader, while stdin still honors the caller's
+    # encoding for their own file. An interactive terminal keeps its own
+    # code page — forcing UTF-8 there garbles text the terminal could
+    # display — and only needs protection for characters it cannot encode.
+    # Both paths escape through ``tameru-json-escape`` so any residual
+    # ``\uXXXX`` stays valid inside JSON. ASCII output is byte-identical
+    # either way.
     try:
         if _sys.stdout.isatty():
-            _sys.stdout.reconfigure(errors="backslashreplace")
+            _sys.stdout.reconfigure(errors="tameru-json-escape")
         else:
-            _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+            _sys.stdout.reconfigure(encoding="utf-8", errors="tameru-json-escape")
     except (AttributeError, OSError, ValueError):
         pass
     if args.context_file == "-":

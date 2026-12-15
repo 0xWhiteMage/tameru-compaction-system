@@ -429,11 +429,22 @@ _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 _GROUPED_GREP_MIN_ROWS = 5
 # ``[… N matches omitted …]`` is the countable omission marker the grouped
 # renderer writes for dropped match runs (``gap_marker`` output in any other
-# shape is still a marker line, it just carries no verifiable count).
-_GROUPED_GREP_OMISSION_RE = re.compile(r"\[…\s*(\d{1,12})\s+matches?\s+omitted\s*…\]")
+# shape is still a marker line, it just carries no verifiable count). The
+# brackets may arrive fullwidth — caller text is neutralized to ``［…］``
+# before adapters run, so a re-fed extract carries that form — and the
+# count is singular when one match was omitted.
+_GROUPED_GREP_OMISSION_RE = re.compile(
+    r"[\[［]…\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*…[\]］]"
+)
+# Any ``[… … omitted …]``-shaped span, counted or not: decides whether an
+# indented line unattributed to a group is an omission claim worth carrying
+# through re-rendering rather than dropped noise.
+_GROUPED_GREP_ANY_MARKER_RE = re.compile(r"[\[［]…[^\]］\n]*\bomitted\b")
 # A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
 # cross-file summary the renderer emits instead of per-group headings.
-_GROUPED_GREP_MARKER_LINE_RE = re.compile(r"^\s*\[…[^\]\n]*\bomitted\b[^\]\n]*…\]\s*$")
+_GROUPED_GREP_MARKER_LINE_RE = re.compile(
+    r"^\s*[\[［]…[^\]］\n]*\bomitted\b[^\]］\n]*…[\]］]\s*$"
+)
 
 
 def _pathish(path: str) -> bool:
@@ -597,7 +608,9 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     return path, int(counted.group(1)) if counted else None
 
 
-def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
+def _grouped_grep_parsed(
+    text: str, meta: dict | None = None
+) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
     """Canonical ``path:N:text`` lines, original rows, and direct parses for path-grouped
     grep output. The heading already names each row's file, so the parse is exact — the
     flat-input heuristic in ``_grep_parse_lines`` must not re-read it: a ``-digits-``
@@ -614,14 +627,23 @@ def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int,
     is that group's own omission (its ``N`` joins the heading's count check); once the
     group is complete, or before the first heading, the marker summarizes files with no
     heading and is kept out of every group's rows.
+
+    ``meta``, when given, receives the provenance a re-render needs to keep the
+    counts honest: ``groups`` lists ``(path, declared count, parsed omissions,
+    unparsed-marker flag, raw marker lines)`` per heading in order, and ``cross``
+    the raw omission-marker lines that belonged to no group. Without it the
+    parse is unchanged for detection callers.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
         return None
     # Each entry: [path, declared count, rows, kept match rows, parsed omissions,
-    # unparsed-marker flag]. ``kept``/``omitted`` track the group's accounted matches
-    # so a marker can be told apart as per-file (count still owed) or cross-file.
+    # unparsed-marker flag, raw omission-marker lines]. ``kept``/``omitted`` track
+    # the group's accounted matches so a marker can be told apart as per-file
+    # (count still owed) or cross-file; ``markers`` preserves the raw lines so
+    # re-rendering can carry prior omissions forward instead of undercounting.
     grouped: list[list] = []
+    cross_markers: list[str] = []
     current_rows: list[re.Match[str]] | None = None
     row_style = None
     for line in lines:
@@ -641,10 +663,16 @@ def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int,
                 grouped[-1][3] += 1
             continue
         if line[:1].isspace():
-            # Indented non-row: an omission marker. Attribute its count to the
-            # current group only while the heading's ``(N matches)`` is still
-            # owed; a marker past that point — or ahead of the first heading —
-            # covers files with no heading of their own.
+            # Indented non-row: acceptable only as an omission marker.
+            # Diagnostics or continuation prose mean this is not canonical
+            # grouped output — the parse fails open rather than silently
+            # dropping caller text.
+            if not _GROUPED_GREP_ANY_MARKER_RE.search(line):
+                return None
+            # Attribute its count to the current group only while the
+            # heading's ``(N matches)`` is still owed; a marker past that
+            # point — or ahead of the first heading — covers files with no
+            # heading of their own.
             if grouped:
                 entry = grouped[-1]
                 if entry[1] is None or entry[3] + entry[4] < entry[1]:
@@ -653,22 +681,33 @@ def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int,
                         entry[5] = True
                     else:
                         entry[4] += int(counted.group(1))
+                    entry[6].append(line)
+                    continue
+            cross_markers.append(line)
             continue
         if line.endswith(":"):
             return None
         if _GROUPED_GREP_MARKER_LINE_RE.match(line):
+            cross_markers.append(line)
             continue
         heading = _grouped_grep_heading(line)
         if heading is None or (current_rows is not None and not current_rows):
             return None
-        grouped.append([heading[0], heading[1], [], 0, 0, False])
+        grouped.append([heading[0], heading[1], [], 0, 0, False, []])
         current_rows = grouped[-1][2]
     total_rows = sum(len(entry[2]) for entry in grouped)
     if total_rows < _GROUPED_GREP_MIN_ROWS or any(not entry[2] for entry in grouped):
         return None
 
+    if meta is not None:
+        meta["groups"] = [
+            (path, count, omitted, unparsed, markers)
+            for path, count, _rows, _kept, omitted, unparsed, markers in grouped
+        ]
+        meta["cross"] = cross_markers
+
     out: list[tuple[str, str, tuple[str, str, int, str]]] = []
-    for path, count, rows, kept, omitted, unparsed in grouped:
+    for path, count, rows, kept, omitted, unparsed, _markers in grouped:
         if count is not None:
             if unparsed:
                 # A marker without a verifiable ``N matches`` count still means
@@ -1115,7 +1154,8 @@ def adapt_grep_lines(
     other: list[str] = []
     ambiguous: list[str] = []
     group = 0
-    grouped_parsed = _grouped_grep_parsed(text)
+    grouped_meta: dict = {}
+    grouped_parsed = _grouped_grep_parsed(text, grouped_meta)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
     rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
@@ -1157,6 +1197,17 @@ def adapt_grep_lines(
         return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     if not per_file:
         return None
+    # Prior omissions a grouped input already claimed: per file the declared
+    # heading total, the parsed omission sum and the raw ``[…] … omitted …]``
+    # marker lines, plus the marker lines no group owned. Re-rendering carries
+    # them forward so a second compaction neither shrinks ``(N matches)`` below
+    # what grep reported nor drops the omission claims themselves.
+    prior_groups: dict[str, tuple] = {}
+    prior_cross: list[str] = []
+    if grouped is not None:
+        for _path, _declared, _omitted, _unparsed, _markers in grouped_meta.get("groups", ()):
+            prior_groups[_path] = (_declared, _omitted, _unparsed, _markers)
+        prior_cross = list(grouped_meta.get("cross", ()))
     if other:
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
@@ -1299,25 +1350,45 @@ def adapt_grep_lines(
         # but share ONE marker per consecutive run of such files, instead of
         # one marker each. The default ``[… N matches omitted …]`` is unchanged.
         cross: list[_GrepRec] = []
-        cross_groups: list[tuple[str, int, list[str]]] = []
+        cross_groups: list[tuple[str, int, list[str], list[str]]] = []
         cross_show_marker = False
 
         def line_of(r: _GrepRec) -> str:
             return f"  L{r.lineno}{':' if r.kind == 'm' else '-'} {r.text}"
 
+        def heading(path: str, visible: int) -> str:
+            # ``visible`` counts the match rows this pass can show; a grouped
+            # input's declared total already includes matches earlier passes
+            # omitted, so it wins whenever the parse verified it.
+            entry = prior_groups.get(path)
+            declared = entry[0] if entry is not None else None
+            if declared is not None:
+                total = max(declared, visible)
+            else:
+                total = visible + (entry[1] if entry is not None else 0)
+            return f"{path}  ({_plural(total, 'match')})"
+
+        def prior_markers(path: str) -> list[str]:
+            entry = prior_groups.get(path)
+            return list(entry[3]) if entry is not None else []
+
         cross_emitted = False
         compact_matches = 0
         compact_chars = 0
+        compact_prior: list[str] = []
 
         def flush_cross() -> None:
             nonlocal cross, cross_groups, cross_show_marker, cross_emitted
-            nonlocal compact_matches, compact_chars, kept_total
+            nonlocal compact_matches, compact_chars, kept_total, compact_prior
             n_match = sum(1 for r in cross if r.kind == "m")
             if n_match:
                 omitted = len("\n".join(r.raw for r in cross))
                 if compact_cross:
                     compact_matches += n_match
                     compact_chars += omitted
+                    compact_prior.extend(
+                        line for _p, _n, plines, _g in cross_groups for line in plines
+                    )
                 else:
                     default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
                     marker = "  " + _marker(gap_marker, omitted, len(text), default, "matches")
@@ -1328,16 +1399,19 @@ def adapt_grep_lines(
                     # costlier than the single shared marker.
                     verbatim = "\n".join(
                         line
-                        for p, n_m, glines in cross_groups
-                        for line in (f"{p}  ({_plural(n_m, 'match')})", *glines)
+                        for p, n_m, plines, glines in cross_groups
+                        for line in (heading(p, n_m), *plines, *glines)
                     )
                     if cross_groups and _inlines(gap_marker, marker, verbatim):
-                        for p, n_m, glines in cross_groups:
-                            out.append(f"{p}  ({_plural(n_m, 'match')})")
+                        for p, n_m, plines, glines in cross_groups:
+                            out.append(heading(p, n_m))
+                            out.extend(plines)
                             out.extend(glines)
                             kept_total += n_m
                     else:
                         out.append(marker)
+                        for _p, _n_m, plines, _glines in cross_groups:
+                            out.extend(plines)
                         cross_emitted = True
             cross = []
             cross_groups = []
@@ -1400,16 +1474,18 @@ def adapt_grep_lines(
                     compact_insert_at = len(out)
                 cross.extend(recs)
                 cross_groups.append(
-                    (path, len(matches), [line_of(r) for r in recs])
+                    (path, len(matches), prior_markers(path), [line_of(r) for r in recs])
                 )
                 cross_show_marker = True
                 continue
             if gap_marker is not None and not any(keep):
-                out.append(f"{path}  ({_plural(len(matches), 'match')})")
+                out.append(heading(path, len(matches)))
+                out.extend(prior_markers(path))
                 cross.extend(recs)
                 continue
             flush_cross()
-            out.append(f"{path}  ({_plural(len(matches), 'match')})")
+            out.append(heading(path, len(matches)))
+            out.extend(prior_markers(path))
             run: list[_GrepRec] = []
 
             def flush() -> None:
@@ -1444,10 +1520,12 @@ def adapt_grep_lines(
         if compact_cross and compact_matches:
             default = f"[… {_plural(compact_matches, 'match')} omitted …]"
             marker = _marker(gap_marker, compact_chars, len(text), default, "matches")
+            tail = [marker, *compact_prior]
             if compact_insert_at is None or compact_insert_at >= len(out):
-                out.append(marker)
+                out.extend(tail)
             else:
-                out.insert(compact_insert_at, marker)
+                out[compact_insert_at:compact_insert_at] = tail
+        out.extend(prior_cross)
         out.extend(other)
         rendered = "\n".join(out)
         if not compact_cross and cross_emitted and len(rendered) >= len(text):
