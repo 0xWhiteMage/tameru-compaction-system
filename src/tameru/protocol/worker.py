@@ -189,7 +189,35 @@ def _line_dict(line: LabelledLine) -> dict[str, Any]:
     }
 
 
+def _projection_transient_fits(projection: Projection) -> bool:
+    """The transient step-result budget ``_projection_dict`` enforces,
+    as a predicate the session can run BEFORE it pins the original or
+    caches the projection — a step whose result cannot be served must
+    not consume storage quota. Mirrors the early return in
+    ``_projection_dict``: only ``tameru.step_result`` messages count
+    against the caps; older history may always be truncated."""
+    count = chars = wire_bytes = 0
+    for message in projection.messages:
+        if not any(
+                part.meta(_STEP_RESULT_META) == "1"
+                for part in message.parts):
+            continue
+        doc = _message_doc(message)
+        count += 1
+        chars += sum(len(p["text"] or "") for p in doc["parts"])
+        wire_bytes += len(json.dumps(
+            doc, ensure_ascii=True, separators=(",", ":")))
+    return (count <= _MAX_PROJECTION_MESSAGES
+            and chars <= _MAX_PROJECTION_TEXT_CHARS
+            and wire_bytes <= _MAX_PROJECTION_WIRE_BYTES)
+
+
 def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
+    if decision.reject_reason == "projection_too_large":
+        # the session refused before pinning/caching: same closed error
+        # the post-hoc ``_projection_dict`` check used to produce, minus
+        # the storage side effects.
+        return _error(req_id, "projection_too_large")
     reply: dict[str, Any] = {
         "id": req_id,
         "ok": True,
@@ -366,6 +394,7 @@ class WorkerV4:
                 lossy_compress=params["lossy_compress"],
                 original_input=params["original_input"],
                 query=params["query"],
+                projection_fits=_projection_transient_fits,
             )
             return _decision_reply(req_id, decision)
         if op == "restore":

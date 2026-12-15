@@ -21,6 +21,7 @@ from __future__ import annotations
 import platform
 import threading
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -864,12 +865,21 @@ class ContextSession:
         lossy_compress: bool = False,
         original_input: str | None = None,
         query: str = "",
+        projection_fits: Callable[[Projection], bool] | None = None,
         _inject_functional_failure: bool = False,
     ) -> SessionDecision:
         """One planner step: render → diff → select → decide.
 
         Functional failures degrade to the last verified projection after
         re-validation; security rejects never reach this path's fallback.
+
+        ``projection_fits`` is an optional wire-side budget predicate the
+        caller supplies (the v4 worker passes its reply caps): it runs on
+        the rendered projection after the token budget check but before
+        the original is pinned or the result cached, so a step whose
+        result could never be served leaves no storage side effects. The
+        in-process API stays independent of wire limits by leaving it
+        ``None``.
         """
         auth = auth_context if auth_context is not None else self._auth
         with self._mutation_lock:
@@ -879,7 +889,8 @@ class ContextSession:
                 return self._step_locked(
                     auth, event_kind=event_kind, cache_state=cache_state,
                     lossy_compress=lossy_compress,
-                    original_input=original_input, query=query)
+                    original_input=original_input, query=query,
+                    projection_fits=projection_fits)
             except _FunctionalFailure:
                 return self._functional_fallback(
                     auth, original_input=original_input, query=query)
@@ -896,6 +907,7 @@ class ContextSession:
         lossy_compress: bool,
         original_input: str | None,
         query: str,
+        projection_fits: Callable[[Projection], bool] | None,
     ) -> SessionDecision:
         cid = f"step:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
@@ -968,6 +980,23 @@ class ContextSession:
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
                 projection=None, reject_reason="budget_exceeded",
+                unsealed=self._unsealed)
+
+        # a caller-supplied wire budget (v4 reply caps) is enforced here —
+        # after rendering, before the pin below and before the projection
+        # is cached — so a result that could never be served stays
+        # storage-neutral instead of leaking a hard-pinned original.
+        if projection_fits is not None and not projection_fits(projection):
+            receipt = self._mint_receipt(
+                correlation_id=cid, input_digest=input_digest,
+                output_digest=projection.digest,
+                tokens_before=0, tokens_after=total_tokens,
+                reason_codes=("projection_too_large",))
+            self._persist_receipt(auth, receipt)
+            return SessionDecision(
+                committed=False, acted=False,
+                revision=self._state.revision, receipt=receipt,
+                projection=None, reject_reason="projection_too_large",
                 unsealed=self._unsealed)
 
         # the screened original is persisted pinned only now that the step

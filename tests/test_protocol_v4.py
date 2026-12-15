@@ -897,6 +897,26 @@ def test_projection_dict_fails_open_when_step_result_cannot_fit() -> None:
     assert _projection_dict(proj) is None
 
 
+def test_rejected_step_leaves_no_hard_pin() -> None:
+    """Raw-frame regression: a lossy step whose rendered result exceeds
+    the reply budget fails with ``projection_too_large`` BEFORE the
+    session pins the original or caches the projection — the rejection
+    stays storage-neutral instead of leaking quota on every retry."""
+    session = _session()
+    w = _worker(session=session)
+    pins_before = len(session._blob_refs)  # type: ignore[attr-defined]
+    # 174K emoji escape to ~2.09 MB of ASCII wire bytes — inside the 2 MiB
+    # request frame but over the projection reply cap; compression returns
+    # them unchanged, so the transient step result alone cannot fit.
+    original = "😀" * 174_000
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is False and reply["error"] == "projection_too_large"
+    assert len(session._blob_refs) == pins_before  # type: ignore[attr-defined]
+
+
 # ------------------------------------------------------- negotiation schema
 
 
