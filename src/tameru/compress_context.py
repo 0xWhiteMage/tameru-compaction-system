@@ -44,6 +44,7 @@ from .agent_formats import (
     rejects_table,
     _env_is_sensitive,
     _env_match,
+    _grep_parse_line,
 )
 from .contract_gates import (
     GENERIC_WORDS,
@@ -253,11 +254,20 @@ _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # ordinary diagnostic can end in the same parenthesized count, and stripping
 # that sentence would defeat an explicit pin. Space-free filenames and paths
 # (including paths whose interior after a separator contains spaces) still
-# match; prose without a path slash or file extension does not.
+# match; prose without a path slash or file extension does not. The path part
+# is colon-free apart from an optional drive prefix — the same grammar the
+# grep parser uses — so a real ``path:line:text`` record whose text happens
+# to end in ``  (N matches)`` is evidence, not compressor chrome. A
+# dash-delimited context record (``path-N-text``) has no colon to exclude,
+# so the line-level strip exempts any line that still parses as a grep
+# match/context record (``_GREP_GROUP_RE`` below).
 _GREP_GROUP_BODY = (
-    r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+    r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+    r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} matches?\)"
 )
+_GREP_GROUP_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:
 # no host's banner is named here). Index 0 is the elision marker, which
@@ -300,7 +310,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL),
+    _GREP_GROUP_RE,
 )
 
 # The fold lines whose claim the text can PROVE, and which therefore survive
@@ -538,9 +548,12 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     (``⟪DATABASE-CONNECTION-FAILED: …⟫``) is ambiguous — banners never look
     like failures — so keeping it costs one banner but never drops a
     reported error. Engine-authored spans (``[tameru:…]``, ``[…]``) stay
-    unconditional, and the exemption applies only when the foreign banner
-    is the SOLE reason the line matched — a host-declared marker or an
-    engine span on the same line still strips."""
+    unconditional, and each shape exemption applies only when it is the
+    SOLE reason the line matched — a host-declared marker or an engine
+    span on the same line still strips. A line whose only match is the
+    grep regroup header but which parses as a grep match/context record
+    (``path-N-text`` has no colon for the body grammar to exclude) is
+    caller evidence, not chrome, and survives."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
     for index, ln in enumerate(text.split("\n")):
@@ -549,8 +562,14 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
             continue  # a fold whose claim the text supports survives
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
-            all(rx is _FOREIGN_BANNER_RE for rx in matched)
-            and _is_error_line(clean)
+            (
+                all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                and _is_error_line(clean)
+            )
+            or (
+                all(rx is _GREP_GROUP_RE for rx in matched)
+                and _grep_parse_line(clean) is not None
+            )
         ):
             out.append(ln)
     return out
@@ -596,13 +615,21 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
                 kept.append(ln)
                 continue
             matched = [rx for rx in res if rx.search(clean)]
-            # Same exemption _artifact_noise_lines applies: a foreign-banner
+            # Same exemptions _artifact_noise_lines applies: a foreign-banner
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
-            # a host-declared marker also matched.
+            # a host-declared marker also matched; and a line whose only
+            # match is the grep regroup header but which parses as a grep
+            # match/context record is caller evidence, kept the same way.
             if not matched or (
-                all(rx is _FOREIGN_BANNER_RE for rx in matched)
-                and _is_error_line(clean)
+                (
+                    all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                    and _is_error_line(clean)
+                )
+                or (
+                    all(rx is _GREP_GROUP_RE for rx in matched)
+                    and _grep_parse_line(clean) is not None
+                )
             ):
                 kept.append(ln)
     return "\n".join(kept)
@@ -8856,6 +8883,79 @@ def _bounded_tool_meta(meta: dict) -> dict:
     return out
 
 
+def _preserved_tool_envelope(
+    source_text: str,
+    caller_text: str,
+    field: str | None,
+    inner_text: str,
+    fallback: str,
+) -> str:
+    """Fail-open output for a preserved tool envelope.
+
+    ``source_text`` is the exact text the payload was unwrapped from — it
+    may be the artifact-cleaned ``analysis_text`` when a leading marker
+    line hid the envelope in the raw caller bytes, so reparsing
+    ``caller_text`` would fail where the unwrap succeeded. A fail-open
+    preserved payload (``preserve_input`` adapter result) still carries
+    the caller's own envelope — ``{"output": "...", "matches_by_file":
+    {...}}`` — and hosts may read sibling metadata. Rebuilding only the
+    payload field as ``meta + inner_text`` silently drops that shape.
+
+    The caller's original bytes come back unchanged when no envelope
+    value needs screening. When one does, only genuinely unsafe values
+    are transformed — a directive-shaped string becomes the omitted
+    marker and marker-shaped spans inside string values are neutralized —
+    inside the original JSON object: shape, key order, the payload field
+    re-emitted as the sanitized body and every value that needs no
+    screening survives, with equivalent screening applied inside nested
+    metadata so nesting is not a bypass. Screening runs per string value
+    before serialization, so structural JSON delimiters and metadata keys
+    are never rewritten; benign values keep their full length because the
+    envelope is the caller's tool result, not a summary line. The rewrite
+    uses an ASCII-escaping serializer so escaped lone surrogates in
+    metadata cannot emit an unencodable raw code point. ``fallback``
+    (the screened meta line plus sanitized payload body) covers the case
+    where the original object cannot be rebuilt.
+    """
+    if not isinstance(source_text, str):
+        source_text = caller_text
+    try:
+        parsed = loads_for_rewrite(source_text.strip())
+    except (ValueError, RecursionError):
+        return fallback
+    if not isinstance(parsed, dict) or not isinstance(field, str) or field not in parsed:
+        return fallback
+    changed = False
+
+    def screen(value: Any) -> Any:
+        nonlocal changed
+        if isinstance(value, str):
+            if _tool_meta_value_is_directive(value):
+                changed = True
+                return _TOOL_META_OMITTED
+            neutralized = _neutralize_forged_markers(value)
+            if neutralized != value:
+                changed = True
+                return neutralized
+            return value
+        if isinstance(value, dict):
+            return {key: screen(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [screen(item) for item in value]
+        return value
+
+    try:
+        out = {
+            key: inner_text if key == field else screen(value)
+            for key, value in parsed.items()
+        }
+    except RecursionError:
+        return fallback
+    if not changed:
+        return caller_text
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+
+
 def _score_one_block(
     idx: int,
     b: dict[str, Any],
@@ -14344,9 +14444,10 @@ def _apply_cost_gates(
     tool_payload=None,
     tool_meta_line="",
     tool_inner_text="",
+    tool_envelope_source=None,
     body_empty=False,
 ):
-    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
+    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved)``."""
     # An empty extract is the worst possible outcome: the agent is handed
     # nothing while the receipt claims 100% saved and no fail-open. It is
     # reachable whenever every scored block carries the trust flag — one
@@ -14388,20 +14489,18 @@ def _apply_cost_gates(
         # so unwrapping a tool envelope must not pass as savings — the
         # char-count drop is JSON unescaping, not compaction. Return the
         # caller's original bytes unless a safety policy already forced a
-        # change; the screened-metadata transform applies only when a meta
-        # field was actually withheld, and it re-emits the sanitized
-        # payload body rather than the raw decoded inner.
-        if (
-            tool_payload is not None
-            and tool_payload.wrapped
-            and tool_payload.meta
-            and any(
-                _tool_meta_value_is_directive(value)
-                for value in tool_payload.meta.values()
+        # change; for a wrapped payload keep the caller's JSON object shape
+        # and screen every metadata value (nested included), falling back to
+        # the meta-line form only when the envelope cannot be re-parsed.
+        if tool_payload is not None and tool_payload.wrapped:
+            compressed = _preserved_tool_envelope(
+                tool_envelope_source,
+                caller_text,
+                tool_payload.field,
+                tool_inner_text,
+                tool_meta_line + tool_inner_text,
             )
-        ):
-            compressed = tool_meta_line + tool_inner_text
-            screened_preserved = True
+            screened_preserved = compressed != caller_text
         else:
             compressed = caller_text
         kept = {b["id"] for b in scored}
@@ -14479,7 +14578,7 @@ def _apply_cost_gates(
     ):
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
-    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
+    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved
 
 
 def _render_and_check_recall(
@@ -15999,6 +16098,11 @@ def _compress_context_impl(
     # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
+    # The exact text the envelope was unwrapped from: a preserved
+    # fail-open rebuilds the JSON object from this source, which may be
+    # the artifact-cleaned copy when a leading marker hid it in the raw
+    # caller bytes.
+    tool_envelope_source = text
     if (
         not tool_payload.wrapped
         and artifact_contaminated
@@ -16024,6 +16128,7 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+            tool_envelope_source = analysis_text
     # Plain CRLF input is scanned in a normalized LF shadow, but extracted
     # lines are caller source text. Re-emit successful extracts with the
     # caller's uniform newline convention instead of silently transliterating
@@ -16415,13 +16520,14 @@ def _compress_context_impl(
         if newline_output_indices is not None:
             newline_output_indices = [None] + newline_output_indices
 
-    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall = _apply_cost_gates(
+    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved = _apply_cost_gates(
         adapter_info=adapter_info, caller_text=caller_text, compressed=compressed,
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
         tool_payload=tool_payload, tool_meta_line=tool_meta_line,
         tool_inner_text=tool_inner_text,
+        tool_envelope_source=tool_envelope_source,
         body_empty=body_empty,
     )
 
@@ -16524,7 +16630,9 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
-        screened=bool(trust_filtered and compressed != caller_text),
+        screened=bool(
+            (trust_filtered and compressed != caller_text) or screened_preserved
+        ),
     )
 
     receipt, query_hash = _build_receipt(
