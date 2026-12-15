@@ -41,6 +41,11 @@ SESSION_OPS = frozenset({
     "session_state", "receipts", "projection",
 })
 
+# Ops whose frames the service plane durably replays: every ok reply
+# carries ``_replay_frame`` — the request re-serialized with credential-
+# shaped strings redacted, so the op log never persists secrets.
+_REPLAYABLE_OPS = frozenset({"ingest", "step", "import_manifest"})
+
 # Bounds for the host-minted session_config — fail closed on anything
 # outside them (the config is service-generated, so a violation is a bug,
 # never client input).
@@ -117,6 +122,13 @@ def _parse_session_config(raw) -> dict | None:
             or pepoch < 1
             or not isinstance(wf, str) or len(wf) > _MAX_ID_CHARS):
         return None
+    handle_key_hex = raw.get("handle_key_hex")
+    if handle_key_hex is not None and (
+            not isinstance(handle_key_hex, str)
+            or len(handle_key_hex) != 64
+            or any(c not in "0123456789abcdefABCDEF"
+                   for c in handle_key_hex)):
+        return None
     return {
         "tenant": tenant,
         "branch": branch,
@@ -131,6 +143,7 @@ def _parse_session_config(raw) -> dict | None:
             "policy_epoch": pepoch,
             "workspace_fingerprint": wf,
         },
+        "handle_key_hex": handle_key_hex,
     }
 
 
@@ -158,6 +171,8 @@ class Worker:
             validate_v4_request,
         )
         from tameru.protocol.worker import WorkerV4
+        from tameru.trust.secrets import redact_secrets_in
+        from tameru.trust.trust_lines import contains_secret
 
         self._protocol_error = ProtocolError
         self._reset_process_state = reset_process_state
@@ -171,6 +186,8 @@ class Worker:
         self._encode_raw_json_frame = encode_raw_json_frame
         self._validate_v4_request = validate_v4_request
         self._WorkerV4 = WorkerV4
+        self._contains_secret = contains_secret
+        self._redact_secrets_in = redact_secrets_in
         self._AuthContext = AuthContext
         self._ContextSession = ContextSession
         self._MemoryStore = MemoryStore
@@ -193,6 +210,22 @@ class Worker:
         ]
 
     # ------------------------------------------------------- session build
+
+    def _redact_value(self, val):
+        """Deep-redact credential-shaped strings for durable replay.
+
+        The service plane persists ``_replay_frame`` outside the engine's
+        own screening, so every string that trips ``contains_secret`` is
+        masked before it can reach the op log."""
+        if isinstance(val, str):
+            if self._contains_secret(val):
+                return self._redact_secrets_in(val)
+            return val
+        if isinstance(val, dict):
+            return {k: self._redact_value(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [self._redact_value(v) for v in val]
+        return val
 
     def _build_session(self, cfg: dict) -> None:
         """(Re)build the engine ContextSession + WorkerV4 from a validated
@@ -224,8 +257,13 @@ class Worker:
             branch=cfg["branch"],
             tenant=cfg["tenant"],
         )
+        handle_key = None
+        key_hex = cfg.get("handle_key_hex")
+        if isinstance(key_hex, str) and key_hex:
+            handle_key = bytes.fromhex(key_hex)
         self._v4 = self._WorkerV4(
-            session, auth, trusted_meta=meta, trust_wire_auth=False)
+            session, auth, trusted_meta=meta, trust_wire_auth=False,
+            handle_key=handle_key)
 
     # ------------------------------------------------------------ dispatch
 
@@ -241,6 +279,13 @@ class Worker:
                 if self._v4 is None:
                     return _error(req_id, "no_session")
                 reply = self._v4.handle_request(request)
+                if (isinstance(reply, dict) and reply.get("ok") is True
+                        and op in _REPLAYABLE_OPS):
+                    # ensure_ascii keeps \ud800-class escapes intact, so
+                    # the persisted frame replays byte-transparent.
+                    reply["_replay_frame"] = json.dumps(
+                        self._redact_value(request),
+                        ensure_ascii=True, separators=(",", ":"))
             else:
                 handler = {
                     "hello": self._hello,

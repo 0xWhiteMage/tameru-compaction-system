@@ -48,13 +48,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tameru_auth::{AuthError, Principal, TokenRegistry};
 use tameru_store::types::{
-    is_hex64, AuthContext, BlobPolicy, Checkpoint, ScopeKey, StoreCommitRequest,
+    is_hex64, AuthContext, BlobPolicy, Checkpoint, ScopeKey, StoreCommitRequest, StoreError,
 };
 use tameru_store::SqliteStore;
 use tameru_wire::{
-    exceeds_json_depth, member_bytes, scan_object, MAX_V4_FRAME_BYTES, MAX_V4_JSON_DEPTH,
+    exceeds_json_depth, member_bytes, scan_object, sha256_bytes, MAX_V4_FRAME_BYTES,
+    MAX_V4_JSON_DEPTH,
 };
-use tameru_workers::{CommittedOp, Pool, PoolError, SessionIdentity};
+use tameru_workers::{CommittedOp, OpKind, Pool, PoolError, SessionIdentity};
 
 /// Session-op → v4 wire op. The request body is passed through as the
 /// v4 params object (closed-schema fields enforced by `validate_frame`).
@@ -102,6 +103,10 @@ pub struct ApiState {
     pub defaults: SessionDefaults,
     /// Lease TTL for CAS commit mirroring (renewed on expiry).
     pub mirror_lease_ttl_seconds: f64,
+    /// 32-byte master key for per-session restore-handle derivation —
+    /// loaded from (or first written to) the durable store so opaque
+    /// handles survive restarts and worker evictions.
+    signing_key: [u8; 32],
     seq: AtomicU64,
     /// scope_id → (lease_epoch, holder_expiry_unix) for mirror commits.
     mirror_leases: Mutex<HashMap<String, (i64, f64)>>,
@@ -119,10 +124,11 @@ impl ApiState {
     ) -> Self {
         Self {
             pool,
-            store,
+            store: store.clone(),
             auth,
             defaults,
             mirror_lease_ttl_seconds: 300.0,
+            signing_key: load_or_create_signing_key(&store),
             seq: AtomicU64::new(0),
             mirror_leases: Mutex::new(HashMap::new()),
             session_locks: Mutex::new(HashMap::new()),
@@ -160,25 +166,14 @@ fn authenticate(st: &ApiState, headers: &HeaderMap) -> Result<Principal, Respons
 // ------------------------------------------------------------------ ops
 
 async fn healthz(State(st): State<Arc<ApiState>>) -> Response {
-    // Liveness + store reachability. `heads` on a probe scope proves the
-    // CAS database answers; any app-level Rejected still means "up".
-    let probe_auth = AuthContext {
-        principal: "healthz".to_string(),
-        rights: ["admin".to_string()].into_iter().collect(),
-        branch: "healthz".to_string(),
-        epoch: 1,
-        tenant: None,
-    };
+    // Liveness + store reachability. `scope_exists` is a read-only probe
+    // — it must NOT allocate a scope row the way `heads` would.
     let probe_scope = ScopeKey {
         tenant: None,
         branch: "healthz".to_string(),
         session: "healthz".to_string(),
     };
-    let store_ok = match st.store.heads(&probe_auth, &probe_scope) {
-        Ok(_) => true,
-        Err(tameru_store::types::StoreError::Io(_)) => false,
-        Err(_) => true,
-    };
+    let store_ok = st.store.scope_exists(&probe_scope).is_ok();
     let code = if store_ok {
         StatusCode::OK
     } else {
@@ -206,6 +201,13 @@ async fn session_op(
     if session.is_empty() || session.len() > 256 {
         return err(StatusCode::BAD_REQUEST, "bad_session");
     }
+    // Bounded admission BEFORE the body is buffered or the session lock
+    // is awaited: authenticated callers queued behind a busy session
+    // can never exceed `max_inflight` or pile up unbounded bodies.
+    let admission = match st.pool.try_acquire_admission() {
+        Ok(p) => p,
+        Err(_) => return err(StatusCode::TOO_MANY_REQUESTS, "queue_saturated"),
+    };
     let body = match axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
@@ -317,27 +319,46 @@ async fn session_op(
     };
     let reply = match st
         .pool
-        .call_scoped_session(&tenant, &identity, &frame_bytes, &config, &log.entries)
+        .call_scoped_session_admitted(
+            &tenant,
+            &identity,
+            &frame_bytes,
+            &config,
+            &log.entries,
+            &admission,
+        )
         .await
     {
         Ok(r) => r,
         Err(e) => return pool_error_response(&e),
     };
-    let reply_json: Value = match serde_json::from_slice(&reply) {
+    let mut reply_json: Value = match serde_json::from_slice(&reply) {
         Ok(v) => v,
         Err(_) => return err(StatusCode::BAD_GATEWAY, "protocol_violation"),
     };
     if reply_json.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        // The worker's `_replay_frame` is service-internal (durable op
+        // log material) — strip it before ANY response leaves.
+        let replay_frame = reply_json
+            .as_object_mut()
+            .and_then(|o| o.remove("_replay_frame"))
+            .and_then(|v| v.as_str().map(str::to_string));
         if DECISION_OPS.contains(&op.as_str()) {
-            persist_committed_op(
+            // Fail closed on durable-write failure: the worker's warm
+            // binding now mismatches the store head, so the next call
+            // rehydrates cleanly from the authoritative log.
+            if let Err((status, code)) = persist_session_op(
                 &st,
                 &principal,
+                &op,
                 &session,
                 &reply_json,
-                &frame_bytes,
+                replay_frame.as_deref(),
                 &config,
                 &log,
-            );
+            ) {
+                return err(status, code);
+            }
         }
         return (StatusCode::OK, Json(reply_json)).into_response();
     }
@@ -353,6 +374,11 @@ async fn session_op(
 /// `reset` frame — the host-minted identity the engine session runs
 /// under. Rights come straight from the authenticated principal.
 fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
+    // Per-session handle-signing key: SHA-256 over the persisted master
+    // key and the canonical (tenant, branch, session) identity — stable
+    // across restarts, distinct per session, never leaves the service.
+    let tenant = p.tenant.clone().unwrap_or_else(|| "default".to_string());
+    let handle_key_hex = derive_handle_key_hex(&st.signing_key, &tenant, &p.branch, session);
     json!({
         "tenant": p.tenant,
         "branch": p.branch,
@@ -360,6 +386,7 @@ fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
         "principal": p.name,
         "rights": p.rights.iter().collect::<Vec<_>>(),
         "epoch": p.epoch,
+        "handle_key_hex": handle_key_hex,
         "policy": {
             "strategy": st.defaults.strategy,
             "budget_tokens": st.defaults.budget_tokens,
@@ -421,13 +448,30 @@ pub fn mirror_branch_name(branch: &str, session: &str) -> String {
 
 /// The durable per-session op log as loaded from the CAS head.
 struct SessionLog {
-    /// Committed decision ops, oldest first — replayed to rehydrate.
+    /// Durable ops, oldest first — replayed to rehydrate.
     entries: Vec<CommittedOp>,
+    /// Manifest-ready metadata per entry (`seq`/`kind`/`revision`/
+    /// `state_digest`/`session_config`/`frame_ref`), parallel to
+    /// `entries` — re-emitted verbatim on the next persist so frames
+    /// are stored once, never copied into every manifest.
+    metas: Vec<Value>,
     /// Current mirror head checkpoint id (parent link for the next commit).
     head_checkpoint_id: Option<String>,
     /// Store-assigned head revision + state digest (CAS parent tuple).
     head_revision: Option<i64>,
     head_digest: Option<String>,
+}
+
+impl SessionLog {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            metas: Vec::new(),
+            head_checkpoint_id: None,
+            head_revision: None,
+            head_digest: None,
+        }
+    }
 }
 
 /// Service-minted mirror `AuthContext`: full durability rights on the
@@ -457,13 +501,19 @@ fn mirror_scope(p: &Principal, mirror_branch: &str, session: &str) -> ScopeKey {
 }
 
 /// Load the session's durable op log: mirror head → `oplog:` checkpoint
-/// → content-addressed manifest blob → ordered committed frames.
-/// Returns `Err` on any store/parse failure — callers fail closed
-/// rather than rehydrate an unknown head.
+/// → content-addressed manifest blob → per-op frame blobs. Returns
+/// `Err` on any store/parse failure — callers fail closed rather than
+/// rehydrate an unknown head. A scope that does not exist yet yields
+/// an empty log WITHOUT allocating the scope row.
 fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<SessionLog, String> {
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
+    match st.store.scope_exists(&scope) {
+        Ok(true) => {}
+        Ok(false) => return Ok(SessionLog::empty()),
+        Err(e) => return Err(e.to_string()),
+    }
     let heads = st.store.heads(&auth, &scope).map_err(|e| e.to_string())?;
     let head_cp = heads.get(&mirror_branch).cloned();
     let revisions = st
@@ -475,17 +525,20 @@ fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<Sessi
         .map(|(r, d)| (Some(*r), Some(d.clone())))
         .unwrap_or((None, None));
     let mut entries = Vec::new();
+    let mut metas = Vec::new();
     if let Some(cp) = &head_cp {
         if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
-            // checkpoint_id = "oplog:<ref_id>:r<revision>"; ref_id is
-            // the 64-hex content address before the last ':'.
+            // checkpoint_id = "oplog:<ref_id>:s<seq>"; ref_id is the
+            // 64-hex content address before the last ':'.
             let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
             if is_hex64(ref_id) {
                 let manifest = st
                     .store
                     .read_range(&auth, ref_id, 0, None, None)
                     .map_err(|e| e.to_string())?;
-                entries = parse_oplog(&manifest)?;
+                let parsed = parse_oplog(st, &auth, &manifest)?;
+                entries = parsed.0;
+                metas = parsed.1;
             }
         }
         // A head without an `oplog:` checkpoint (pre-oplog lineage or a
@@ -494,21 +547,31 @@ fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<Sessi
     }
     Ok(SessionLog {
         entries,
+        metas,
         head_checkpoint_id: head_cp.map(|c| c.checkpoint_id),
         head_revision,
         head_digest,
     })
 }
 
-/// Parse an op-log manifest blob: `{"schema":"svc-oplog/1","entries":[
-/// {revision,state_digest,session_config,frame_b64}, ...]}`.
-fn parse_oplog(manifest: &[u8]) -> Result<Vec<CommittedOp>, String> {
+/// Parse an op-log manifest blob (`svc-oplog/2`): `{"schema":"svc-oplog/2",
+/// "entries":[{seq,kind,revision,state_digest,session_config,frame_ref}]}`.
+/// Each entry's `frame_ref` blob is fetched so replay sees the exact
+/// worker-redacted frame bytes. Legacy `svc-oplog/1` entries (inline
+/// `frame_b64`, no `kind`) parse as commits and are migrated to blobs
+/// on the next persist.
+fn parse_oplog(
+    st: &ApiState,
+    auth: &AuthContext,
+    manifest: &[u8],
+) -> Result<(Vec<CommittedOp>, Vec<Value>), String> {
     let v: Value = serde_json::from_slice(manifest).map_err(|e| e.to_string())?;
     let entries = v
         .get("entries")
         .and_then(|e| e.as_array())
         .ok_or("bad_oplog")?;
-    let mut out = Vec::with_capacity(entries.len());
+    let mut ops = Vec::with_capacity(entries.len());
+    let mut metas = Vec::with_capacity(entries.len());
     for e in entries {
         let revision = e
             .get("revision")
@@ -520,120 +583,222 @@ fn parse_oplog(manifest: &[u8]) -> Result<Vec<CommittedOp>, String> {
             .ok_or("bad_oplog")?
             .to_string();
         let session_config = e.get("session_config").cloned().ok_or("bad_oplog")?;
-        let frame_b64 = e
-            .get("frame_b64")
-            .and_then(|x| x.as_str())
-            .ok_or("bad_oplog")?;
-        let frame = base64::engine::general_purpose::STANDARD
-            .decode(frame_b64)
-            .map_err(|_| "bad_oplog".to_string())?;
-        out.push(CommittedOp {
+        let kind = if e.get("kind").and_then(|x| x.as_str()) == Some("step") {
+            OpKind::Step
+        } else {
+            OpKind::Commit
+        };
+        let frame = if let Some(frame_ref) = e.get("frame_ref").and_then(|x| x.as_str()) {
+            if !is_hex64(frame_ref) {
+                return Err("bad_oplog".into());
+            }
+            st.store
+                .read_range(auth, frame_ref, 0, None, None)
+                .map_err(|err| err.to_string())?
+        } else {
+            // Legacy svc-oplog/1 inline frame.
+            let frame_b64 = e
+                .get("frame_b64")
+                .and_then(|x| x.as_str())
+                .ok_or("bad_oplog")?;
+            base64::engine::general_purpose::STANDARD
+                .decode(frame_b64)
+                .map_err(|_| "bad_oplog".to_string())?
+        };
+        ops.push(CommittedOp {
+            kind,
             revision,
             state_digest,
             session_config,
             frame,
         });
+        metas.push(e.clone());
     }
-    Ok(out)
+    Ok((ops, metas))
 }
 
-/// Append one committed decision op to the durable log and CAS-mirror
-/// it. Best-effort and content-free on failure: the engine session is
-/// authoritative for the live reply; durability is reconciled by the
-/// next call's rehydration from the last durable head.
+/// Map a store failure to the HTTP error the caller must see — durable
+/// persistence is fail-CLOSED: `quota_exceeded` surfaces as 429, every
+/// other store fault as 503 `store_unavailable`.
+fn store_persist_error(e: &StoreError) -> (StatusCode, &'static str) {
+    match e {
+        StoreError::Rejected(r) if r.reason == "quota_exceeded" => {
+            (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        }
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"),
+    }
+}
+
+/// Persist one durable op (commit OR non-committing step) and CAS-mirror
+/// it. Each op's worker-redacted replay frame is stored ONCE as its own
+/// content-addressed blob; the manifest blob carries only lightweight
+/// per-entry metadata, so storage grows O(N) — never O(N²) frame copies.
+/// Returns `Err((status, code))` on any durable-write failure — the
+/// caller refuses the 200 and the next request self-heals by
+/// rehydrating from the authoritative store head.
 #[allow(clippy::too_many_arguments)]
-fn persist_committed_op(
+fn persist_session_op(
     st: &ApiState,
     p: &Principal,
+    op: &str,
     session: &str,
     reply: &Value,
-    frame_bytes: &[u8],
+    replay_frame: Option<&str>,
     config: &Value,
     log: &SessionLog,
-) {
+) -> Result<(), (StatusCode, &'static str)> {
+    let ok = reply.get("ok").and_then(|x| x.as_bool()) == Some(true);
     let committed = reply.get("committed").and_then(|x| x.as_bool()) == Some(true);
-    let revision = reply.get("revision").and_then(|x| x.as_i64()).unwrap_or(0);
-    let state_digest = reply
+    let reply_revision = reply.get("revision").and_then(|x| x.as_i64()).unwrap_or(0);
+    let reply_digest = reply
         .get("state_digest")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    if !committed || revision <= 0 || !is_hex64(&state_digest) {
-        return;
-    }
+    let commit_ok = committed && reply_revision > 0 && is_hex64(&reply_digest);
+    // A committing op records its own (revision, state_digest); a
+    // non-committing step records the durable head it was pinned under
+    // (genesis digest before the first commit).
+    let (kind, revision, state_digest) = if commit_ok {
+        (OpKind::Commit, reply_revision, reply_digest)
+    } else if op == "step" && ok {
+        (
+            OpKind::Step,
+            log.head_revision.unwrap_or(0),
+            log.head_digest.clone().unwrap_or_else(|| sha256_bytes(b"")),
+        )
+    } else {
+        return Ok(());
+    };
+    // The durable frame MUST be the worker-redacted replay form — raw
+    // caller bytes are never persisted.
+    let Some(frame_str) = replay_frame else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"));
+    };
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
+    let seq = (log.entries.len() + 1) as i64;
 
-    // 1. Manifest: the full ordered op list plus this commit. frame_b64
-    //    keeps lone-surrogate escapes byte-exact across restarts.
-    let mut entries = log.entries.clone();
-    entries.push(CommittedOp {
-        revision,
-        state_digest: state_digest.clone(),
-        session_config: config.clone(),
-        frame: frame_bytes.to_vec(),
-    });
-    let entry_values: Vec<Value> = entries
-        .iter()
-        .map(|o| {
-            json!({
-                "revision": o.revision,
-                "state_digest": o.state_digest.clone(),
-                "session_config": o.session_config.clone(),
-                "frame_b64": base64::engine::general_purpose::STANDARD
-                    .encode(&o.frame),
-            })
-        })
-        .collect();
-    let manifest_value = json!({
-        "schema": "svc-oplog/1",
-        "entries": entry_values,
-    });
-    let manifest_bytes = match serde_json::to_vec(&manifest_value) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let digest16 = &state_digest[..16];
-    let blob_policy = BlobPolicy {
-        source_key: Some(format!("svc-oplog:{mirror_branch}:r{revision}:{digest16}")),
-        retention_class: "checkpoint".to_string(),
-        ..BlobPolicy::default()
-    };
-    let blob_ref = match st
+    // Key material never enters the durable log.
+    let mut stored_config = config.clone();
+    if let Some(o) = stored_config.as_object_mut() {
+        o.remove("handle_key_hex");
+    }
+
+    // 1. This op's replay frame as its own content-addressed blob.
+    let frame_bytes = frame_str.as_bytes();
+    let frame_sha = sha256_bytes(frame_bytes);
+    let frame_ref = st
         .store
-        .put_blob(&auth, &scope, &manifest_bytes, Some(&blob_policy))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(error = %e, "oplog_blob_skipped");
-            return;
-        }
-    };
+        .put_blob(
+            &auth,
+            &scope,
+            frame_bytes,
+            Some(&BlobPolicy {
+                source_key: Some(format!(
+                    "svc-op:{mirror_branch}:seq:{seq}:{}",
+                    &frame_sha[..16]
+                )),
+                retention_class: "default".to_string(),
+                ..BlobPolicy::default()
+            }),
+        )
+        .map_err(|e| store_persist_error(&e))?;
 
-    // 2. CAS checkpoint pinning the manifest blob. commit_id and
-    //    idempotency_key bind BOTH revision and digest head — a restart
-    //    or new incarnation can never collide on a different commit's
-    //    digest, and a deduped response is verified against it.
-    let checkpoint_id = format!("oplog:{}:r{}", blob_ref.ref_id, revision);
+    // 2. Manifest metadata: carry prior entries' refs forward; legacy
+    //    svc-oplog/1 entries (inline frame_b64, no frame_ref) are
+    //    migrated to blobs once, here.
+    let mut metas = Vec::with_capacity(log.metas.len() + 1);
+    let mut referenced: Vec<String> = Vec::with_capacity(log.metas.len() + 2);
+    for (i, (m, e)) in log.metas.iter().zip(log.entries.iter()).enumerate() {
+        if let Some(fr) = m.get("frame_ref").and_then(|x| x.as_str()) {
+            referenced.push(fr.to_string());
+            metas.push(m.clone());
+        } else {
+            let fb = st
+                .store
+                .put_blob(
+                    &auth,
+                    &scope,
+                    &e.frame,
+                    Some(&BlobPolicy {
+                        source_key: Some(format!("svc-op:{mirror_branch}:seq:{}:legacy", i + 1)),
+                        retention_class: "default".to_string(),
+                        ..BlobPolicy::default()
+                    }),
+                )
+                .map_err(|err| store_persist_error(&err))?;
+            referenced.push(fb.ref_id.clone());
+            metas.push(json!({
+                "seq": i + 1,
+                "kind": "commit",
+                "revision": e.revision,
+                "state_digest": e.state_digest,
+                "session_config": e.session_config,
+                "frame_ref": fb.ref_id,
+            }));
+        }
+    }
+    metas.push(json!({
+        "seq": seq,
+        "kind": if kind == OpKind::Commit { "commit" } else { "step" },
+        "revision": revision,
+        "state_digest": state_digest,
+        "session_config": stored_config,
+        "frame_ref": frame_ref.ref_id,
+    }));
+    referenced.push(frame_ref.ref_id.clone());
+
+    // 3. Manifest blob: metadata only — a few hundred bytes per entry.
+    let manifest_value = json!({
+        "schema": "svc-oplog/2",
+        "entries": metas,
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest_value)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"))?;
+    let manifest_sha = sha256_bytes(&manifest_bytes);
+    let manifest_ref = st
+        .store
+        .put_blob(
+            &auth,
+            &scope,
+            &manifest_bytes,
+            Some(&BlobPolicy {
+                source_key: Some(format!(
+                    "svc-oplog:{mirror_branch}:seq:{seq}:{}",
+                    &manifest_sha[..16]
+                )),
+                retention_class: "default".to_string(),
+                ..BlobPolicy::default()
+            }),
+        )
+        .map_err(|e| store_persist_error(&e))?;
+    referenced.insert(0, manifest_ref.ref_id.clone());
+
+    // 4. CAS checkpoint pinning the manifest AND every live frame blob;
+    //    superseded manifests/frames become evictable once a newer head
+    //    replaces them. commit_id binds seq + manifest digest — a retry
+    //    of the identical persist dedups, a different one never collides.
+    let checkpoint_id = format!("oplog:{}:s{seq}", manifest_ref.ref_id);
     let checkpoint = Checkpoint {
         checkpoint_id,
         branch: mirror_branch.clone(),
         state_digest: state_digest.clone(),
-        created_seq: revision,
+        created_seq: seq,
         record_count: 0,
         parent: log.head_checkpoint_id.clone(),
         authority_floor: None,
     };
     let payload_digest = checkpoint.payload_digest();
-    let commit_id = format!("{mirror_branch}-r{revision}-{digest16}");
-    let idempotency_key = format!("{mirror_branch}-idem-r{revision}-{digest16}");
+    let commit_id = format!("{mirror_branch}-s{seq}-{}", &manifest_sha[..16]);
+    let idempotency_key = format!("{mirror_branch}-idem-s{seq}-{}", &manifest_sha[..16]);
 
     // Parent + lease, with one retry on stale_lease_epoch.
     for attempt in 0..2 {
         let lease_epoch = match ensure_mirror_lease(st, &auth, &scope) {
             Some(e) => e,
-            None => return,
+            None => return Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable")),
         };
         let req = StoreCommitRequest {
             commit_id: commit_id.chars().take(128).collect(),
@@ -646,7 +811,7 @@ fn persist_committed_op(
             payload_digest: payload_digest.clone(),
             lease_epoch,
             policy_epoch: st.defaults.policy_epoch,
-            referenced_blobs: vec![blob_ref.ref_id.clone()],
+            referenced_blobs: referenced.clone(),
             is_fork: false,
             fork_parent_branch: None,
             merged_branches: Vec::new(),
@@ -656,21 +821,17 @@ fn persist_committed_op(
                 if c.deduplicated && c.checkpoint.state_digest != state_digest {
                     tracing::warn!("oplog_dedup_digest_mismatch");
                 }
-                return;
+                return Ok(());
             }
-            Err(tameru_store::types::StoreError::Rejected(r))
-                if r.reason == "stale_lease_epoch" && attempt == 0 =>
-            {
+            Err(StoreError::Rejected(r)) if r.reason == "stale_lease_epoch" && attempt == 0 => {
                 let scope_id = scope.scope_id();
                 st.mirror_leases.lock().unwrap().remove(&scope_id);
                 continue;
             }
-            Err(e) => {
-                tracing::debug!(error = %e, "cas_mirror_skipped");
-                return;
-            }
+            Err(e) => return Err(store_persist_error(&e)),
         }
     }
+    Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"))
 }
 
 /// Return a live lease epoch for the scope, acquiring one when missing
@@ -706,6 +867,164 @@ fn unix_now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+// ------------------------------------------------- signing key (handles)
+
+/// Internal scope holding the persisted handle-signing master key.
+fn signing_scope() -> ScopeKey {
+    ScopeKey {
+        tenant: None,
+        branch: "svc-internal-signing-key".to_string(),
+        session: "master".to_string(),
+    }
+}
+
+/// Service-minted auth for the signing-key scope — full durability
+/// rights, independent of any caller principal.
+fn signing_auth_context() -> AuthContext {
+    AuthContext {
+        principal: "svc-signing".to_string(),
+        rights: ["read", "commit", "blob_write", "lease"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        branch: "svc-internal-signing-key".to_string(),
+        epoch: 1,
+        tenant: None,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Per-session restore-handle key: SHA-256 over the persisted master
+/// key and the canonical (tenant, branch, session) identity — stable
+/// across restarts, distinct per session.
+fn derive_handle_key_hex(master: &[u8; 32], tenant: &str, branch: &str, session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(master);
+    h.update(b"\0");
+    h.update(tenant.as_bytes());
+    h.update(b"\0");
+    h.update(branch.as_bytes());
+    h.update(b"\0");
+    h.update(session.as_bytes());
+    hex_encode(&h.finalize())
+}
+
+/// Load the persisted 32-byte handle-signing master key, generating and
+/// pinning one on first boot. On store failure falls back to an
+/// ephemeral key — handles then verify only within this process and
+/// restore fails closed after a restart, never silently under a
+/// different key.
+fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
+    use rand::RngCore;
+    let scope = signing_scope();
+    let auth = signing_auth_context();
+    // Load path: head checkpoint "signkey:<ref>:s<n>" → 64-hex blob.
+    if let Ok(heads) = store.heads(&auth, &scope) {
+        if let Some(cp) = heads.values().next() {
+            if let Some(rest) = cp.checkpoint_id.strip_prefix("signkey:") {
+                let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
+                if is_hex64(ref_id) {
+                    if let Ok(blob) = store.read_range(&auth, ref_id, 0, None, None) {
+                        if let Ok(text) = String::from_utf8(blob) {
+                            if let Some(raw) = hex_decode(text.trim()) {
+                                if let Ok(key) = <[u8; 32]>::try_from(raw.as_slice()) {
+                                    return key;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Create path: random key → 64-hex blob → checkpoint pin.
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let key_hex = hex_encode(&key);
+    let blob = match store.put_blob(
+        &auth,
+        &scope,
+        key_hex.as_bytes(),
+        Some(&BlobPolicy {
+            source_key: Some("master".to_string()),
+            retention_class: "default".to_string(),
+            ..BlobPolicy::default()
+        }),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_persist_failed");
+            return key;
+        }
+    };
+    // CAS parent tuple when the scope already has a head (defensive —
+    // first boot normally has none).
+    let (parent_revision, parent_digest) = store
+        .head_revisions(&auth, &scope)
+        .ok()
+        .and_then(|r| r.get(&scope.branch).cloned())
+        .map(|(r, d)| (Some(r), Some(d)))
+        .unwrap_or((None, None));
+    let parent = store
+        .heads(&auth, &scope)
+        .ok()
+        .and_then(|h| h.get(&scope.branch).map(|c| c.checkpoint_id.clone()));
+    let checkpoint = Checkpoint {
+        checkpoint_id: format!("signkey:{}:s1", blob.ref_id),
+        branch: scope.branch.clone(),
+        state_digest: sha256_bytes(key_hex.as_bytes()),
+        created_seq: 1,
+        record_count: 0,
+        parent,
+        authority_floor: None,
+    };
+    let payload_digest = checkpoint.payload_digest();
+    let lease = match store.acquire_lease(&auth, &scope, 300.0) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_lease_failed");
+            return key;
+        }
+    };
+    let req = StoreCommitRequest {
+        commit_id: format!("svc-signing-{}", &blob.ref_id[..16]),
+        idempotency_key: format!("svc-signing-idem-{}", &blob.ref_id[..16]),
+        scope: scope.clone(),
+        branch: scope.branch.clone(),
+        parent_revision,
+        parent_digest,
+        checkpoint,
+        payload_digest,
+        lease_epoch: lease.epoch,
+        policy_epoch: 1,
+        referenced_blobs: vec![blob.ref_id],
+        is_fork: false,
+        fork_parent_branch: None,
+        merged_branches: Vec::new(),
+    };
+    match store.commit(&auth, &req) {
+        Ok(_) => key,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_commit_failed");
+            key
+        }
+    }
 }
 
 /// Branch-safe session id: `[A-Za-z0-9._-]`, ≤64 chars.

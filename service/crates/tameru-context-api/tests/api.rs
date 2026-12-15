@@ -823,3 +823,413 @@ async fn duplicate_keys_rejected_and_warm_session_skips_reset() {
         "{st}"
     );
 }
+
+/// Unique temp dir for file-backed store tests; removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tameru-api-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn redacted_replay_frames_never_persist_secrets() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("sec1");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store.clone(), auth.clone())
+        .await
+        .expect("api");
+
+    // Synthetic credential built dynamically — never a literal token
+    // pattern in source (keeps the repo secret scan clean).
+    let secret = format!("{}_{}", "ghp", "A".repeat(36));
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-sec1/ingest",
+        Some(TOKEN),
+        Some(ingest_body(
+            "ev-sec1",
+            &format!("deploy uses token {secret} for github"),
+        )),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+    // The worker-internal replay frame must never reach HTTP callers.
+    assert!(v.get("_replay_frame").is_none(), "{v}");
+
+    // The durable store must contain ONLY the worker-redacted frame —
+    // scan every SQLite file (db + WAL + SHM) for the raw secret.
+    for suffix in ["", "-wal", "-shm"] {
+        let path = tmp.0.join(format!("store.db{suffix}"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "raw secret leaked into {}",
+                path.display()
+            );
+        }
+    }
+
+    // Restart over the same DB: rehydration replays the REDACTED frame,
+    // reproducing the committed revision with the screened record.
+    api._task.abort();
+    drop(api);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-sec1/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-sec1b", "second fact after restart")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["revision"], 2, "replay must reach rev 2: {v}");
+    let st = session_state(&api2, "s-sec1").await;
+    assert_eq!(st["state"]["revision"], 2, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(2),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn op_frames_store_once_linear_not_quadratic() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // 10 × ~400 KiB payloads ≈ 4 MiB of replay frames. Under the old
+    // scheme every manifest re-embedded ALL prior frames (~22 MiB
+    // cumulative) and blew the 16 MiB quota; per-op frame blobs store
+    // each frame exactly once.
+    let api = build_api().await.expect("api");
+    let payload = "x".repeat(400 * 1024);
+    for i in 0..10 {
+        let (s, v) = call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-big/ingest",
+            Some(TOKEN),
+            Some(ingest_body(&format!("ev-big-{i}"), &payload)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "ingest {i}: {v}");
+        assert_eq!(v["ok"], true, "ingest {i}: {v}");
+        assert_eq!(v["committed"], true, "ingest {i}: {v}");
+        assert_eq!(v["revision"].as_i64(), Some(i + 1), "ingest {i}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn durable_write_failure_fails_closed() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("quota");
+    let db = tmp.0.join("store.db");
+    // Tiny quota: the signing key + a few op manifests fit, then
+    // put_blob/commit must start rejecting with quota_exceeded.
+    let clock: tameru_store::Clock = Arc::new(|| 1_700_000_000.0);
+    let store = Arc::new(SqliteStore::open_with(&db, clock, 6 * 1024, 8, 4).expect("store"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store, auth).await.expect("api");
+
+    // Ingest until the durable write is refused — must be a 429
+    // quota_exceeded, NEVER a 200 committed:true.
+    let mut committed = 0i64;
+    let mut saw_quota = false;
+    for i in 0..20 {
+        let (s, v) = call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-quota/ingest",
+            Some(TOKEN),
+            Some(ingest_body(
+                &format!("ev-q-{i}"),
+                &format!("quota fact {i}"),
+            )),
+        )
+        .await;
+        if s == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(v["error"], "quota_exceeded", "{v}");
+            saw_quota = true;
+            break;
+        }
+        assert_eq!(s, StatusCode::OK, "ingest {i}: {v}");
+        assert_eq!(v["ok"], true, "ingest {i}: {v}");
+        assert_eq!(v["committed"], true, "ingest {i}: {v}");
+        committed = v["revision"].as_i64().unwrap();
+    }
+    assert!(saw_quota, "quota must be hit within 20 ingests");
+    assert!(committed >= 1, "at least one op must persist first");
+
+    // The failed op left the warm worker ahead of the durable head —
+    // the next read self-heals by rehydrating from the store, so state
+    // reports exactly the durably committed revision.
+    let st = session_state(&api, "s-quota").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(
+        st["state"]["revision"], committed,
+        "state must reflect the durable head {committed}: {st}"
+    );
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(committed as usize),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn step_evidence_survives_restart() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // A lossy step pins the screened original in the worker's
+    // MemoryStore and cites it in the receipt's `selected` refs —
+    // committed:false, yet durably meaningful evidence.
+    let build_log = (0..40)
+        .map(|i| format!("[build {i:02}] rustc --crate-name crate{i} src/lib.rs"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-step/step",
+        Some(TOKEN),
+        Some(json!({
+            "lossy_compress": true,
+            "original_input": build_log,
+            "query": "build failures",
+            "event_kind": "optional",
+            "cache_state": "unknown",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+
+    // Grab the pinned evidence ref from the receipts journal.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-step/receipts",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let evidence_ref = v["receipts"]
+        .as_array()
+        .and_then(|rs| {
+            rs.iter().find_map(|r| {
+                r["selected"]
+                    .as_array()
+                    .and_then(|sel| sel.first())
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+        })
+        .expect("a receipt with a pinned selected ref");
+
+    // Commit a record citing that evidence — revision 1.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-step/ingest",
+        Some(TOKEN),
+        Some(json!({
+            "event_id": "ev-step-1",
+            "text": "build log evidence for the nightly failure",
+            "kind": "fact",
+            "evidence_refs": [evidence_ref],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+    assert_eq!(v["revision"], 1, "{v}");
+    api1._task.abort();
+    drop(api1);
+
+    // Restart: replay must re-pin the step's evidence blob BEFORE the
+    // ingest replays — otherwise the evidence ref is unknown and the
+    // commit diverges (or the read 502s).
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let st = session_state(&api2, "s-step").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"]["revision"], 1, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(1),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn restore_handle_survives_restart() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // A committed ingest mints an opaque restore handle over the
+    // pinned payload blob — signed with the session's handle key.
+    let fact = "the restore handle must survive a service restart 7f3a9c";
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-restore/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-restore-1", fact)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+    let handle = v["handle"].as_str().expect("restore handle").to_string();
+    api1._task.abort();
+    drop(api1);
+
+    // After restart the per-session key is re-derived from the persisted
+    // master key, so the SAME handle still verifies and resolves the
+    // replayed blob.
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-restore/restore",
+        Some(TOKEN),
+        Some(json!({"handle": handle})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let data_b64 = v["data_b64"].as_str().expect("data_b64");
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .expect("b64");
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains(fact), "restored payload: {text}");
+}
+
+#[tokio::test]
+async fn admission_permit_bounds_before_body() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A single-slot pool: drain its only admission permit, then prove a
+    // request is refused BEFORE its body is even parsed — a malformed
+    // body must yield 429 queue_saturated, not 400 bad_request.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store, auth).await.expect("api");
+
+    let permit = api.state.pool.try_acquire_admission().expect("permit");
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-q/compress",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"], "queue_saturated", "{v}");
+
+    drop(permit);
+    // Permit released → the same request reaches normal validation.
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-q/compress",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request", "{v}");
+}
+
+#[tokio::test]
+async fn reads_do_not_allocate_scopes() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // `state` on sessions that have never committed must not leave
+    // permanent scope rows in the CAS store.
+    let sessions = ["s-none-1", "s-none-2", "s-none-3", "s-none-4", "s-none-5"];
+    for sess in sessions {
+        let st = session_state(&api, sess).await;
+        assert_eq!(st["ok"], true, "{st}");
+    }
+    let principal = api
+        .state
+        .auth
+        .authenticate(Some(format!("Bearer {TOKEN}").as_str()))
+        .unwrap();
+    let auth_ctx = api.state.auth.auth_context(&principal);
+    for sess in sessions {
+        let scope = tameru_store::types::ScopeKey {
+            tenant: auth_ctx.tenant.clone(),
+            branch: tameru_context_api::mirror_branch_name("main", sess),
+            session: sess.to_string(),
+        };
+        assert!(
+            !api.state.store.scope_exists(&scope).unwrap(),
+            "read allocated a scope for {sess}"
+        );
+    }
+}

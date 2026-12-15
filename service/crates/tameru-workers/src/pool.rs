@@ -22,7 +22,7 @@ use tameru_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 /// Identity triple the hello handshake must match. `None` fields are
 /// not checked; `bundle_digest` is always verified against the tree.
@@ -211,6 +211,10 @@ struct WorkerSlot {
 struct SessionBinding {
     tag: String,
     hydrated_digest: Option<String>,
+    /// Number of durable ops the worker's store reflects — a step can
+    /// share the head digest with the commit before it, so the digest
+    /// alone cannot prove every op (and its pinned evidence) replayed.
+    hydrated_count: usize,
     auth: Option<AuthTriple>,
 }
 
@@ -252,10 +256,19 @@ impl SessionIdentity {
     }
 }
 
-/// One committed decision op from the durable service-plane log,
-/// replayed in order to rehydrate a worker after reset/eviction/restart.
+/// Whether a durable op advanced the session revision (`Commit`) or only
+/// pinned recovery evidence without committing (`Step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Commit,
+    Step,
+}
+
+/// One durable op from the service-plane log, replayed in order to
+/// rehydrate a worker after reset/eviction/restart.
 #[derive(Debug, Clone)]
 pub struct CommittedOp {
+    pub kind: OpKind,
     pub revision: i64,
     pub state_digest: String,
     /// The `session_config` this op committed under — its auth triple is
@@ -461,6 +474,17 @@ impl Pool {
         self.state.lock().unwrap().reset_count
     }
 
+    /// Bounded admission taken BEFORE any request body is buffered:
+    /// one in-flight permit per concurrent call, `QueueFull` (HTTP 429)
+    /// when saturated. The Context API holds the permit across body
+    /// read, session-lock wait, worker call and durable persistence.
+    pub fn try_acquire_admission(&self) -> Result<OwnedSemaphorePermit, PoolError> {
+        self.inflight
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PoolError::QueueFull)
+    }
+
     /// Kill every IDLE worker (optionally one tenant's). Returns how many
     /// were killed. Used by crash-consistency tests; in-flight workers are
     /// untouched (they are checked out of the pool).
@@ -538,6 +562,7 @@ impl Pool {
         let want_binding = session.map(|s| SessionBinding {
             tag: session_tag(s, session_config),
             hydrated_digest: None,
+            hydrated_count: 0,
             auth: None,
         });
         let preferred_tag = want_binding.as_ref().map(|b| b.tag.clone());
@@ -586,6 +611,7 @@ impl Pool {
                     slot.session_tag = Some(SessionBinding {
                         tag: binding.tag,
                         hydrated_digest: None,
+                        hydrated_count: 0,
                         auth: session_config.and_then(auth_triple),
                     });
                 }
@@ -627,10 +653,39 @@ impl Pool {
         session_config: &Value,
         committed: &[CommittedOp],
     ) -> Result<Vec<u8>, PoolError> {
+        let permit = self.try_acquire_admission()?;
+        self.call_scoped_session_admitted(
+            tenant,
+            identity,
+            frame,
+            session_config,
+            committed,
+            &permit,
+        )
+        .await
+    }
+
+    /// `call_scoped_session` for a caller already holding an admission
+    /// permit — never double-acquires `max_inflight`.
+    pub async fn call_scoped_session_admitted(
+        self: &Arc<Self>,
+        tenant: &str,
+        identity: &SessionIdentity,
+        frame: &[u8],
+        session_config: &Value,
+        committed: &[CommittedOp],
+        _permit: &OwnedSemaphorePermit,
+    ) -> Result<Vec<u8>, PoolError> {
         if frame.len() + 1 > self.cfg.max_request_bytes {
             return Err(PoolError::OversizeRequest { size: frame.len() });
         }
         let validated = validate_frame(frame).map_err(|e| PoolError::InvalidRequest(e.code()))?;
+        // A `step` frame may persist without committing — its ok reply
+        // still advances the durable op count (evidence pinning).
+        let frame_is_step = member(&validated.members, "op")
+            .filter(|m| m.kind == JsonKind::String)
+            .map(|m| &frame[m.value_span.0 + 1..m.value_span.1 - 1] == b"step")
+            .unwrap_or(false);
         let corr = match correlation_id_raw(&validated, frame) {
             Some(raw) => {
                 let s = decode_json_string_member(raw)
@@ -645,6 +700,7 @@ impl Pool {
         let id_span = member(&validated.members, "id").map(|m| m.value_span);
         let want_hydrated = committed.last().map(|o| o.state_digest.clone());
         let want_revision = committed.last().map(|o| o.revision);
+        let want_count = committed.len();
 
         // Poison refusal: this exact payload already killed workers twice.
         let digest = sha256_bytes(frame);
@@ -656,12 +712,6 @@ impl Pool {
                 }
             }
         }
-
-        let _permit = self
-            .inflight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| PoolError::QueueFull)?;
 
         let mut slot = self
             .acquire_worker(tenant, Some(identity.tag.as_str()))
@@ -680,7 +730,15 @@ impl Pool {
                 .session_tag
                 .as_ref()
                 .and_then(|b| b.hydrated_digest.clone());
-            if !(bound && hydrated == want_hydrated) {
+            let hydrated_count = slot
+                .session_tag
+                .as_ref()
+                .map(|b| b.hydrated_count)
+                .unwrap_or(0);
+            // Count AND digest must match: a step shares its head digest
+            // with the commit before it, so digest alone cannot prove
+            // every op (and its pinned evidence) was replayed.
+            if !(bound && hydrated_count == want_count && hydrated == want_hydrated) {
                 pool.rehydrate(
                     &mut slot,
                     identity,
@@ -699,21 +757,35 @@ impl Pool {
             let reply = pool
                 .roundtrip(&mut slot, frame, id_span, corr.as_deref())
                 .await?;
-            // A committed decision advances the durable head: stamp it on
-            // the warm binding so the NEXT call fast-paths instead of
-            // rehydrating. If the service-side store commit fails, the
-            // next call's want_hydrated (old store digest) mismatches
-            // this digest and self-heals by replaying the op log.
+            // A committed decision — or a non-committing `step`, which
+            // still pins evidence — advances the durable op count:
+            // stamp it on the warm binding so the NEXT call fast-paths
+            // instead of rehydrating. If the service-side store commit
+            // fails, the next call's want_count/want_hydrated (older
+            // store head) mismatches and self-heals by replaying.
             if let Ok(v) = serde_json::from_slice::<Value>(&reply) {
-                let committed = v.get("committed").and_then(|x| x.as_bool()) == Some(true);
-                let digest = v.get("state_digest").and_then(|x| x.as_str());
-                if v.get("ok").and_then(|x| x.as_bool()) == Some(true)
-                    && committed
-                    && digest
-                        .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    if let Some(b) = slot.session_tag.as_mut() {
-                        b.hydrated_digest = Some(digest.unwrap().to_string());
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    let reply_committed =
+                        v.get("committed").and_then(|x| x.as_bool()) == Some(true);
+                    let digest = v.get("state_digest").and_then(|x| x.as_str());
+                    let new_digest = if reply_committed
+                        && digest.is_some_and(|d| {
+                            d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+                        }) {
+                        digest.map(str::to_string)
+                    } else if !reply_committed && frame_is_step {
+                        // Non-committing step: the durable head is
+                        // unchanged — the op log records the head digest
+                        // (genesis sha256 when the log is still empty).
+                        Some(want_hydrated.clone().unwrap_or_else(|| sha256_bytes(b"")))
+                    } else {
+                        None
+                    };
+                    if let Some(d) = new_digest {
+                        if let Some(b) = slot.session_tag.as_mut() {
+                            b.hydrated_digest = Some(d);
+                            b.hydrated_count += 1;
+                        }
                     }
                 }
             }
@@ -769,10 +841,12 @@ impl Pool {
         // Bind the slot to the NEW session right after reset — replayed
         // ops must diff auth against this session's binding, never the
         // stale previous one, and each validated replay advances
-        // hydrated_digest so the tail state is what the store recorded.
+        // hydrated_digest/count so the tail state is what the store
+        // recorded.
         slot.session_tag = Some(SessionBinding {
             tag: identity.tag.clone(),
             hydrated_digest: None,
+            hydrated_count: 0,
             auth: auth_triple(session_config),
         });
         for op in committed {
@@ -784,16 +858,24 @@ impl Pool {
             let reply = self.roundtrip_internal(slot, &op.frame, None, None).await?;
             let v: Value = serde_json::from_slice(&reply)
                 .map_err(|_| PoolError::ProtocolViolation("replay_not_json".into()))?;
-            let digest = v.get("state_digest").and_then(|x| x.as_str()).unwrap_or("");
-            let revision = v.get("revision").and_then(|x| x.as_i64());
-            if v.get("ok").and_then(|x| x.as_bool()) != Some(true)
-                || revision != Some(op.revision)
-                || digest != op.state_digest
-            {
+            let ok = v.get("ok").and_then(|x| x.as_bool()) == Some(true);
+            // Commits must reproduce their recorded (revision, digest);
+            // steps may legitimately return committed:false — they only
+            // re-pin their recovery blob in MemoryStore.
+            let reproduces = match op.kind {
+                OpKind::Commit => {
+                    let digest = v.get("state_digest").and_then(|x| x.as_str()).unwrap_or("");
+                    let revision = v.get("revision").and_then(|x| x.as_i64());
+                    revision == Some(op.revision) && digest == op.state_digest
+                }
+                OpKind::Step => true,
+            };
+            if !ok || !reproduces {
                 return Err(PoolError::ProtocolViolation("replay_diverged".into()));
             }
             if let Some(b) = slot.session_tag.as_mut() {
                 b.hydrated_digest = Some(op.state_digest.clone());
+                b.hydrated_count += 1;
             }
         }
         // The durable head revision must equal what replay reproduced —

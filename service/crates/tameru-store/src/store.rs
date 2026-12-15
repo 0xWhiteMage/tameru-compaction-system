@@ -1575,6 +1575,23 @@ impl SqliteStore {
 
     // ------------------------------------------------------------ heads
 
+    /// Read-only scope probe: `true` when the scope row exists. NEVER
+    /// allocates — unlike `heads`/`put_blob`/`commit`, which run
+    /// `ensure_scope` — so read paths can check existence without
+    /// leaving permanent scope rows for nonexistent sessions.
+    pub fn scope_exists(&self, scope_key: &ScopeKey) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let scope_id = scope_key.scope_id();
+        let found = conn
+            .query_row(
+                "SELECT 1 FROM scopes WHERE scope_id=?1 LIMIT 1",
+                params![scope_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn heads(
         &self,
         auth: &AuthContext,

@@ -14,6 +14,6 @@ pub mod pool;
 
 pub use commit::{commit_request, CommitReject, CommitRequestWire};
 pub use pool::{
-    compute_bundle_digest, CommittedOp, ExpectedIdentity, Pool, PoolError, PrepareOutcome,
+    compute_bundle_digest, CommittedOp, ExpectedIdentity, OpKind, Pool, PoolError, PrepareOutcome,
     SessionIdentity, WorkerConfig,
 };
