@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import contextvars
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -124,6 +126,59 @@ def _cli_read(stream) -> str:
     return stream.read()
 
 
+_CLI_UNENCODED_SPANS: contextvars.ContextVar = contextvars.ContextVar(
+    "cli_unencoded_spans", default=None
+)
+
+
+def _record_unencodable(exc: UnicodeError):
+    spans = _CLI_UNENCODED_SPANS.get()
+    if spans is not None:
+        spans.append((exc.start, exc.end))
+    return "", exc.end
+
+
+codecs.register_error("tameru-cli-unencodable", _record_unencodable)
+
+
+def _cli_stdout_safe(text: str) -> str:
+    """``text`` with every character the stdout encoding cannot represent
+    rewritten as a JSON ``\\uXXXX`` escape — surrogate pairs for astral code
+    points — so a legacy-codepage pipe still receives parseable output
+    instead of a ``UnicodeEncodeError``. String values keep their meaning:
+    the escapes sit inside JSON strings exactly where the characters were."""
+    import sys as _sys
+
+    encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    spans: list = []
+    token = _CLI_UNENCODED_SPANS.set(spans)
+    try:
+        text.encode(encoding, "tameru-cli-unencodable")
+    finally:
+        _CLI_UNENCODED_SPANS.reset(token)
+    parts: list = []
+    pos = 0
+    for start, end in spans:
+        parts.append(text[pos:start])
+        for ch in text[start:end]:
+            cp = ord(ch)
+            if cp > 0xFFFF:
+                cp -= 0x10000
+                parts.append(
+                    "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+                )
+            else:
+                parts.append("\\u%04x" % cp)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _run_cli(args) -> int:
     import json
     import sys as _sys
@@ -198,7 +253,13 @@ def _run_cli(args) -> int:
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
-    print(out.compressed_text)
+    try:
+        print(out.compressed_text)
+    except UnicodeEncodeError:
+        # stdout's encoding cannot represent the result (a legacy
+        # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
+        # the unencodable characters instead of crashing with no output.
+        print(_cli_stdout_safe(out.compressed_text))
     # Persist decision cache if provided
     if args.decision_cache and decision_cache is not None:
         dc_path = Path(args.decision_cache)
