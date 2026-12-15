@@ -8857,24 +8857,43 @@ def _bounded_tool_meta(meta: dict) -> dict:
 
 
 def _preserved_tool_envelope(
-    caller_text: str, field: str | None, inner_text: str, fallback: str
+    source_text: str,
+    caller_text: str,
+    field: str | None,
+    inner_text: str,
+    fallback: str,
 ) -> str:
-    """Re-emit a preserved tool payload inside its original JSON envelope.
+    """Fail-open output for a preserved tool envelope.
 
-    A fail-open preserved payload (``preserve_input`` adapter result) still
-    carries the caller's own envelope — ``{"output": "...", "matches_by_file":
+    ``source_text`` is the exact text the payload was unwrapped from — it
+    may be the artifact-cleaned ``analysis_text`` when a leading marker
+    line hid the envelope in the raw caller bytes, so reparsing
+    ``caller_text`` would fail where the unwrap succeeded. A fail-open
+    preserved payload (``preserve_input`` adapter result) still carries
+    the caller's own envelope — ``{"output": "...", "matches_by_file":
     {...}}`` — and hosts may read sibling metadata. Rebuilding only the
-    payload field as ``meta + inner_text`` silently drops that shape. When the
-    caller text parses as a JSON object containing the payload field, return
-    the whole object with the payload swapped for the screened inner text and
-    every other value screened the same way ``_bounded_tool_meta`` screens
-    scalars (recursively, so nested metadata cannot smuggle a directive past
-    the screen). When nothing needed screening, return ``caller_text``
-    byte-for-byte; unparseable or shape-mismatched input falls back to the
-    meta-line form.
+    payload field as ``meta + inner_text`` silently drops that shape.
+
+    The caller's original bytes come back unchanged when no envelope
+    value needs screening. When one does, only genuinely unsafe values
+    are transformed — a directive-shaped string becomes the omitted
+    marker and marker-shaped spans inside string values are neutralized —
+    inside the original JSON object: shape, key order, the payload field
+    re-emitted as the sanitized body and every value that needs no
+    screening survives, with equivalent screening applied inside nested
+    metadata so nesting is not a bypass. Screening runs per string value
+    before serialization, so structural JSON delimiters and metadata keys
+    are never rewritten; benign values keep their full length because the
+    envelope is the caller's tool result, not a summary line. The rewrite
+    uses an ASCII-escaping serializer so escaped lone surrogates in
+    metadata cannot emit an unencodable raw code point. ``fallback``
+    (the screened meta line plus sanitized payload body) covers the case
+    where the original object cannot be rebuilt.
     """
+    if not isinstance(source_text, str):
+        source_text = caller_text
     try:
-        parsed = loads_for_rewrite(caller_text.strip())
+        parsed = loads_for_rewrite(source_text.strip())
     except (ValueError, RecursionError):
         return fallback
     if not isinstance(parsed, dict) or not isinstance(field, str) or field not in parsed:
@@ -8887,9 +8906,10 @@ def _preserved_tool_envelope(
             if _tool_meta_value_is_directive(value):
                 changed = True
                 return _TOOL_META_OMITTED
-            if len(value) > _TOOL_META_MAX_VALUE_CHARS:
+            neutralized = _neutralize_forged_markers(value)
+            if neutralized != value:
                 changed = True
-                return value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
+                return neutralized
             return value
         if isinstance(value, dict):
             return {key: screen(item) for key, item in value.items()}
@@ -8906,7 +8926,7 @@ def _preserved_tool_envelope(
         return fallback
     if not changed:
         return caller_text
-    return _neutralize_forged_markers(_compact_json(out))
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=True)
 
 
 def _score_one_block(
@@ -14397,6 +14417,7 @@ def _apply_cost_gates(
     tool_payload=None,
     tool_meta_line="",
     tool_inner_text="",
+    tool_envelope_source=None,
     body_empty=False,
 ):
     """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved)``."""
@@ -14446,6 +14467,7 @@ def _apply_cost_gates(
         # the meta-line form only when the envelope cannot be re-parsed.
         if tool_payload is not None and tool_payload.wrapped:
             compressed = _preserved_tool_envelope(
+                tool_envelope_source,
                 caller_text,
                 tool_payload.field,
                 tool_inner_text,
@@ -16050,6 +16072,11 @@ def _compress_context_impl(
     # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
+    # The exact text the envelope was unwrapped from: a preserved
+    # fail-open rebuilds the JSON object from this source, which may be
+    # the artifact-cleaned copy when a leading marker hid it in the raw
+    # caller bytes.
+    tool_envelope_source = text
     if (
         not tool_payload.wrapped
         and artifact_contaminated
@@ -16075,6 +16102,7 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+            tool_envelope_source = analysis_text
     # Plain CRLF input is scanned in a normalized LF shadow, but extracted
     # lines are caller source text. Re-emit successful extracts with the
     # caller's uniform newline convention instead of silently transliterating
@@ -16473,6 +16501,7 @@ def _compress_context_impl(
         scored=scored, source_pin_texts=source_pin_texts,
         tool_payload=tool_payload, tool_meta_line=tool_meta_line,
         tool_inner_text=tool_inner_text,
+        tool_envelope_source=tool_envelope_source,
         body_empty=body_empty,
     )
 

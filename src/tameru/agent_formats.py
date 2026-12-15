@@ -1000,7 +1000,7 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[.,;!?\)\]])"
+    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]]|\.(?=\s|$))"
 )
 # A line reference that looks like a range but cannot parse (``L100-L``,
 # ``L100-XY``) must not degrade to a filename-only orientation sample that
@@ -1018,7 +1018,7 @@ _GREP_DANGLING_LINE_REF_RE = re.compile(
 # leave a digit as the "bad" follower (``L100-L102`` at end-of-query used
 # to fire on the ``2`` of ``102``).
 _GREP_UNBOUND_RANGE_RE = re.compile(
-    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*L?\d{1,10}(?![\s\d.,;!?\)\]]|$)"
+    r"(?:^|\s)L\d{1,10}\s*[-–—]\s*L?\d{1,10}(?![\s\d,;!?\)\]]|$|\.(?=\s|$))"
 )
 
 

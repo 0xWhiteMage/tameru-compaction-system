@@ -501,6 +501,30 @@ class TestGrep:
             assert f"L{n}:" in result.compressed_text
         assert "L99:" not in result.compressed_text
 
+    def test_filename_with_l_prefix_is_not_a_line_reference(self):
+        # `L100.py` is a filename, not line 100 followed by `.py`: a period
+        # only ends the token at sentence end, so the query keeps the
+        # usual per-file sample instead of singling out line 100.
+        rows = ["src/L100.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 112))
+        result = adapt_grep_lines("\n".join(rows), "show L100.py", gap_marker=None)
+        assert result.reason != "unparsed line reference; unchanged"
+        kept = [ln for ln in result.text.split("\n") if "request id" in ln]
+        assert len(kept) == 8
+        assert "L94:" in kept[0] and "L101:" in kept[-1]
+
+    def test_period_mid_token_endpoint_declines_range(self):
+        # `L100 - 102.py` has a period inside the endpoint token: the range
+        # is unbound, so the adapter declines instead of binding only the
+        # lower endpoint.
+        rows = ["src/auth.py"]
+        rows.extend(f"  {n}: request id=r{n} status=ok" for n in range(94, 103))
+        adapter = adapt_grep_lines(
+            "\n".join(rows), "auth.py L100 - 102.py", gap_marker=None
+        )
+        assert adapter.reason == "unparsed line reference; unchanged"
+        assert adapter.preserve_input
+
     def test_malformed_digit_endpoint_declines_instead_of_binding_lower(self):
         # `L100 - 102abc` starts like a range but the endpoint fails the
         # boundary: decline rather than silently keeping only line 100.
