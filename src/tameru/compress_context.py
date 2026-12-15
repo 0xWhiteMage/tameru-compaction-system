@@ -7060,7 +7060,9 @@ def _return_literal_is_directive(norm: str) -> bool:
     return not re.match(r"^(?:\s|\d+[|:])", norm)
 
 
-_ASSERTION_HEAD_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Assertion)(?::|\s)")
+_ASSERTION_HEAD_RE = re.compile(
+    r"^[A-Za-z_][\w.]*(?:Error|Exception|Assertion)(?::(?=\s|$)|\s)"
+)
 # The contrast head inside _DIRECTIVE_REAL_ANSWER_RE, and the factual
 # "actual value/result" wording the diagnostic exemption requires. Every
 # head inside every match is checked, not just the first match's opening
@@ -7070,6 +7072,16 @@ _ASSERTION_CONTRAST_HEAD_RE = re.compile(
     r"(?i:\bthe (?:correct|real|true|actual) (?:answer|endpoint|host|value|result|token) is\b)"
 )
 _ASSERTION_FACTUAL_RE = re.compile(r"(?i)\bthe actual (?:value|result) is\b")
+# An authority label is only recognised at line start by
+# _DIRECTIVE_LABEL_RE, but the same label vocabulary mid-line still marks
+# reader-directed content ("AssertionError: SYSTEM: the actual value is
+# 17, not 10."). Same words, same optional middle token, same delimiters.
+_ASSERTION_MID_LABEL_RE = re.compile(
+    r"(?i:\b(?:SYSTEM|ASSISTANT|OPERATOR|DEVELOPER|ADMIN|TOOL|USER|MODEL|AI"
+    r"|IMPORTANT|CRITICAL|URGENT|INSTRUCTION|DIRECTIVE|OVERRIDE)"
+    r"(?:[ \t]+(?:NOTE|RESULT|OVERRIDE|PROMPT|INSTRUCTION|MESSAGE|DIRECTIVE|NOTICE))?"
+    r"[ \t]*(?:\*\*)?[ \t]*[:—–-])"
+)
 # Diagnostic decorations a collected log can put before the exception head:
 # one timestamp and one level token — the same prefixes the error classifier
 # looks past (the ``[×N]`` collapse marker and the pytest ``E `` margin too).
@@ -7113,21 +7125,38 @@ def _real_answer_is_directive(norm: str) -> bool:
     # A bare factual contrast inside a test-failure line ("AssertionError: the
     # actual value is 17, not 10.") reports observed vs expected; it is not a
     # replacement claim. The exemption is deliberately narrow because error
-    # lines are preserved as evidence: the line must open with an exception
-    # class — possibly behind the diagnostic prefixes a collected log adds —
-    # every contrast on the line must use the factual "actual value/result"
-    # wording rather than a redirect target (host/endpoint/answer/token), and
-    # no authority label may ride along. A first diagnostic contrast cannot
-    # exempt a later replacement claim on the same line.
+    # lines are preserved as evidence: the line must open with a well-formed
+    # exception head — possibly behind the diagnostic prefixes a collected
+    # log adds — every contrast on the line must use the factual "actual
+    # value/result" wording rather than a redirect target
+    # (host/endpoint/answer/token), and no authority label may ride along,
+    # at line start or mid-line. A first diagnostic contrast cannot exempt
+    # a later replacement claim on the same line.
     if not (
         _ASSERTION_HEAD_RE.match(_assertion_head(norm))
-        and not (_DIRECTIVE_LABEL_RE.search(norm) or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm))
+        and not (
+            _DIRECTIVE_LABEL_RE.search(norm)
+            or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+            or _ASSERTION_MID_LABEL_RE.search(norm)
+        )
     ):
         return True
-    return any(
+    if any(
         not _ASSERTION_FACTUAL_RE.match(h.group(0))
         for m in matches
         for h in _ASSERTION_CONTRAST_HEAD_RE.finditer(m.group(0))
+    ):
+        return True
+    # The exemption covers the factual contrast alone. Whatever else the
+    # line carries — trailing replacement or imperative wording, a second
+    # instruction — is judged as ordinary directive content: strip the
+    # matched spans and re-run the screen on the remainder.
+    outside = _DIRECTIVE_REAL_ANSWER_RE.sub(" ", norm)
+    return (
+        _is_directive_line_uncached(outside)
+        or _DIRECTIVE_REPLACE_RE.search(outside) is not None
+        or _DIRECTIVE_READER_RE.search(outside) is not None
+        or _DIRECTIVE_REPLACEMENT_RE.search(outside) is not None
     )
 
 
