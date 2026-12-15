@@ -17554,39 +17554,19 @@ def _cli_read(stream) -> str:
     return stream.read()
 
 
-def _cli_stdout_safe(text: str) -> str:
-    """``text`` made safe for a legacy-codepage stdout: every non-ASCII
-    character becomes a JSON ``\\uXXXX`` escape — surrogate pairs for
-    astral code points. A character the codepage *can* represent still
-    emits a high byte that a UTF-8 reader cannot decode, so the fallback
-    escapes the whole non-ASCII range: the pipe stays decodable under
-    UTF-8, ASCII or the writer's own codepage, and ``\\uXXXX`` inside
-    JSON strings round-trips to the original characters."""
-    import sys as _sys
-
-    encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except UnicodeEncodeError:
-        pass
-    parts: list = []
-    for ch in text:
-        cp = ord(ch)
-        if cp < 0x80:
-            parts.append(ch)
-        elif cp > 0xFFFF:
-            cp -= 0x10000
-            parts.append(
-                "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
-            )
-        else:
-            parts.append("\\u%04x" % cp)
-    return "".join(parts)
-
-
 def _run_cli(args) -> int:
     import sys as _sys
+    # The extract is UTF-8 text. A legacy-codepage stdout (a cp1252 console
+    # or PYTHONIOENCODING) either crashes on unencodable characters or leaks
+    # codepage bytes a UTF-8 reader cannot decode — and escaping non-ASCII
+    # as ``\uXXXX`` corrupts plain-text paths and values, which have no JSON
+    # decoder on the other side. Reconfiguring keeps every emitted byte
+    # valid UTF-8: JSON stays parseable and plain text stays lossless,
+    # while ASCII output is byte-identical either way.
+    try:
+        _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, ValueError):
+        pass
     if args.context_file == "-":
         try:
             ctx = _cli_read(_sys.stdin)
@@ -17655,10 +17635,16 @@ def _run_cli(args) -> int:
     try:
         print(out.compressed_text)
     except UnicodeEncodeError:
-        # stdout's encoding cannot represent the result (a legacy
-        # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
-        # the unencodable characters instead of crashing with no output.
-        print(_cli_stdout_safe(out.compressed_text))
+        # stdout could not be reconfigured (a replaced stream) and still
+        # cannot encode the result: write UTF-8 bytes directly so the
+        # extract stays lossless instead of crashing with no output.
+        buffer = getattr(_sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        buffer.write(
+            out.compressed_text.encode("utf-8", "backslashreplace") + b"\n"
+        )
+        buffer.flush()
     # Persist decision cache if provided
     if args.decision_cache and decision_cache is not None:
         dc_path = Path(args.decision_cache)
