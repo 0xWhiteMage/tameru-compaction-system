@@ -123,3 +123,41 @@ def test_malformed_array_after_unicode_separator_preserves_entire_stream():
     result = compress_context(source, "signal-012", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == source
+
+
+def test_unterminated_trailing_number_record_declines_extraction():
+    # `987654` reaches EOF without a terminator: it may be a clipped
+    # `9876543`. Re-emitting it with a synthesized LF would let `jq --seq`
+    # read the truncated value as complete, so the adapter declines.
+    text = '\x1e{"alpha": 1}\n\x1e987654'
+    result = adapt_format(text, "987654", format_name="ndjson", allow_reports=False)
+    assert not result.applied
+    assert not result.structurally_valid
+    assert result.text == text
+
+
+def test_unterminated_trailing_number_not_selected_still_extracts():
+    # The clipped tail is dropped by selection anyway, so keeping the
+    # earlier records is faithful: the emitted last record was terminated
+    # in the source and gets its RFC 7464 LF back.
+    text = '\x1e{"needle": 1}\n\x1e999999'
+    result = adapt_format(text, "needle", format_name="ndjson", allow_reports=False)
+    assert result.applied
+    assert result.text == '\x1e{"needle": 1}\n'
+
+
+def test_terminated_trailing_number_record_still_extracts():
+    text = '\x1e{"alpha": 1}\n\x1e987654\n'
+    result = adapt_format(text, "987654", format_name="ndjson", allow_reports=False)
+    assert result.applied
+    assert result.text == '\x1e987654\n'
+
+
+def test_compress_context_preserves_unterminated_seq_tail():
+    # End to end: the synthesized LF must not appear after a caller-clipped
+    # final record, or `jq --seq` would accept a value the source never
+    # completed.
+    text = '\x1e{"alpha": 1}\n\x1e987654'
+    result = compress_context(text, "987654", ccr=False, citations=False)
+    assert not result.compressed_text.endswith("987654\n")
+    assert "987654" in result.compressed_text

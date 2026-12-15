@@ -569,6 +569,18 @@ def yaml_requires_original(text: str) -> bool:
     return bool(_YAML_REFERENCE_RE.search(text or ""))
 
 
+def _json_record_tail_unterminated(text: str) -> bool:
+    """True when the last nonblank record reaches EOF without a CR/LF.
+
+    ``_iter_json_records`` splits on record boundaries and cannot tell a
+    properly terminated final record from one clipped mid-value; the framing
+    check has to look at the raw text.
+    """
+    if text.endswith(("\n", "\r")):
+        return False
+    return bool(text.rstrip("\r\n").rsplit("\n", 1)[-1].strip())
+
+
 def _adapt_ndjson(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
@@ -604,6 +616,28 @@ def _adapt_ndjson(
     kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))
+    if flags[-1] and _json_record_tail_unterminated(text):
+        # A final record that arrived without its terminator may be clipped
+        # mid-value. Structured values cannot hide the clip — a truncated
+        # object or string fails ``json.loads`` above — but a bare number
+        # parses cleanly at any prefix, and re-terminating it would make a
+        # downstream ``jq --seq`` read a truncated value as complete. Decline
+        # the extraction when that record is one of the kept ones.
+        tail = lines[-1][1:] if lines[-1].startswith("\x1e") else lines[-1]
+        try:
+            tail_value = json.loads(
+                tail, object_pairs_hook=checked_object, parse_constant=reject_constant
+            )
+        except (ValueError, RecursionError):
+            tail_value = None
+        if isinstance(tail_value, (int, float)) and not isinstance(tail_value, bool):
+            return _decline(
+                text,
+                "ndjson",
+                "unterminated final record",
+                total_records=len(lines),
+                structurally_valid=False,
+            )
     out_lines = kept if gap_marker is None else _with_gaps(lines, flags, "\n", gap_marker, len(text))
     separator = _line_separator(text)
     # RFC 7464 frames every record with a trailing LF — including the last —

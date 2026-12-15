@@ -16415,7 +16415,14 @@ def _compress_context_impl(
         # RFC 7464 terminates every JSON text sequence record with LF,
         # including the last retained one; line rendering drops it, and
         # `jq --seq` would read a final top-level number as truncated.
-        result_text += "\n"
+        # Only synthesize a terminator the caller actually had: when the
+        # source stream itself ended mid-record, appending LF would turn a
+        # clipped value into an apparently complete one.
+        last = result_text.rsplit("\n", 1)[-1]
+        tail_match = re.search(r"[^\r\n]+$", caller_text)
+        caller_tail = tail_match.group(0) if tail_match else ""
+        if caller_text.endswith(("\n", "\r")) or last != caller_tail:
+            result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.
