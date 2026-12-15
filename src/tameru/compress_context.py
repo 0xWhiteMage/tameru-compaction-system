@@ -15558,6 +15558,9 @@ def _reuse_probe_or_none(
     return None
 
 
+_SEQ_BARE_NUMBER_RE = re.compile(r"\x1e?\s*-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
 def _compress_context_impl(
     context: str,
     query: str | Iterable[str],
@@ -16411,18 +16414,25 @@ def _compress_context_impl(
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
-    if not fail_open and result_text.rsplit("\n", 1)[-1].startswith("\x1e"):
+    last_line = result_text.rsplit("\n", 1)[-1]
+    if not fail_open and last_line.startswith("\x1e"):
         # RFC 7464 terminates every JSON text sequence record with LF,
         # including the last retained one; line rendering drops it, and
         # `jq --seq` would read a final top-level number as truncated.
         # Only synthesize a terminator the caller actually had: when the
         # source stream itself ended mid-record, appending LF would turn a
-        # clipped value into an apparently complete one.
-        last = result_text.rsplit("\n", 1)[-1]
-        tail_match = re.search(r"[^\r\n]+$", caller_text)
-        caller_tail = tail_match.group(0) if tail_match else ""
-        if caller_text.endswith(("\n", "\r")) or last != caller_tail:
+        # clipped value into an apparently complete one. That hazard is
+        # limited to a bare number flush against EOF — a complete object or
+        # a whitespace-terminated number is not clipped and keeps its LF.
+        if caller_text.endswith(("\n", "\r")):
             result_text += "\n"
+        else:
+            # rfind yields the same trailing record as a suffix regex in
+            # linear time; the regex rescanned long non-final lines
+            # quadratically.
+            caller_tail = caller_text[max(caller_text.rfind("\r"), caller_text.rfind("\n")) + 1 :]
+            if last_line != caller_tail or _SEQ_BARE_NUMBER_RE.fullmatch(caller_tail) is None:
+                result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.

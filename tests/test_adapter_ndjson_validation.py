@@ -161,3 +161,51 @@ def test_compress_context_preserves_unterminated_seq_tail():
     result = compress_context(text, "987654", ccr=False, citations=False)
     assert not result.compressed_text.endswith("987654\n")
     assert "987654" in result.compressed_text
+
+
+def test_unframed_jsonl_trailing_number_still_extracts():
+    # Plain JSON Lines need no record terminator: a final `987654` at EOF is
+    # a complete value, so the RFC 7464 truncation guard must not decline it.
+    text = '{"alpha": 1}\n987654'
+    result = adapt_format(text, "987654", format_name="ndjson", allow_reports=False)
+    assert result.applied
+    assert result.text == "987654"
+
+
+def test_seq_trailing_number_with_trailing_space_still_extracts():
+    # `987654 ` ends in JSON whitespace, which proves the number already
+    # ended — it cannot be a clipped `9876543` — so extraction proceeds.
+    text = '\x1e{"alpha": 1}\n\x1e987654 '
+    result = adapt_format(text, "987654", format_name="ndjson", allow_reports=False)
+    assert result.applied
+    assert result.text == '\x1e987654 \n'
+
+
+def test_seq_cr_terminated_tail_before_blank_line_still_extracts():
+    # The record ended at CR; the whitespace-only tail is a separate blank
+    # physical line, not part of the number.
+    text = '\x1e{"alpha": 1}\n\x1e987654\r   '
+    result = adapt_format(text, "987654", format_name="ndjson", allow_reports=False)
+    assert result.applied
+    assert result.text == '\x1e987654\n'
+
+
+def test_compress_context_restores_lf_after_complete_seq_object():
+    # A complete final object is not a clipped number: the adapter's RFC 7464
+    # terminator must survive so `jq --seq` still reads the record.
+    text = '\x1e{"alpha": 1}\n\x1e{"id":"signal-012"}'
+    result = compress_context(text, "signal-012", ccr=False, citations=False)
+    assert not result.fail_open
+    assert result.compressed_text.endswith("\n")
+    assert '\x1e{"id":"signal-012"}' in result.compressed_text
+
+
+def test_compress_context_seq_tail_scan_handles_long_records():
+    # Regression: the caller-tail lookup must not rescan a long non-final
+    # record from every character (quadratic). 48 KiB keeps the old suffix
+    # regex in multi-second territory while the fixed path is instant.
+    big = '{"pad":"' + "x" * 48000 + '"}'
+    text = "\x1e" + big + '\n\x1e{"id":"signal-012"}'
+    result = compress_context(text, "signal-012", ccr=False, citations=False)
+    assert not result.fail_open
+    assert "signal-012" in result.compressed_text
