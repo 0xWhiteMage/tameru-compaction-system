@@ -346,6 +346,19 @@ def adapt_grep_lines(
                 for i, r in enumerate(recs):
                     if r.raw in protected_originals:
                         keep[i] = True
+                # A kept context row only makes sense beside the match rows
+                # that produced it: pull every match in the same `--`
+                # window so a query-bearing context line cannot survive
+                # while its anchoring match is replaced by an omission
+                # marker. Never crosses a window boundary.
+                window_matches: dict[int, list[int]] = {}
+                for j, r in enumerate(recs):
+                    if r.kind == "m":
+                        window_matches.setdefault(r.group, []).append(j)
+                for i, r in enumerate(recs):
+                    if keep[i] and r.kind == "c":
+                        for j in window_matches.get(r.group, ()):
+                            keep[j] = True
                 # Context lines survive next to a kept match (same `--` group).
                 near = False
                 last_group = -1

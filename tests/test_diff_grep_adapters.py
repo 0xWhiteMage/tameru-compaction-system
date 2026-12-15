@@ -826,3 +826,33 @@ def test_query_bearing_context_rows_are_direct_hits():
     assert "setup alpha notes" in result.compressed_text
     assert "epsilon zeta" not in result.compressed_text
     assert "Permission denied" in result.compressed_text
+
+
+def test_query_bearing_context_row_keeps_its_window_match():
+    # A context row that hits the query must keep the match row anchoring
+    # its `--` window — the pair is one piece of evidence, and an unrelated
+    # window still compacts.
+    text = "\n".join([
+        "src/auth.py-1-import os",
+        "src/auth.py:2:alpha needle handler",
+        "src/auth.py-3-return token",
+        "--",
+        "src/auth.py-10-setup alpha notes",
+        "src/auth.py:11:beta other handler",
+        "src/auth.py-12-tail noise",
+        "--",
+        "src/auth.py-20-gamma delta",
+        "src/auth.py:21:epsilon zeta",
+        "src/auth.py-22-eta theta",
+    ])
+    adapted = adapt_grep_lines(text, "alpha", gap_marker=None)
+    assert adapted is not None
+    assert "L10- setup alpha notes" in adapted.text
+    assert "L11: beta other handler" in adapted.text
+    assert "epsilon zeta" not in adapted.text
+    assert "eta theta" not in adapted.text
+    result = compress_context(text, "alpha", ccr=False, citations=False)
+    assert not result.fail_open
+    assert "setup alpha notes" in result.compressed_text
+    assert "beta other handler" in result.compressed_text
+    assert "epsilon zeta" not in result.compressed_text

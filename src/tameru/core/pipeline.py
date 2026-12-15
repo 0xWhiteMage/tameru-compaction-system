@@ -326,8 +326,14 @@ _ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:\[[ xX]\][ \t]*)?"
 _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 
 
+# The path part is colon-free apart from an optional drive prefix — the
+# same grammar the grep parser uses — so a real ``path:line:text`` record
+# whose text happens to end in ``  (N matches)`` is evidence, not
+# compressor chrome.
 _GREP_GROUP_BODY = (
-    r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+    r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+    r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} matches?\)"
 )
 
@@ -1794,22 +1800,34 @@ def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
 
 
 def _preserved_tool_envelope(
-    caller_text: str, field: str | None, inner_text: str, fallback: str
+    source_text: str,
+    caller_text: str,
+    field: str | None,
+    inner_text: str,
+    fallback: str,
 ) -> str:
     """Fail-open output for a preserved tool envelope.
 
-    The caller's original bytes come back unchanged when no envelope value
-    needs screening. When one does, only the unsafe or overlong scalar
-    values are transformed — a directive-shaped string becomes the omitted
+    ``source_text`` is the exact text the payload was unwrapped from — it
+    may be the artifact-cleaned ``analysis_text`` when a leading marker
+    line hid the envelope in the raw caller bytes, so reparsing
+    ``caller_text`` would fail where the unwrap succeeded. The caller's
+    original bytes still come back unchanged when no envelope value needs
+    screening. When one does, only the unsafe or overlong scalar values
+    are transformed — a directive-shaped string becomes the omitted
     marker, an overlong string is truncated — inside the original JSON
     object: shape, key order, the payload field re-emitted as the sanitized
     body and every unrelated scalar or nested value survive, with
     equivalent screening applied inside nested metadata so nesting is not
-    a bypass. ``fallback`` (the screened meta line plus sanitized payload
+    a bypass. The rewrite uses an ASCII-escaping serializer so escaped
+    lone surrogates in metadata cannot emit an unencodable raw code
+    point. ``fallback`` (the screened meta line plus sanitized payload
     body) covers the case where the original object cannot be rebuilt.
     """
+    if not isinstance(source_text, str):
+        source_text = caller_text
     try:
-        parsed = loads_for_rewrite(caller_text.strip())
+        parsed = loads_for_rewrite(source_text.strip())
     except (ValueError, RecursionError):
         return fallback
     if not isinstance(parsed, dict) or not isinstance(field, str) or field not in parsed:
@@ -1841,7 +1859,7 @@ def _preserved_tool_envelope(
         return fallback
     if not changed:
         return caller_text
-    return _compact_json(out)
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=True)
 
 
 _DERIVE_MIN_TERMS = 3
@@ -4220,8 +4238,9 @@ def _apply_cost_gates(
     tool_payload: Any=None,
     tool_meta_line: Any="",
     tool_inner_text: Any="",
+    tool_envelope_source: Any=None,
     body_empty: Any=False) -> Any:
-    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
+    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved)``."""
     # An empty extract is the worst possible outcome: the agent is handed
     # nothing while the receipt claims 100% saved and no fail-open. It is
     # reachable whenever every scored block carries the trust flag — one
@@ -4269,6 +4288,7 @@ def _apply_cost_gates(
         # the payload is re-emitted as the sanitized body.
         if tool_payload is not None and tool_payload.wrapped:
             compressed = _preserved_tool_envelope(
+                tool_envelope_source,
                 caller_text,
                 tool_payload.field,
                 tool_inner_text,
@@ -4352,7 +4372,7 @@ def _apply_cost_gates(
     ):
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
-    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
+    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved
 
 
 def _render_and_check_recall(
@@ -5971,6 +5991,11 @@ def _compress_context_impl(
     # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
+    # The exact text the envelope was unwrapped from: a preserved
+    # fail-open rebuilds the JSON object from this source, which may be
+    # the artifact-cleaned copy when a leading marker hid it in the raw
+    # caller bytes.
+    tool_envelope_source = text
     if (
         not tool_payload.wrapped
         and artifact_contaminated
@@ -5996,6 +6021,7 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+            tool_envelope_source = analysis_text
     # Plain CRLF input is scanned in a normalized LF shadow, but extracted
     # lines are caller source text. Re-emit successful extracts with the
     # caller's uniform newline convention instead of silently transliterating
@@ -6387,13 +6413,14 @@ def _compress_context_impl(
         if newline_output_indices is not None:
             newline_output_indices = [None, *newline_output_indices]
 
-    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall = _apply_cost_gates(
+    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved = _apply_cost_gates(
         adapter_info=adapter_info, caller_text=caller_text, compressed=compressed,
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
         tool_payload=tool_payload, tool_meta_line=tool_meta_line,
         tool_inner_text=tool_inner_text,
+        tool_envelope_source=tool_envelope_source,
         body_empty=body_empty,
     )
 
@@ -6496,7 +6523,9 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
-        screened=bool(trust_filtered and compressed != caller_text),
+        screened=bool(
+            (trust_filtered and compressed != caller_text) or screened_preserved
+        ),
     )
 
     receipt, query_hash = _build_receipt(
