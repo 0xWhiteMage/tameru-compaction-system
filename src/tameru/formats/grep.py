@@ -487,9 +487,25 @@ def adapt_grep_lines(
             pending_prior = prior_marker_seq(path)
             prior_i = 0
             run: list[_GrepRec] = []
+            run_start = 0
+            run_markers: list[tuple[int, str]] = []
+
+            def drain_pending(upto: int) -> None:
+                # A prior marker sits before the first row at or after its
+                # recorded position. One anchored inside the buffered
+                # dropped span defers to ``flush`` so inlined rows cannot
+                # carry it across lines it originally followed.
+                nonlocal prior_i
+                while prior_i < len(pending_prior) and pending_prior[prior_i][0] <= upto:
+                    pos, line = pending_prior[prior_i]
+                    if run and pos > run_start:
+                        run_markers.append((pos, line))
+                    else:
+                        out.append(line)
+                    prior_i += 1
 
             def flush() -> None:
-                nonlocal run, kept_total
+                nonlocal run, run_markers, kept_total
                 n_match = sum(1 for r in run if r.kind == "m")
                 if n_match:
                     omitted = len("\n".join(r.raw for r in run))
@@ -502,28 +518,36 @@ def adapt_grep_lines(
                     )
                     lines_ = [line_of(r) for r in run]
                     if _inlines(gap_marker, marker, "\n".join(lines_)):
-                        out.extend(lines_)
+                        mi = 0
+                        for k, line in enumerate(lines_):
+                            while (
+                                mi < len(run_markers)
+                                and run_markers[mi][0] <= run_start + k
+                            ):
+                                out.append(run_markers[mi][1])
+                                mi += 1
+                            out.append(line)
+                        while mi < len(run_markers):
+                            out.append(run_markers[mi][1])
+                            mi += 1
                         kept_total += n_match
                     else:
                         out.append(marker)
+                        out.extend(line for _p, line in run_markers)
                 run = []
+                run_markers = []
 
             for i, r in enumerate(recs):
-                # A prior marker sits before the first kept row at or after
-                # its recorded position; markers anchored inside a dropped
-                # span merge adjacent to this pass's own omission marker.
-                while prior_i < len(pending_prior) and pending_prior[prior_i][0] <= i:
-                    out.append(pending_prior[prior_i][1])
-                    prior_i += 1
+                drain_pending(i)
                 if keep[i]:
                     flush()
                     out.append(line_of(r))
                     kept_total += r.kind == "m"
                 else:
+                    if not run:
+                        run_start = i
                     run.append(r)
-            while prior_i < len(pending_prior):
-                out.append(pending_prior[prior_i][1])
-                prior_i += 1
+            drain_pending(len(recs))
             flush()
         flush_cross()
         drain_prior_cross(len(per_file))
