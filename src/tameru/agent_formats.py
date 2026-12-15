@@ -542,6 +542,18 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                             break
                         parsed[index] = None
                         break
+                    # A match row and a context row cannot share a line
+                    # number: when the base file already has a match AT the
+                    # claimed context line, the context reading is refuted.
+                    # Proximity alone cannot rescue it — a lone rotated-path
+                    # match reads identically — so the row stays unparsed and
+                    # the adapter preserves the input verbatim rather than
+                    # dropping the rotated match or minting a bogus context
+                    # row at a line that is already a match.
+                    at_line = bisect.bisect_left(positions, ctx_lineno)
+                    if at_line < len(positions) and positions[at_line] == ctx_lineno:
+                        parsed[index] = None
+                        break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed

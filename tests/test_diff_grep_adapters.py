@@ -713,3 +713,32 @@ def test_grep_context_lines_of_a_dated_file_name_stay_with_their_file():
     headers = [line for line in result.text.split("\n") if line and not line.startswith(" ")]
     assert headers == ["dated/app-2026-11-22.log  (4 matches)"]
     assert "  L12- 10:00:12 INFO  job step 12" in result.text
+
+
+def test_lone_rotated_match_at_a_claimed_context_line_stays_verbatim():
+    # `logs/app.log-2024-03-01:17:` reads as context line 2024 of
+    # `logs/app.log` — but line 2024 is already a match row, and a line
+    # cannot be both. With no rotated-path siblings the row is a lone
+    # rotated match; proximity to neighbouring base matches must not refile
+    # it as context and let the extract drop it.
+    rows = [f"logs/app.log:{n}:needle base value {n}" for n in range(2000, 2030)]
+    rows.append("logs/app.log-2024-03-01:17:needle rotation hit")
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "logs/app.log needle", gap_marker=None)
+    assert res is not None
+    assert res.reason == "unparsed lines; unchanged"
+    assert res.text == text
+
+
+def test_context_row_at_a_line_without_a_match_still_regroups():
+    # The same dated shape IS context when the claimed line has no match:
+    # `service.log-1200-04-15:12:00:00` is line 1200's timestamped body, and
+    # the adjacent match at 1201 is the window evidence.
+    rows = [
+        "var/log/service.log-1200-04-15:12:00:00 Started",
+        "var/log/service.log:1201:ERROR connection refused",
+    ]
+    rows += [f"var/log/service.log:{n}:ordinary value {n}" for n in range(1300, 1330)]
+    res = adapt_grep_lines("\n".join(rows), "connection refused", gap_marker=None)
+    assert res is not None
+    assert "L1200- 04-15:12:00:00 Started" in res.text
