@@ -27,7 +27,8 @@ and a sandboxed Python v4 worker pool that runs the engine itself.
 | `tameru-server` | `tameru-server` binary — combined router, CLI config, graceful shutdown |
 
 `python/run_worker.py` is the single-threaded v4 NDJSON worker the pool
-spawns (`python -I -B -P run_worker.py --engine-src <tree>`).
+spawns (`python -I -B run_worker.py --engine-src <tree>`; `-I` isolated
+mode already drops the script dir and user site on Python 3.10+).
 `python/tameru_intent/` is the optional C17 intent extractor — pure
 stdlib, disabled by default, emits `model_proposal`-authority candidate
 deltas only.
@@ -41,16 +42,25 @@ From the repository root or from `service/` — `--engine-src` and
 ```sh
 cd service
 cargo build --release
+export TAMERU_AUTH_TOKEN=<caller-token>   # or --auth-tokens-file <path>
 ./target/release/tameru-server \
   --bind 127.0.0.1:8787 \
   --db tameru.db \
   --upstream-openai http://127.0.0.1:9100 \
-  --upstream-anthropic http://127.0.0.1:9200 \
-  --auth-token <caller-token>
+  --upstream-anthropic http://127.0.0.1:9200
 ```
 
+Prefer `TAMERU_AUTH_TOKEN` / `TAMERU_AUTH_TOKENS_FILE` (or the
+`--auth-token-file` / `--auth-tokens-file` flags) over passing secrets on
+the command line — CLI arguments are visible in process listings. The
+same applies to `TAMERU_UPSTREAM_OPENAI_KEY` / `TAMERU_UPSTREAM_ANTHROPIC_KEY`
+and their `--*-key-file` variants.
+
 Non-loopback binds are refused unless `--allow-non-loopback` is passed;
-with it, `--auth-token` (or `--auth-tokens-file`) is required.
+with it, `--auth-token` (or `--auth-tokens-file`) is required AND the
+deployment must terminate TLS in front of the server — pass
+`--tls-terminated-externally` (or `TAMERU_TLS_TERMINATED_EXTERNALLY=1`)
+to attest that, otherwise startup fails closed.
 
 ### Endpoints
 

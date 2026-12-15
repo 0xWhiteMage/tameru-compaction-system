@@ -105,9 +105,13 @@ struct Args {
     upstream_anthropic: Option<String>,
     upstream_openai_key: Option<String>,
     upstream_anthropic_key: Option<String>,
+    upstream_openai_key_file: Option<String>,
+    upstream_anthropic_key_file: Option<String>,
     auth_token: Option<String>,
+    auth_token_file: Option<String>,
     auth_tokens_file: Option<String>,
     allow_non_loopback: bool,
+    tls_terminated_externally: bool,
     expected_bundle_digest: Option<String>,
     memory_limit_mb: Option<usize>,
 }
@@ -140,7 +144,14 @@ fn parse_args() -> Result<Args, String> {
             "--upstream-anthropic-key" => {
                 a.upstream_anthropic_key = take("--upstream-anthropic-key")?
             }
+            "--upstream-openai-key-file" => {
+                a.upstream_openai_key_file = take("--upstream-openai-key-file")?
+            }
+            "--upstream-anthropic-key-file" => {
+                a.upstream_anthropic_key_file = take("--upstream-anthropic-key-file")?
+            }
             "--auth-token" => a.auth_token = take("--auth-token")?,
+            "--auth-token-file" => a.auth_token_file = take("--auth-token-file")?,
             "--auth-tokens-file" => a.auth_tokens_file = take("--auth-tokens-file")?,
             "--expected-bundle-digest" => {
                 a.expected_bundle_digest = take("--expected-bundle-digest")?
@@ -150,6 +161,7 @@ fn parse_args() -> Result<Args, String> {
                 a.memory_limit_mb = Some(v.parse::<usize>().map_err(|_| "bad --memory-limit-mb")?);
             }
             "--allow-non-loopback" => a.allow_non_loopback = true,
+            "--tls-terminated-externally" => a.tls_terminated_externally = true,
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -172,18 +184,61 @@ fn print_usage() {
          \x20 --python <path>             python interpreter (default python)\n\
          \x20 --upstream-openai <url>     OpenAI-compatible upstream base URL\n\
          \x20 --upstream-anthropic <url>  Anthropic upstream base URL\n\
-         \x20 --upstream-openai-key <k>   provider key (env TAMERU_UPSTREAM_OPENAI_KEY)\n\
-         \x20 --upstream-anthropic-key <k> provider key (env TAMERU_UPSTREAM_ANTHROPIC_KEY)\n\
-         \x20 --auth-token <token>        single bearer token (env TAMERU_AUTH_TOKEN)\n\
+         \x20 --upstream-openai-key <k>   provider key (env TAMERU_UPSTREAM_OPENAI_KEY;\n\
+         \x20                              prefer --upstream-openai-key-file)\n\
+         \x20 --upstream-anthropic-key <k> provider key (env TAMERU_UPSTREAM_ANTHROPIC_KEY;\n\
+         \x20                              prefer --upstream-anthropic-key-file)\n\
+         \x20 --upstream-openai-key-file <path>   read provider key from file\n\
+         \x20 --upstream-anthropic-key-file <path> read provider key from file\n\
+         \x20 --auth-token <token>        single bearer token (env TAMERU_AUTH_TOKEN;\n\
+         \x20                              prefer --auth-token-file)\n\
+         \x20 --auth-token-file <path>    read single bearer token from file\n\
          \x20 --auth-tokens-file <path>   JSON principal specs (env TAMERU_AUTH_TOKENS_FILE)\n\
          \x20 --expected-bundle-digest <sha256>  pin the engine bundle digest\n\
          \x20 --memory-limit-mb <n>       per-worker memory cap MiB (default 512)\n\
-         \x20 --allow-non-loopback        permit non-loopback bind (auth still required)"
+         \x20 --allow-non-loopback        permit non-loopback bind (auth still required)\n\
+         \x20 --tls-terminated-externally attest TLS is terminated in front\n\
+         \x20                              (env TAMERU_TLS_TERMINATED_EXTERNALLY=1);\n\
+         \x20                              required for non-loopback binds"
     );
 }
 
 fn opt_env(flag: Option<String>, env: &str) -> Option<String> {
     flag.or_else(|| std::env::var(env).ok())
+}
+
+/// Read a single-secret file: contents trimmed of surrounding
+/// whitespace; missing/unreadable/empty files are errors.
+fn read_secret_file(path: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read secret file {path}: {e}"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("secret file {path} is empty"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Secret resolution order: direct CLI value, then `--*-file`, then the
+/// env var. File contents are trimmed; a missing file fails closed.
+fn resolve_secret(
+    direct: Option<String>,
+    file: Option<String>,
+    env: &str,
+) -> Result<Option<String>, String> {
+    if let Some(v) = direct {
+        return Ok(Some(v));
+    }
+    if let Some(f) = file {
+        return read_secret_file(&f).map(Some);
+    }
+    Ok(std::env::var(env).ok())
+}
+
+/// Non-loopback binds serve plaintext HTTP — they may only run behind a
+/// TLS-terminating proxy the operator explicitly attests to.
+fn tls_guard_ok(bind: SocketAddr, tls_external: bool) -> bool {
+    bind.ip().is_loopback() || tls_external
 }
 
 // ------------------------------------------------------- auto-discovery
@@ -280,6 +335,29 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
+    // CLI secret warnings: argv is world-readable via process listings.
+    if args.auth_token.is_some() {
+        eprintln!(
+            "tameru-server: warning: --auth-token exposes the credential in the \
+             process list; prefer TAMERU_AUTH_TOKEN, --auth-token-file or \
+             --auth-tokens-file"
+        );
+    }
+    if args.upstream_openai_key.is_some() {
+        eprintln!(
+            "tameru-server: warning: --upstream-openai-key exposes the key in the \
+             process list; prefer TAMERU_UPSTREAM_OPENAI_KEY or \
+             --upstream-openai-key-file"
+        );
+    }
+    if args.upstream_anthropic_key.is_some() {
+        eprintln!(
+            "tameru-server: warning: --upstream-anthropic-key exposes the key in \
+             the process list; prefer TAMERU_UPSTREAM_ANTHROPIC_KEY or \
+             --upstream-anthropic-key-file"
+        );
+    }
+
     // ---- auth registry (mandatory) ----
     let auth = if let Some(file) = opt_env(args.auth_tokens_file.clone(), "TAMERU_AUTH_TOKENS_FILE")
     {
@@ -291,7 +369,18 @@ async fn main() -> std::process::ExitCode {
             }
         }
     } else {
-        match opt_env(args.auth_token.clone(), "TAMERU_AUTH_TOKEN") {
+        let single = match resolve_secret(
+            args.auth_token.clone(),
+            args.auth_token_file.clone(),
+            "TAMERU_AUTH_TOKEN",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("tameru-server: {e}");
+                return std::process::ExitCode::from(2);
+            }
+        };
+        match single {
             Some(token) => match TokenRegistry::single_token(&token) {
                 Ok(r) => r,
                 Err(e) => {
@@ -324,6 +413,27 @@ async fn main() -> std::process::ExitCode {
     if let Err(e) = ensure_bind_allowed(bind, args.allow_non_loopback) {
         eprintln!("tameru-server: {e} — pass --allow-non-loopback to override");
         return std::process::ExitCode::from(2);
+    }
+    // Non-loopback binds serve plaintext HTTP: they may only run behind
+    // an explicitly attested TLS-terminating proxy.
+    let tls_external = args.tls_terminated_externally
+        || std::env::var("TAMERU_TLS_TERMINATED_EXTERNALLY")
+            .map(|v| matches!(v.trim(), "1" | "true"))
+            .unwrap_or(false);
+    if !tls_guard_ok(bind, tls_external) {
+        eprintln!(
+            "tameru-server: non-loopback bind {bind} serves plaintext HTTP — \
+             pass --tls-terminated-externally (or \
+             TAMERU_TLS_TERMINATED_EXTERNALLY=1) to attest a TLS-terminating \
+             proxy fronts this listener"
+        );
+        return std::process::ExitCode::from(2);
+    }
+    if !bind.ip().is_loopback() {
+        eprintln!(
+            "tameru-server: non-loopback bind {bind} with external TLS \
+             termination attested (--tls-terminated-externally)"
+        );
     }
 
     // ---- CAS store ----
@@ -421,29 +531,33 @@ async fn main() -> std::process::ExitCode {
     let context_app = context_router(api_state);
 
     // ---- provider gateway ----
+    let openai_key = match resolve_secret(
+        args.upstream_openai_key.clone(),
+        args.upstream_openai_key_file.clone(),
+        "TAMERU_UPSTREAM_OPENAI_KEY",
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("tameru-server: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let anthropic_key = match resolve_secret(
+        args.upstream_anthropic_key.clone(),
+        args.upstream_anthropic_key_file.clone(),
+        "TAMERU_UPSTREAM_ANTHROPIC_KEY",
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("tameru-server: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let openai = opt_env(args.upstream_openai.clone(), "TAMERU_UPSTREAM_OPENAI")
-        .map(|u| {
-            Upstream::new(
-                "openai",
-                &u,
-                opt_env(
-                    args.upstream_openai_key.clone(),
-                    "TAMERU_UPSTREAM_OPENAI_KEY",
-                ),
-            )
-        })
+        .map(|u| Upstream::new("openai", &u, openai_key.clone()))
         .transpose();
     let anthropic = opt_env(args.upstream_anthropic.clone(), "TAMERU_UPSTREAM_ANTHROPIC")
-        .map(|u| {
-            Upstream::new(
-                "anthropic",
-                &u,
-                opt_env(
-                    args.upstream_anthropic_key.clone(),
-                    "TAMERU_UPSTREAM_ANTHROPIC_KEY",
-                ),
-            )
-        })
+        .map(|u| Upstream::new("anthropic", &u, anthropic_key.clone()))
         .transpose();
     let (openai, anthropic) = match (openai, anthropic) {
         (Ok(o), Ok(a)) => (o, a),
@@ -677,6 +791,65 @@ mod tests {
             .find(|p| p.is_file())
             .expect("worker script from deps exe dir");
         assert!(found.ends_with("run_worker.py"));
+    }
+
+    #[test]
+    fn secret_file_reads_and_trims() {
+        let tmp = TempDir::new("secret");
+        let file = tmp.0.join("token.txt");
+        fs::write(&file, "  s3cr3t-token\n\n").unwrap();
+        assert_eq!(
+            read_secret_file(file.to_str().unwrap()).unwrap(),
+            "s3cr3t-token"
+        );
+        // Missing file and empty file both fail closed.
+        assert!(read_secret_file(tmp.0.join("nope").to_str().unwrap()).is_err());
+        let empty = tmp.0.join("empty.txt");
+        fs::write(&empty, "  \n\t ").unwrap();
+        assert!(read_secret_file(empty.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn resolve_secret_prefers_direct_then_file_then_env() {
+        let tmp = TempDir::new("secretord");
+        let file = tmp.0.join("key.txt");
+        fs::write(&file, "file-key\n").unwrap();
+        let f = file.to_str().unwrap().to_string();
+        // Direct CLI value wins over everything.
+        assert_eq!(
+            resolve_secret(Some("cli".into()), Some(f.clone()), "TAMERU_TEST_UNSET_XYZ").unwrap(),
+            Some("cli".to_string())
+        );
+        // File beats env (env name guaranteed unset in test envs).
+        assert_eq!(
+            resolve_secret(None, Some(f.clone()), "TAMERU_TEST_UNSET_XYZ").unwrap(),
+            Some("file-key".to_string())
+        );
+        // Env fallback: PATH is always set for a cargo test process.
+        assert!(resolve_secret(None, None, "PATH").unwrap().is_some());
+        // Neither flag nor file nor env → None; a missing file errors
+        // rather than silently falling back.
+        assert_eq!(
+            resolve_secret(None, None, "TAMERU_TEST_UNSET_XYZ").unwrap(),
+            None
+        );
+        assert!(resolve_secret(
+            None,
+            Some(tmp.0.join("missing").to_str().unwrap().to_string()),
+            "TAMERU_TEST_UNSET_XYZ"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tls_guard_requires_attestation_for_non_loopback() {
+        let loopback: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let external: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        // Loopback is always fine; non-loopback needs the attestation.
+        assert!(tls_guard_ok(loopback, false));
+        assert!(tls_guard_ok(loopback, true));
+        assert!(!tls_guard_ok(external, false));
+        assert!(tls_guard_ok(external, true));
     }
 
     #[test]

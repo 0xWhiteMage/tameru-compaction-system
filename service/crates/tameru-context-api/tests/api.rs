@@ -23,7 +23,12 @@ use tameru_workers::{Pool, WorkerConfig};
 const TOKEN: &str = "test-token";
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    // Canonicalize so `..` components resolve: parent() is lexical and
+    // would otherwise land inside crates/ instead of the worktree root.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn engine_src() -> Option<PathBuf> {
@@ -78,12 +83,16 @@ async fn build_api() -> Option<TestApi> {
     let pool = Pool::new(worker_config()).expect("pool");
     let store = SqliteStore::open_memory().expect("store");
     let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
-    let state = Arc::new(ApiState::new(
-        pool,
-        Arc::new(store),
-        auth,
-        SessionDefaults::default(),
-    ));
+    build_api_with(pool, Arc::new(store), auth).await
+}
+
+async fn build_api_with(
+    pool: Arc<Pool>,
+    store: Arc<SqliteStore>,
+    auth: Arc<TokenRegistry>,
+) -> Option<TestApi> {
+    engine_src()?;
+    let state = Arc::new(ApiState::new(pool, store, auth, SessionDefaults::default()));
     Some(serve(state).await)
 }
 
@@ -98,6 +107,20 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    let bytes = match body {
+        Some(v) => serde_json::to_vec(&v).unwrap(),
+        None => Vec::new(),
+    };
+    call_method(api, method, path, token, bytes).await
+}
+
+async fn call_method(
+    api: &TestApi,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(format!("http://{}{}", api.addr, path))
@@ -105,18 +128,46 @@ async fn call(
     if let Some(t) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {t}"));
     }
-    let bytes = match body {
-        Some(v) => Bytes::from(serde_json::to_vec(&v).unwrap()),
-        None => Bytes::new(),
-    };
     let resp = client()
-        .request(builder.body(Full::new(bytes)).unwrap())
+        .request(builder.body(Full::new(Bytes::from(body))).unwrap())
         .await
         .unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v = serde_json::from_slice(&bytes).unwrap_or(json!({"raw": "unparseable"}));
     (status, v)
+}
+
+/// POST with a raw byte body — for payloads serde_json cannot or must
+/// not produce (oversize text, deep nesting, lone-surrogate escapes).
+async fn call_raw(
+    api: &TestApi,
+    path: &str,
+    token: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    call_method(api, Method::POST, path, token, body).await
+}
+
+fn ingest_body(event_id: &str, text: &str) -> Value {
+    json!({
+        "event_id": event_id,
+        "text": text,
+        "kind": "fact",
+    })
+}
+
+async fn session_state(api: &TestApi, session: &str) -> Value {
+    let (s, v) = call(
+        api,
+        Method::POST,
+        &format!("/v1/context/sessions/{session}/state"),
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
 }
 
 #[tokio::test]
@@ -232,7 +283,7 @@ async fn ingest_state_and_cas_mirror() {
         let hdr = format!("Bearer {TOKEN}");
         let principal = api.state.auth.authenticate(Some(hdr.as_str())).unwrap();
         let mut auth = api.state.auth.auth_context(&principal);
-        let mirror_branch = tameru_context_api::mirror_branch_name("s-mirror");
+        let mirror_branch = tameru_context_api::mirror_branch_name("main", "s-mirror");
         auth.branch = mirror_branch.clone();
         let scope = tameru_store::types::ScopeKey {
             tenant: None,
@@ -295,4 +346,418 @@ async fn error_responses_are_content_free() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "reserved_field", "{v}");
+}
+
+#[tokio::test]
+async fn session_switch_preserves_committed_context() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Commit a fact into session A.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-a/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-a1", "fact alpha belongs to session A")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let rev_a = v["revision"].as_i64().expect("revision");
+
+    // Switch to session B: read + commit a different fact.
+    let st = session_state(&api, "s-b").await;
+    assert_eq!(st["ok"], true, "{st}");
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-b/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-b1", "fact beta belongs to session B")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+
+    // Back to A: its committed fact and revision must be intact — the
+    // B session never touched A's worker-side state.
+    let st = session_state(&api, "s-a").await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"]["revision"], rev_a, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(1),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_on_same_session_serialize() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Four overlapping ingests on ONE session: the per-session lock must
+    // serialize them so revisions come out monotonic 1..4 with every
+    // fact committed — no divergent parallel sessions.
+    let calls = [
+        ingest_body("ev-c1", "concurrent fact one"),
+        ingest_body("ev-c2", "concurrent fact two"),
+        ingest_body("ev-c3", "concurrent fact three"),
+        ingest_body("ev-c4", "concurrent fact four"),
+    ];
+    let results = tokio::join!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-conc/ingest",
+            Some(TOKEN),
+            Some(calls[0].clone())
+        ),
+        call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-conc/ingest",
+            Some(TOKEN),
+            Some(calls[1].clone())
+        ),
+        call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-conc/ingest",
+            Some(TOKEN),
+            Some(calls[2].clone())
+        ),
+        call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/s-conc/ingest",
+            Some(TOKEN),
+            Some(calls[3].clone())
+        ),
+    );
+    let mut revisions: Vec<i64> = Vec::with_capacity(4);
+    for (s, v) in [&results.0, &results.1, &results.2, &results.3] {
+        assert_eq!(*s, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+        revisions.push(v["revision"].as_i64().expect("revision"));
+    }
+    revisions.sort_unstable();
+    assert_eq!(revisions, vec![1, 2, 3, 4], "{revisions:?}");
+
+    let st = session_state(&api, "s-conc").await;
+    assert_eq!(st["state"]["revision"], 4, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(4),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn same_session_different_branches_isolated() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Two principals, same tenant `acme`, same session name `daily`,
+    // different branches — fully isolated sessions AND mirror lineages.
+    let specs = vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-main".into(),
+            principal: "p-main".into(),
+            tenant: Some("acme".into()),
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-staging".into(),
+            principal: "p-staging".into(),
+            tenant: Some("acme".into()),
+            branch: "staging".into(),
+            rights: vec![],
+            epoch: 1,
+        },
+    ];
+    let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let api = build_api_with(pool, store.clone(), auth)
+        .await
+        .expect("api");
+
+    for (token, fact) in [
+        ("tok-main", "main-branch daily fact"),
+        ("tok-staging", "staging-branch daily fact"),
+    ] {
+        let (s, v) = call(
+            &api,
+            Method::POST,
+            "/v1/context/sessions/daily/ingest",
+            Some(token),
+            Some(ingest_body(&format!("ev-{token}"), fact)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+    }
+
+    // Each branch sees only its own committed state.
+    let st_main = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/daily/state",
+        Some("tok-main"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_main.0, StatusCode::OK, "{}", st_main.1);
+    assert_eq!(st_main.1["state"]["branch"], "main", "{}", st_main.1);
+    assert_eq!(
+        st_main.1["state"]["records"].as_array().map(|r| r.len()),
+        Some(1),
+        "{}",
+        st_main.1
+    );
+    let st_staging = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/daily/state",
+        Some("tok-staging"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_staging.0, StatusCode::OK, "{}", st_staging.1);
+    assert_eq!(
+        st_staging.1["state"]["branch"], "staging",
+        "{}",
+        st_staging.1
+    );
+
+    // Mirror lineages are separate CAS scopes: one head each, distinct
+    // checkpoint ids (oplog manifests embed branch-scoped configs).
+    let registry = TokenRegistry::from_specs(&specs).expect("specs");
+    let mut checkpoint_ids = Vec::new();
+    for (token, branch) in [("tok-main", "main"), ("tok-staging", "staging")] {
+        let principal = registry
+            .authenticate(Some(format!("Bearer {token}").as_str()))
+            .unwrap();
+        let mut auth_ctx = registry.auth_context(&principal);
+        let mirror_branch = tameru_context_api::mirror_branch_name(branch, "daily");
+        auth_ctx.branch = mirror_branch.clone();
+        let scope = tameru_store::types::ScopeKey {
+            tenant: Some("acme".to_string()),
+            branch: mirror_branch,
+            session: "daily".to_string(),
+        };
+        let heads = api.state.store.heads(&auth_ctx, &scope).unwrap();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        checkpoint_ids.push(heads.values().next().unwrap().checkpoint_id.clone());
+    }
+    assert_ne!(checkpoint_ids[0], checkpoint_ids[1]);
+}
+
+#[tokio::test]
+async fn restart_rehydrates_and_advances_mirror() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+
+    // First incarnation: ingest fact A (revision 1), then "restart" —
+    // abort the HTTP task and drop the API so its pool/workers die.
+    let pool1 = Pool::new(worker_config()).expect("pool");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-restart/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-r1", "fact that must survive restart")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["revision"], 1, "{v}");
+    let digest1 = v["state_digest"].as_str().unwrap().to_string();
+    api1._task.abort();
+    drop(api1);
+
+    // Second incarnation over the SAME store: a fresh pool has empty
+    // worker state — the durable op log must rehydrate the session.
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store.clone(), auth)
+        .await
+        .expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-restart/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-r2", "fact committed after restart")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["revision"], 2, "replay must advance to rev 2: {v}");
+    let digest2 = v["state_digest"].as_str().unwrap().to_string();
+    assert_ne!(digest1, digest2);
+
+    // State holds BOTH facts — replay reproduced fact A, then B committed.
+    let st = session_state(&api2, "s-restart").await;
+    assert_eq!(st["state"]["revision"], 2, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(2),
+        "{st}"
+    );
+
+    // Mirror head advanced to revision 2 carrying the new digest.
+    let principal = api2
+        .state
+        .auth
+        .authenticate(Some(format!("Bearer {TOKEN}").as_str()))
+        .unwrap();
+    let mut auth_ctx = api2.state.auth.auth_context(&principal);
+    let mirror_branch = tameru_context_api::mirror_branch_name("main", "s-restart");
+    auth_ctx.branch = mirror_branch.clone();
+    let scope = tameru_store::types::ScopeKey {
+        tenant: None,
+        branch: mirror_branch,
+        session: "s-restart".to_string(),
+    };
+    let heads = api2.state.store.heads(&auth_ctx, &scope).unwrap();
+    let head = heads.values().next().expect("mirror head");
+    assert_eq!(head.created_seq, 2, "{head:?}");
+    assert_eq!(head.state_digest, digest2, "{head:?}");
+}
+
+#[tokio::test]
+async fn frame_and_depth_limits_enforced() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Seed one committed fact so we can prove the session survives the
+    // rejected oversized/deep requests untouched.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-limits/ingest",
+        Some(TOKEN),
+        Some(ingest_body("ev-l1", "limit test fact")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+
+    // Body over the 2 MiB v4 frame cap → 413 request_too_large (the cap
+    // counts the trailing newline the worker frame adds).
+    let oversize = format!(
+        "{{\"text\":\"{}\",\"query\":\"q\"}}",
+        "x".repeat(2 * 1024 * 1024)
+    );
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-limits/compress",
+        Some(TOKEN),
+        oversize.into_bytes(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"], "request_too_large", "{v}");
+
+    // 70-deep nested JSON → 400 bad_request (v4 depth cap is 64).
+    let mut deep = String::from("{\"text\":");
+    deep.push_str(&"[".repeat(70));
+    deep.push_str(&"]".repeat(70));
+    deep.push_str(",\"query\":\"q\"}");
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-limits/compress",
+        Some(TOKEN),
+        deep.into_bytes(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request", "{v}");
+
+    // Session state is untouched: revision 1, the seeded fact intact.
+    let st = session_state(&api, "s-limits").await;
+    assert_eq!(st["state"]["revision"], 1, "{st}");
+    assert_eq!(
+        st["state"]["records"].as_array().map(|r| r.len()),
+        Some(1),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_oversize_body_gets_401() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Auth runs BEFORE any body buffering: declare a >2 MiB body with
+    // NO Authorization header and never send the payload — the server
+    // must answer 401 off the headers alone. A raw stream keeps this
+    // deterministic: a real client upload would race the early
+    // response and can see a connection reset instead.
+    let mut s = tokio::net::TcpStream::connect(api.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/context/sessions/s1/compress HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        3 * 1024 * 1024
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before response");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(buf.len() < 65536, "response headers too large");
+        }
+    })
+    .await
+    .expect("timed out waiting for 401");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+    assert!(text.contains("missing_credentials"), "{text}");
+}
+
+#[tokio::test]
+async fn lone_surrogate_passes_through_byte_transparent() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // `\ud800` is a lone surrogate escape serde_json would reject; the
+    // byte-transparent member scan must carry it to the worker raw, and
+    // the engine reports it sanitized rather than erroring.
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-surrogate/compress",
+        Some(TOKEN),
+        br#"{"text":"a\ud800b","query":"a"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["sanitized"], true, "{v}");
 }

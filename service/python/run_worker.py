@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Tameru service-plane worker — Protocol v4 NDJSON over stdio.
 
-Spawned as ``python -I -B -P run_worker.py --engine-src <path>``. ``-I``
-ignores PYTHONPATH/PYTHON* env vars, so the verified engine bundle path
-arrives as an explicit CLI arg and is inserted into ``sys.path`` here.
+Spawned as ``python -I -B run_worker.py --engine-src <path>``. ``-I``
+ignores PYTHONPATH/PYTHON* env vars and drops the script directory and
+user site (Python 3.10+ isolated mode), so the verified engine bundle
+path arrives as an explicit CLI arg and is inserted into ``sys.path``
+here.
 
 Ops: ``hello``/``version``/``capabilities`` (identity handshake),
 ``compress`` (v4 + v3 shapes), the v4 session ops (``ingest``, ``step``,
@@ -186,8 +188,8 @@ class Worker:
         self._supported_ops = [
             "canary", "capabilities", "compress", "export_manifest",
             "hello", "import_manifest", "ingest", "ping", "projection",
-            "receipts", "reset", "restore", "session_state", "shutdown",
-            "step", "verify_prepare", "version",
+            "receipts", "reset", "restore", "session_state", "set_auth",
+            "shutdown", "step", "verify_prepare", "version",
         ]
 
     # ------------------------------------------------------- session build
@@ -247,6 +249,7 @@ class Worker:
                     "compress": self._compress,
                     "verify_prepare": self._verify_prepare,
                     "reset": self._reset,
+                    "set_auth": self._set_auth,
                     "canary": self._canary,
                     "ping": self._ping,
                     "shutdown": self._shutdown,
@@ -375,6 +378,50 @@ class Worker:
         self._build_session(parsed)
         return {"id": req_id, "ok": True, "cleared": cleared,
                 "session": parsed["session_id"]}
+
+    def _set_auth(self, req: dict, req_id) -> dict:
+        """Re-mint the open session's active AuthContext in place.
+
+        Same-scope principals share one ``ContextSession`` — the pool
+        calls this whenever the caller's (principal, rights, epoch)
+        differs from what the worker last ran under. ``branch``/``tenant``
+        must match the open session's scope exactly, so a frame can never
+        rebind auth across sessions. The session, its MemoryStore and its
+        committed state are untouched.
+        """
+        if self._v4 is None:
+            return _error(req_id, "no_session")
+        principal = req.get("principal")
+        rights = req.get("rights")
+        epoch = req.get("epoch")
+        branch = req.get("branch")
+        tenant = req.get("tenant")
+        if (not isinstance(principal, str) or not principal
+                or len(principal) > _MAX_ID_CHARS
+                or not isinstance(rights, list) or len(rights) > _MAX_RIGHTS
+                or any(not isinstance(r, str) or not r
+                       or len(r) > _MAX_RIGHT_CHARS for r in rights)
+                or not isinstance(epoch, int) or isinstance(epoch, bool)
+                or epoch < 1
+                or not isinstance(branch, str) or not branch
+                or len(branch) > _MAX_ID_CHARS
+                or (tenant is not None
+                    and (not isinstance(tenant, str)
+                         or len(tenant) > _MAX_ID_CHARS))):
+            return _error(req_id, "invalid_request")
+        scope = self._v4._session._scope
+        if branch != scope.branch or tenant != scope.tenant:
+            return _error(req_id, "invalid_request")
+        auth = self._AuthContext(
+            principal=principal,
+            rights=frozenset(rights),
+            branch=branch,
+            epoch=epoch,
+            tenant=tenant,
+        )
+        self._v4._auth = auth
+        self._v4._session._auth = auth
+        return {"id": req_id, "ok": True}
 
     def _canary(self, req: dict, req_id) -> dict:
         probe = req.get("probe")

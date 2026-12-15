@@ -8,7 +8,12 @@ use std::time::Duration;
 use tameru_workers::{compute_bundle_digest, Pool, WorkerConfig};
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    // Canonicalize so `..` components resolve: parent() is lexical and
+    // would otherwise land inside crates/ instead of the worktree root.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn engine_src() -> Option<PathBuf> {
@@ -129,4 +134,84 @@ async fn tenant_isolation_and_env_scrub() {
 
 fn pool_cfg_src() -> PathBuf {
     engine_src().unwrap()
+}
+
+#[tokio::test]
+async fn relative_paths_resolve_before_spawn() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    // Cargo runs tests with cwd = this crate's dir
+    // (service/crates/tameru-workers): ../../python/run_worker.py and
+    // ../../../src are stable relative paths to the in-repo files. The
+    // pool must absolutize them BEFORE workers get their empty temp CWD.
+    let cfg = WorkerConfig {
+        python: PathBuf::from(std::env::var("TAMERU_PYTHON").unwrap_or_else(|_| "python".into())),
+        run_worker: PathBuf::from("../../python/run_worker.py"),
+        engine_src: PathBuf::from("../../../src"),
+        request_timeout: Duration::from_secs(30),
+        handshake_timeout: Duration::from_secs(60),
+        ..WorkerConfig::default()
+    };
+    let pool = Pool::new(cfg).expect("pool");
+
+    let ping = br#"{"id":"p1","op":"ping","protocol":4}"#.to_vec();
+    let reply = pool.call("tenant-rel", &ping, None).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("\"pong\":true"));
+
+    let req = serde_json::json!({
+        "id": "c1", "op": "compress", "protocol": 4,
+        "text": "alpha beta gamma. ".repeat(100),
+        "query": "alpha",
+    });
+    let frame = serde_json::to_vec(&req).unwrap();
+    let reply = pool
+        .call("tenant-rel", &frame, Some("sess-rel"))
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_tenant_eviction_under_global_cap() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let mut cfg = config();
+    cfg.max_workers_total = 2;
+    cfg.max_workers_per_tenant = 4;
+    let pool = Pool::new(cfg).expect("pool");
+
+    let ping = |id: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "id": id, "op": "ping", "protocol": 4,
+        }))
+        .unwrap()
+    };
+    // t1 + t2 fill the global cap; t3 must evict an idle foreign-tenant
+    // worker rather than queue forever.
+    pool.call("t1", &ping("a"), None).await.unwrap();
+    pool.call("t2", &ping("b"), None).await.unwrap();
+    let pa = pool.worker_pid("t1").expect("pid t1");
+    let pb = pool.worker_pid("t2").expect("pid t2");
+
+    let reply = pool.call("t3", &ping("c"), None).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("\"pong\":true"));
+    let pc = pool.worker_pid("t3").expect("pid t3");
+    assert_ne!(pc, pa, "t3 reused an evicted slot's pid");
+    assert_ne!(pc, pb, "t3 reused an evicted slot's pid");
+
+    // Eviction destroyed a live worker, not just bypassed it: t1's next
+    // call must spawn a fresh process (new pid), never resurrect the
+    // evicted one — foreign-tenant state is never reused.
+    pool.call("t1", &ping("d"), None).await.unwrap();
+    let pa2 = pool.worker_pid("t1").expect("pid t1 respawn");
+    assert_ne!(pa2, pa, "evicted t1 worker must not come back");
+
+    pool.shutdown().await;
 }

@@ -131,6 +131,18 @@ const PING_FIELDS: &[&str] = &["id", "op", "protocol"];
 const SHUTDOWN_FIELDS: &[&str] = &["id", "op", "protocol"];
 const VERSION_FIELDS: &[&str] = &["id", "op", "protocol"];
 const CANARY_FIELDS: &[&str] = &["id", "op", "protocol", "probe"];
+// Service-internal op: re-mints the worker session's active AuthContext
+// (principal/rights/epoch) without touching the session or its store.
+const SET_AUTH_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "principal",
+    "rights",
+    "epoch",
+    "branch",
+    "tenant",
+];
 
 /// A validated request: op name plus borrowed member view of the frame.
 #[derive(Debug)]
@@ -186,6 +198,7 @@ fn op_fields(op: &str) -> Option<HashSet<&'static str>> {
         "shutdown" => field_set(&[SHUTDOWN_FIELDS]),
         "version" => field_set(&[VERSION_FIELDS]),
         "canary" => field_set(&[CANARY_FIELDS]),
+        "set_auth" => field_set(&[SET_AUTH_FIELDS]),
         _ => return None,
     };
     Some(set)

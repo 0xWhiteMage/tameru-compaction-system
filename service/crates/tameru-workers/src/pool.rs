@@ -1,9 +1,13 @@
-//! Python worker pool: isolated `python -I -B -P` spawn per tenant,
-//! bundle-digest pre-verification, identity handshake, scrubbed env,
-//! empty temp CWD, Windows Job Object memory cap, correlation-id echo
-//! checks, timeout kill + restart, bounded queue (429), spawn-rate
-//! limiting, poison-digest refusal with injectable clock, and
-//! `reset_process_state` before session switches.
+//! Python worker pool: isolated `python -I -B` spawn per tenant
+//! (`-I` isolated mode already drops the script dir and user site on
+//! Python 3.10+), bundle-digest pre-verification, identity handshake,
+//! scrubbed env, empty temp CWD, Windows Job Object memory cap,
+//! correlation-id echo checks, timeout kill + restart, bounded queue
+//! (429), spawn-rate limiting, poison-digest refusal with injectable
+//! clock, `reset_process_state` before session switches, durable
+//! op-log rehydration for session ops, per-session auth re-minting via
+//! `set_auth`, and cross-tenant idle-worker eviction under the global
+//! cap.
 
 use crate::job::JobObject;
 use serde_json::Value;
@@ -13,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tameru_wire::{
-    correlation_id_raw, member, sha256_bytes, validate_frame, JsonKind, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    correlation_id_raw, member, sha256_bytes, sha256_canonical, validate_frame, JsonKind,
+    MAX_RESPONSE_BYTES, MAX_V4_FRAME_BYTES,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -60,6 +64,9 @@ pub struct WorkerConfig {
     pub max_concurrent_spawns: usize,
     /// How long a worker may be awaited when all slots are busy.
     pub acquire_timeout: Duration,
+    /// Max request frame bytes (payload + trailing `\n`) forwarded to a
+    /// worker — the v4 protocol frame cap.
+    pub max_request_bytes: usize,
     /// Poison refusal window after `poison_kills` attributed deaths.
     pub poison_window: Duration,
     /// Deaths of the same payload digest that trigger refusal.
@@ -93,6 +100,7 @@ impl Default for WorkerConfig {
             spawn_min_interval: Duration::from_millis(50),
             max_concurrent_spawns: 2,
             acquire_timeout: Duration::from_secs(10),
+            max_request_bytes: MAX_V4_FRAME_BYTES,
             poison_window: Duration::from_secs(600),
             poison_kills: 2,
             prepare_ttl: Duration::from_secs(60),
@@ -182,12 +190,75 @@ struct WorkerSlot {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     job: JobObject,
-    /// Identity of the session this worker is bound to: `session` plus a
-    /// digest of the last `session_config` sent with the reset. A config
-    /// change under the same session name still forces a reset.
-    session_tag: Option<String>,
+    /// Identity of the session this worker is bound to: opaque tag
+    /// (tenant/branch/session/policy for session ops; session+config
+    /// digest for legacy `call_scoped`), the durable state digest the
+    /// worker's in-memory store currently reflects, and the last auth
+    /// triple minted into it (for `set_auth` diffing).
+    session_tag: Option<SessionBinding>,
     stderr_tail: Arc<Mutex<String>>,
     temp_dir: PathBuf,
+}
+
+/// What a worker's `ContextSession` currently holds: the binding tag,
+/// the durable `state_digest` its store reflects (`None` = fresh), and
+/// the auth triple last installed (`None` = whatever `reset` minted).
+#[derive(Debug, Clone)]
+struct SessionBinding {
+    tag: String,
+    hydrated_digest: Option<String>,
+    auth: Option<AuthTriple>,
+}
+
+/// Principal/rights/epoch/branch/tenant triple driving `set_auth`.
+/// Two callers sharing a session differ only here — the session itself
+/// is principal-independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthTriple {
+    principal: String,
+    rights: Vec<String>,
+    epoch: i64,
+    branch: String,
+    tenant: Option<String>,
+}
+
+/// Durable session identity for `call_scoped_session`: the worker-side
+/// binding tag covers `(tenant, branch, session, policy)` — principal
+/// is deliberately excluded so same-scope callers share one session.
+#[derive(Debug, Clone)]
+pub struct SessionIdentity {
+    tag: String,
+    session: String,
+}
+
+impl SessionIdentity {
+    /// `tag` binds pool tenant + branch + session + a digest of the
+    /// session_config `policy` object (whole config when absent).
+    pub fn new(pool_tenant: &str, branch: &str, session: &str, config: &Value) -> Self {
+        let policy = config
+            .get("policy")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| config.clone());
+        let digest = sha256_canonical(&policy);
+        Self {
+            tag: format!("{pool_tenant}\u{0}{branch}\u{0}{session}\u{0}{digest}"),
+            session: session.to_string(),
+        }
+    }
+}
+
+/// One committed decision op from the durable service-plane log,
+/// replayed in order to rehydrate a worker after reset/eviction/restart.
+#[derive(Debug, Clone)]
+pub struct CommittedOp {
+    pub revision: i64,
+    pub state_digest: String,
+    /// The `session_config` this op committed under — its auth triple is
+    /// re-minted via `set_auth` before the frame replays.
+    pub session_config: Value,
+    /// Raw v4 request frame bytes (surrogate-safe — never decoded).
+    pub frame: Vec<u8>,
 }
 
 pub struct Pool {
@@ -201,6 +272,29 @@ pub struct Pool {
     /// poison-window expiry.
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
     bundle_digest: String,
+}
+
+/// Resolve spawn-time paths BEFORE any worker exists: workers run with
+/// an empty temp dir as CWD, so a relative `run_worker`/`engine_src`
+/// would silently re-resolve against the wrong directory. `python` is
+/// only absolutized when it actually contains a path separator — bare
+/// command names (`python`, `python3`) must stay untouched for PATH
+/// lookup inside the scrubbed child environment.
+fn normalize_config(mut cfg: WorkerConfig) -> Result<WorkerConfig, PoolError> {
+    fn absolutize(p: &std::path::Path) -> PathBuf {
+        match std::fs::canonicalize(p) {
+            Ok(c) => c,
+            Err(_) => std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf()),
+        }
+    }
+    cfg.run_worker = absolutize(&cfg.run_worker);
+    cfg.engine_src = absolutize(&cfg.engine_src);
+    if cfg.python.components().count() > 1 {
+        cfg.python = absolutize(&cfg.python);
+    }
+    Ok(cfg)
 }
 
 /// SHA-256 over the engine tree — must match `run_worker.py::bundle_digest`
@@ -247,6 +341,7 @@ impl Pool {
     /// Build the pool. Verifies the engine bundle digest BEFORE any spawn —
     /// a mismatch means no worker can ever start from this tree.
     pub fn new(cfg: WorkerConfig) -> Result<Arc<Self>, PoolError> {
+        let cfg = normalize_config(cfg)?;
         if cfg.python.as_os_str().is_empty()
             || cfg.run_worker.as_os_str().is_empty()
             || cfg.engine_src.as_os_str().is_empty()
@@ -274,6 +369,7 @@ impl Pool {
         cfg: WorkerConfig,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     ) -> Result<Arc<Self>, PoolError> {
+        let cfg = normalize_config(cfg)?;
         if cfg.python.as_os_str().is_empty()
             || cfg.run_worker.as_os_str().is_empty()
             || cfg.engine_src.as_os_str().is_empty()
@@ -408,7 +504,9 @@ impl Pool {
         session: Option<&str>,
         session_config: Option<&Value>,
     ) -> Result<Vec<u8>, PoolError> {
-        if frame.len() > MAX_REQUEST_BYTES {
+        // The trailing `\n` written by roundtrip_inner counts against the
+        // worker's frame cap.
+        if frame.len() + 1 > self.cfg.max_request_bytes {
             return Err(PoolError::OversizeRequest { size: frame.len() });
         }
         let validated = validate_frame(frame).map_err(|e| PoolError::InvalidRequest(e.code()))?;
@@ -424,7 +522,14 @@ impl Pool {
             None => None,
         };
         let id_span = member(&validated.members, "id").map(|m| m.value_span);
-        let session_tag = session.map(|s| session_tag(s, session_config));
+        // Legacy tag: session name + whole-config digest — a config change
+        // (including principal) still forces a reset on this path.
+        let want_binding = session.map(|s| SessionBinding {
+            tag: session_tag(s, session_config),
+            hydrated_digest: None,
+            auth: None,
+        });
+        let preferred_tag = want_binding.as_ref().map(|b| b.tag.clone());
 
         // Poison refusal: this exact payload already killed workers twice.
         let digest = sha256_bytes(frame);
@@ -443,10 +548,12 @@ impl Pool {
             .try_acquire_owned()
             .map_err(|_| PoolError::QueueFull)?;
 
-        let mut slot = self.acquire_worker(tenant).await?;
+        let mut slot = self
+            .acquire_worker(tenant, preferred_tag.as_deref())
+            .await?;
         let result = Box::pin(async {
-            if let Some(tag) = session_tag.as_deref() {
-                if slot.session_tag.as_deref() != Some(tag) {
+            if let Some(binding) = want_binding {
+                if slot.session_tag.as_ref().map(|b| b.tag.as_str()) != Some(binding.tag.as_str()) {
                     let reset_reply = self
                         .roundtrip_internal(
                             &mut slot,
@@ -463,7 +570,11 @@ impl Pool {
                             self.state.lock().unwrap().last_reset_cleared = Some(cleared);
                         }
                     }
-                    slot.session_tag = Some(tag.to_string());
+                    slot.session_tag = Some(SessionBinding {
+                        tag: binding.tag,
+                        hydrated_digest: None,
+                        auth: session_config.and_then(auth_triple),
+                    });
                 }
             }
             self.roundtrip(&mut slot, frame, id_span, corr.as_deref())
@@ -483,6 +594,215 @@ impl Pool {
                 Err(e)
             }
         }
+    }
+
+    /// Session-plane call with durable-log rehydration and principal-
+    /// independent binding. `identity` covers `(tenant, branch, session,
+    /// policy)` — NOT the caller's principal — so same-scope principals
+    /// share one worker-side `ContextSession`; auth is re-minted per
+    /// call via the internal `set_auth` op. `committed` is the durable
+    /// op log (oldest first) the service layer loaded from its store:
+    /// when the acquired worker is not already bound to this exact
+    /// session AND hydrated to the log's head digest, the worker is
+    /// reset and every committed frame is replayed on the same checked-
+    /// out slot before `frame` runs.
+    pub async fn call_scoped_session(
+        self: &Arc<Self>,
+        tenant: &str,
+        identity: &SessionIdentity,
+        frame: &[u8],
+        session_config: &Value,
+        committed: &[CommittedOp],
+    ) -> Result<Vec<u8>, PoolError> {
+        if frame.len() + 1 > self.cfg.max_request_bytes {
+            return Err(PoolError::OversizeRequest { size: frame.len() });
+        }
+        let validated = validate_frame(frame).map_err(|e| PoolError::InvalidRequest(e.code()))?;
+        let corr = match correlation_id_raw(&validated, frame) {
+            Some(raw) => {
+                let s = decode_json_string_member(raw)
+                    .ok_or(PoolError::InvalidRequest("invalid_idempotency_key"))?;
+                if s.is_empty() || s.chars().count() > 128 {
+                    return Err(PoolError::InvalidRequest("invalid_idempotency_key"));
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let id_span = member(&validated.members, "id").map(|m| m.value_span);
+        let want_hydrated = committed.last().map(|o| o.state_digest.clone());
+        let want_revision = committed.last().map(|o| o.revision);
+
+        // Poison refusal: this exact payload already killed workers twice.
+        let digest = sha256_bytes(frame);
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(p) = st.poison.get(&digest) {
+                if p.refused_until.map(|t| t > (self.now)()).unwrap_or(false) {
+                    return Err(PoolError::PoisonRefused);
+                }
+            }
+        }
+
+        let _permit = self
+            .inflight
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PoolError::QueueFull)?;
+
+        let mut slot = self
+            .acquire_worker(tenant, Some(identity.tag.as_str()))
+            .await?;
+        let pool = self.clone();
+        let result = Box::pin(async {
+            // Fast path: worker already bound to this session AND its
+            // in-memory store reflects the durable log head — the only
+            // work left is re-minting auth for this caller.
+            let bound = slot
+                .session_tag
+                .as_ref()
+                .map(|b| b.tag == identity.tag)
+                .unwrap_or(false);
+            let hydrated = slot
+                .session_tag
+                .as_ref()
+                .and_then(|b| b.hydrated_digest.clone());
+            if !(bound && hydrated == want_hydrated) {
+                pool.rehydrate(
+                    &mut slot,
+                    identity,
+                    session_config,
+                    committed,
+                    want_revision,
+                )
+                .await?;
+            }
+            // Re-mint auth when the caller's triple differs from what the
+            // worker last ran under (different principal, rights or epoch
+            // on the same session).
+            if let Some(want) = auth_triple(session_config) {
+                pool.maybe_set_auth(&mut slot, &want).await?;
+            }
+            pool.roundtrip(&mut slot, frame, id_span, corr.as_deref())
+                .await
+        })
+        .await;
+
+        match result {
+            Ok(reply) => {
+                let mut st = self.state.lock().unwrap();
+                st.workers.push(slot);
+                self.free_notify.notify_one();
+                Ok(reply)
+            }
+            Err(e) => {
+                self.kill_slot(slot, &digest).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Reset the worker's session and replay the durable op log on this
+    /// same checked-out slot, then stamp the binding. Every replayed
+    /// reply must reproduce its recorded `(revision, state_digest)` —
+    /// any divergence is a protocol violation (the slot is killed by the
+    /// caller, never returned to the pool).
+    async fn rehydrate(
+        &self,
+        slot: &mut WorkerSlot,
+        identity: &SessionIdentity,
+        session_config: &Value,
+        committed: &[CommittedOp],
+        want_revision: Option<i64>,
+    ) -> Result<(), PoolError> {
+        let reset_reply = self
+            .roundtrip_internal(
+                slot,
+                &self.reset_frame(&identity.session, Some(session_config))?,
+                None,
+                None,
+            )
+            .await?;
+        if let Ok(v) = serde_json::from_slice::<Value>(&reset_reply) {
+            if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                return Err(PoolError::ProtocolViolation("reset_rejected".into()));
+            }
+            if let Some(cleared) = v.get("cleared").and_then(|x| x.as_u64()) {
+                self.state.lock().unwrap().last_reset_cleared = Some(cleared);
+            }
+        }
+        let mut binding = SessionBinding {
+            tag: identity.tag.clone(),
+            hydrated_digest: None,
+            auth: auth_triple(session_config),
+        };
+        for op in committed {
+            // Replayed ops ran under their own principal — re-mint that
+            // auth before the frame so rights/epoch match the commit.
+            if let Some(triple) = auth_triple(&op.session_config) {
+                self.maybe_set_auth(slot, &triple).await?;
+                binding.auth = Some(triple);
+            }
+            let reply = self.roundtrip_internal(slot, &op.frame, None, None).await?;
+            let v: Value = serde_json::from_slice(&reply)
+                .map_err(|_| PoolError::ProtocolViolation("replay_not_json".into()))?;
+            let digest = v.get("state_digest").and_then(|x| x.as_str()).unwrap_or("");
+            let revision = v.get("revision").and_then(|x| x.as_i64());
+            if v.get("ok").and_then(|x| x.as_bool()) != Some(true)
+                || revision != Some(op.revision)
+                || digest != op.state_digest
+            {
+                return Err(PoolError::ProtocolViolation("replay_diverged".into()));
+            }
+            binding.hydrated_digest = Some(op.state_digest.clone());
+            binding.auth = auth_triple(&op.session_config).or(binding.auth);
+        }
+        // The durable head revision must equal what replay reproduced —
+        // catches a truncated or reordered op log.
+        if want_revision.is_some() && binding.hydrated_digest.is_none() {
+            return Err(PoolError::ProtocolViolation("replay_empty".into()));
+        }
+        slot.session_tag = Some(binding);
+        Ok(())
+    }
+
+    /// Send `set_auth` only when the worker's last-minted auth triple
+    /// differs — same-principal calls cost zero extra round-trips.
+    async fn maybe_set_auth(
+        &self,
+        slot: &mut WorkerSlot,
+        want: &AuthTriple,
+    ) -> Result<(), PoolError> {
+        let current = slot.session_tag.as_ref().and_then(|b| b.auth.clone());
+        if current.as_ref() == Some(want) {
+            return Ok(());
+        }
+        let frame = self.set_auth_frame(want);
+        let reply = self.roundtrip_internal(slot, &frame, None, None).await?;
+        let v: Value = serde_json::from_slice(&reply)
+            .map_err(|_| PoolError::ProtocolViolation("set_auth_not_json".into()))?;
+        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            return Err(PoolError::ProtocolViolation("set_auth_rejected".into()));
+        }
+        if let Some(b) = slot.session_tag.as_mut() {
+            b.auth = Some(want.clone());
+        }
+        Ok(())
+    }
+
+    fn set_auth_frame(&self, auth: &AuthTriple) -> Vec<u8> {
+        serde_json::json!({
+            "id": format!("__auth_{}__", self.seq.fetch_add(1, Ordering::Relaxed)),
+            "op": "set_auth",
+            "protocol": 4,
+            "principal": auth.principal,
+            "rights": auth.rights,
+            "epoch": auth.epoch,
+            "branch": auth.branch,
+            "tenant": auth.tenant,
+        })
+        .to_string()
+        .into_bytes()
     }
 
     /// `verify_prepare` through a tenant worker; on `valid:true` records
@@ -561,13 +881,29 @@ impl Pool {
 
     // ------------------------------------------------------------ workers
 
-    async fn acquire_worker(self: &Arc<Self>, tenant: &str) -> Result<WorkerSlot, PoolError> {
+    async fn acquire_worker(
+        self: &Arc<Self>,
+        tenant: &str,
+        preferred_tag: Option<&str>,
+    ) -> Result<WorkerSlot, PoolError> {
         let deadline = (self.now)() + self.cfg.acquire_timeout;
         loop {
-            // 1. Reuse an idle worker for this tenant.
+            // 1. Reuse an idle worker: exact session-tag match first,
+            //    then any idle worker for this tenant.
             {
                 let mut st = self.state.lock().unwrap();
-                if let Some(pos) = st.workers.iter().position(|w| w.tenant == tenant) {
+                let pos = preferred_tag
+                    .and_then(|tag| {
+                        st.workers.iter().position(|w| {
+                            w.tenant == tenant
+                                && w.session_tag
+                                    .as_ref()
+                                    .map(|b| b.tag == tag)
+                                    .unwrap_or(false)
+                        })
+                    })
+                    .or_else(|| st.workers.iter().position(|w| w.tenant == tenant));
+                if let Some(pos) = pos {
                     return Ok(st.workers.swap_remove(pos));
                 }
             }
@@ -579,7 +915,38 @@ impl Pool {
                 Err(PoolError::AtCapacity) => {}
                 Err(e) => return Err(e),
             }
-            // 3. Wait for a worker to be released.
+            // 3. Global cap is the binding constraint and this tenant has
+            //    per-tenant headroom: evict the oldest idle FOREIGN-tenant
+            //    worker (never reused across tenants — its session state
+            //    is durable in the op log, so the loss is a rehydration,
+            //    not data loss) and retry the spawn once around the loop.
+            {
+                let evict = {
+                    let mut st = self.state.lock().unwrap();
+                    let per = st.live_per_tenant.get(tenant).copied().unwrap_or(0);
+                    if st.live_total >= self.cfg.max_workers_total
+                        && per < self.cfg.max_workers_per_tenant
+                    {
+                        st.workers
+                            .iter()
+                            .position(|w| w.tenant != tenant)
+                            .map(|pos| st.workers.remove(pos))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut slot) = evict {
+                    slot.job.terminate(1);
+                    let _ = slot.child.start_kill();
+                    let _ = slot.child.kill().await;
+                    let _ = slot.child.wait().await;
+                    self.release_live(&slot.tenant);
+                    let _ = std::fs::remove_dir_all(&slot.temp_dir);
+                    self.free_notify.notify_waiters();
+                    continue;
+                }
+            }
+            // 4. Wait for a worker to be released.
             let now = (self.now)();
             if now >= deadline {
                 return Err(PoolError::AcquireTimeout);
@@ -668,7 +1035,6 @@ impl Pool {
         let mut cmd = Command::new(&self.cfg.python);
         cmd.arg("-I")
             .arg("-B")
-            .arg("-P")
             .arg(&self.cfg.run_worker)
             .arg("--engine-src")
             .arg(&self.cfg.engine_src)
@@ -951,8 +1317,9 @@ impl Drop for Pool {
 
 // ------------------------------------------------------------ helpers
 
-/// Session identity tag: session name + digest of the session config, so
-/// a config change under the same name forces a worker reset.
+/// Session identity tag for the legacy `call_scoped` path: the session
+/// name plus a digest of the session config, so a config change under
+/// the same name forces a worker reset.
 fn session_tag(session: &str, config: Option<&Value>) -> String {
     match config {
         None => session.to_string(),
@@ -961,6 +1328,33 @@ fn session_tag(session: &str, config: Option<&Value>) -> String {
             format!("{}:{}", session, sha256_bytes(&bytes))
         }
     }
+}
+
+/// Extract the auth triple a `session_config` object carries. `None`
+/// when the config lacks the fields (legacy callers) — `set_auth` is
+/// then skipped and the worker keeps whatever `reset` installed.
+fn auth_triple(config: &Value) -> Option<AuthTriple> {
+    let principal = config.get("principal")?.as_str()?;
+    if principal.is_empty() {
+        return None;
+    }
+    let mut rights: Vec<String> = config
+        .get("rights")?
+        .as_array()?
+        .iter()
+        .filter_map(|r| r.as_str().map(String::from))
+        .collect();
+    rights.sort();
+    Some(AuthTriple {
+        principal: principal.to_string(),
+        rights,
+        epoch: config.get("epoch")?.as_i64()?,
+        branch: config.get("branch")?.as_str()?.to_string(),
+        tenant: config
+            .get("tenant")
+            .and_then(|t| t.as_str())
+            .map(String::from),
+    })
 }
 
 fn tail_of(slot: &WorkerSlot) -> String {

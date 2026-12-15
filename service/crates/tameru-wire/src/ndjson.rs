@@ -13,6 +13,46 @@ pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// SSE/HTTP header cap enforced at the gateway (§2.5 boundary check).
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// v4 protocol frame cap (`protocol/v4.py::_MAX_FRAME_BYTES`): a single
+/// request frame — including its trailing `\n` — may not exceed 2 MiB.
+pub const MAX_V4_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// v4 protocol JSON nesting cap (`protocol/v4.py::_MAX_JSON_DEPTH`).
+pub const MAX_V4_JSON_DEPTH: usize = 64;
+
+/// Byte-level JSON depth scan mirroring `v4.py::_exceeds_json_depth`:
+/// counts `[`/`{` outside strings only, honoring `\` and `"` escapes.
+/// Structural characters are ASCII, so a raw byte scan is UTF-8 safe —
+/// multibyte sequence bytes can never alias a delimiter. Runs BEFORE any
+/// recursive descent so a nesting bomb is refused before allocation.
+pub fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
 
 #[derive(Debug, Error)]
 pub enum WireError {

@@ -25,26 +25,36 @@
 //! error code is passed through). Error responses are content-free —
 //! they carry a fixed `code` string only, never payload text.
 //!
-//! Durability: every committed session decision is mirrored into the
-//! `tameru-store` CAS as a `svc-*` checkpoint lineage (state digest +
-//! revision provenance; `record_count` counts CAS-referenced records,
-//! which is zero — engine session records live worker-side). Mirror
-//! failures are logged content-free and never fail the operation.
+//! Durability: every committed session decision is appended to a
+//! content-addressed op log in the `tameru-store` CAS (raw frame bytes
+//! base64'd so lone surrogates survive) and mirrored as an `svc-*`
+//! checkpoint lineage per `(tenant, branch, session)`. On worker
+//! restart/eviction/session-switch the pool replays the log to
+//! rehydrate the session — the store is authoritative, workers are
+//! disposable. Requests on one session serialize on a per-session
+//! async lock. Log/mirror failures are logged content-free and never
+//! fail the operation (the next call rehydrates from the last durable
+//! head).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tameru_auth::{AuthError, Principal, TokenRegistry};
-use tameru_store::types::{AuthContext, Checkpoint, ScopeKey, StoreCommitRequest};
+use tameru_store::types::{
+    is_hex64, AuthContext, BlobPolicy, Checkpoint, ScopeKey, StoreCommitRequest,
+};
 use tameru_store::SqliteStore;
-use tameru_wire::MAX_REQUEST_BYTES;
-use tameru_workers::{Pool, PoolError};
+use tameru_wire::{
+    exceeds_json_depth, member_bytes, scan_object, MAX_V4_FRAME_BYTES, MAX_V4_JSON_DEPTH,
+};
+use tameru_workers::{CommittedOp, Pool, PoolError, SessionIdentity};
 
 /// Session-op → v4 wire op. The request body is passed through as the
 /// v4 params object (closed-schema fields enforced by `validate_frame`).
@@ -95,6 +105,9 @@ pub struct ApiState {
     seq: AtomicU64,
     /// scope_id → (lease_epoch, holder_expiry_unix) for mirror commits.
     mirror_leases: Mutex<HashMap<String, (i64, f64)>>,
+    /// canonical (tenant, branch, session) → async mutex serializing
+    /// every op on that session (worker call + durable commit).
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ApiState {
@@ -112,6 +125,7 @@ impl ApiState {
             mirror_lease_ttl_seconds: 300.0,
             seq: AtomicU64::new(0),
             mirror_leases: Mutex::new(HashMap::new()),
+            session_locks: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -120,7 +134,10 @@ pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/context/sessions/{session}/{op}", post(session_op))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        // No pre-handler body cap: auth/op/session validation must run
+        // BEFORE any body bytes are buffered; session_op reads the body
+        // itself under MAX_V4_FRAME_BYTES and answers 413 on oversize.
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -173,10 +190,12 @@ async fn healthz(State(st): State<Arc<ApiState>>) -> Response {
 async fn session_op(
     State(st): State<Arc<ApiState>>,
     Path((session, op)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    req: Request,
 ) -> Response {
-    let principal = match authenticate(&st, &headers) {
+    // Auth, op and session validation all run BEFORE the body is read —
+    // an unauthenticated or malformed request never pays the buffering
+    // cost of an oversized payload.
+    let principal = match authenticate(&st, req.headers()) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -187,37 +206,121 @@ async fn session_op(
     if session.is_empty() || session.len() > 256 {
         return err(StatusCode::BAD_REQUEST, "bad_session");
     }
-    // Body must be a JSON object (empty body → empty params object).
-    let params: Value = if body.is_empty() {
-        json!({})
+    let body = match axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+    };
+    // Depth pre-scan BEFORE the member scanner: scan_object descends
+    // recursively, so a nesting bomb must be refused while still flat.
+    if exceeds_json_depth(&body, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    // Byte-transparent member scan: caller values keep their raw bytes
+    // (lone-surrogate escapes included) — serde_json is never applied to
+    // the payload, only to member KEYS for schema checks.
+    let members = if body.is_empty() {
+        Vec::new()
     } else {
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(v) if v.is_object() => v,
-            _ => return err(StatusCode::BAD_REQUEST, "bad_request"),
+        match scan_object(&body) {
+            Ok(m) => m,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
         }
     };
-    if let Some(obj) = params.as_object() {
-        if obj.contains_key("op") || obj.contains_key("protocol") || obj.contains_key("id") {
-            return err(StatusCode::BAD_REQUEST, "reserved_field");
+    // Decode each key (escaped reserved keys like \u006f\u0070 decode to
+    // "op" and are caught), drop earlier duplicates (JSON last-wins),
+    // then reject reserved envelope fields.
+    let mut decoded: Vec<(String, &tameru_wire::Member<'_>)> = Vec::with_capacity(members.len());
+    for m in &members {
+        let quoted = format!("\"{}\"", m.key);
+        match serde_json::from_str::<String>(&quoted) {
+            Ok(k) => decoded.push((k, m)),
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
         }
     }
-    let frame = build_frame(&st, v4_op, &params, &principal, &session);
-    let frame_bytes = match serde_json::to_vec(&frame) {
-        Ok(b) => b,
-        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    };
+    let mut last_of: HashMap<&str, usize> = HashMap::with_capacity(decoded.len());
+    for (i, (k, _)) in decoded.iter().enumerate() {
+        last_of.insert(k.as_str(), i);
+    }
+    let mut kept: Vec<&tameru_wire::Member<'_>> = Vec::with_capacity(decoded.len());
+    let mut has_correlation = false;
+    for (i, (k, m)) in decoded.iter().enumerate() {
+        if last_of.get(k.as_str()) != Some(&i) {
+            continue;
+        }
+        if k == "op" || k == "protocol" || k == "id" {
+            return err(StatusCode::BAD_REQUEST, "reserved_field");
+        }
+        if k == "correlation_id" {
+            has_correlation = true;
+        }
+        kept.push(*m);
+    }
+    // Rebuild the v4 frame by raw concatenation — member values pass
+    // through byte-identical, never decoded/re-encoded.
+    let seq = st.seq.fetch_add(1, Ordering::Relaxed);
+    let mut frame_bytes = Vec::with_capacity(body.len() + 192);
+    frame_bytes.extend_from_slice(b"{\"id\":\"ctx-");
+    frame_bytes.extend_from_slice(seq.to_string().as_bytes());
+    frame_bytes.extend_from_slice(b"\",\"op\":\"");
+    frame_bytes.extend_from_slice(v4_op.as_bytes());
+    frame_bytes.extend_from_slice(b"\",\"protocol\":4");
+    if !has_correlation {
+        let corr_seq = st.seq.fetch_add(1, Ordering::Relaxed);
+        frame_bytes.extend_from_slice(b",\"correlation_id\":\"corr-");
+        frame_bytes.extend_from_slice(corr_seq.to_string().as_bytes());
+        frame_bytes.push(b'"');
+    }
+    for m in &kept {
+        frame_bytes.push(b',');
+        frame_bytes.push(b'"');
+        frame_bytes.extend_from_slice(m.key.as_bytes());
+        frame_bytes.extend_from_slice(b"\":");
+        frame_bytes.extend_from_slice(member_bytes(&body, m));
+    }
+    frame_bytes.push(b'}');
     // Closed-schema gate before the worker sees a byte.
     if let Err(e) = tameru_wire::validate_frame(&frame_bytes) {
         return err(StatusCode::BAD_REQUEST, e.code());
+    }
+    // v4 frame cap counts the trailing `\n` the pool appends; depth is
+    // re-checked on the final frame (envelope included) before any
+    // worker is acquired.
+    if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+    }
+    if exceeds_json_depth(&frame_bytes, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
     }
     let tenant = principal
         .tenant
         .clone()
         .unwrap_or_else(|| "default".to_string());
+    let branch = principal.branch.clone();
     let config = session_config(&st, &principal, &session);
+    let identity = SessionIdentity::new(&tenant, &branch, &session, &config);
+    // Serialize every op on this session: worker call + durable commit.
+    let lock_key = format!("{tenant}\u{0}{branch}\u{0}{session}");
+    let session_lock = {
+        let mut locks = st.session_locks.lock().unwrap();
+        locks
+            .entry(lock_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = session_lock.lock().await;
+    // Durable op log: committed frames for rehydration + this commit's
+    // parentage. A store read failure fails closed — replaying an
+    // unknown head would silently diverge the session.
+    let log = match load_session_log(&st, &principal, &session) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::debug!(error = %e, "session_log_load_failed");
+            return err(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable");
+        }
+    };
     let reply = match st
         .pool
-        .call_scoped(&tenant, &frame_bytes, Some(&session), Some(&config))
+        .call_scoped_session(&tenant, &identity, &frame_bytes, &config, &log.entries)
         .await
     {
         Ok(r) => r,
@@ -229,7 +332,15 @@ async fn session_op(
     };
     if reply_json.get("ok").and_then(|x| x.as_bool()) == Some(true) {
         if DECISION_OPS.contains(&op.as_str()) {
-            mirror_commit(&st, &principal, &session, &reply_json);
+            persist_committed_op(
+                &st,
+                &principal,
+                &session,
+                &reply_json,
+                &frame_bytes,
+                &config,
+                &log,
+            );
         }
         return (StatusCode::OK, Json(reply_json)).into_response();
     }
@@ -239,36 +350,6 @@ async fn session_op(
         .and_then(|x| x.as_str())
         .unwrap_or("engine_error");
     engine_error_response(code)
-}
-
-/// Mint the v4 request frame: our id/op/protocol/correlation plus the
-/// caller's params object fields (closed-schema enforced downstream).
-fn build_frame(
-    st: &ApiState,
-    v4_op: &str,
-    params: &Value,
-    _principal: &Principal,
-    _session: &str,
-) -> Value {
-    let mut frame = serde_json::Map::new();
-    frame.insert(
-        "id".to_string(),
-        json!(format!("ctx-{}", st.seq.fetch_add(1, Ordering::Relaxed))),
-    );
-    frame.insert("op".to_string(), json!(v4_op));
-    frame.insert("protocol".to_string(), json!(4));
-    if let Some(obj) = params.as_object() {
-        for (k, v) in obj {
-            frame.insert(k.clone(), v.clone());
-        }
-    }
-    if !frame.contains_key("correlation_id") {
-        frame.insert(
-            "correlation_id".to_string(),
-            json!(format!("corr-{}", st.seq.fetch_add(1, Ordering::Relaxed))),
-        );
-    }
-    Value::Object(frame)
 }
 
 /// The `session_config` object embedded in the worker's session-switch
@@ -324,25 +405,155 @@ fn pool_error_response(e: &PoolError) -> Response {
     err(code, msg)
 }
 
-// ------------------------------------------------- CAS commit mirroring
+// ------------------------------------------------- durable op log + CAS
 
-/// Mirror lineage branch/scope name for a session:
-/// `svc-<sanitized>-<hash8>`. CAS genesis commits may only land on a
+/// Mirror lineage branch/scope name for a `(branch, session)` pair:
+/// `svc-<branch24>-<session24>-<hash8>` where the hash binds BOTH names
+/// — two principals on different branches sharing a session name get
+/// isolated mirror lineages. CAS genesis commits may only land on a
 /// scope's own branch, so each session mirror gets its own
-/// `(tenant, svc-*)` scope partition — the digest suffix keeps distinct
-/// sessions from colliding after sanitization. Public so operators and
-/// tests can locate mirror lineage.
-pub fn mirror_branch_name(session: &str) -> String {
+/// `(tenant, svc-*)` scope partition. Public so operators and tests can
+/// locate mirror lineage.
+pub fn mirror_branch_name(branch: &str, session: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(session.as_bytes());
+    let digest = Sha256::digest(format!("{branch}\u{0}{session}").as_bytes());
     let suffix: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("svc-{}-{}", sanitize_branch(session), suffix)
+    let prefix = |s: &str| sanitize_branch(s).chars().take(24).collect::<String>();
+    format!("svc-{}-{}-{}", prefix(branch), prefix(session), suffix)
 }
 
-/// Mirror one committed session decision into the CAS store. Best-effort
-/// and content-free on failure: the engine session is authoritative;
-/// this is the durable service-plane lineage (audit/recovery).
-fn mirror_commit(st: &ApiState, p: &Principal, session: &str, reply: &Value) {
+/// The durable per-session op log as loaded from the CAS head.
+struct SessionLog {
+    /// Committed decision ops, oldest first — replayed to rehydrate.
+    entries: Vec<CommittedOp>,
+    /// Current mirror head checkpoint id (parent link for the next commit).
+    head_checkpoint_id: Option<String>,
+    /// Store-assigned head revision + state digest (CAS parent tuple).
+    head_revision: Option<i64>,
+    head_digest: Option<String>,
+}
+
+/// Service-minted mirror `AuthContext`: full durability rights on the
+/// internal `svc-*` scope regardless of the caller's own rights — a
+/// read-only principal may still trigger rehydration of a committed
+/// session. The engine worker separately enforces the caller's exact
+/// rights; this context only ever touches the mirror lineage.
+fn mirror_auth_context(p: &Principal, mirror_branch: &str) -> AuthContext {
+    AuthContext {
+        principal: format!("svc-mirror:{}", p.name),
+        rights: ["read", "commit", "blob_write", "lease"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        branch: mirror_branch.to_string(),
+        epoch: p.epoch,
+        tenant: p.tenant.clone(),
+    }
+}
+
+fn mirror_scope(p: &Principal, mirror_branch: &str, session: &str) -> ScopeKey {
+    ScopeKey {
+        tenant: p.tenant.clone(),
+        branch: mirror_branch.to_string(),
+        session: session.to_string(),
+    }
+}
+
+/// Load the session's durable op log: mirror head → `oplog:` checkpoint
+/// → content-addressed manifest blob → ordered committed frames.
+/// Returns `Err` on any store/parse failure — callers fail closed
+/// rather than rehydrate an unknown head.
+fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<SessionLog, String> {
+    let mirror_branch = mirror_branch_name(&p.branch, session);
+    let auth = mirror_auth_context(p, &mirror_branch);
+    let scope = mirror_scope(p, &mirror_branch, session);
+    let heads = st.store.heads(&auth, &scope).map_err(|e| e.to_string())?;
+    let head_cp = heads.get(&mirror_branch).cloned();
+    let revisions = st
+        .store
+        .head_revisions(&auth, &scope)
+        .map_err(|e| e.to_string())?;
+    let (head_revision, head_digest) = revisions
+        .get(&mirror_branch)
+        .map(|(r, d)| (Some(*r), Some(d.clone())))
+        .unwrap_or((None, None));
+    let mut entries = Vec::new();
+    if let Some(cp) = &head_cp {
+        if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
+            // checkpoint_id = "oplog:<ref_id>:r<revision>"; ref_id is
+            // the 64-hex content address before the last ':'.
+            let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
+            if is_hex64(ref_id) {
+                let manifest = st
+                    .store
+                    .read_range(&auth, ref_id, 0, None, None)
+                    .map_err(|e| e.to_string())?;
+                entries = parse_oplog(&manifest)?;
+            }
+        }
+        // A head without an `oplog:` checkpoint (pre-oplog lineage or a
+        // foreign commit) yields an empty log — the next commit writes
+        // the first oplog manifest and the lineage self-heals.
+    }
+    Ok(SessionLog {
+        entries,
+        head_checkpoint_id: head_cp.map(|c| c.checkpoint_id),
+        head_revision,
+        head_digest,
+    })
+}
+
+/// Parse an op-log manifest blob: `{"schema":"svc-oplog/1","entries":[
+/// {revision,state_digest,session_config,frame_b64}, ...]}`.
+fn parse_oplog(manifest: &[u8]) -> Result<Vec<CommittedOp>, String> {
+    let v: Value = serde_json::from_slice(manifest).map_err(|e| e.to_string())?;
+    let entries = v
+        .get("entries")
+        .and_then(|e| e.as_array())
+        .ok_or("bad_oplog")?;
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let revision = e
+            .get("revision")
+            .and_then(|x| x.as_i64())
+            .ok_or("bad_oplog")?;
+        let state_digest = e
+            .get("state_digest")
+            .and_then(|x| x.as_str())
+            .ok_or("bad_oplog")?
+            .to_string();
+        let session_config = e.get("session_config").cloned().ok_or("bad_oplog")?;
+        let frame_b64 = e
+            .get("frame_b64")
+            .and_then(|x| x.as_str())
+            .ok_or("bad_oplog")?;
+        let frame = base64::engine::general_purpose::STANDARD
+            .decode(frame_b64)
+            .map_err(|_| "bad_oplog".to_string())?;
+        out.push(CommittedOp {
+            revision,
+            state_digest,
+            session_config,
+            frame,
+        });
+    }
+    Ok(out)
+}
+
+/// Append one committed decision op to the durable log and CAS-mirror
+/// it. Best-effort and content-free on failure: the engine session is
+/// authoritative for the live reply; durability is reconciled by the
+/// next call's rehydration from the last durable head.
+#[allow(clippy::too_many_arguments)]
+fn persist_committed_op(
+    st: &ApiState,
+    p: &Principal,
+    session: &str,
+    reply: &Value,
+    frame_bytes: &[u8],
+    config: &Value,
+    log: &SessionLog,
+) {
     let committed = reply.get("committed").and_then(|x| x.as_bool()) == Some(true);
     let revision = reply.get("revision").and_then(|x| x.as_i64()).unwrap_or(0);
     let state_digest = reply
@@ -350,81 +561,109 @@ fn mirror_commit(st: &ApiState, p: &Principal, session: &str, reply: &Value) {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    if !committed || revision <= 0 || state_digest.len() != 64 {
+    if !committed || revision <= 0 || !is_hex64(&state_digest) {
         return;
     }
-    // The mirror lives in its own `(tenant, svc-<session>)` scope: CAS
-    // genesis commits only land on a scope's own branch, and isolating
-    // the lineage means sessions never contend for parentage.
-    let mirror_branch = mirror_branch_name(session);
-    let mut auth = st.auth.auth_context(p);
-    auth.branch = mirror_branch.clone();
-    let scope = ScopeKey {
-        tenant: p.tenant.clone(),
-        branch: mirror_branch.clone(),
-        session: session.to_string(),
-    };
-    let commit_id = format!("{}-{}", mirror_branch, revision);
-    let idempotency_key = format!("{}-idem", commit_id);
+    let mirror_branch = mirror_branch_name(&p.branch, session);
+    let auth = mirror_auth_context(p, &mirror_branch);
+    let scope = mirror_scope(p, &mirror_branch, session);
 
-    // Parent + lease, with one retry on stale_lease_epoch (another
-    // mirror may have moved the lease).
+    // 1. Manifest: the full ordered op list plus this commit. frame_b64
+    //    keeps lone-surrogate escapes byte-exact across restarts.
+    let mut entries = log.entries.clone();
+    entries.push(CommittedOp {
+        revision,
+        state_digest: state_digest.clone(),
+        session_config: config.clone(),
+        frame: frame_bytes.to_vec(),
+    });
+    let entry_values: Vec<Value> = entries
+        .iter()
+        .map(|o| {
+            json!({
+                "revision": o.revision,
+                "state_digest": o.state_digest.clone(),
+                "session_config": o.session_config.clone(),
+                "frame_b64": base64::engine::general_purpose::STANDARD
+                    .encode(&o.frame),
+            })
+        })
+        .collect();
+    let manifest_value = json!({
+        "schema": "svc-oplog/1",
+        "entries": entry_values,
+    });
+    let manifest_bytes = match serde_json::to_vec(&manifest_value) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let digest16 = &state_digest[..16];
+    let blob_policy = BlobPolicy {
+        source_key: Some(format!("svc-oplog:{mirror_branch}:r{revision}:{digest16}")),
+        retention_class: "checkpoint".to_string(),
+        ..BlobPolicy::default()
+    };
+    let blob_ref = match st
+        .store
+        .put_blob(&auth, &scope, &manifest_bytes, Some(&blob_policy))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(error = %e, "oplog_blob_skipped");
+            return;
+        }
+    };
+
+    // 2. CAS checkpoint pinning the manifest blob. commit_id and
+    //    idempotency_key bind BOTH revision and digest head — a restart
+    //    or new incarnation can never collide on a different commit's
+    //    digest, and a deduped response is verified against it.
+    let checkpoint_id = format!("oplog:{}:r{}", blob_ref.ref_id, revision);
+    let checkpoint = Checkpoint {
+        checkpoint_id,
+        branch: mirror_branch.clone(),
+        state_digest: state_digest.clone(),
+        created_seq: revision,
+        record_count: 0,
+        parent: log.head_checkpoint_id.clone(),
+        authority_floor: None,
+    };
+    let payload_digest = checkpoint.payload_digest();
+    let commit_id = format!("{mirror_branch}-r{revision}-{digest16}");
+    let idempotency_key = format!("{mirror_branch}-idem-r{revision}-{digest16}");
+
+    // Parent + lease, with one retry on stale_lease_epoch.
     for attempt in 0..2 {
         let lease_epoch = match ensure_mirror_lease(st, &auth, &scope) {
             Some(e) => e,
             None => return,
         };
-        // CAS head: (revision, state_digest); heads() adds the parent
-        // checkpoint_id for readable lineage.
-        let head_rev = match st.store.head_revisions(&auth, &scope) {
-            Ok(h) => h.get(&mirror_branch).cloned(),
-            Err(_) => return,
-        };
-        let parent_checkpoint_id = st
-            .store
-            .heads(&auth, &scope)
-            .ok()
-            .and_then(|h| h.get(&mirror_branch).map(|c| c.checkpoint_id.clone()));
-        let (parent_revision, parent_digest) = head_rev
-            .map(|(r, d)| (Some(r), Some(d)))
-            .unwrap_or((None, None));
-        let checkpoint = Checkpoint {
-            checkpoint_id: format!("svc-{}-{}", sanitize_branch(session), revision)
-                .chars()
-                .take(120)
-                .collect(),
-            branch: mirror_branch.clone(),
-            state_digest: state_digest.clone(),
-            created_seq: revision,
-            // CAS-referenced record count: engine session records live in
-            // the worker's own store, so this checkpoint references zero.
-            record_count: 0,
-            parent: parent_checkpoint_id,
-            authority_floor: None,
-        };
-        let payload_digest = checkpoint.payload_digest();
         let req = StoreCommitRequest {
-            commit_id: commit_id.chars().take(120).collect(),
-            idempotency_key: idempotency_key.chars().take(240).collect(),
+            commit_id: commit_id.chars().take(128).collect(),
+            idempotency_key: idempotency_key.chars().take(256).collect(),
             scope: scope.clone(),
             branch: mirror_branch.clone(),
-            parent_revision,
-            parent_digest,
-            checkpoint,
-            payload_digest,
+            parent_revision: log.head_revision,
+            parent_digest: log.head_digest.clone(),
+            checkpoint: checkpoint.clone(),
+            payload_digest: payload_digest.clone(),
             lease_epoch,
             policy_epoch: st.defaults.policy_epoch,
-            referenced_blobs: Vec::new(),
+            referenced_blobs: vec![blob_ref.ref_id.clone()],
             is_fork: false,
             fork_parent_branch: None,
             merged_branches: Vec::new(),
         };
         match st.store.commit(&auth, &req) {
-            Ok(_) => return,
+            Ok(c) => {
+                if c.deduplicated && c.checkpoint.state_digest != state_digest {
+                    tracing::warn!("oplog_dedup_digest_mismatch");
+                }
+                return;
+            }
             Err(tameru_store::types::StoreError::Rejected(r))
                 if r.reason == "stale_lease_epoch" && attempt == 0 =>
             {
-                // Drop the cached lease and retry once with a fresh one.
                 let scope_id = scope.scope_id();
                 st.mirror_leases.lock().unwrap().remove(&scope_id);
                 continue;

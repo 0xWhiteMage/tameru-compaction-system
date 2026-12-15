@@ -12,8 +12,9 @@ pub use canonical::{
     canonical_bytes, canonical_dumps, sha256_bytes, sha256_canonical, sha256_text,
 };
 pub use ndjson::{
-    encode_frame, member, member_bytes, scan_object, FrameReader, JsonKind, Member, WireError,
-    MAX_HEADER_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    encode_frame, exceeds_json_depth, member, member_bytes, scan_object, FrameReader, JsonKind,
+    Member, WireError, MAX_HEADER_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_V4_FRAME_BYTES,
+    MAX_V4_JSON_DEPTH,
 };
 pub use strict::{
     strict_loads, CanonicalError, MAX_DEPTH as CANONICAL_MAX_DEPTH,
