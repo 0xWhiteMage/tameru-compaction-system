@@ -1528,3 +1528,32 @@ def test_prior_cross_marker_stays_between_deferred_groups():
     marker = res.text.index("[… 6 matches omitted …]")
     m2 = res.text.index("src/miss2.py")
     assert m1 < marker < m2
+
+
+def test_prior_marker_survives_context_only_deferred_group():
+    # A deferred no-hit file whose visible rows are all context (``L<n>-``)
+    # contributes zero match rows to the run, but its counted prior
+    # omission is still owed: ``flush_cross`` must emit the group instead
+    # of resetting the run, or recompaction loses the omission claim and
+    # the file's declared total. No ``[… 0 matches omitted …]`` marker may
+    # be written — that would be a false claim.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1- ctx a1\n  L2- ctx a2\n  L3- ctx a3\n  L4- ctx a4\n  L5- ctx a5\n"
+        "  [… 5 matches omitted …]\n"
+        "src/b.py  (3 matches)\n"
+        "  L1: needle b1\n  L2: needle b2\n  L3: needle b3\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=10)
+    assert res is not None
+    assert "src/a.py" in res.text
+    assert "[… 0 matches omitted …]" not in res.text
+    assert res.text.index("L5- ctx a5") < res.text.index("[… 5 matches omitted …]")
+    assert res.text.index("[… 5 matches omitted …]") < res.text.index("src/b.py")
+    meta = {}
+    parsed = _grouped_grep_parsed(res.text, meta)
+    assert parsed is not None
+    groups = {path: markers for path, _d, _o, _u, markers in meta["groups"]}
+    assert any(
+        "[… 5 matches omitted …]" in line for _pos, line in groups["src/a.py"]
+    )

@@ -1457,7 +1457,14 @@ def adapt_grep_lines(
             nonlocal cross, cross_groups, cross_show_marker, cross_emitted
             nonlocal compact_matches, compact_chars, kept_total, compact_prior
             n_match = sum(1 for r in cross if r.kind == "m")
-            if n_match:
+            # A deferred group whose visible rows are all context
+            # (``L<n>-``) contributes no match rows, but its carried prior
+            # markers — per-file ``pseq`` claims and ``pre`` cross-file
+            # summaries — are still owed. Skipping the body would reset the
+            # run and silently drop them, so the guard counts owed markers
+            # as work even when ``n_match`` is zero.
+            owed = any(pre or pseq for _p, _n, pseq, _g, pre in cross_groups)
+            if n_match or owed:
                 omitted = len("\n".join(r.raw for r in cross))
                 if compact_cross:
                     compact_matches += n_match
@@ -1501,13 +1508,17 @@ def adapt_grep_lines(
                             )
                         ]
                     )
-                    if cross_groups and _inlines(gap_marker, marker_run, verbatim):
+                    # ``n_match == 0`` never takes the shared-marker branch:
+                    # its ``[… 0 matches omitted …]`` would be a false claim.
+                    # Owed prior markers force the verbatim emission instead,
+                    # which writes no new omission marker at all.
+                    if cross_groups and (not n_match or _inlines(gap_marker, marker_run, verbatim)):
                         for p, n_m, pseq, glines, pre in cross_groups:
                             out.extend(pre)
                             out.append(heading(p, n_m))
                             out.extend(interleave_markers(glines, pseq))
                             kept_total += n_m
-                    else:
+                    elif n_match:
                         # The run's first group's prior markers precede the
                         # whole deferred run, so they emit before the shared
                         # marker; later groups' markers keep their boundary
