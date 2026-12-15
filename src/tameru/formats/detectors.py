@@ -59,22 +59,17 @@ _GROUPED_GREP_OMISSION_RE = re.compile(
     + _GROUPED_GREP_DOTS + r"[\]］]"
 )
 
-# Any ``[… … omitted …]``-shaped span, counted or not: decides whether an
-# indented line unattributed to a group is an omission claim worth carrying
-# through re-rendering rather than dropped noise.
+# A whole-line ``[… … omitted …]`` summary shape: decides whether an
+# indented line unattributed to a group — or a top-level line with no rows
+# beneath it — is an omission claim worth carrying through re-rendering
+# rather than dropped noise. The marker must BE the line: diagnostic text
+# sharing the line fails the parse open instead of being consumed with
+# the marker, and any bracket content is allowed because a bracketed path
+# heading (``[... files/omitted ...]``) is told apart by the rows that
+# follow it, not by its text.
 _GROUPED_GREP_ANY_MARKER_RE = re.compile(
-    r"[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
-)
-
-# A whole-line ``[…] … omitted …]`` marker with no indentation: the compact
-# cross-file summary the renderer emits instead of per-group headings. It
-# must carry a count and no path separators, so a bracketed heading such as
-# ``[... files/omitted ...]`` still parses as a heading instead of being
-# eaten as a summary and orphaning the rows beneath it.
-_GROUPED_GREP_MARKER_LINE_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS
-    + r"(?=[^\]］\n/\\]*\d)[^\]］\n/\\]*\bomitted\b[^\]］\n/\\]*"
-    + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
+    + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 
 def _pathish(path: str) -> bool:
@@ -246,6 +241,16 @@ class _GroupedGrepEntry:
     markers: list[tuple[int, str]] = field(default_factory=list)
 
 
+def _grouped_rows_follow(lines: list[str], start: int) -> bool:
+    """An indented match/context row appears before the next top-level line."""
+    for nxt in lines[start:]:
+        if not nxt.strip() or not nxt[:1].isspace():
+            return False
+        if _GROUPED_GREP_ROW_RE.match(nxt) is not None:
+            return True
+    return False
+
+
 def _grouped_grep_parsed(
     text: str, meta: dict[str, Any] | None = None
 ) -> list[tuple[str, str, tuple[str, str, int, str] | None]] | None:
@@ -280,7 +285,7 @@ def _grouped_grep_parsed(
     cross_markers: list[tuple[int, str]] = []
     current: _GroupedGrepEntry | None = None
     row_style = None
-    for line in lines:
+    for index, line in enumerate(lines):
         if not line.strip():
             return None
         row = _GROUPED_GREP_ROW_RE.match(line)
@@ -322,7 +327,14 @@ def _grouped_grep_parsed(
             continue
         if line.endswith(":"):
             return None
-        if _GROUPED_GREP_MARKER_LINE_RE.match(line):
+        if (
+            _GROUPED_GREP_ANY_MARKER_RE.match(line) is not None
+            and not _grouped_rows_follow(lines, index + 1)
+        ):
+            # A whole-line ``[… … omitted …]`` summary with no rows beneath
+            # it is cross-file. Bracketed text that DOES head rows — a path
+            # like ``[... files/omitted ...]`` — falls through to the heading
+            # parse instead of being eaten as a marker and orphaning them.
             cross_markers.append((len(grouped), line))
             continue
         heading = _grouped_grep_heading(line)
