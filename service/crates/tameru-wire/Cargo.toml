@@ -1,0 +1,14 @@
+[package]
+name = "tameru-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tameru Protocol v4 NDJSON wire codec: byte-transparent frames, lone-surrogate preservation, closed-schema validation, canonical JSON digests."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+bytes.workspace = true
+thiserror.workspace = true

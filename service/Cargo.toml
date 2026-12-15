@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tameru-wire",
+    "crates/tameru-store",
+    "crates/tameru-workers",
+    "crates/tameru-auth",
+    "crates/tameru-context-api",
+    "crates/tameru-gateway",
+    "crates/tameru-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/0xWhiteMage/tameru-compaction-system"
+
+[workspace.dependencies]
+tameru-wire = { version = "0.1.0", path = "crates/tameru-wire" }
+tameru-store = { version = "0.1.0", path = "crates/tameru-store" }
+tameru-workers = { version = "0.1.0", path = "crates/tameru-workers" }
+tameru-auth = { version = "0.1.0", path = "crates/tameru-auth" }
+tameru-context-api = { version = "0.1.0", path = "crates/tameru-context-api" }
+tameru-gateway = { version = "0.1.0", path = "crates/tameru-gateway" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "process", "time", "sync", "signal", "macros"] }
+axum = "0.8"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1", "http2"] }
+http-body-util = "0.1"
+futures-util = "0.3"
+tokio-stream = "0.1"
+bytes = "1"
+tower-service = "0.3"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "webpki-roots", "ring"] }
+
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+hex = "0.4"
+hmac = "0.12"
+base64 = "0.22"
+rand = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Security",
+] }
+
+libc = "0.2"

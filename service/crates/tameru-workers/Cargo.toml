@@ -1,0 +1,19 @@
+[package]
+name = "tameru-workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed Python worker pool: isolated spawn, identity handshake, per-tenant binding, poison refusal, fail-closed commit re-check."
+
+[dependencies]
+tameru-wire.workspace = true
+tameru-store.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
