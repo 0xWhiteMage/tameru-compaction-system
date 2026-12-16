@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .detectors import _AmbiguousGrepRow, _grep_parse_lines, _grouped_grep_parsed, detect_grep_lines
+from .detectors import _AmbiguousGrepRow, _grep_parse_lines, _grouped_grep_parsed, _pathish, detect_grep_lines
 from .diff import AdapterResult, GapMarker, _Matcher, _marker, _matcher_for, _plural
 
 def _inlines(gap_marker: GapMarker | None, marker: str, dropped: str) -> bool:
@@ -75,13 +75,17 @@ def adapt_grep_lines(
     # diagnostic corroborate instead of falling to generic scoring.
     query_text = query or ""
     if not declared_grep:
+        # A ``WORD:123`` status reference (``HTTP:404``) is not a located
+        # row request: only a plausible file path declares grep output.
         declared_grep = any(
             pattern.search(query_text)
             for pattern in (
-                _GREP_PATH_LINE_REF_RE,
                 _GREP_WORD_LINE_REF_RE,
                 _GREP_TOKEN_LINE_REF_RE,
             )
+        ) or any(
+            _pathish(match.group("ref"))
+            for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
         )
     grouped_meta: dict[str, Any] = {}
     grouped_parsed = _grouped_grep_parsed(
@@ -211,7 +215,9 @@ def adapt_grep_lines(
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
-        for match in pattern.finditer(query_text):
+        # Same separator normalization as the path-bound scan: ``TARGET,L18``
+        # and ``TARGET, L18`` must bind the same requested row.
+        for match in pattern.finditer(reference_query_text):
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
             if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
