@@ -1311,6 +1311,10 @@ _GREP_WORD_LINE_REF_RE = re.compile(
 _GREP_TOKEN_LINE_REF_RE = re.compile(
     r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
 )
+# A basename with this shape is itself a line-token spelling (``L18``,
+# ``L18-20``): it cannot suppress a standalone token, or ``L18 in
+# src/target.py`` would lose its line request to an unrelated ``logs/L18``.
+_GREP_TOKEN_SHAPED_NAME_RE = re.compile(r"L\d{1,10}(?:(?:[-–—]|to)\d{1,10})?")
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
@@ -1531,21 +1535,35 @@ def adapt_grep_lines(
     # and the basename, bounded by path characters so ``my-foo.py``
     # cannot impersonate ``foo.py``.
     for path in path_hits:
+        # Full-path spellings always mask tokens inside them. A basename
+        # that is itself a line-token shape (``L18``) must not suppress a
+        # standalone token — ``L18 in src/target.py`` names a line, while
+        # ``logs/L18`` still masks it through the full-path spelling.
         spellings = {
             path,
             path.replace("/", "\\"),
-            path.rsplit("/", 1)[-1],
-            path.rsplit("\\", 1)[-1],
         }
+        spellings.update(
+            s
+            for s in {path.rsplit("/", 1)[-1], path.rsplit("\\", 1)[-1]}
+            if s and not _GREP_TOKEN_SHAPED_NAME_RE.fullmatch(s)
+        )
         for spelling in spellings:
             if not spelling:
                 continue
-            span_re = re.compile(
-                r"(?<![\w./\\-])" + re.escape(spelling) + r"(?![\w.\\/-])"
-            )
-            filename_spans.extend(
-                m.span() for m in span_re.finditer(reference_query_text)
-            )
+            # Separator normalization inserts a space after each ``,``/``;``
+            # before this scan runs, so a punctuation-bearing filename only
+            # matches in its normalized spelling — ``src/jobs,L18`` arrives
+            # as ``src/jobs, L18``.
+            for variant in dict.fromkeys(
+                (spelling, re.sub(r"([,;])", r"\1 ", spelling))
+            ):
+                span_re = re.compile(
+                    r"(?<![\w./\\-])" + re.escape(variant) + r"(?![\w.\\/-])"
+                )
+                filename_spans.extend(
+                    m.span() for m in span_re.finditer(reference_query_text)
+                )
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
@@ -1554,7 +1572,10 @@ def adapt_grep_lines(
         # inside a recognized filename span is part of the name, not a
         # second line request.
         for match in pattern.finditer(reference_query_text):
-            if any(start <= match.start() < end for start, end in filename_spans):
+            if any(
+                start <= match.start(1) and match.end() <= end
+                for start, end in filename_spans
+            ):
                 continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
