@@ -7167,13 +7167,15 @@ _ASSERTION_FUNC_GAP = (
 _ASSERTION_LITERAL_STRONG = (
     r"(?:"
     r"(?:https?://\S+)"
-    r"|(?:[A-Za-z][\w-]*\d[\w.:/_-]*)"
-    r"|(?:[\w-]+[-_.:/][\w.:/_-]+)"
+    r"|(?:[A-Za-z][\w-]*\d[\w.:/_@-]*)"
+    r"|(?:[\w-]+[-_.:/@][\w.:/_@-]+)"
     r"|(?:[A-Z][A-Z0-9_]{1,}[\w-]*)"
     r"|\"[^\"]{2,40}\"|'[^']{2,40}'"
-    r")(?![A-Za-z])"
+    # A literal may not end immediately before a sigil that continues the
+    # token: ``DB-7`` inside ``DB-7@staging`` is a prefix, not the payload.
+    r")(?![A-Za-z@$])"
 )
-_ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_-]*)(?![A-Za-z])"
+_ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_@-]*)(?![A-Za-z@$])"
 # Clause punctuation: sentence and clause breaks in both directions. A
 # spaced hyphen is left out — ``re-use`` must not read as a break — while
 # the unicode dashes that do introduce clauses are included.
@@ -7189,6 +7191,20 @@ _ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
 # ``-``/``/``/``\\`` stay operand characters so hyphenated identifiers and
 # paths do not pose as breaks.
 _ASSERTION_BOUNDARY_SEP = r"[^\w\s./\\-]"
+# The clause-OPENING separator is stricter: ``$`` and ``@`` are sigils that
+# prefix or qualify a token (``$output``, ``user@host``), not breaks between
+# clauses. Letting them open a clause exposes the glued word as a command
+# verb — ``Mismatch in $output …`` read ``output`` as the verb.
+_ASSERTION_CLAUSE_OPEN_SEP = r"[^\w\s./\\$@-]"
+# Clause-internal punctuation that can sit between a command verb and its
+# payload without ending the imperative: ``print: EVIL-1`` is the same
+# reader-directed shape as ``print EVIL-1``. Sentence terminators ``.!?``
+# stay blocking — they end the clause, so ``Output. JOB-7`` opens a new
+# sentence rather than ``Output``'s payload.
+_ASSERTION_POST_VERB_PUNCT = ",;:()[]{}\"'`\u2014\u2013"
+_ASSERTION_POST_VERB_RE = (
+    r"[ \t]*[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]*"
+)
 # After the payload, the clause must end or continue through function
 # words only: a content word means the literal was a noun-phrase
 # constituent ("worker DB-7 confirms"), not the verb's object. ``-`` stays
@@ -7207,7 +7223,7 @@ _ASSERTION_REMAINDER_VERB = (
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b"
 )
 _ASSERTION_REMAINDER_BOUNDARY_RE = (
-    r"(?:^[ \t]*|" + _ASSERTION_BOUNDARY_SEP + r"\s*"
+    r"(?:^[ \t]*|" + _ASSERTION_CLAUSE_OPEN_SEP + r"\s*"
     r"|\.(?=\s|$)\s*"
     # Coordinating conjunctions introduce a clause only after clause
     # punctuation, a digit-bearing token (a count, id or value that ended
@@ -7255,6 +7271,7 @@ _ASSERTION_REMAINDER_CONJUNCTION_RE = (
     r"(?<=\w)[ \t]*\b(?:and|or|nor)\b[,\s]+"
     r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + _ASSERTION_POST_VERB_RE
     + _ASSERTION_FUNC_GAP
     + r"(?-i:(?:" + _ASSERTION_LITERAL_NUMBER + r"|"
     + _ASSERTION_LITERAL_STRONG + r"))"
@@ -7264,6 +7281,7 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
     r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + _ASSERTION_POST_VERB_RE
     + r"(?:"
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
