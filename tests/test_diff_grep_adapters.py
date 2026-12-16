@@ -2369,3 +2369,63 @@ def test_quoted_and_multword_yaml_keys_do_not_pool_diagnostic_evidence():
     meta_g = {}
     assert _grouped_grep_parsed(grouped, meta_g) is None
     assert meta_g.get("diagnostic") is True
+
+
+def test_basename_line_token_does_not_mask_standalone_request():
+    # ``L18 in src/target.py`` names a line: an unrelated ``logs/L18``
+    # result must not let its basename suppress the standalone token —
+    # the ambiguity guard then preserves the original instead of
+    # cap-sampling away the requested row.
+    rows = "\n".join(f"  L{i}: body text row {i} needle" for i in range(1, 31))
+    other = rows.replace("needle", "zzz")
+    text = "src/target.py  (30 matches)\n" + rows + "\nlogs/L18  (30 matches)\n" + other
+    res = adapt_grep_lines(text, "L18 in src/target.py")
+    assert res is not None
+    assert res.preserve_input
+    assert "row 18" in res.text
+
+    # The full-path spelling still masks the token inside ``logs/L18``
+    # itself: ``show logs/L18`` keeps the file's orientation sample.
+    res2 = adapt_grep_lines(text, "show logs/L18")
+    assert res2 is not None
+    assert not res2.preserve_input
+
+
+def test_quoted_punctuation_filename_keeps_orientation_sample():
+    # ``inspect `src/jobs,L18` `` requests the file's opening sample: the
+    # comma-normalized query spelling must still find the filename span,
+    # so the ``L18`` inside the name cannot bind as a line request. A
+    # semicolon-bearing name behaves the same, while a quoted ``L18,L3``
+    # list still binds both rows.
+    rows = "\n".join(f"  L{i}: body text row {i} needle" for i in range(1, 31))
+    for name in ("src/jobs,L18", "src/jobs;L18"):
+        text = name + "  (30 matches)\n" + rows
+        res = adapt_grep_lines(text, f"inspect `{name}`")
+        assert res is not None, name
+        assert "row 1" in res.text or "L1:" in res.text, name
+        singled = [
+            line for line in res.text.splitlines()
+            if "row 18" in line and "omitted" not in line
+        ]
+        assert not singled or len(singled) > 1, (name, singled)
+
+    text2 = "src/core.py  (30 matches)\n" + rows
+    res2 = adapt_grep_lines(text2, "show `L18,L3` in src/core.py")
+    assert res2 is not None
+    kept = [line for line in res2.text.splitlines() if "row 18" in line or "row 3" in line]
+    assert any("row 18" in line for line in kept)
+    assert any("row 3" in line for line in kept)
+
+
+def test_word_line_ref_survives_filename_shaped_word():
+    # ``show lines 18-20 in docs/lines`` must bind rows 18-20: the word
+    # ``lines`` inside the request is a filename-shaped span candidate,
+    # but the numeric reference through its end does not lie inside that
+    # span, so it stays a live line request instead of dropping to the
+    # opening sample.
+    rows = "\n".join(f"  L{i}: body text row {i} needle" for i in range(1, 31))
+    text = "docs/lines  (30 matches)\n" + rows
+    res = adapt_grep_lines(text, "show lines 18-20 in docs/lines")
+    assert res is not None
+    assert "row 18" in res.text
+    assert "row 20" in res.text
