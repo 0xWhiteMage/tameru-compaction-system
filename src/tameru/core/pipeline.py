@@ -41,8 +41,6 @@ from ..agent_formats import (
     _env_is_sensitive,
     _env_match,
     _grep_parse_line,
-    _GROUPED_GREP_ANY_MARKER_RE,
-    _GROUPED_GREP_BARE_MARKER_RE,
     _GROUPED_GREP_ROW_RE,
     apply_agent_adapters,
     detect_grep_lines,
@@ -51,6 +49,10 @@ from ..agent_formats import (
     is_numbered_code,
     preprocess_test_output,
     rejects_table,
+)
+from ..formats.detectors import (
+    _GROUPED_GREP_ANY_MARKER_RE,
+    _GROUPED_GREP_BARE_MARKER_RE,
 )
 from ..analysis.fingerprints import (
     _BRACKET_DENORM,
