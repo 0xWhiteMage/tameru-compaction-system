@@ -48,6 +48,7 @@ def adapt_grep_lines(
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
     protected_lines: tuple[str, ...] = (),
+    declared_grep: bool = False,
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
     ``  L<line>: <text>`` for the kept matches. Matches and context rows
@@ -68,8 +69,24 @@ def adapt_grep_lines(
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
+    # Explicit grep evidence for the diagnostic lookahead: a declared
+    # format hint, or a query that names a file:line / line range — the
+    # caller is asking for located rows, so bare ``N:`` rows behind a
+    # diagnostic corroborate instead of falling to generic scoring.
+    query_text = query or ""
+    if not declared_grep:
+        declared_grep = any(
+            pattern.search(query_text)
+            for pattern in (
+                _GREP_PATH_LINE_REF_RE,
+                _GREP_WORD_LINE_REF_RE,
+                _GREP_TOKEN_LINE_REF_RE,
+            )
+        )
     grouped_meta: dict[str, Any] = {}
-    grouped_parsed = _grouped_grep_parsed(text, grouped_meta)
+    grouped_parsed = _grouped_grep_parsed(
+        text, grouped_meta, declared_grep=declared_grep
+    )
     if grouped_parsed is None and grouped_meta.get("diagnostic"):
         return AdapterResult(
             "grep", text, reason="grouped diagnostics; unchanged", preserve_input=True

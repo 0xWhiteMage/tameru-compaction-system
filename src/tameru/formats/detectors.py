@@ -256,31 +256,49 @@ class _GroupedGrepEntry:
 
 
 def _grouped_rows_follow(
-    lines: list[str], start: int, *, bare_ok: bool = True
+    lines: list[str],
+    start: int,
+    *,
+    bare_ok: bool = True,
+    declared_grep: bool = False,
+    min_rows: int = 1,
 ) -> bool:
-    """An indented match/context row appears before the next top-level line.
+    """Corroborating match/context rows appear in the input ahead.
 
-    ``bare_ok=False`` accepts only explicit ``L<N>`` rows: a bare ``N:``
-    line under an uncounted path heading is indistinguishable from a YAML
-    numeric key, so it cannot by itself prove numbered grep output. Bare
-    rows still count when the heading's ``(N matches)`` count corroborates
-    them — callers pass ``bare_ok`` from that declared count."""
+    ``min_rows == 1`` (default) keeps the original contract: an indented
+    row-shaped line before the next top-level line. Explicit ``L<N>`` rows
+    and ``N-`` context rows always corroborate — a YAML numeric key has the
+    ``N:`` shape, not those. Bare ``N:`` rows corroborate only when
+    ``bare_ok`` (the heading's ``(N matches)`` count) or ``declared_grep``
+    (the caller identified the payload as grep output) says they are match
+    rows rather than YAML keys.
+
+    ``min_rows > 1`` counts corroborating rows across the rest of the
+    input instead of stopping at the next top-level line: under an
+    uncounted heading a lone ``L1:`` YAML key must not by itself prove
+    numbered grep output, so the evidence bar matches the grouped
+    parser's own minimum-row requirement."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
+    corroborates_bare = bare_ok or declared_grep
+    seen = 0
     for index in range(start, len(lines)):
         nxt = lines[index]
-        if not nxt.strip() or not nxt[:1].isspace():
+        row = _GROUPED_GREP_ROW_RE.match(nxt) if nxt.strip() else None
+        if row is not None:
+            explicit = row.group(0).lstrip().startswith("L")
+            if explicit or row.group(2) == "-" or corroborates_bare:
+                seen += 1
+                if seen >= min_rows:
+                    return True
+            continue
+        if min_rows == 1 and (not nxt.strip() or not nxt[:1].isspace()):
             return False
-        row = _GROUPED_GREP_ROW_RE.match(nxt)
-        if row is not None and (
-            bare_ok or row.group(0).lstrip().startswith("L")
-        ):
-            return True
     return False
 
 
 def _grouped_grep_parsed(
-    text: str, meta: dict[str, Any] | None = None
+    text: str, meta: dict[str, Any] | None = None, *, declared_grep: bool = False
 ) -> list[tuple[str, str, tuple[str, str, int, str] | None]] | None:
     """Canonical ``path:N:text`` lines, original rows, and direct parses for path-grouped
     grep output. The heading already names each row's file, so the parse is exact — the
@@ -343,20 +361,33 @@ def _grouped_grep_parsed(
             # verbatim preservation — is the honest fallback there. A
             # diagnostic ahead of a group's first row still flags: those
             # rows exist, the parse just cannot reach them. Bare ``N:``
-            # rows ahead only corroborate under a counted heading — under
-            # an uncounted path they are indistinguishable from YAML
-            # numeric keys, so explicit ``L<N>`` rows are required there.
+            # rows ahead corroborate under a counted heading or when the
+            # caller declares grep output — under an uncounted path they
+            # are indistinguishable from YAML numeric keys, so unhinted
+            # input needs the parser's minimum-row evidence instead: a
+            # lone ``L1:`` key must not pin the whole document.
             if not (
                 _GROUPED_GREP_ANY_MARKER_RE.search(line)
                 or _GROUPED_GREP_BARE_MARKER_RE.match(line)
             ):
-                if meta is not None and grouped and (
-                    any(entry.rows for entry in grouped)
-                    or _grouped_rows_follow(
-                        lines, index + 1, bare_ok=grouped[-1].declared is not None
+                if meta is not None and grouped:
+                    bare_corroborates = (
+                        grouped[-1].declared is not None or declared_grep
                     )
-                ):
-                    meta["diagnostic"] = True
+                    if any(entry.rows for entry in grouped) or (
+                        _grouped_rows_follow(
+                            lines,
+                            index + 1,
+                            bare_ok=bare_corroborates,
+                            declared_grep=declared_grep,
+                            min_rows=(
+                                1
+                                if bare_corroborates
+                                else _GROUPED_GREP_MIN_ROWS
+                            ),
+                        )
+                    ):
+                        meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
             # heading's ``(N matches)`` is still owed; a marker past that

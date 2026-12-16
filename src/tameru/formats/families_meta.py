@@ -1642,7 +1642,13 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
+        result = adapt_grep_lines(
+            text,
+            query,
+            gap_marker=gap_marker,
+            protected_lines=protected_lines,
+            declared_grep=hint == "grep",
+        )
     if result is None:
         return text, None
     if len(result.text) >= len(text):
