@@ -1709,3 +1709,45 @@ def test_shared_run_marker_is_top_level_and_survives_refeed():
     result = compress_context(res.text, "src/a.py:1", ccr=False, citations=False)
     assert shared in result.compressed_text
     assert "[… 6 matches omitted …]" in result.compressed_text
+
+
+def test_grouped_parser_ignores_yaml_numeric_keys_for_diagnostic():
+    # ``rg --heading --no-line-number`` prints a path heading over raw
+    # source lines. A YAML mapping's numeric keys (``100:``) match the
+    # bare ``N:`` row shape, so under an UNCOUNTED heading they cannot by
+    # themselves prove numbered grep output — flagging the diagnostic
+    # would preserve the whole extract verbatim instead of compressing.
+    # Explicit ``L<N>`` rows still corroborate, as do bare rows under a
+    # counted ``(N matches)`` heading.
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: result for API\n"
+        "  100: API compile\n"
+        "  200: API deploy\n"
+        "  300: API rollback\n"
+        "  400: API status\n"
+        "  500: API health\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+
+    # Control 1: explicit L rows under the same uncounted heading DO flag.
+    lrows = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit" for i in range(1, 19))
+    )
+    meta_l = {}
+    assert _grouped_grep_parsed(lrows, meta_l) is None
+    assert meta_l.get("diagnostic") is True
+
+    # Control 2: bare N: rows under a COUNTED heading corroborate too.
+    counted = (
+        "src/two.py  (6 matches)\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit" for i in range(1, 7))
+    )
+    meta_c = {}
+    assert _grouped_grep_parsed(counted, meta_c) is None
+    assert meta_c.get("diagnostic") is True
