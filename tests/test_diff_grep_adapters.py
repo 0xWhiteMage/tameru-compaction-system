@@ -1840,3 +1840,114 @@ def test_sparse_strip_keeps_heading_with_a_leading_ascii_marker():
     alpha2 = second.compressed_text.index("L101: checkout alpha one kept")
     beta2 = second.compressed_text.index("L101: checkout beta one kept")
     assert api2 < alpha2 < worker2 < beta2
+
+
+def test_status_like_query_does_not_declare_grep_for_diagnostic():
+    # ``HTTP:404`` is a status reference, not a file:line request: it must
+    # not set ``declared_grep``, or one ``L1:`` YAML key behind an indented
+    # diagnostic would preserve the whole extract verbatim. A plausible
+    # file path still declares grep output.
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: API operation details for the primary endpoint\n"
+        "  L1: API primary endpoint\n"
+        "  HTTP:404 upstream timeout on primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(2, 30)
+        )
+    )
+    assert adapt_grep_lines(yamlish, "HTTP:404") is None
+    kept, info = apply_agent_adapters(yamlish, "HTTP:404")
+    assert kept == yamlish and info is None
+    filler = "\n".join(f"routine build line {i} ok" for i in range(400))
+    doc = f"{filler}\n{yamlish}\n{filler}"
+    result = compress_context(doc, "HTTP:404", ccr=False, citations=False)
+    assert result.compressed_text != doc
+
+    # Positive control: ``src/core.py:20`` names a plausible file:line and
+    # still declares grep, so the diagnostic extract is preserved.
+    res = adapt_grep_lines(yamlish, "src/core.py:20")
+    assert res is not None and res.preserve_input and res.text == yamlish
+
+
+def test_scattered_l_keys_across_sections_do_not_flag_diagnostic():
+    # The minimum-row evidence scan stays inside the current group: ``L<N>:``
+    # keys scattered across blank-line and heading boundaries are unrelated
+    # YAML sections, not one body of numbered grep rows.
+    scattered = (
+        "docs/guide.yaml\n"
+        "  section_a:\n"
+        "    L1: alpha note\n"
+        "\n"
+        "other/file.txt\n"
+        "  section_b:\n"
+        "    L2: beta note\n"
+        "\n"
+        "third/doc.md\n"
+        "  section_c:\n"
+        "    L3: gamma note\n"
+        "    L4: delta note\n"
+        "    L5: eps note\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(scattered, meta) is None
+    assert "diagnostic" not in meta
+    assert adapt_grep_lines(scattered, "needle") is None
+
+    # Positive control: the same keys contiguous inside one group still
+    # meet the minimum-row bar and flag the diagnostic.
+    grouped = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 8))
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grouped, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
+def test_comma_separated_token_line_reference_binds():
+    # ``TARGET,L18`` and ``TARGET, L18`` are the same request: the unbound
+    # line-reference scan reads the separator-normalized query, so a comma
+    # with no following space cannot silently drop the named row.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    tight = adapt_grep_lines(text, "target.py,L18", gap_marker=None)
+    spaced = adapt_grep_lines(text, "target.py, L18", gap_marker=None)
+    assert tight is not None and spaced is not None
+    assert tight.text == spaced.text
+    assert "L18: alpha beta row 18" in tight.text
+    assert "L19: alpha beta row 19" not in tight.text
+
+
+def test_sparse_strip_keeps_heading_with_a_checkbox_marker():
+    # The artifact grammar allows a task-list checkbox before an elision
+    # marker (``[x] [… … omitted …]``). The grouped-marker predicate must
+    # read the same whole-line grammar: otherwise the heading lookahead
+    # stops at the marker, the heading is stripped as noise, and the kept
+    # ``L<N>:`` rows are orphaned from their file.
+    rows = []
+    for path, tag in (("logs/api.log", "alpha"), ("logs/worker.log", "beta")):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  [x] [... 22 of 900 chars omitted ...]")
+        rows.append(f"  L101: checkout {tag} one kept")
+        rows.append(f"  L102: checkout {tag} two kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    doc = "\n".join(rows) + "\n" + filler
+    first = compress_context(doc, "checkout", ccr=False, citations=False)
+    assert not first.fail_open
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in first.compressed_text
+    assert first.compressed_text.count("[x] [... 22 of 900 chars omitted ...]") == 2
+    api = first.compressed_text.index("logs/api.log  (30 matches)")
+    worker = first.compressed_text.index("logs/worker.log  (30 matches)")
+    alpha = first.compressed_text.index("L101: checkout alpha one kept")
+    beta = first.compressed_text.index("L101: checkout beta one kept")
+    assert api < alpha < worker < beta
+    second = compress_context(first.compressed_text, "checkout", ccr=False, citations=False)
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in second.compressed_text
+    assert second.compressed_text.count("[x] [... 22 of 900 chars omitted ...]") == 2
