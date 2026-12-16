@@ -642,22 +642,39 @@ def _grouped_rows_follow(
     matches the grouped parser's own minimum-row requirement. The count
     never crosses the current group — a blank line or a top-level line
     (the next heading or section) ends the run, so scattered ``L<N>:``
-    keys in unrelated YAML sections cannot pool into one evidence body."""
+    keys in unrelated YAML sections cannot pool into one evidence body.
+    Inside the group the same bound applies per run: prose and diagnostic
+    lines are tolerated before the first numbered row, but once rows
+    begin, an indented non-row structural line (a nested YAML section
+    key) ends that run so keys across nested sections cannot pool
+    either. Omission markers are canonical group content — they neither
+    count nor break a run."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
     seen = 0
+    rows_begun = False
     for index in range(start, len(lines)):
         nxt = lines[index]
         if not nxt.strip() or not nxt[:1].isspace():
             return False
+        if (
+            _GROUPED_GREP_ANY_MARKER_RE.match(nxt) is not None
+            or _GROUPED_GREP_BARE_MARKER_RE.match(nxt) is not None
+        ):
+            continue
         row = _GROUPED_GREP_ROW_RE.match(nxt)
         if row is not None:
+            rows_begun = True
             explicit = row.group(0).lstrip().startswith("L")
             if explicit or row.group(2) == "-" or corroborates_bare:
                 seen += 1
                 if seen >= min_rows:
                     return True
+            continue
+        if rows_begun:
+            seen = 0
+            rows_begun = False
     return False
 
 

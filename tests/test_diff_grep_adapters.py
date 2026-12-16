@@ -2003,6 +2003,45 @@ def test_scattered_l_keys_across_sections_do_not_flag_diagnostic():
     assert meta_g.get("diagnostic") is True
 
 
+def test_scattered_l_keys_across_nested_sections_do_not_flag_diagnostic():
+    # Indented non-row lines are structural, not transparent: once numbered
+    # rows begin, a nested YAML section key ends the corroborating run, so
+    # ``L<N>`` keys scattered across nested sections cannot pool into the
+    # minimum-row bar. Blank/top-level boundaries already bounded the scan;
+    # same-group nesting leaked.
+    scattered = (
+        "config/status.yaml\n"
+        "  section_a:\n"
+        "    L1: alpha key\n"
+        "  section_b:\n"
+        "    L2: beta key\n"
+        "    deeper:\n"
+        "      L3: gamma key\n"
+        "  section_c:\n"
+        "    L4: delta key\n"
+        "    L5: eps key\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(scattered, meta) is None
+    assert "diagnostic" not in meta
+    assert adapt_grep_lines(scattered, "needle") is None
+
+    # Positive control: a contiguous numbered run behind a diagnostic still
+    # meets the bar — and an omission marker between rows is canonical
+    # group content that neither counts nor breaks the run.
+    grouped = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "  [… 2 matches omitted …]\n"
+        "  L3: FIXME hit a3\n  L4: FIXME hit a4\n  L5: FIXME hit a5\n"
+        "  L6: FIXME hit a6\n"
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grouped, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
 def test_extensionless_basename_line_ref_declares_grep_for_diagnostic():
     # ``Makefile:73-76`` names ``src/Makefile``'s rows even though the
     # basename alone is not path-shaped: when it resolves to exactly one
