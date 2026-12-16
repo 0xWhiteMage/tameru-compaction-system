@@ -476,7 +476,10 @@ class TestGrep:
         assert "L19- context row" in result.text
         assert "L20- context row" in result.text
 
-    def test_ambiguous_file_line_comparison_fails_open_to_generic_extraction(self):
+    def test_ambiguous_file_line_comparison_preserves_the_input(self):
+        # Two files hit the query words, so `line 10`/`line 20` cannot be
+        # bound to one path: the adapter declines with preservation rather
+        # than letting generic scoring drop rows the query named.
         rows = []
         for path in ("src/auth.py", "src/cache.py"):
             rows.append(path)
@@ -484,11 +487,12 @@ class TestGrep:
                 rows.append(f"  {line_no}: alpha beta")
         text = "\n".join(rows)
         query = "compare src/auth.py line 10 with src/cache.py line 20"
-        assert adapt_grep_lines(text, query, gap_marker=None).text == text
+        adapter = adapt_grep_lines(text, query, gap_marker=None)
+        assert adapter.text == text
+        assert adapter.preserve_input
         result = compress_context(text, query, ccr=False, citations=False)
-        assert result.receipt.get("adapter") is None
-        assert "  10: alpha beta" in result.compressed_text
-        assert "  20: alpha beta" in result.compressed_text
+        assert result.fail_open
+        assert result.compressed_text == text
 
     def test_saturated_grouped_hits_keep_every_matching_file_heading(self):
         rows = []
@@ -1948,3 +1952,84 @@ def test_scattered_l_keys_across_sections_do_not_flag_diagnostic():
     meta_g = {}
     assert _grouped_grep_parsed(grouped, meta_g) is None
     assert meta_g.get("diagnostic") is True
+
+
+def test_extensionless_basename_line_ref_declares_grep_for_diagnostic():
+    # ``Makefile:73-76`` names ``src/Makefile``'s rows even though the
+    # basename alone is not path-shaped: when it resolves to exactly one
+    # grouped heading the query still declares grep output, so bare rows
+    # behind a diagnostic corroborate instead of falling to generic
+    # scoring. A basename matching several headings is ambiguous and
+    # declares nothing, and a status-like ``HTTP:404`` still cannot.
+    text = (
+        "src/Makefile\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit m{i}" for i in range(70, 80))
+    )
+    res = adapt_grep_lines(text, "Makefile:73-76")
+    assert res is not None and res.preserve_input and res.text == text
+    two = (
+        text
+        + "\nbuild/Makefile\n"
+        + "\n".join(f"  {i}: FIXME hit b{i}" for i in range(70, 80))
+    )
+    res2 = adapt_grep_lines(two, "Makefile:73-76")
+    assert res2 is None or not res2.preserve_input
+    res3 = adapt_grep_lines(text, "HTTP:404")
+    assert res3 is None or not res3.preserve_input
+
+
+def test_comma_separated_path_line_ref_declares_grep_for_diagnostic():
+    # ``HTTP:404,src/core.py:10`` binds the same located-row evidence as
+    # the spaced form: the declaration scan reads the normalized query,
+    # so a tight separator cannot hide the file:line request.
+    text = (
+        "src/core.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit c{i}" for i in range(1, 12))
+    )
+    res = adapt_grep_lines(text, "HTTP:404,src/core.py:10")
+    assert res is not None and res.preserve_input and res.text == text
+
+
+def test_paren_grouped_token_line_refs_bind():
+    # ``target.py (L3,L18)`` requests both rows: an opening paren or
+    # bracket is a valid token-ref boundary, same as whitespace.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "target.py (L3,L18)", gap_marker=None)
+    assert res is not None
+    assert "L3: alpha beta row 3" in res.text
+    assert "L18: alpha beta row 18" in res.text
+    assert "L19: alpha beta row 19" not in res.text
+
+
+def test_ambiguous_unbound_line_ref_preserves_input():
+    # Several files hit plus an unbound ``L<N>`` request cannot be
+    # resolved to one source: the adapter preserves the input verbatim
+    # rather than letting generic scoring drop the named rows.
+    rows = []
+    for path, tag in (("src/a.py", "aa"), ("src/b.py", "bb")):
+        rows.append(f"{path}  (30 matches)")
+        rows += [f"  L{i}: {tag} row {i} needle" for i in range(1, 31)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/a.py:10,src/b.py:20,L82")
+    assert res is not None and res.preserve_input and res.text == text
+
+
+def test_filename_with_token_suffix_keeps_orientation_sample():
+    # A query that IS a file name containing ``L18`` (``src/jobs,L18``)
+    # requests the file's orientation sample, not line 18 of it:
+    # separator normalization must not read the name's own suffix as a
+    # line request and narrow the keep-set to that one row.
+    rows = ["src/jobs,L18  (30 matches)"] + [
+        f"  L{i}: job row {i} needle" for i in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/jobs,L18", gap_marker=None)
+    assert res is not None
+    assert "job row 1 needle" in res.text
+    assert "job row 8 needle" in res.text
+    assert "job row 18 needle" not in res.text
