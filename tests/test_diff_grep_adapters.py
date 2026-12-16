@@ -1785,3 +1785,67 @@ def test_recompacted_context_only_group_preserves_path_and_count():
     assert result.compressed_text == text
     assert "src/context.py  (12 matches)" in result.compressed_text
     assert "[… 12 matches omitted …]" in result.compressed_text
+
+
+def test_single_l_key_does_not_flag_diagnostic_under_uncounted_heading():
+    # ``rg --heading --no-line-number`` over a YAML file prints the path
+    # heading then raw source lines. One literal ``L1:`` key is not enough
+    # evidence of numbered grep output: the diagnostic lookahead must meet
+    # the grouped parser's minimum-row bar before preserving verbatim.
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: API operation details for the primary endpoint\n"
+        "  L1: API primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(2, 30)
+        )
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+    result = compress_context(yamlish, "primary endpoint", ccr=False, citations=False)
+    assert result.compressed_text != yamlish
+
+    # Positive control: a diagnostic ahead of a real numbered run still
+    # flags — explicit ``L<N>`` rows meet the minimum-row evidence bar.
+    grepish = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 19))
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grepish, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
+def test_declared_grep_lets_bare_rows_corroborate_after_diagnostic():
+    # With the format declared (content hint or a file:line query), bare
+    # ``N:`` rows behind a leading diagnostic are grep evidence: the
+    # adapter preserves the extract so the requested row survives.
+    text = (
+        "src/core.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit a{i}" for i in range(1, 31))
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta, declared_grep=True) is None
+    assert meta.get("diagnostic") is True
+    # Unhinted, the same bare rows stay ambiguous with YAML keys.
+    meta_u = {}
+    assert _grouped_grep_parsed(text, meta_u) is None
+    assert "diagnostic" not in meta_u
+    res = adapt_grep_lines(text, "src/core.py:20", declared_grep=True)
+    assert res is not None and res.preserve_input and res.text == text
+    kept, info = apply_agent_adapters(text, "src/core.py:20", hint="grep")
+    assert kept == text and info is not None and info["preserved"] is True
+    # A bare ``N-`` context row corroborates even unhinted: it has no
+    # YAML numeric-key shape.
+    ctx = (
+        "src/two.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}- context row {i}" for i in range(1, 8))
+    )
+    meta_c = {}
+    assert _grouped_grep_parsed(ctx, meta_c) is None
+    assert meta_c.get("diagnostic") is True
