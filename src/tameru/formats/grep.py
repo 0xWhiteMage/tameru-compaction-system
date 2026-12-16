@@ -49,12 +49,19 @@ _GREP_TOKEN_SHAPED_NAME_RE = re.compile(r"L\d{1,10}(?:(?:[-–—]|to)\d{1,10})?
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
     ref = reference.strip("'\"`(),;[]<>").casefold()
     candidate = path.casefold()
-    return bool(ref) and (
-        ref == candidate
-        or candidate.endswith("/" + ref)
-        or candidate.endswith("\\" + ref)
-        or ref.endswith("/" + candidate)
-        or ref.endswith("\\" + candidate)
+    # A spaced reference is prose (``show line 90 in ./src/x.py``), not a
+    # bare file-name alias: its trailing ``/src/x.py`` must not swallow the
+    # line request the prose carries.
+    return (
+        bool(ref)
+        and not any(ch.isspace() for ch in ref)
+        and (
+            ref == candidate
+            or candidate.endswith("/" + ref)
+            or candidate.endswith("\\" + ref)
+            or ref.endswith("/" + candidate)
+            or ref.endswith("\\" + candidate)
+        )
     )
 
 
