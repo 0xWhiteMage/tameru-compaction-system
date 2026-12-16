@@ -1228,8 +1228,52 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
 )
+
+
+def _grep_path_alias_matches(reference: str, path: str) -> bool:
+    ref = reference.strip("'\"`(),;[]<>").casefold()
+    candidate = path.casefold()
+    return bool(ref) and (
+        ref == candidate
+        or candidate.endswith("/" + ref)
+        or candidate.endswith("\\" + ref)
+        or ref.endswith("/" + candidate)
+        or ref.endswith("\\" + candidate)
+    )
+
+
+def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
+    """An extensionless ``NAME:line`` reference (``Makefile:73``) still
+    declares grep output when the name resolves to exactly one grouped
+    heading — ``src/Makefile`` heads the rows the query asks for. The
+    spelling alone is not path-shaped (``HTTP:404`` must not declare), so
+    the evidence is the output's own headings, matched with the same alias
+    rule the row selection uses; ambiguous or absent aliases declare
+    nothing."""
+    refs = [
+        match.group("ref")
+        for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+        if not _pathish(match.group("ref"))
+    ]
+    if not refs:
+        return False
+    headings: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line[:1].isspace() or line.endswith(":"):
+            continue
+        heading = _grouped_grep_heading(line)
+        if heading is not None:
+            headings.append(heading[0])
+    for ref in refs:
+        exact = [h for h in headings if h == ref]
+        candidates = exact or [
+            h for h in headings if _grep_path_alias_matches(ref, h)
+        ]
+        if len(candidates) == 1:
+            return True
+    return False
 
 
 def adapt_grep_lines(
@@ -1264,18 +1308,27 @@ def adapt_grep_lines(
     # caller is asking for located rows, so bare ``N:`` rows behind a
     # diagnostic corroborate instead of falling to generic scoring.
     query_text = query or ""
+    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
     if not declared_grep:
         # A ``WORD:123`` status reference (``HTTP:404``) is not a located
-        # row request: only a plausible file path declares grep output.
-        declared_grep = any(
-            pattern.search(query_text)
-            for pattern in (
-                _GREP_WORD_LINE_REF_RE,
-                _GREP_TOKEN_LINE_REF_RE,
+        # row request: only a plausible file path — or an extensionless
+        # name that resolves to exactly one grouped heading — declares
+        # grep output. The scan reads the separator-normalized query so
+        # ``HTTP:404,src/core.py:20`` binds the same refs as the spaced
+        # form.
+        declared_grep = (
+            any(
+                pattern.search(reference_query_text)
+                for pattern in (
+                    _GREP_WORD_LINE_REF_RE,
+                    _GREP_TOKEN_LINE_REF_RE,
+                )
             )
-        ) or any(
-            _pathish(match.group("ref"))
-            for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
+            or any(
+                _pathish(match.group("ref"))
+                for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+            )
+            or _grep_query_declares_output(text, reference_query_text)
         )
     grouped_meta: dict = {}
     grouped_parsed = _grouped_grep_parsed(
@@ -1365,17 +1418,6 @@ def adapt_grep_lines(
         if first <= last:
             line_refs.setdefault(path, []).append((first, last))
 
-    def path_alias_matches(reference: str, path: str) -> bool:
-        ref = reference.strip("'\"`(),;[]<>").casefold()
-        candidate = path.casefold()
-        return bool(ref) and (
-            ref == candidate
-            or candidate.endswith("/" + ref)
-            or candidate.endswith("\\" + ref)
-            or ref.endswith("/" + candidate)
-            or ref.endswith("\\" + candidate)
-        )
-
     def line_ref_paths(reference: str) -> list[str]:
         # Exact path equality settles the reference before any alias guess:
         # `src/auth.py` is `src/auth.py` even when `nested/src/auth.py` is
@@ -1386,11 +1428,11 @@ def adapt_grep_lines(
         exact = [path for path in per_file if path == ref]
         if exact:
             return exact
-        aliased = [path for path in per_file if path_alias_matches(reference, path)]
+        aliased = [
+            path for path in per_file if _grep_path_alias_matches(reference, path)
+        ]
         return aliased if len(aliased) == 1 else []
 
-    query_text = query or ""
-    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
     for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
@@ -1411,8 +1453,14 @@ def adapt_grep_lines(
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
         if len(path_hits) > 1:
-            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
-        if len(path_hits) == 1:
+            return AdapterResult(
+                "grep", text, reason="ambiguous line reference; unchanged", preserve_input=True
+            )
+        # A query that IS a file name (``src/jobs,L18``) requests the
+        # file's orientation sample, not line 18 of it: separator
+        # normalization must not read the name's own ``L18`` suffix as a
+        # line request.
+        if len(path_hits) == 1 and not _grep_path_alias_matches(query_text, path_hits[0]):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
