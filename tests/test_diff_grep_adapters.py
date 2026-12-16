@@ -1668,3 +1668,186 @@ def test_prior_cross_marker_stays_between_deferred_groups():
     marker = res.text.index("[… 6 matches omitted …]")
     m2 = res.text.index("src/miss2.py")
     assert m1 < marker < m2
+
+
+def test_grouped_parser_flags_diagnostic_before_first_row():
+    # An indented diagnostic BEFORE a group's first numbered row used to
+    # leave ``meta["diagnostic"]`` unset — no group had rows yet — so the
+    # adapter declined to generic scoring, which can drop the exact
+    # ``path:line`` rows the query named.
+    from tameru.formats.detectors import _grouped_grep_parsed
+
+    rows_a = "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 19))
+    rows_b = "\n".join(f"  L{i}: FIXME hit b{i}" for i in range(1, 7))
+    text = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        f"{rows_a}\n"
+        "src/two.py  (6 matches)\n"
+        f"{rows_b}"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "src/one.py:10-12")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
+
+
+def test_prior_marker_survives_context_only_deferred_group():
+    # A deferred no-hit file whose visible rows are all context (``L<n>-``)
+    # contributes zero match rows to the run, but its carried prior
+    # omission is still owed: ``flush_cross`` must emit the group instead
+    # of resetting the run, or recompaction loses the omission claim and
+    # the file's declared total. No ``[… 0 matches omitted …]`` marker may
+    # be written — that would be a false claim.
+    text = (
+        "src/a.py  (5 matches)\n"
+        "  L1- ctx a1\n  L2- ctx a2\n  L3- ctx a3\n  L4- ctx a4\n  L5- ctx a5\n"
+        "  [… 5 matches omitted …]\n"
+        "src/b.py  (3 matches)\n"
+        "  L1: needle b1\n  L2: needle b2\n  L3: needle b3\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=10)
+    assert res is not None
+    assert "src/a.py" in res.text
+    assert "[… 0 matches omitted …]" not in res.text
+    assert res.text.index("L5- ctx a5") < res.text.index("[… 5 matches omitted …]")
+    assert res.text.index("[… 5 matches omitted …]") < res.text.index("src/b.py")
+    from tameru.formats.detectors import _grouped_grep_parsed
+
+    meta = {}
+    parsed = _grouped_grep_parsed(res.text, meta)
+    assert parsed is not None
+    groups = {path: markers for path, _d, _o, _u, markers in meta["groups"]}
+    assert any(
+        "[… 5 matches omitted …]" in line for _pos, line in groups["src/a.py"]
+    )
+
+
+def test_cross_marker_positions_accept_ascii_dot_markers():
+    # The documented gap-marker callback writes ASCII dots and the grouped
+    # parser accepts them, so an indented ASCII omission marker is still
+    # group content for the backward anchor. Without it a top-level summary
+    # after the marker loses its anchor and the sparse strip drops the
+    # claim before the adapter sees it.
+    from tameru.core import pipeline as cpipe
+
+    lines = (
+        ["src/a.py  (12 matches)"]
+        + [f"  L{i}: a{i}" for i in range(1, 12)]
+        + ["  [... 24 of 555 chars omitted ...]", "[… 7 matches omitted …]"]
+    )
+    headings = cpipe._grouped_grep_heading_positions(lines)
+    assert cpipe._grouped_grep_cross_marker_positions(lines, headings) == {13}
+    assert 12 in cpipe._grouped_grep_marker_positions(lines, headings)
+    # Refeed: the summary's count survives sparse compaction — the engine
+    # neutralizes caller-side brackets to fullwidth on the way through,
+    # so the claim is checked by content, not bracket spelling.
+    result = compress_context("\n".join(lines), "src/a.py:3", ccr=False, citations=False)
+    assert "7 matches omitted" in result.compressed_text
+
+
+def test_compact_rerender_keeps_prior_markers_at_run_boundaries():
+    # In compact mode the deferred runs share one new omission summary, but
+    # each run's PRIOR cross-file markers still belong at that run's own
+    # boundary: dumping them all beside the first run's marker moves a
+    # summary recorded after a later retained file ahead of that file.
+    def wide_marker(omitted, total):
+        return "M" * 500
+
+    text = (
+        "src/a.c  (3 matches)\n"
+        "  L1: needle a1\n  L2: needle a2\n  L3: needle a3\n"
+        "[… 6 matches omitted …]\n"
+        "src/x1.c  (4 matches)\n"
+        "  L1: x1 r1\n  L2: x1 r2\n  L3: x1 r3\n  L4: x1 r4\n"
+        "src/b.c  (3 matches)\n"
+        "  L1: needle b1\n  L2: needle b2\n  L3: needle b3\n"
+        "src/c.c  (3 matches)\n"
+        "  L1: needle c1\n  L2: needle c2\n  L3: needle c3\n"
+        "[… 60 matches omitted …]\n"
+        "src/x2.c  (4 matches)\n"
+        "  L1: x2 r1\n  L2: x2 r2\n  L3: x2 r3\n  L4: x2 r4\n"
+    )
+    res = adapt_grep_lines(text, "needle", gap_marker=wide_marker, per_file_cap=2)
+    assert res is not None
+    a = res.text.index("src/a.c")
+    m6 = res.text.index("[… 6 matches omitted …]")
+    b = res.text.index("src/b.c")
+    c = res.text.index("src/c.c")
+    m60 = res.text.index("[… 60 matches omitted …]")
+    # The run-1 prior stays between the files it separated; the run-2 prior
+    # recorded after ``c.c`` must not jump ahead of ``b.c``/``c.c``.
+    assert a < m6 < b < c < m60
+
+
+def test_shared_run_marker_is_top_level_and_survives_refeed():
+    # The shared summary for a deferred run covers files with no heading of
+    # their own, so it emits at top level like other cross-file claims:
+    # indented, the sparse strip's group classifier ends the preceding
+    # group at any replayed top-level summary and drops the count on
+    # refeed.
+    text = (
+        "src/a.py  (3 matches)\n"
+        "  L1: needle a1\n  L2: needle a2\n  L3: needle a3\n"
+        "[… 6 matches omitted …]\n"
+        "src/b.py  (20 matches)\n"
+        + "\n".join(f"  L{i}: filler row {i}" for i in range(1, 21))
+        + "\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=2)
+    assert res is not None
+    shared = "[… 20 matches omitted …]"
+    line = next(ln for ln in res.text.split("\n") if "20 matches omitted" in ln)
+    assert not line[:1].isspace()
+    # Refeed: the replayed prior and the new shared count both survive a
+    # sparse compaction instead of the indented count being stripped.
+    result = compress_context(res.text, "src/a.py:1", ccr=False, citations=False)
+    assert shared in result.compressed_text
+    assert "[… 6 matches omitted …]" in result.compressed_text
+
+
+def test_grouped_parser_ignores_yaml_numeric_keys_for_diagnostic():
+    # ``rg --heading --no-line-number`` prints a path heading over raw
+    # source lines. A YAML mapping's numeric keys (``100:``) match the
+    # bare ``N:`` row shape, so under an UNCOUNTED heading they cannot by
+    # themselves prove numbered grep output — flagging the diagnostic
+    # would preserve the whole extract verbatim instead of compressing.
+    # Explicit ``L<N>`` rows still corroborate, as do bare rows under a
+    # counted ``(N matches)`` heading.
+    from tameru.formats.detectors import _grouped_grep_parsed
+
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: result for API\n"
+        "  100: API compile\n"
+        "  200: API deploy\n"
+        "  300: API rollback\n"
+        "  400: API status\n"
+        "  500: API health\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+
+    # Control 1: explicit L rows under the same uncounted heading DO flag.
+    lrows = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit" for i in range(1, 19))
+    )
+    meta_l = {}
+    assert _grouped_grep_parsed(lrows, meta_l) is None
+    assert meta_l.get("diagnostic") is True
+
+    # Control 2: bare N: rows under a COUNTED heading corroborate too.
+    counted = (
+        "src/two.py  (6 matches)\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit" for i in range(1, 7))
+    )
+    meta_c = {}
+    assert _grouped_grep_parsed(counted, meta_c) is None
+    assert meta_c.get("diagnostic") is True
