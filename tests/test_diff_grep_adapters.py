@@ -9,6 +9,7 @@ from tameru.agent_formats import (
     _grouped_grep_parsed,
     adapt_grep_lines,
     adapt_unified_diff,
+    apply_agent_adapters,
     detect_grep_lines,
     detect_unified_diff,
 )
@@ -1803,3 +1804,36 @@ def test_grouped_parser_ignores_yaml_numeric_keys_for_diagnostic():
     meta_c = {}
     assert _grouped_grep_parsed(counted, meta_c) is None
     assert meta_c.get("diagnostic") is True
+
+
+
+def test_recompacted_context_only_group_preserves_path_and_count():
+    # Refeeding a prior grouped extract: the context-only file owes its
+    # carried ``[… N matches omitted …]`` claim, so the deferred run emits
+    # every context row verbatim. When that makes the regrouped body
+    # oversized, the adapter must preserve the grouped input instead of
+    # letting generic scoring separate ``src/context.py`` from its rows
+    # and omission count.
+    text = (
+        "src/a.py  (9 matches)\n"
+        + "\n".join(f"  L{i}: needle hit a{i}" for i in range(1, 10))
+        + "\n"
+        "src/context.py  (12 matches)\n"
+        "  L1- ctx one\n  L2- ctx two\n  L3- ctx three\n  L4- ctx four\n"
+        "  L5- ctx five\n  L6- ctx six\n  L7- ctx seven\n  L8- ctx eight\n"
+        "  L9- ctx nine\n  L10- ctx ten\n"
+        "  [… 12 matches omitted …]\n"
+        "src/b.py  (8 matches)\n"
+        + "\n".join(f"  L{i}: needle hit b{i}" for i in range(1, 9))
+        + "\n"
+    )
+    res = adapt_grep_lines(text, "needle")
+    assert res is not None and len(res.text) >= len(text)
+    kept, info = apply_agent_adapters(text, "needle")
+    assert kept == text and info is not None and info["preserved"] is True
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    # The preserved extract comes back verbatim, so the file heading and
+    # its omission count cannot be separated by generic scoring.
+    assert result.compressed_text == text
+    assert "src/context.py  (12 matches)" in result.compressed_text
+    assert "[… 12 matches omitted …]" in result.compressed_text
