@@ -2169,3 +2169,93 @@ def test_ambiguous_unbound_line_ref_preserves_input():
     text = "\n".join(rows)
     res = adapt_grep_lines(text, "src/a.py:10,src/b.py:20,L82")
     assert res is not None and res.preserve_input and res.text == text
+
+
+def test_wrapped_match_prose_does_not_break_diagnostic_run():
+    # A wrapped match's deeper-indented continuation is not a section
+    # boundary: under an uncounted heading, a leading diagnostic plus
+    # numbered rows split by continuations must still meet the five-row
+    # evidence bar — resetting on every non-row line left runs shorter
+    # than five and let generic scoring drop the matching rows.
+    lines = ["src/cache.py", "  note: output partially truncated"]
+    for i in range(1, 21):
+        lines.append(f"  L{i}: cache timeout hit {i}")
+        if i % 4 == 0:
+            lines.append(f"      continuation of match {i} wrapped text")
+    text = "\n".join(lines)
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "cache cleanup")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
+
+
+def test_quoted_token_line_refs_bind_last_list_member():
+    # A quote is a valid follower for a token line ref, same as the
+    # opening side already allows: ```L3,L8` `` must bind BOTH rows —
+    # rejecting the ref at the closing backtick silently dropped L8.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    for query in ("target.py `L3,L8`", "target.py 'L3,L8'", 'target.py "L3,L8"'):
+        res = adapt_grep_lines(text, query, gap_marker=None)
+        assert res is not None, query
+        assert "L3: alpha beta row 3" in res.text, query
+        assert "L8: alpha beta row 8" in res.text, query
+        assert "L14: alpha beta row 14" not in res.text, query
+
+
+def test_parenthesized_malformed_range_preserves_input():
+    # ``(L3 - L8typo)`` and ``(L3 - L)`` cannot bind a range endpoint, but
+    # the parser still reads the standalone ``L3`` — the malformed-range
+    # guards must share the parser's opening-punctuation boundary or
+    # compression keeps only line 3 and drops the rest.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    for query in ("target.py (L3 - L8typo)", "target.py (L3 - L)"):
+        res = adapt_grep_lines(text, query, gap_marker=None)
+        assert res is not None and res.preserve_input and res.text == text, query
+
+
+def test_comma_inside_filename_still_declares_grep_for_diagnostic():
+    # ``src/Makefile,release:23`` names one file whose name contains a
+    # comma: separator normalization splits it into ``release:23``, which
+    # is neither path-shaped nor a heading alias. The raw query still
+    # carries the full ``file:line`` reference, so the diagnostic extract
+    # keeps its bare numbered rows.
+    text = (
+        "src/Makefile,release\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit r{i}" for i in range(1, 31))
+    )
+    res = adapt_grep_lines(text, "src/Makefile,release:23")
+    assert res is not None and res.preserve_input and res.text == text
+    # The tight list spelling keeps working through normalization.
+    text2 = (
+        "src/core.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit c{i}" for i in range(1, 12))
+    )
+    res2 = adapt_grep_lines(text2, "HTTP:404,src/core.py:10")
+    assert res2 is not None and res2.preserve_input and res2.text == text2
+
+
+def test_bracketed_filename_keeps_orientation_sample():
+    # The exact filename ``src/feature[L18]`` requests the file's match
+    # sample, not line 18: the alias rule strips the closing bracket from
+    # the query only, so exact-name equality must exempt the embedded
+    # ``L18`` from binding as a line request.
+    rows = ["src/feature[L18]  (30 matches)"] + [
+        f"  L{i}: feat row {i} needle" for i in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/feature[L18]", gap_marker=None)
+    assert res is not None
+    assert "feat row 1 needle" in res.text
+    assert "feat row 8 needle" in res.text
+    assert "feat row 18 needle" not in res.text

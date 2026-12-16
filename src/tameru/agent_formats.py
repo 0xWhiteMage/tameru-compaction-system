@@ -467,6 +467,12 @@ _GROUPED_GREP_ANY_MARKER_RE = re.compile(
 _GROUPED_GREP_BARE_MARKER_RE = re.compile(
     r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
+# A nested mapping key (``section_b:``, ``note: value``) is the structural
+# boundary inside a group; wrapped match prose is not. The corroboration
+# lookahead resets a row run on this shape only, so ``L<N>`` keys across
+# YAML sections cannot pool while deeper-indented continuations of a match
+# stay transparent.
+_GROUPED_GREP_SECTION_KEY_RE = re.compile(r"^\s+[A-Za-z0-9_][A-Za-z0-9_.\-/]*\s*:")
 
 
 def _pathish(path: str) -> bool:
@@ -628,11 +634,13 @@ def _grouped_rows_follow(
     (the next heading or section) ends the run, so scattered ``L<N>:``
     keys in unrelated YAML sections cannot pool into one evidence body.
     Inside the group the same bound applies per run: prose and diagnostic
-    lines are tolerated before the first numbered row, but once rows
-    begin, an indented non-row structural line (a nested YAML section
-    key) ends that run so keys across nested sections cannot pool
-    either. Omission markers are canonical group content — they neither
-    count nor break a run."""
+    lines are tolerated before the first numbered row, and once rows
+    begin only an indented non-row line with mapping-key shape (a nested
+    YAML section key such as ``section_b:``) ends that run — wrapped
+    match prose and deeper continuations are transparent, so keys across
+    nested sections cannot pool while a match split over several lines
+    still corroborates. Omission markers are canonical group content —
+    they neither count nor break a run."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
@@ -656,7 +664,7 @@ def _grouped_rows_follow(
                 if seen >= min_rows:
                     return True
             continue
-        if rows_begun:
+        if rows_begun and _GROUPED_GREP_SECTION_KEY_RE.match(nxt) is not None:
             seen = 0
             rows_begun = False
     return False
@@ -1209,7 +1217,7 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]]|\.(?=\s|$))"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$))"
 )
 # A line reference that looks like a range but cannot parse (``L100-L``,
 # ``L100-XY``, ``lines 100-XY``) must not degrade to a filename-only
@@ -1218,7 +1226,7 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 # way the ``L`` token does. ``to`` phrasing is a range separator in both
 # patterns, so a malformed ``to`` endpoint is guarded identically.
 _GREP_DANGLING_LINE_REF_RE = re.compile(
-    r"(?:^|\s)(?:L\d{1,10}|(?i:lines?\s+\d{1,10}))\s*(?:[-–—]|(?i:\bto\b))\s*(?!\s*L?\d)"
+    r"(?:^|[\s(\"'`\[])(?:L\d{1,10}|(?i:lines?\s+\d{1,10}))\s*(?:[-–—]|(?i:\bto\b))\s*(?!\s*L?\d)"
 )
 # A range-shaped reference whose endpoint starts with digits but fails the
 # token parser's boundary (``L100 - 102abc``) must not fall back to the
@@ -1233,8 +1241,8 @@ _GREP_DANGLING_LINE_REF_RE = re.compile(
 # shorter digit run the way ``(?=\w)`` could, and it does not fire on
 # punctuation the word parser accepts as an endpoint boundary.
 _GREP_UNBOUND_RANGE_RE = re.compile(
-    r"(?:^|\s)L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10}"
-    r"(?![\s\d,;!?\)\]]|$|\.(?=\s|$))"
+    r"(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10}"
+    r"(?![\s\d,;!?\)\]\"\'`]|$|\.(?=\s|$))"
     r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10})(?=[^\W\d])"
 )
 
@@ -1320,12 +1328,15 @@ def adapt_grep_lines(
         # A ``WORD:123`` status reference (``HTTP:404``) is not a located
         # row request: only a plausible file path — or an extensionless
         # name that resolves to exactly one grouped heading — declares
-        # grep output. The scan reads the separator-normalized query so
-        # ``HTTP:404,src/core.py:20`` binds the same refs as the spaced
-        # form.
+        # grep output. Both the raw and the separator-normalized query are
+        # scanned: normalization splits tight reference lists
+        # (``a.py:1,b.py:2``) but also splits a comma inside a filename
+        # (``src/Makefile,release:23``), so each spelling covers the case
+        # the other misses.
         declared_grep = (
             any(
-                pattern.search(reference_query_text)
+                pattern.search(candidate)
+                for candidate in (query_text, reference_query_text)
                 for pattern in (
                     _GREP_WORD_LINE_REF_RE,
                     _GREP_TOKEN_LINE_REF_RE,
@@ -1333,8 +1344,10 @@ def adapt_grep_lines(
             )
             or any(
                 _pathish(match.group("ref"))
-                for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+                for candidate in (query_text, reference_query_text)
+                for match in _GREP_PATH_LINE_REF_RE.finditer(candidate)
             )
+            or _grep_query_declares_output(text, query_text)
             or _grep_query_declares_output(text, reference_query_text)
         )
     grouped_meta: dict = {}
@@ -1466,11 +1479,17 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
                 preserve_input=True)
-        # A query that IS a file name (``src/jobs,L18``) requests the
-        # file's orientation sample, not line 18 of it: separator
-        # normalization must not read the name's own ``L18`` suffix as a
-        # line request.
-        if len(path_hits) == 1 and not _grep_path_alias_matches(query_text, path_hits[0]):
+        # A query that IS a file name (``src/jobs,L18`` or a bracketed
+        # ``src/feature[L18]``) requests the file's orientation sample, not
+        # a line inside it: separator normalization and bracket stripping
+        # must not read the name's own ``L18`` suffix as a line request.
+        # Exact equality covers names whose punctuation the alias rule
+        # strips asymmetrically.
+        if (
+            len(path_hits) == 1
+            and query_text != path_hits[0]
+            and not _grep_path_alias_matches(query_text, path_hits[0])
+        ):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
     if _GREP_DANGLING_LINE_REF_RE.search(reference_query_text) or _GREP_UNBOUND_RANGE_RE.search(
         reference_query_text
