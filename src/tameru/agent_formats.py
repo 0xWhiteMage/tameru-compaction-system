@@ -447,8 +447,14 @@ _GROUPED_GREP_OMISSION_RE = re.compile(
 # the marker, and any bracket content is allowed because a bracketed path
 # heading (``[... files/omitted ...]``) is told apart by the rows that
 # follow it, not by its text.
+# The ``omitted`` check sits in a lookahead so the two interior scans never
+# retry it per occurrence: ``[^\]］\n]*\bomitted\b[^\]］\n*`` backtracks once
+# per ``omitted`` substring on a marker-shaped line that never closes,
+# which is quadratic on untrusted tool output. The lookahead asserts the
+# word exists in the bracket's interior in one left-to-right pass, and the
+# body then only has to find the closing dots — linear either way.
 _GROUPED_GREP_ANY_MARKER_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"(?=[^\]］\n]*\bomitted\b)"
     + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 # The generic renderer's bare gap — ``[…]`` with nothing inside — carries no
@@ -622,15 +628,26 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     return path, int(counted.group(1)) if counted else None
 
 
-def _grouped_rows_follow(lines: list[str], start: int) -> bool:
-    """An indented match/context row appears before the next top-level line."""
+def _grouped_rows_follow(
+    lines: list[str], start: int, *, bare_ok: bool = True
+) -> bool:
+    """An indented match/context row appears before the next top-level line.
+
+    ``bare_ok=False`` accepts only explicit ``L<N>`` rows: a bare ``N:``
+    line under an uncounted path heading is indistinguishable from a YAML
+    numeric key, so it cannot by itself prove numbered grep output. Bare
+    rows still count when the heading's ``(N matches)`` count corroborates
+    them — callers pass ``bare_ok`` from that declared count."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     for index in range(start, len(lines)):
         nxt = lines[index]
         if not nxt.strip() or not nxt[:1].isspace():
             return False
-        if _GROUPED_GREP_ROW_RE.match(nxt) is not None:
+        row = _GROUPED_GREP_ROW_RE.match(nxt)
+        if row is not None and (
+            bare_ok or row.group(0).lstrip().startswith("L")
+        ):
             return True
     return False
 
@@ -698,16 +715,26 @@ def _grouped_grep_parsed(
             # dropping caller text. With groups already open the flag lets
             # the adapter preserve the extract verbatim: declining to
             # generic scoring would drop the rows a file:line query named.
-            # The flag waits for the first numbered row: a path heading
-            # over indented source text (``rg --heading --no-line-number``,
-            # a filename introducing prose) has no grep rows at all, so
-            # generic scoring — not verbatim preservation — is the honest
-            # fallback there.
+            # The flag waits for a numbered row — already seen or still
+            # ahead: a path heading over indented source text
+            # (``rg --heading --no-line-number``, a filename introducing
+            # prose) has no grep rows at all, so generic scoring — not
+            # verbatim preservation — is the honest fallback there. A
+            # diagnostic ahead of a group's first row still flags: those
+            # rows exist, the parse just cannot reach them. Bare ``N:``
+            # rows ahead only corroborate under a counted heading — under
+            # an uncounted path they are indistinguishable from YAML
+            # numeric keys, so explicit ``L<N>`` rows are required there.
             if not (
                 _GROUPED_GREP_ANY_MARKER_RE.search(line)
                 or _GROUPED_GREP_BARE_MARKER_RE.match(line)
             ):
-                if meta is not None and any(entry[2] for entry in grouped):
+                if meta is not None and grouped and (
+                    any(entry[2] for entry in grouped)
+                    or _grouped_rows_follow(
+                        lines, index + 1, bare_ok=grouped[-1][1] is not None
+                    )
+                ):
                     meta["diagnostic"] = True
                 return None
             # Attribute its count to the current group only while the
