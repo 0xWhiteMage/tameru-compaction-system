@@ -2063,6 +2063,81 @@ def test_wrapped_match_prose_does_not_break_diagnostic_run():
     assert result.text == text
 
 
+def test_short_file_groups_pool_extract_wide_diagnostic_evidence():
+    # An uncounted heading plus an indented diagnostic used to stop the
+    # corroboration scan at the next file heading, so several short but
+    # valid grep groups could not reach the minimum-row bar and the
+    # diagnostic flag stayed unset — generic scoring could then keep a
+    # later file's match under the first file's heading.
+    text = (
+        "src/a.py\n"
+        "  note: output partially truncated\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "src/b.py\n"
+        "  L3: FIXME hit b3\n  L4: FIXME hit b4\n"
+        "src/c.py\n"
+        "  L5: FIXME hit c5\n  L6: FIXME hit c6\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "src/a.py:1")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
+
+    # A heading with no rows beneath it is not a validated group: the
+    # evidence run ends there even when later groups look grep-shaped.
+    stalled = (
+        "src/a.py\n"
+        "  note: output partially truncated\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "src/empty.py\n"
+        "src/c.py\n"
+        "  L3: FIXME hit c3\n  L4: FIXME hit c4\n"
+        "  L5: FIXME hit c5\n  L6: FIXME hit c6\n"
+    )
+    meta_s = {}
+    assert _grouped_grep_parsed(stalled, meta_s) is None
+    assert "diagnostic" not in meta_s
+    assert adapt_grep_lines(stalled, "needle") is None
+
+
+def test_quoted_and_multword_yaml_keys_do_not_pool_diagnostic_evidence():
+    # The section-key boundary covers every YAML spelling: quoted
+    # (``"phase one":``), multi-word (``phase two:``) and non-ASCII
+    # (``café:``) keys at the row indentation or shallower still end a
+    # corroborating run, so ``L<N>`` keys across sections cannot pool.
+    for key_a, key_b in (
+        ('"phase one"', '"phase two"'),
+        ("phase one", "phase two"),
+        ("phase one", "café"),
+    ):
+        scattered = (
+            "config/status.yaml\n"
+            "  note: output partially truncated\n"
+            f"  {key_a}:\n"
+            "    L1: alpha key\n    L2: beta key\n    L3: gamma key\n"
+            f"  {key_b}:\n"
+            "    L4: delta key\n    L5: eps key\n    L6: zeta key\n"
+        )
+        meta = {}
+        assert _grouped_grep_parsed(scattered, meta) is None, (key_a, key_b)
+        assert "diagnostic" not in meta, (key_a, key_b)
+        assert adapt_grep_lines(scattered, "needle") is None, (key_a, key_b)
+
+    # Positive control: a contiguous numbered run behind a diagnostic
+    # still meets the bar.
+    grouped = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 8))
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grouped, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
 def test_extensionless_basename_line_ref_declares_grep_for_diagnostic():
     # ``Makefile:73-76`` names ``src/Makefile``'s rows even though the
     # basename alone is not path-shaped: when it resolves to exactly one
