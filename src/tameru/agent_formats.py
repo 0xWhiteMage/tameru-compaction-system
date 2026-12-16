@@ -1228,7 +1228,7 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
 )
 
 
@@ -1433,34 +1433,68 @@ def adapt_grep_lines(
         ]
         return aliased if len(aliased) == 1 else []
 
+    filename_spans: list[tuple[int, int]] = []
     for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths:
+            filename_spans.append(match.span("ref"))
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+
+    path_hits = [path for path in per_file if matcher.hit(path)]
+    # A path named in prose (``inspect src/foo[L18].py``) is a filename
+    # span too: an ``L<N>`` token inside it belongs to the name, not to
+    # a line request. Match the full path in either separator spelling
+    # and the basename, bounded by path characters so ``my-foo.py``
+    # cannot impersonate ``foo.py``.
+    for path in path_hits:
+        spellings = {
+            path,
+            path.replace("/", "\\"),
+            path.rsplit("/", 1)[-1],
+            path.rsplit("\\", 1)[-1],
+        }
+        for spelling in spellings:
+            if not spelling:
+                continue
+            span_re = re.compile(
+                r"(?<![\w./\\-])" + re.escape(spelling) + r"(?![\w.\\/-])"
+            )
+            filename_spans.extend(
+                m.span() for m in span_re.finditer(reference_query_text)
+            )
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         # Same separator normalization as the path-bound scan: ``TARGET,L18``
-        # and ``TARGET, L18`` must bind the same requested row.
+        # and ``TARGET, L18`` must bind the same requested row. A token
+        # inside a recognized filename span is part of the name, not a
+        # second line request.
         for match in pattern.finditer(reference_query_text):
+            if any(start <= match.start() < end for start, end in filename_spans):
+                continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
             if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
                 unbound_refs.append((first, last))
     if unbound_refs:
-        path_hits = [path for path in per_file if matcher.hit(path)]
         if len(path_hits) > 1:
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged", preserve_input=True
             )
-        # A query that IS a file name (``src/jobs,L18``) requests the
-        # file's orientation sample, not line 18 of it: separator
-        # normalization must not read the name's own ``L18`` suffix as a
-        # line request.
-        if len(path_hits) == 1 and not _grep_path_alias_matches(query_text, path_hits[0]):
+        # A query that IS a file name (``src/jobs,L18`` or a bracketed
+        # ``src/feature[L18]``) requests the file's orientation sample, not
+        # a line inside it: separator normalization and bracket stripping
+        # must not read the name's own ``L18`` suffix as a line request.
+        # Exact equality covers names whose punctuation the alias rule
+        # strips asymmetrically.
+        if (
+            len(path_hits) == 1
+            and query_text != path_hits[0]
+            and not _grep_path_alias_matches(query_text, path_hits[0])
+        ):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
