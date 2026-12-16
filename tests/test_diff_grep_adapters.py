@@ -2198,3 +2198,14 @@ def test_markdown_link_label_does_not_mask_line_request():
     res = adapt_grep_lines(text, query)
     assert res is not None
     assert "row 18" in res.text
+
+
+def test_prose_query_ending_in_path_keeps_requested_line():
+    # ``show line 90 in ./src/target.py`` is prose plus a path, not a bare
+    # file-name alias: the trailing ``/src/target.py`` must not read the
+    # whole query as the file's name and drop the line request.
+    rows = "\n".join(f"  L{i}: alpha beta gamma delta" for i in range(1, 101))
+    text = "src/target.py  (100 matches)\n" + rows
+    res = adapt_grep_lines(text, "show line 90 in ./src/target.py")
+    assert res is not None
+    assert "L90:" in res.text
