@@ -1849,3 +1849,40 @@ def test_declared_grep_lets_bare_rows_corroborate_after_diagnostic():
     meta_c = {}
     assert _grouped_grep_parsed(ctx, meta_c) is None
     assert meta_c.get("diagnostic") is True
+
+
+def test_sparse_strip_keeps_heading_with_a_leading_ascii_marker():
+    # The documented ``gap_marker`` callback spells its dots ASCII —
+    # ``[... N of M chars omitted ...]``. A heading whose first kept row is
+    # preceded by that marker must still classify as grouped: the lookahead
+    # skips it through the same grouped-marker predicate the parser uses,
+    # or the strip drops the heading and orphans its rows from the file.
+    rows = []
+    for path, tag in (("logs/api.log", "alpha"), ("logs/worker.log", "beta")):
+        rows.append(f"{path}  (30 matches)")
+        rows.append("  [... 22 of 900 chars omitted ...]")
+        rows.append(f"  L101: checkout {tag} one kept")
+        rows.append(f"  L102: checkout {tag} two kept")
+    filler = "\n".join(f"routine log line {i} padding padding padding" for i in range(300))
+    first = compress_context("\n".join(rows) + "\n" + filler, "checkout", ccr=False, citations=False)
+    assert not first.fail_open
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in first.compressed_text
+    assert first.compressed_text.count("[... 22 of 900 chars omitted ...]") == 2
+    api = first.compressed_text.index("logs/api.log  (30 matches)")
+    worker = first.compressed_text.index("logs/worker.log  (30 matches)")
+    alpha = first.compressed_text.index("L101: checkout alpha one kept")
+    beta = first.compressed_text.index("L101: checkout beta one kept")
+    assert api < alpha < worker < beta
+    # Re-feed: the second pass must not strip the group either — every
+    # heading keeps its ASCII marker and rows in file order. (The filler
+    # folds on its own schedule; the assertion scopes to the extract.)
+    second = compress_context(first.compressed_text, "checkout", ccr=False, citations=False)
+    for heading in ("logs/api.log  (30 matches)", "logs/worker.log  (30 matches)"):
+        assert heading in second.compressed_text
+    assert second.compressed_text.count("[... 22 of 900 chars omitted ...]") == 2
+    api2 = second.compressed_text.index("logs/api.log  (30 matches)")
+    worker2 = second.compressed_text.index("logs/worker.log  (30 matches)")
+    alpha2 = second.compressed_text.index("L101: checkout alpha one kept")
+    beta2 = second.compressed_text.index("L101: checkout beta one kept")
+    assert api2 < alpha2 < worker2 < beta2

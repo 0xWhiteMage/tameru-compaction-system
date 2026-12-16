@@ -566,8 +566,11 @@ def _grouped_grep_heading_positions(lines: list) -> set:
             # Denormalize brackets for the probe only: a re-fed extract's
             # markers arrive fullwidth (``［…］``) after forged-marker
             # neutralization, and they must still read as omission markers.
+            # The grouped-marker predicate covers the documented ASCII-dot
+            # spelling (``[... N of M chars omitted ...]``) that
+            # ``_ARTIFACT_NOISE_RES[0]`` does not.
             probe = strip_ansi(lines[j]).translate(_BRACKET_DENORM)
-            if probe[:1].isspace() and _ARTIFACT_NOISE_RES[0].match(probe):
+            if probe[:1].isspace() and _grouped_marker_line(probe):
                 j += 1
                 continue
             break
