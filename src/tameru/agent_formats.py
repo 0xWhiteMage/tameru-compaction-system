@@ -467,6 +467,12 @@ _GROUPED_GREP_ANY_MARKER_RE = re.compile(
 _GROUPED_GREP_BARE_MARKER_RE = re.compile(
     r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
+# A nested mapping key (``section_b:``, ``note: value``) is the structural
+# boundary inside a group; wrapped match prose is not. The corroboration
+# lookahead resets a row run on this shape only, so ``L<N>`` keys across
+# YAML sections cannot pool while deeper-indented continuations of a match
+# stay transparent.
+_GROUPED_GREP_SECTION_KEY_RE = re.compile(r"^\s+[A-Za-z0-9_][A-Za-z0-9_.\-/]*\s*:")
 
 
 def _pathish(path: str) -> bool:
@@ -644,11 +650,13 @@ def _grouped_rows_follow(
     (the next heading or section) ends the run, so scattered ``L<N>:``
     keys in unrelated YAML sections cannot pool into one evidence body.
     Inside the group the same bound applies per run: prose and diagnostic
-    lines are tolerated before the first numbered row, but once rows
-    begin, an indented non-row structural line (a nested YAML section
-    key) ends that run so keys across nested sections cannot pool
-    either. Omission markers are canonical group content — they neither
-    count nor break a run."""
+    lines are tolerated before the first numbered row, and once rows
+    begin only an indented non-row line with mapping-key shape (a nested
+    YAML section key such as ``section_b:``) ends that run — wrapped
+    match prose and deeper continuations are transparent, so keys across
+    nested sections cannot pool while a match split over several lines
+    still corroborates. Omission markers are canonical group content —
+    they neither count nor break a run."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
@@ -672,7 +680,7 @@ def _grouped_rows_follow(
                 if seen >= min_rows:
                     return True
             continue
-        if rows_begun:
+        if rows_begun and _GROUPED_GREP_SECTION_KEY_RE.match(nxt) is not None:
             seen = 0
             rows_begun = False
     return False

@@ -2042,6 +2042,27 @@ def test_scattered_l_keys_across_nested_sections_do_not_flag_diagnostic():
     assert meta_g.get("diagnostic") is True
 
 
+def test_wrapped_match_prose_does_not_break_diagnostic_run():
+    # A wrapped match's deeper-indented continuation is not a section
+    # boundary: under an uncounted heading, a leading diagnostic plus
+    # numbered rows split by continuations must still meet the five-row
+    # evidence bar — resetting on every non-row line left runs shorter
+    # than five and let generic scoring drop the matching rows.
+    lines = ["src/cache.py", "  note: output partially truncated"]
+    for i in range(1, 21):
+        lines.append(f"  L{i}: cache timeout hit {i}")
+        if i % 4 == 0:
+            lines.append(f"      continuation of match {i} wrapped text")
+    text = "\n".join(lines)
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "cache cleanup")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text
+
+
 def test_extensionless_basename_line_ref_declares_grep_for_diagnostic():
     # ``Makefile:73-76`` names ``src/Makefile``'s rows even though the
     # basename alone is not path-shaped: when it resolves to exactly one
