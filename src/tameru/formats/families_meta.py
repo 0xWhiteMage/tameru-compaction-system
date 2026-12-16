@@ -16,6 +16,7 @@ from ..foundation.scan_cache import _scan_cached
 from ..foundation.text import _DIGITS_RE
 
 from .detectors import (
+    _grouped_grep_parsed,
     detect_unified_diff,
 )
 from .diff import (
@@ -1657,6 +1658,23 @@ def apply_agent_adapters(
                 "total_records": result.total_records,
                 "kept_records": result.kept_records,
                 "reason": result.reason,
+                "preserved": True,
+            }
+        if (
+            result.format == "grep"
+            and result.text != text
+            and _grouped_grep_parsed(text, {}) is not None
+        ):
+            # A canonical grouped extract whose regrouped body cannot
+            # shrink (e.g. a recompacted context-only file that owes its
+            # prior omission marker) must not fall through to generic
+            # scoring either: kept context rows and omission counts would
+            # lose the file heading that names them. Preserve verbatim.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": "grouped extract cannot shrink; unchanged",
                 "preserved": True,
             }
         return text, None
