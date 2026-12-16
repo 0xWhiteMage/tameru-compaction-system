@@ -2264,3 +2264,14 @@ def test_quoted_punctuation_filename_keeps_orientation_sample():
     kept = [line for line in res2.text.splitlines() if "row 18" in line or "row 3" in line]
     assert any("row 18" in line for line in kept)
     assert any("row 3" in line for line in kept)
+
+
+def test_prose_query_ending_in_path_keeps_requested_line():
+    # ``show line 90 in ./src/target.py`` is prose plus a path, not a bare
+    # file-name alias: the trailing ``/src/target.py`` must not read the
+    # whole query as the file's name and drop the line request.
+    rows = "\n".join(f"  L{i}: alpha beta gamma delta" for i in range(1, 101))
+    text = "src/target.py  (100 matches)\n" + rows
+    res = adapt_grep_lines(text, "show line 90 in ./src/target.py")
+    assert res is not None
+    assert "L90:" in res.text
