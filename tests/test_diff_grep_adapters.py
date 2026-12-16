@@ -2033,3 +2033,36 @@ def test_filename_with_token_suffix_keeps_orientation_sample():
     assert "job row 1 needle" in res.text
     assert "job row 8 needle" in res.text
     assert "job row 18 needle" not in res.text
+
+
+def test_quoted_token_line_refs_bind_last_list_member():
+    # A quote is a valid follower for a token line ref, same as the
+    # opening side already allows: `` `L18,L3` `` must bind BOTH rows —
+    # rejecting the ref at the closing backtick silently dropped L3.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    for query in ("target.py `L18,L3`", "target.py 'L18,L3'", 'target.py "L18,L3"'):
+        res = adapt_grep_lines(text, query, gap_marker=None)
+        assert res is not None, query
+        assert "L18: alpha beta row 18" in res.text, query
+        assert "L3: alpha beta row 3" in res.text, query
+        assert "L14: alpha beta row 14" not in res.text, query
+
+
+def test_filename_token_suffix_does_not_shadow_requested_line():
+    # ``src/jobs(L18).py:40`` names one file AND requests line 40: the
+    # ``L18`` inside the filename span is part of the name, not a second
+    # line request — without the exclusion the adapter kept line 18 and
+    # reported a hit for a row the query never got.
+    rows = ["src/jobs(L18).py  (30 matches)"] + [
+        f"  L{i}: job row {i} needle" for i in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/jobs(L18).py:40", gap_marker=None)
+    assert res is None or "job row 18 needle" not in res.text
+    # The explicitly requested line still binds when it exists.
+    res2 = adapt_grep_lines(text, "src/jobs(L18).py:18", gap_marker=None)
+    assert res2 is not None and "job row 18 needle" in res2.text
+    assert "job row 1 needle" not in res2.text
