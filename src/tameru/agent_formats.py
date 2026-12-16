@@ -446,7 +446,9 @@ _GROUPED_GREP_OMISSION_RE = re.compile(
 # sharing the line fails the parse open instead of being consumed with
 # the marker, and any bracket content is allowed because a bracketed path
 # heading (``[... files/omitted ...]``) is told apart by the rows that
-# follow it, not by its text.
+# follow it, not by its text. An optional task-list checkbox may precede
+# the marker — the same ``[x]``/``[ ]`` lead the artifact-noise grammar
+# allows — so a re-fed ``[x] [… omitted …]`` still reads as group content.
 # The ``omitted`` check sits in a lookahead so the two interior scans never
 # retry it per occurrence: ``[^\]］\n]*\bomitted\b[^\]］\n*`` backtracks once
 # per ``omitted`` substring on a marker-shaped line that never closes,
@@ -454,7 +456,7 @@ _GROUPED_GREP_OMISSION_RE = re.compile(
 # word exists in the bracket's interior in one left-to-right pass, and the
 # body then only has to find the closing dots — linear either way.
 _GROUPED_GREP_ANY_MARKER_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"(?=[^\]］\n]*\bomitted\b)"
+    r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"(?=[^\]］\n]*\bomitted\b)"
     + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 # The generic renderer's bare gap — ``[…]`` with nothing inside — carries no
@@ -463,7 +465,7 @@ _GROUPED_GREP_ANY_MARKER_RE = re.compile(
 # rather than fail the whole grouped parse into generic scoring, which can
 # re-file the kept rows under the wrong file.
 _GROUPED_GREP_BARE_MARKER_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
+    r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 
 
@@ -634,27 +636,28 @@ def _grouped_rows_follow(
     (the caller identified the payload as grep output) says they are match
     rows rather than YAML keys.
 
-    ``min_rows > 1`` counts corroborating rows across the rest of the
-    input instead of stopping at the next top-level line: under an
-    uncounted heading a lone ``L1:`` YAML key must not by itself prove
-    numbered grep output, so the evidence bar matches the grouped
-    parser's own minimum-row requirement."""
+    ``min_rows > 1`` counts corroborating rows ahead instead of stopping
+    at the first row: under an uncounted heading a lone ``L1:`` YAML key
+    must not by itself prove numbered grep output, so the evidence bar
+    matches the grouped parser's own minimum-row requirement. The count
+    never crosses the current group — a blank line or a top-level line
+    (the next heading or section) ends the run, so scattered ``L<N>:``
+    keys in unrelated YAML sections cannot pool into one evidence body."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
     seen = 0
     for index in range(start, len(lines)):
         nxt = lines[index]
-        row = _GROUPED_GREP_ROW_RE.match(nxt) if nxt.strip() else None
+        if not nxt.strip() or not nxt[:1].isspace():
+            return False
+        row = _GROUPED_GREP_ROW_RE.match(nxt)
         if row is not None:
             explicit = row.group(0).lstrip().startswith("L")
             if explicit or row.group(2) == "-" or corroborates_bare:
                 seen += 1
                 if seen >= min_rows:
                     return True
-            continue
-        if min_rows == 1 and (not nxt.strip() or not nxt[:1].isspace()):
-            return False
     return False
 
 
@@ -1251,13 +1254,17 @@ def adapt_grep_lines(
     # diagnostic corroborate instead of falling to generic scoring.
     query_text = query or ""
     if not declared_grep:
+        # A ``WORD:123`` status reference (``HTTP:404``) is not a located
+        # row request: only a plausible file path declares grep output.
         declared_grep = any(
             pattern.search(query_text)
             for pattern in (
-                _GREP_PATH_LINE_REF_RE,
                 _GREP_WORD_LINE_REF_RE,
                 _GREP_TOKEN_LINE_REF_RE,
             )
+        ) or any(
+            _pathish(match.group("ref"))
+            for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
         )
     grouped_meta: dict = {}
     grouped_parsed = _grouped_grep_parsed(
@@ -1386,7 +1393,9 @@ def adapt_grep_lines(
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
-        for match in pattern.finditer(query_text):
+        # Same separator normalization as the path-bound scan: ``TARGET,L18``
+        # and ``TARGET, L18`` must bind the same requested row.
+        for match in pattern.finditer(reference_query_text):
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
             if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
