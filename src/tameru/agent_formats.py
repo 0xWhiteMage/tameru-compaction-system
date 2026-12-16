@@ -1297,19 +1297,26 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
 )
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
     ref = reference.strip("'\"`(),;[]<>").casefold()
     candidate = path.casefold()
-    return bool(ref) and (
-        ref == candidate
-        or candidate.endswith("/" + ref)
-        or candidate.endswith("\\" + ref)
-        or ref.endswith("/" + candidate)
-        or ref.endswith("\\" + candidate)
+    # A spaced reference is prose (``show line 90 in ./src/x.py``), not a
+    # bare file-name alias: its trailing ``/src/x.py`` must not swallow the
+    # line request the prose carries.
+    return (
+        bool(ref)
+        and not any(ch.isspace() for ch in ref)
+        and (
+            ref == candidate
+            or candidate.endswith("/" + ref)
+            or candidate.endswith("\\" + ref)
+            or ref.endswith("/" + candidate)
+            or ref.endswith("\\" + candidate)
+        )
     )
 
 

@@ -2217,3 +2217,25 @@ def test_filename_with_token_suffix_keeps_orientation_sample():
     assert "job row 1 needle" in res.text
     assert "job row 8 needle" in res.text
     assert "job row 18 needle" not in res.text
+
+
+def test_prose_query_ending_in_path_keeps_requested_line():
+    # ``show line 90 in ./src/target.py`` is prose plus a path, not a bare
+    # file-name alias: the trailing ``/src/target.py`` must not read the
+    # whole query as the file's name and drop the line request.
+    rows = "\n".join(f"  L{i}: alpha beta gamma delta" for i in range(1, 101))
+    text = "src/target.py  (100 matches)\n" + rows
+    res = adapt_grep_lines(text, "show line 90 in ./src/target.py")
+    assert res is not None
+    assert "L90:" in res.text
+
+
+def test_quoted_token_in_reference_list_binds_both_rows():
+    # ``target.py (L90, "L3")`` requests rows 90 and 3: the closing quote
+    # after ``L3`` is a valid token boundary, so both references bind.
+    rows = "\n".join(f"  L{i}: alpha beta gamma delta" for i in range(1, 101))
+    text = "target.py  (100 matches)\n" + rows
+    res = adapt_grep_lines(text, 'target.py (L90, "L3")')
+    assert res is not None
+    assert "L90:" in res.text
+    assert "L3:" in res.text
