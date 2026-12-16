@@ -1485,8 +1485,8 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
                 preserve_input=True)
-        filename_spans.append(match.span("ref"))
         if matched_paths:
+            filename_spans.append(match.span("ref"))
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
 
     unbound_refs: list[tuple[int, int]] = []
@@ -1496,7 +1496,10 @@ def adapt_grep_lines(
         # inside a recognized ``name:line`` filename span (``src/jobs(L18).py:40``)
         # is part of the name, not a second line request.
         for match in pattern.finditer(reference_query_text):
-            if any(start <= match.start() < end for start, end in filename_spans):
+            if any(
+                start <= match.start(1) and match.end() <= end
+                for start, end in filename_spans
+            ):
                 continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first

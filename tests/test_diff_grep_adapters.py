@@ -2181,3 +2181,20 @@ def test_quoted_and_multword_yaml_keys_do_not_pool_diagnostic_evidence():
     meta_g = {}
     assert _grouped_grep_parsed(grouped, meta_g) is None
     assert meta_g.get("diagnostic") is True
+
+
+def test_markdown_link_label_does_not_mask_line_request():
+    # A Markdown link whose title looks like ``path:line`` must not park a
+    # filename span when the path resolves to no result file: the ``L<N>``
+    # label stays a live line request, so the extract keeps the requested
+    # row instead of counting only the opening sample as a hit.
+    rows = "\n".join(f"  {i}: unrelated body text row {i}" for i in range(1, 31))
+    text = "zzz/nomatch.py\n" + rows
+    query = (
+        "Review [L18](https://github.com/0xWhiteMage/tameru-compaction-system/"
+        "blob/65090e95da02582890f8aab23cf40d67595136c9/src/target.py#L18 "
+        '"src/target.py:18")'
+    )
+    res = adapt_grep_lines(text, query)
+    assert res is not None
+    assert "row 18" in res.text
