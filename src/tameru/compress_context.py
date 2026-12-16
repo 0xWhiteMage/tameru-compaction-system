@@ -7218,8 +7218,12 @@ _ASSERTION_POST_VERB_PUNCT = ",;:()[]{}\"'`\u2014\u2013"
 # a whitespace-only bridge is the function-word gap's job, and letting
 # both patterns accept the same padding made the matcher retry the gap
 # after every split of a long padded field — quadratic on untrusted input.
+# Padding may also sit between punct marks — ``print , , EVIL-1`` is the
+# same imperative shape as ``print, EVIL-1`` — so each punctuation mark
+# carries its own optional leading whitespace while the run still cannot
+# match bare spaces.
 _ASSERTION_POST_VERB_RE = (
-    r"(?:[ \t]*[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]+)?"
+    r"(?:[ \t]*[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*"
 )
 # A predicate start: a content word (a letter-led word outside the
 # function-word vocabulary — ``truncated``, ``differs``, ``confirms``),
