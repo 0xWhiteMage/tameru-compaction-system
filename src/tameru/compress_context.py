@@ -7158,6 +7158,18 @@ _ASSERTION_FUNC_WORDS = (
 _ASSERTION_FUNC_WORD_ALT = "|".join(
     sorted(set(_ASSERTION_FUNC_WORDS.split()), key=len, reverse=True)
 )
+# Copula/auxiliary function words: the words that can open a predicate
+# (``was truncated``, ``has been replaced``). All are members of
+# ``_ASSERTION_FUNC_WORDS``; the tail gate treats them specially because
+# a copula trailed by a predicate word marks a declarative sentence, not
+# a command continuation.
+_ASSERTION_COPULA_WORDS = (
+    "will would can could shall should may might must do does did done"
+    " is are was were be been being have has had having"
+)
+_ASSERTION_COPULA_WORD_ALT = "|".join(
+    sorted(set(_ASSERTION_COPULA_WORDS.split()), key=len, reverse=True)
+)
 _ASSERTION_FUNC_GAP = (
     r"[ \t]*(?:(?i:(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)[ \t]+)*"
 )
@@ -7202,8 +7214,21 @@ _ASSERTION_CLAUSE_OPEN_SEP = r"[^\w\s./\\$@-]"
 # stay blocking — they end the clause, so ``Output. JOB-7`` opens a new
 # sentence rather than ``Output``'s payload.
 _ASSERTION_POST_VERB_PUNCT = ",;:()[]{}\"'`\u2014\u2013"
+# The bridge is optional as a whole but requires punctuation when present:
+# a whitespace-only bridge is the function-word gap's job, and letting
+# both patterns accept the same padding made the matcher retry the gap
+# after every split of a long padded field — quadratic on untrusted input.
 _ASSERTION_POST_VERB_RE = (
-    r"[ \t]*[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]*"
+    r"(?:[ \t]*[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]+)?"
+)
+# A predicate start: a content word (a letter-led word outside the
+# function-word vocabulary — ``truncated``, ``differs``, ``confirms``),
+# or a copula/auxiliary followed by another word (``was wrong``,
+# ``has been``). Function words, punctuation, digits and the end of the
+# clause keep the command reading.
+_ASSERTION_PREDICATE_START = (
+    r"(?:(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))[A-Za-z]"
+    r"|(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)[ \t]+[A-Za-z])"
 )
 # After the payload, the clause must end or continue through function
 # words only: a content word means the literal was a noun-phrase
@@ -7211,12 +7236,25 @@ _ASSERTION_POST_VERB_RE = (
 # out of the tail punctuation — it would let an ALL-CAPS prefix of a
 # hyphenated identifier ("DB" of "DB-7") pose as the payload.
 _ASSERTION_REMAINDER_TAIL_RE = (
+    # A closing bracket trailed by a predicate word means the bracket
+    # wrapped a qualifier — ``Output (JSON) differs`` — not a command
+    # argument whose clause ended, so the bracket cannot close the
+    # payload's clause here.
+    r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     # A symbol separator ends the clause the same way punctuation does —
     # ``->``/``=>``/``→`` after the payload still closes it — while a lone
     # spaced ``-`` stays an operand dash, not a break.
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
-    r"|(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)|$))"
+    # A copula continues the clause only when no predicate follows it:
+    # ``was truncated`` is a declarative predicate, while ``was.`` or
+    # ``was 17`` still close the command's clause. Every other function
+    # word keeps the clause reading unconditionally.
+    r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
+    r"(?![ \t]+" + _ASSERTION_PREDICATE_START + r")"
+    r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
+    r"(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
     r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
