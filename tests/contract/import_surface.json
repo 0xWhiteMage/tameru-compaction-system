@@ -366,6 +366,8 @@
         "_GREP_MATCH_RE",
         "_GREP_PATH_MAX",
         "_GREP_ROTATION_TAIL_RE",
+        "_GROUPED_GREP_ANY_MARKER_RE",
+        "_GROUPED_GREP_BARE_MARKER_RE",
         "_GROUPED_GREP_COUNT_RE",
         "_GROUPED_GREP_MIN_ROWS",
         "_GROUPED_GREP_ROW_RE",
