@@ -7178,11 +7178,17 @@ _ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_-]*)(?![A-Za-z])"
 # spaced hyphen is left out — ``re-use`` must not read as a break — while
 # the unicode dashes that do introduce clauses are included.
 _ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
-# The boundary's period is narrower than the tail's: ``.`` only ends a
-# clause before whitespace or the end of the line, so a period inside a
-# dotted name (``worker.output``, ``file.py``, ``v1.5``) cannot pose as a
-# break and let the trailing component read as a command verb.
-_ASSERTION_BOUNDARY_PUNCT = _ASSERTION_CLAUSE_PUNCT.replace(".", "")
+# A clause/separator boundary is structural, not an enumerated punctuation
+# list: any visible character that cannot belong to a word or a dotted,
+# slashed, pathed or hyphenated operand token can open a trailing clause —
+# ASCII punctuation, quotes, brackets, unicode dashes, arrows, math signs,
+# ``&&`` and other symbols alike — so a separator spelling a fixed list
+# never learned cannot smuggle a command past the screen. ``.`` keeps its
+# narrower rule below (a break only before whitespace or the end of the
+# line) so ``worker.output``/``file.py``/``v1.5`` stay intact, and
+# ``-``/``/``/``\\`` stay operand characters so hyphenated identifiers and
+# paths do not pose as breaks.
+_ASSERTION_BOUNDARY_SEP = r"[^\w\s./\\-]"
 # After the payload, the clause must end or continue through function
 # words only: a content word means the literal was a noun-phrase
 # constituent ("worker DB-7 confirms"), not the verb's object. ``-`` stays
@@ -7190,6 +7196,10 @@ _ASSERTION_BOUNDARY_PUNCT = _ASSERTION_CLAUSE_PUNCT.replace(".", "")
 # hyphenated identifier ("DB" of "DB-7") pose as the payload.
 _ASSERTION_REMAINDER_TAIL_RE = (
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
+    # A symbol separator ends the clause the same way punctuation does —
+    # ``->``/``=>``/``→`` after the payload still closes it — while a lone
+    # spaced ``-`` stays an operand dash, not a break.
+    r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
     r"|(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
@@ -7197,7 +7207,7 @@ _ASSERTION_REMAINDER_VERB = (
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b"
 )
 _ASSERTION_REMAINDER_BOUNDARY_RE = (
-    r"(?:^[ \t]*|[" + re.escape(_ASSERTION_BOUNDARY_PUNCT) + r"]\s*"
+    r"(?:^[ \t]*|" + _ASSERTION_BOUNDARY_SEP + r"\s*"
     r"|\.(?=\s|$)\s*"
     # Coordinating conjunctions introduce a clause only after clause
     # punctuation, a digit-bearing token (a count, id or value that ended
@@ -7228,9 +7238,17 @@ _ASSERTION_REMAINDER_PREDICATE_GUARD = (
     # cannot see the dash, so the guard would suppress a real trailing
     # directive. A paired ``--`` aside (``is--as expected--17``) is
     # punctuation instead — the copula still marks a predicate there —
-    # while an unpaired ``--`` stays operand-shaped and unsuppressed.
+    # while an unpaired ``--`` stays operand-shaped and unsuppressed. The
+    # pair must close inside the same clause: the scan crosses operand
+    # characters only (word chars, ``/``, ``\\`` and ``-``), so clause
+    # punctuation, arrows and the other structural separators keep a ``--``
+    # that first appears after them from pairing — ``is-- EVIL-1. note --``
+    # and ``is-- EVIL-1 → note --`` keep the operand reading and the
+    # command payload is still screened.
     + r"(?i:\b(?:is|are|was|were|be|been|being|have|has|had|having)\b"
-    + r"(?![\w]|-(?!-)|--(?![\s\S]*--)))"
+    + r"(?![\w]|-(?!-)|--(?!"
+    + r"(?:[\w/\\-]|[^\S\n])*"
+    + r"--)))"
     + r")"
 )
 _ASSERTION_REMAINDER_CONJUNCTION_RE = (
