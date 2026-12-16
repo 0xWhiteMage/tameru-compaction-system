@@ -5230,6 +5230,23 @@ def apply_agent_adapters(
                 "reason": result.reason,
                 "preserved": True,
             }
+        if (
+            result.format == "grep"
+            and result.text != text
+            and _grouped_grep_parsed(text, {}) is not None
+        ):
+            # A canonical grouped extract whose regrouped body cannot
+            # shrink (e.g. a recompacted context-only file that owes its
+            # prior omission marker) must not fall through to generic
+            # scoring either: kept context rows and omission counts would
+            # lose the file heading that names them. Preserve verbatim.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": "grouped extract cannot shrink; unchanged",
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty
