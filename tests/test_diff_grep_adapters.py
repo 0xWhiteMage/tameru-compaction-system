@@ -1634,3 +1634,71 @@ def test_compact_rerender_keeps_prior_markers_at_run_boundaries():
     # The run-1 prior stays between the files it separated; the run-2 prior
     # recorded after ``c.c`` must not jump ahead of ``b.c``/``c.c``.
     assert a < m6 < b < c < m60
+
+
+def test_grouped_parser_ignores_yaml_numeric_keys_for_diagnostic():
+    # ``rg --heading --no-line-number`` prints a path heading over raw
+    # source lines. A YAML mapping's numeric keys (``100:``) match the
+    # bare ``N:`` row shape, so under an UNCOUNTED heading they cannot by
+    # themselves prove numbered grep output — flagging the diagnostic
+    # would preserve the whole extract verbatim instead of compressing.
+    # Explicit ``L<N>`` rows still corroborate, as do bare rows under a
+    # counted ``(N matches)`` heading.
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: result for API\n"
+        "  100: API compile\n"
+        "  200: API deploy\n"
+        "  300: API rollback\n"
+        "  400: API status\n"
+        "  500: API health\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+
+    # Control 1: explicit L rows under the same uncounted heading DO flag.
+    lrows = (
+        "src/one.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit" for i in range(1, 19))
+    )
+    meta_l = {}
+    assert _grouped_grep_parsed(lrows, meta_l) is None
+    assert meta_l.get("diagnostic") is True
+
+    # Control 2: bare N: rows under a COUNTED heading corroborate too.
+    counted = (
+        "src/two.py  (6 matches)\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit" for i in range(1, 7))
+    )
+    meta_c = {}
+    assert _grouped_grep_parsed(counted, meta_c) is None
+    assert meta_c.get("diagnostic") is True
+
+
+def test_shared_run_marker_is_top_level_and_survives_refeed():
+    # The shared summary for a deferred run covers files with no heading of
+    # their own, so it emits at top level like other cross-file claims:
+    # indented, the sparse strip's group classifier ends the preceding
+    # group at any replayed top-level summary and drops the count on
+    # refeed. The same defect was flagged on sibling PRs #241/#243.
+    text = (
+        "src/a.py  (3 matches)\n"
+        "  L1: needle a1\n  L2: needle a2\n  L3: needle a3\n"
+        "[… 6 matches omitted …]\n"
+        "src/b.py  (20 matches)\n"
+        + "\n".join(f"  L{i}: filler row {i}" for i in range(1, 21))
+        + "\n"
+    )
+    res = adapt_grep_lines(text, "needle", per_file_cap=2)
+    assert res is not None
+    shared = "[… 20 matches omitted …]"
+    line = next(ln for ln in res.text.split("\n") if "20 matches omitted" in ln)
+    assert not line[:1].isspace()
+    # Refeed: the replayed prior and the new shared count both survive a
+    # sparse compaction instead of the indented count being stripped.
+    result = compress_context(res.text, "src/a.py:1", ccr=False, citations=False)
+    assert shared in result.compressed_text
+    assert "[… 6 matches omitted …]" in result.compressed_text

@@ -447,8 +447,14 @@ _GROUPED_GREP_OMISSION_RE = re.compile(
 # the marker, and any bracket content is allowed because a bracketed path
 # heading (``[... files/omitted ...]``) is told apart by the rows that
 # follow it, not by its text.
+# The ``omitted`` check sits in a lookahead so the two interior scans never
+# retry it per occurrence: ``[^\]］\n]*\bomitted\b[^\]］\n*`` backtracks once
+# per ``omitted`` substring on a marker-shaped line that never closes,
+# which is quadratic on untrusted tool output. The lookahead asserts the
+# word exists in the bracket's interior in one left-to-right pass, and the
+# body then only has to find the closing dots — linear either way.
 _GROUPED_GREP_ANY_MARKER_RE = re.compile(
-    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"[^\]］\n]*\bomitted\b"
+    r"^\s*[\[［]" + _GROUPED_GREP_DOTS + r"(?=[^\]］\n]*\bomitted\b)"
     + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
 )
 # The generic renderer's bare gap — ``[…]`` with nothing inside — carries no
@@ -594,15 +600,26 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     return path, int(counted.group(1)) if counted else None
 
 
-def _grouped_rows_follow(lines: list[str], start: int) -> bool:
-    """An indented match/context row appears before the next top-level line."""
+def _grouped_rows_follow(
+    lines: list[str], start: int, *, bare_ok: bool = True
+) -> bool:
+    """An indented match/context row appears before the next top-level line.
+
+    ``bare_ok=False`` accepts only explicit ``L<N>`` rows: a bare ``N:``
+    line under an uncounted path heading is indistinguishable from a YAML
+    numeric key, so it cannot by itself prove numbered grep output. Bare
+    rows still count when the heading's ``(N matches)`` count corroborates
+    them — callers pass ``bare_ok`` from that declared count."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     for index in range(start, len(lines)):
         nxt = lines[index]
         if not nxt.strip() or not nxt[:1].isspace():
             return False
-        if _GROUPED_GREP_ROW_RE.match(nxt) is not None:
+        row = _GROUPED_GREP_ROW_RE.match(nxt)
+        if row is not None and (
+            bare_ok or row.group(0).lstrip().startswith("L")
+        ):
             return True
     return False
 
@@ -676,14 +693,19 @@ def _grouped_grep_parsed(
             # prose) has no grep rows at all, so generic scoring — not
             # verbatim preservation — is the honest fallback there. A
             # diagnostic ahead of a group's first row still flags: those
-            # rows exist, the parse just cannot reach them.
+            # rows exist, the parse just cannot reach them. Bare ``N:``
+            # rows ahead only corroborate under a counted heading — under
+            # an uncounted path they are indistinguishable from YAML
+            # numeric keys, so explicit ``L<N>`` rows are required there.
             if not (
                 _GROUPED_GREP_ANY_MARKER_RE.search(line)
                 or _GROUPED_GREP_BARE_MARKER_RE.match(line)
             ):
                 if meta is not None and grouped and (
                     any(entry[2] for entry in grouped)
-                    or _grouped_rows_follow(lines, index + 1)
+                    or _grouped_rows_follow(
+                        lines, index + 1, bare_ok=grouped[-1][1] is not None
+                    )
                 ):
                     meta["diagnostic"] = True
                 return None
@@ -1486,7 +1508,12 @@ def adapt_grep_lines(
                         )
                 else:
                     default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
-                    marker = "  " + _marker(gap_marker, omitted, len(text), default, "matches")
+                    # The shared run summary covers files with no heading of
+                    # their own, so it emits at top level like other
+                    # cross-file claims: indented, the sparse strip's group
+                    # classifier ends the preceding group at any replayed
+                    # top-level summary and drops the count on refeed.
+                    marker = _marker(gap_marker, omitted, len(text), default, "matches")
                     # The inlining decision belongs to the whole consecutive
                     # run: one shared marker vs every group's heading plus
                     # rows verbatim. Per-file checks would inline a tiny
