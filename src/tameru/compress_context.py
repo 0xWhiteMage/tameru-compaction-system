@@ -7437,11 +7437,15 @@ _ASSERTION_REMAINDER_TAIL_NET_RE = (
     # ``aloud``) would otherwise read as noun material. It keeps the
     # command reading unless it is positive non-imperative evidence — a
     # predicate start (``confirms the mismatch``, ``was assigned``) or a
-    # verb-inflected lone word (``DB-7 failed.``), which can still be the
+    # lone word with recognisable verb inflection (``DB-7 failed.``).
+    # Terminal ``-s`` alone is not verb evidence: it is shared with
+    # plurals and the whole directional/manner adverb class
+    # (``backwards``, ``onwards``, ``always``), so those keep the
+    # command reading while ``-ed``/``-ing`` forms can still be the
     # literal's own predicate.
     r"|(?!(?:" + _ASSERTION_PP_PREDICATE + r"))"
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    r"(?!(?i:[A-Za-z][\w-]*(?:s|ed|ing)\b))"
+    r"(?!(?i:[A-Za-z][\w-]*(?:ed|ing)\b))"
     r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
