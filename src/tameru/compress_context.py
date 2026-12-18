@@ -7619,17 +7619,24 @@ _ASSERTION_OBJ_SLOT_ITEM = (
 )
 # The whole verb-to-literal slot must be object wording to keep the
 # command reading when the literal is not in tight object position:
-# optional leading particle, slot units, at most one bare noun adjunct.
-# Prepositions, copulas and runs of content words keep the noun-phrase
+# optional leading particle, then slot units and bare noun adjuncts in
+# any order. A run of bare content words is ordinary direct-object
+# wording — ``secret value``, ``database password``, ``production
+# token value`` are noun compounds a productive imperative needs no
+# determiner for — so their count is not embedding evidence. Only
+# positive non-imperative evidence breaks the slot: prepositions,
+# copulas and clause-reading function words keep the noun-phrase
 # reading (``for job JOB-7``, ``is user-admin``), so they cannot form
 # the slot — the exemption there is positive benignity evidence, not a
 # failed attempt to find a command.
 _ASSERTION_FAR_OBJ_SLOT_RE = re.compile(
     r"\A[ \t]*"
     r"(?:(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+)?"
-    r"(?:[ \t]*" + _ASSERTION_OBJ_SLOT_ITEM + r")*"
-    r"(?:[ \t]*" + _ASSERTION_OBJ_ADJUNCT + r")?"
-    r"(?:[ \t]*" + _ASSERTION_OBJ_SLOT_ITEM + r")*"
+    r"(?:[ \t]*(?:"
+    + _ASSERTION_OBJ_SLOT_ITEM
+    + r"|"
+    + _ASSERTION_OBJ_ADJUNCT
+    + r"))*"
     r"[ \t]*\Z"
 )
 # The pre-literal scan stops at clause-breaking punctuation or a line
