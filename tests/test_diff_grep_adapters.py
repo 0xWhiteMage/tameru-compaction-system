@@ -254,6 +254,15 @@ class TestGrep:
         assert not detect_grep_lines(huge_count)
         assert not detect_grep_lines(long_space)
 
+    def test_oversized_grouped_row_number_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle row{n}" for n in range(2, 10)]
+        text = "src/core.py  (10 matches)\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
     def test_grep_adapter_keeps_a_protected_error_row(self):
         for grouped in (False, True):
             rows = []

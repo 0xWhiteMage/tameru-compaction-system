@@ -423,7 +423,7 @@ _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
 # Line-number distance within which a same-group match evidences a grep
 # context window around it (rotation/context ambiguity resolution).
 _GREP_CTX_EVIDENCE_WINDOW = 10
-_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d{1,18})([:-])\s?(.*)$")
 _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 _GROUPED_GREP_MIN_ROWS = 5
 
