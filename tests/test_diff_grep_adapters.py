@@ -2458,3 +2458,39 @@ def test_prior_group_rows_do_not_validate_empty_diagnostic_heading():
     meta_o = {}
     assert _grouped_grep_parsed(own_rows, meta_o) is None
     assert meta_o.get("diagnostic") is True
+
+
+def test_separator_bearing_basename_alias_binds_word_range():
+    # ``Makefile,release lines 100 to 102`` names the file by a basename
+    # alias whose own comma the selector extractor splits away, so the
+    # generic matcher never hits the path and the parsed range was never
+    # bound: only the endpoint rows mentioning ``100``/``102`` survived.
+    # The explicit alias must resolve through the same exact-then-unique
+    # rule ``path:line`` references use, and ``;`` spells the same query
+    # separator as ``,``.
+    rows = "\n".join(
+        f"src/Makefile,release:{n}:needle row {n}" for n in range(90, 121)
+    )
+    for query in (
+        "show Makefile,release lines 100 to 102",
+        "show Makefile;release lines 100 to 102",
+        "show src/Makefile,release lines 100 to 102",
+    ):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text, query
+        assert "L99:" not in result.compressed_text
+        assert "L103:" not in result.compressed_text
+
+
+def test_unmatched_path_line_ref_preserves_input():
+    # ``missing.py:25`` names a file absent from the grouped rows: the
+    # line number is not evidence for same-numbered rows in another
+    # file, so the adapter preserves the input verbatim instead of
+    # emitting a narrowed extract that happens to contain ``25``. The
+    # same holds when no row carries the requested number at all.
+    rows = "\n".join(f"src/auth.py:{n}:needle row {n}" for n in range(20, 35))
+    for query in ("missing.py:25", "missing.py:999"):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.compressed_text == rows, query
