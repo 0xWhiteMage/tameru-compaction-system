@@ -7432,6 +7432,16 @@ _ASSERTION_REMAINDER_TAIL_NET_RE = (
     r"|" + _ASSERTION_POST_OBJECT_ADVERB
     + r"|(?i:\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b)(?!"
     + _ASSERTION_PP_PREDICATE_AHEAD + r"))"
+    # A trailing content word does not exempt an object-position literal
+    # by itself: productive adverbs the allowlist never learned (``fully``,
+    # ``aloud``) would otherwise read as noun material. It keeps the
+    # command reading unless it is positive non-imperative evidence — a
+    # predicate start (``confirms the mismatch``, ``was assigned``) or a
+    # verb-inflected lone word (``DB-7 failed.``), which can still be the
+    # literal's own predicate.
+    r"|(?!(?:" + _ASSERTION_PP_PREDICATE + r"))"
+    r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?!(?i:[A-Za-z][\w-]*(?:s|ed|ing)\b))"
     r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
@@ -7587,10 +7597,14 @@ _ASSERTION_OBJ_ADJUNCT = (
 # value is`` is a clause, not a determined noun phrase — a copula or
 # preposition inside the operand run keeps the declarative reading, so
 # ``ERROR AssertionError: the actual value is user-admin`` stays exempt.
+# The operand run is unbounded here: ``between`` ends at the literal, so
+# no operand can swallow it, and a three-word cap would let a longer
+# determined object (``the current production deployment token value``)
+# slip back into the noun-embedding exemption.
 _ASSERTION_OBJ_SLOT_DET_NP = (
     _ASSERTION_OBJ_DET
     + r"(?:(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    + r"[A-Za-z][\w-]*[ \t]+){0,3}"
+    + r"[A-Za-z][\w-]*[ \t]+)*"
 )
 # One unit of object-slot material between an unrecognized clause-opening
 # word and its literal: a determined noun phrase, a non-preposition
