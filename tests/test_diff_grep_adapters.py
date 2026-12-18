@@ -2239,3 +2239,92 @@ def test_quoted_token_in_reference_list_binds_both_rows():
     assert res is not None
     assert "L90:" in res.text
     assert "L3:" in res.text
+
+
+def test_comma_filename_line_ref_binds_requested_row():
+    # ``src/Makefile,release:23`` names a real comma-bearing file AND
+    # requests line 23: the raw query spelling must reach ``line_ref_paths``
+    # whole, or separator normalization splits it into ``release:23`` and
+    # the requested row falls back to the orientation sample. An unrelated
+    # ``tools/release`` heading with digit-free bodies proves the split
+    # fragment cannot bind the wrong file either: only a real line
+    # reference could keep its L23.
+    rows = ["src/Makefile,release  (30 matches)"] + [
+        f"  L{i}: build row {i} needle" for i in range(1, 31)
+    ]
+    decoy = ["tools/release  (30 matches)"] + [
+        f"  L{i}: decoy alpha beta" for i in range(1, 31)
+    ]
+    text = "\n".join(rows + decoy)
+    res = adapt_grep_lines(text, "src/Makefile,release:23", gap_marker=None)
+    assert res is not None
+    assert "L23: build row 23 needle" in res.text
+    assert "L24: build row 24 needle" not in res.text
+    assert "L23: decoy alpha beta" not in res.text
+
+
+def test_comma_filename_line_ref_declares_grep_for_diagnostic():
+    # The same raw-first resolution feeds ``declared_grep``: under an
+    # uncounted comma-bearing heading, bare ``N:`` rows behind a diagnostic
+    # corroborate because the query's raw ``path:line`` spelling resolves
+    # to the grouped heading — while ``status.yaml,HTTP:404`` still
+    # invents no file reference.
+    text = (
+        "src/Makefile,release\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit m{i}" for i in range(70, 80))
+    )
+    res = adapt_grep_lines(text, "src/Makefile,release:73")
+    assert res is not None and res.preserve_input and res.text == text
+
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: API operation details for the primary endpoint\n"
+        "  L1: API primary endpoint\n"
+        "  HTTP:404 upstream timeout on primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(2, 30)
+        )
+    )
+    res2 = adapt_grep_lines(yamlish, "status.yaml,HTTP:404")
+    assert res2 is None or not res2.preserve_input
+
+
+def test_empty_first_heading_does_not_pool_later_group_evidence():
+    # The diagnostic's own group must introduce rows before later groups
+    # can supplement the count: an empty first heading followed by one
+    # row-bearing group must not flag the diagnostic and pin the extract.
+    text = (
+        "src/empty.py\n"
+        "  note: output partially truncated\n"
+        "src/c.py\n"
+        "  L1: FIXME hit c1\n  L2: FIXME hit c2\n"
+        "  L3: FIXME hit c3\n  L4: FIXME hit c4\n"
+        "  L5: FIXME hit c5\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert "diagnostic" not in meta
+    assert adapt_grep_lines(text, "needle") is None
+
+
+def test_differently_indented_later_group_sections_do_not_pool():
+    # The row-run indentation bound restarts at each accepted file-group
+    # boundary: a later group whose rows sit deeper than the first group's
+    # derives its own bound, so a nested YAML section at that group's row
+    # indentation still ends the run instead of pooling scattered ``L<N>``
+    # keys across it into the minimum-row bar.
+    text = (
+        "src/a.py\n"
+        "  note: output partially truncated\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "src/b.py\n"
+        "    L3: FIXME hit b3\n    L4: FIXME hit b4\n"
+        "   section_x:\n"
+        "    L5: yaml key\n    L6: yaml key\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert "diagnostic" not in meta
+    assert adapt_grep_lines(text, "needle") is None
