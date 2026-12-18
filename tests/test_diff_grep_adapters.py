@@ -2629,3 +2629,18 @@ def test_unbound_line_ref_cap_counts_distinct_ranges():
     assert over.hit is True
     assert over.preserve_input is True
     assert over.text == rows
+
+
+def test_repeated_path_line_refs_do_not_multiply_selection_work():
+    # The cap counts distinct bindings, and stored ranges dedupe the same
+    # way: ``src/big.py:1`` repeated must not append one range per mention
+    # for ``line_ref_hit`` to walk on every candidate row. Before the fix
+    # this shape took ~0.8s; the deduplicated path stays ~0.2s.
+    text = "\n".join(
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 4001)
+    )
+    query = " ".join(["src/big.py:1"] * 2048)
+    start = time.monotonic()
+    res = adapt_grep_lines(text, query, gap_marker=None)
+    assert time.monotonic() - start < 0.6
+    assert res.hit is True
