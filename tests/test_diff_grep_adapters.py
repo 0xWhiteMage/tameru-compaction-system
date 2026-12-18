@@ -2538,14 +2538,17 @@ def test_resolved_line_ref_endpoint_is_not_a_content_selector():
     # ``src/auth.py:999`` resolves its path but line 999 does not exist:
     # the claimed endpoint must not degrade to a generic selector that
     # keeps unrelated ``other.py`` rows merely because they contain
-    # ``999``. The adapter reports no hit instead of a confident extract.
+    # ``999``. With no requested row and no other hit the adapter
+    # preserves the input rather than reporting a cut that generic
+    # scoring would reopen with the unmasked query.
     rows = "\n".join(
         [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
         + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
     )
     result = adapt_grep_lines(rows, "src/auth.py:999", gap_marker=None)
     assert result.hit is False
-    assert result.preserve_input is False
+    assert result.preserve_input is True
+    assert result.text == rows
 
     # The word form claims the same span: ``lines 25`` binds auth.py but
     # unrelated rows containing ``25`` are not line-request evidence.
@@ -2555,6 +2558,7 @@ def test_resolved_line_ref_endpoint_is_not_a_content_selector():
     )
     missing = adapt_grep_lines(rows, "show src/auth.py lines 999", gap_marker=None)
     assert missing.hit is False
+    assert missing.preserve_input is True
     present = adapt_grep_lines(rows, "show src/auth.py lines 25", gap_marker=None)
     assert present.hit is True
     assert "L25: needle alpha" in present.text
@@ -2565,3 +2569,32 @@ def test_resolved_line_ref_endpoint_is_not_a_content_selector():
     mixed = adapt_grep_lines(rows, "src/auth.py:999 DB-7", gap_marker=None)
     assert mixed.hit is True
     assert "DB-7" in mixed.text
+
+
+def test_absent_claimed_line_ref_fails_open_end_to_end():
+    # The claimed ``path:line`` endpoint is structural, not a content
+    # selector: when the requested row is absent the adapter preserves
+    # the input instead of falling through to generic scoring, where
+    # ``999`` would select every unrelated ``other.py`` row that happens
+    # to contain it. Already-grouped input behaves the same way.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    result = compress_context(rows, "src/auth.py:999", ccr=False, citations=False)
+    assert result.compressed_text == rows
+
+    grouped = "\n".join(
+        [
+            "src/a.py  (3 matches)",
+            "  L10: alpha one",
+            "  L11: alpha two",
+            "  L12: alpha three",
+            "src/c.py  (3 matches)",
+            "  L20: gamma 999",
+            "  L21: gamma two",
+            "  L22: gamma three",
+        ]
+    )
+    result = compress_context(grouped, "src/a.py:999", ccr=False, citations=False)
+    assert result.compressed_text == grouped

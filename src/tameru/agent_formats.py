@@ -2176,6 +2176,21 @@ def adapt_grep_lines(
             hit=True,
         )
     body, kept = render(False)
+    if line_refs and not any_hit[0]:
+        # Every claimed ``path:line``/``lines N`` reference resolved to a
+        # file, yet none of the requested rows exist and nothing else
+        # hit: the kept orientation sample is not evidence the request
+        # was answered. Reporting the cut here would hand generic
+        # scoring the unmasked query, where the endpoint digits select
+        # unrelated rows — preserve the input like the unresolved
+        # reference paths do.
+        return AdapterResult(
+            "grep",
+            text,
+            reason="requested lines absent; unchanged",
+            hit=False,
+            preserve_input=True,
+        )
     return AdapterResult(
         "grep",
         body,
