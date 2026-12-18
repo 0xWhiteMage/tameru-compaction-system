@@ -1587,17 +1587,25 @@ def adapt_grep_lines(
             break
         direct_count += 1
         matched_paths = line_ref_paths(match.group("ref"))
-        if matched_paths:
-            end = match.group("end")
-            if end is not None and int(end) < int(match.group("start")):
-                # A descending range binds nothing: declining keeps every
-                # row instead of letting the filename fallback drop both
-                # endpoints the query named.
-                return AdapterResult(
-                    "grep", text, reason="reversed line range; unchanged",
-                    preserve_input=True)
-            add_line_ref(matched_paths[0], match.group("start"), end)
-            claimed_spans.append((match.start(), match.end()))
+        if not matched_paths:
+            # An explicit ``path:line`` reference that resolves to no
+            # grouped file is not evidence for selecting same-numbered
+            # rows elsewhere: the line number must not degrade to a
+            # generic text selector. Preserve the input like the
+            # ambiguous/unparseable reference paths do.
+            return AdapterResult(
+                "grep", text, reason="unmatched line reference; unchanged",
+                preserve_input=True)
+        end = match.group("end")
+        if end is not None and int(end) < int(match.group("start")):
+            # A descending range binds nothing: declining keeps every
+            # row instead of letting the filename fallback drop both
+            # endpoints the query named.
+            return AdapterResult(
+                "grep", text, reason="reversed line range; unchanged",
+                preserve_input=True)
+        add_line_ref(matched_paths[0], match.group("start"), end)
+        claimed_spans.append((match.start(), match.end()))
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
@@ -1608,17 +1616,20 @@ def adapt_grep_lines(
             continue
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
-        if matched_paths:
-            end = match.group("end")
-            if end is not None and int(end) < int(match.group("start")):
-                # A descending range binds nothing: declining keeps every
-                # row instead of letting the filename fallback drop both
-                # endpoints the query named.
-                return AdapterResult(
-                    "grep", text, reason="reversed line range; unchanged",
-                    preserve_input=True)
-            add_line_ref(matched_paths[0], match.group("start"), end)
-            claimed_spans.append((raw_start, raw_end))
+        if not matched_paths:
+            return AdapterResult(
+                "grep", text, reason="unmatched line reference; unchanged",
+                preserve_input=True)
+        end = match.group("end")
+        if end is not None and int(end) < int(match.group("start")):
+            # A descending range binds nothing: declining keeps every
+            # row instead of letting the filename fallback drop both
+            # endpoints the query named.
+            return AdapterResult(
+                "grep", text, reason="reversed line range; unchanged",
+                preserve_input=True)
+        add_line_ref(matched_paths[0], match.group("start"), end)
+        claimed_spans.append((raw_start, raw_end))
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):

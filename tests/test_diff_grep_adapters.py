@@ -2463,6 +2463,18 @@ def test_ambiguous_basename_alias_range_preserves_input():
     assert res is not None and res.preserve_input and res.text == text
 
 
+def test_unmatched_path_line_ref_preserves_input():
+    # ``missing.py:25`` names a file absent from the grouped rows: the
+    # line number is not evidence for same-numbered rows in another
+    # file, so the adapter preserves the input verbatim instead of
+    # emitting a narrowed extract that happens to contain ``25``. The
+    # same holds when no row carries the requested number at all.
+    rows = "\n".join(f"src/auth.py:{n}:needle row {n}" for n in range(20, 35))
+    for query in ("missing.py:25", "missing.py:999"):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.compressed_text == rows, query
+
+
 def test_empty_first_heading_does_not_pool_later_group_evidence():
     # The diagnostic's own group must introduce rows before later groups
     # can supplement the count: an empty first heading followed by one
