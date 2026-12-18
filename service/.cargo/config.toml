@@ -1,0 +1,5 @@
+# Deterministic PE timestamp via link.exe /Brepro on MSVC targets only —
+# keeps release builds reproducible on Windows without affecting the
+# Linux leg (gcc/ld have no /Brepro flag).
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "link-arg=/Brepro"]

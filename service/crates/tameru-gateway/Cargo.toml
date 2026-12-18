@@ -1,0 +1,20 @@
+[package]
+name = "tameru-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Byte-transparent provider gateway: OpenAI Chat/Responses and Anthropic Messages routes with SSRF-checked upstreams and credential isolation."
+
+[dependencies]
+tameru-auth.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hmac.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

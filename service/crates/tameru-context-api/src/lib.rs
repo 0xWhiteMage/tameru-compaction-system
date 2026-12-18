@@ -1,0 +1,1071 @@
+//! Tameru Context API — the session-plane HTTP surface.
+//!
+//! Routes (all POST, JSON in/out):
+//!
+//! ```text
+//! GET  /healthz
+//! POST /v1/context/sessions/{session}/ingest
+//! POST /v1/context/sessions/{session}/step
+//! POST /v1/context/sessions/{session}/compress
+//! POST /v1/context/sessions/{session}/restore
+//! POST /v1/context/sessions/{session}/state
+//! POST /v1/context/sessions/{session}/receipts
+//! POST /v1/context/sessions/{session}/export
+//! POST /v1/context/sessions/{session}/import
+//! ```
+//!
+//! Every session op requires `Authorization: Bearer <token>`; the
+//! principal's `(tenant, branch, rights, epoch)` is minted into the
+//! worker's `session_config` on session open, so engine-side authz runs
+//! under the caller's identity — the service never elevates rights.
+//!
+//! Failure policy: auth/security/verdict failures are fail-CLOSED (4xx,
+//! fixed error codes, zero worker bytes beyond the rejected call);
+//! functional compaction/session errors are fail-OPEN (the engine's own
+//! error code is passed through). Error responses are content-free —
+//! they carry a fixed `code` string only, never payload text.
+//!
+//! Durability: every committed session decision is appended to a
+//! content-addressed op log in the `tameru-store` CAS (raw frame bytes
+//! base64'd so lone surrogates survive) and mirrored as an `svc-*`
+//! checkpoint lineage per `(tenant, branch, session)`. On worker
+//! restart/eviction/session-switch the pool replays the log to
+//! rehydrate the session — the store is authoritative, workers are
+//! disposable. Requests on one session serialize on a per-session
+//! async lock. Log/mirror failures are logged content-free and never
+//! fail the operation (the next call rehydrates from the last durable
+//! head).
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tameru_auth::{AuthError, Principal, TokenRegistry};
+use tameru_store::types::{
+    is_hex64, AuthContext, BlobPolicy, Checkpoint, ScopeKey, StoreCommitRequest, StoreError,
+};
+use tameru_store::SqliteStore;
+use tameru_wire::{
+    exceeds_json_depth, member_bytes, scan_object, sha256_bytes, validate_frame,
+    MAX_V4_FRAME_BYTES, MAX_V4_JSON_DEPTH,
+};
+use tameru_workers::{CommittedOp, OpKind, Pool, PoolError, SessionIdentity};
+
+/// Session-op → v4 wire op. The request body is passed through as the
+/// v4 params object (closed-schema fields enforced by `validate_frame`).
+const OP_MAP: &[(&str, &str)] = &[
+    ("ingest", "ingest"),
+    ("step", "step"),
+    ("compress", "compress"),
+    ("restore", "restore"),
+    ("state", "session_state"),
+    ("receipts", "receipts"),
+    ("export", "export_manifest"),
+    ("import", "import_manifest"),
+];
+
+/// Engine decision ops whose committed replies get CAS-mirrored.
+const DECISION_OPS: &[&str] = &["ingest", "step", "import"];
+
+/// Policy defaults for worker-side `ContextSession`s (mirrors the
+/// engine's reference `_policy()`).
+#[derive(Debug, Clone)]
+pub struct SessionDefaults {
+    pub strategy: String,
+    pub budget_tokens: i64,
+    pub pin_count: i64,
+    pub policy_epoch: i64,
+    pub workspace_fingerprint: String,
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            strategy: "extract".to_string(),
+            budget_tokens: 200_000,
+            pin_count: 0,
+            policy_epoch: 1,
+            workspace_fingerprint: String::new(),
+        }
+    }
+}
+
+pub struct ApiState {
+    pub pool: Arc<Pool>,
+    pub store: Arc<SqliteStore>,
+    pub auth: Arc<TokenRegistry>,
+    pub defaults: SessionDefaults,
+    /// Lease TTL for CAS commit mirroring (renewed on expiry).
+    pub mirror_lease_ttl_seconds: f64,
+    /// 32-byte master key for per-session restore-handle derivation —
+    /// loaded from (or first written to) the durable store so opaque
+    /// handles survive restarts and worker evictions.
+    signing_key: [u8; 32],
+    /// Max time an authenticated request body may take to arrive while
+    /// holding an admission permit — stalled uploads release the slot.
+    pub body_read_timeout: std::time::Duration,
+    seq: AtomicU64,
+    /// scope_id → (lease_epoch, holder_expiry_unix) for mirror commits.
+    mirror_leases: Mutex<HashMap<String, (i64, f64)>>,
+    /// canonical (tenant, branch, session) → async mutex serializing
+    /// every op on that session (worker call + durable commit).
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ApiState {
+    pub fn new(
+        pool: Arc<Pool>,
+        store: Arc<SqliteStore>,
+        auth: Arc<TokenRegistry>,
+        defaults: SessionDefaults,
+    ) -> Self {
+        Self {
+            pool,
+            store: store.clone(),
+            auth,
+            defaults,
+            mirror_lease_ttl_seconds: 300.0,
+            signing_key: load_or_create_signing_key(&store),
+            body_read_timeout: std::time::Duration::from_secs(10),
+            seq: AtomicU64::new(0),
+            mirror_leases: Mutex::new(HashMap::new()),
+            session_locks: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+pub fn router(state: Arc<ApiState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/context/sessions/{session}/{op}", post(session_op))
+        // No pre-handler body cap: auth/op/session validation must run
+        // BEFORE any body bytes are buffered; session_op reads the body
+        // itself under MAX_V4_FRAME_BYTES and answers 413 on oversize.
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state)
+}
+
+// ------------------------------------------------------------------ auth
+
+fn err(code: StatusCode, err_code: &str) -> Response {
+    (code, Json(json!({"ok": false, "error": err_code}))).into_response()
+}
+
+fn authenticate(st: &ApiState, headers: &HeaderMap) -> Result<Principal, Response> {
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    st.auth.authenticate(header).map_err(|e| match e {
+        AuthError::MissingCredentials => err(StatusCode::UNAUTHORIZED, "missing_credentials"),
+        _ => err(StatusCode::UNAUTHORIZED, "bad_credentials"),
+    })
+}
+
+// ------------------------------------------------------------------ ops
+
+async fn healthz(State(st): State<Arc<ApiState>>) -> Response {
+    // Liveness + store reachability. `scope_exists` is a read-only probe
+    // — it must NOT allocate a scope row the way `heads` would.
+    let probe_scope = ScopeKey {
+        tenant: None,
+        branch: "healthz".to_string(),
+        session: "healthz".to_string(),
+    };
+    let store_ok = st.store.scope_exists(&probe_scope).is_ok();
+    let code = if store_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(json!({"ok": store_ok, "store": store_ok}))).into_response()
+}
+
+async fn session_op(
+    State(st): State<Arc<ApiState>>,
+    Path((session, op)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    // Auth, op and session validation all run BEFORE the body is read —
+    // an unauthenticated or malformed request never pays the buffering
+    // cost of an oversized payload.
+    let principal = match authenticate(&st, req.headers()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let v4_op = match OP_MAP.iter().find(|(k, _)| *k == op) {
+        Some((_, v)) => *v,
+        None => return err(StatusCode::NOT_FOUND, "unknown_op"),
+    };
+    if session.is_empty() || session.len() > 256 {
+        return err(StatusCode::BAD_REQUEST, "bad_session");
+    }
+    // Bounded admission BEFORE the body is buffered or the session lock
+    // is awaited: authenticated callers queued behind a busy session
+    // can never exceed `max_inflight` or pile up unbounded bodies.
+    let admission = match st.pool.try_acquire_admission() {
+        Ok(p) => p,
+        Err(_) => return err(StatusCode::TOO_MANY_REQUESTS, "queue_saturated"),
+    };
+    // Bounded body read: a stalled authenticated upload must not hold
+    // the admission permit (and starve unrelated sessions) forever.
+    let body = match tokio::time::timeout(
+        st.body_read_timeout,
+        axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+        Err(_) => return err(StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+    };
+    // Depth pre-scan BEFORE the member scanner: scan_object descends
+    // recursively, so a nesting bomb must be refused while still flat.
+    if exceeds_json_depth(&body, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    // Byte-transparent member scan: caller values keep their raw bytes
+    // (lone-surrogate escapes included) — serde_json is never applied to
+    // the payload, only to member KEYS for schema checks.
+    let members = if body.is_empty() {
+        Vec::new()
+    } else {
+        match scan_object(&body) {
+            Ok(m) => m,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
+        }
+    };
+    // Decode each key (escaped reserved keys like \u006f\u0070 decode to
+    // "op" and are caught), reject duplicate keys fail-closed — v4's
+    // strict decoder refuses them — then reject reserved envelope fields.
+    let mut decoded: Vec<(String, &tameru_wire::Member<'_>)> = Vec::with_capacity(members.len());
+    for m in &members {
+        let quoted = format!("\"{}\"", m.key);
+        match serde_json::from_str::<String>(&quoted) {
+            Ok(k) => decoded.push((k, m)),
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
+        }
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(decoded.len());
+    let mut kept: Vec<&tameru_wire::Member<'_>> = Vec::with_capacity(decoded.len());
+    let mut has_correlation = false;
+    for (k, m) in &decoded {
+        if k == "op" || k == "protocol" || k == "id" {
+            return err(StatusCode::BAD_REQUEST, "reserved_field");
+        }
+        if !seen.insert(k.as_str()) {
+            return err(StatusCode::BAD_REQUEST, "bad_request");
+        }
+        if k == "correlation_id" {
+            has_correlation = true;
+        }
+        kept.push(*m);
+    }
+    // Rebuild the v4 frame by raw concatenation — member values pass
+    // through byte-identical, never decoded/re-encoded.
+    let seq = st.seq.fetch_add(1, Ordering::Relaxed);
+    let mut frame_bytes = Vec::with_capacity(body.len() + 192);
+    frame_bytes.extend_from_slice(b"{\"id\":\"ctx-");
+    frame_bytes.extend_from_slice(seq.to_string().as_bytes());
+    frame_bytes.extend_from_slice(b"\",\"op\":\"");
+    frame_bytes.extend_from_slice(v4_op.as_bytes());
+    frame_bytes.extend_from_slice(b"\",\"protocol\":4");
+    if !has_correlation {
+        let corr_seq = st.seq.fetch_add(1, Ordering::Relaxed);
+        frame_bytes.extend_from_slice(b",\"correlation_id\":\"corr-");
+        frame_bytes.extend_from_slice(corr_seq.to_string().as_bytes());
+        frame_bytes.push(b'"');
+    }
+    for m in &kept {
+        frame_bytes.push(b',');
+        frame_bytes.push(b'"');
+        frame_bytes.extend_from_slice(m.key.as_bytes());
+        frame_bytes.extend_from_slice(b"\":");
+        frame_bytes.extend_from_slice(member_bytes(&body, m));
+    }
+    frame_bytes.push(b'}');
+    // Closed-schema gate before the worker sees a byte.
+    if let Err(e) = tameru_wire::validate_frame(&frame_bytes) {
+        return err(StatusCode::BAD_REQUEST, e.code());
+    }
+    // v4 frame cap counts the trailing `\n` the pool appends; depth is
+    // re-checked on the final frame (envelope included) before any
+    // worker is acquired.
+    if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+    }
+    if exceeds_json_depth(&frame_bytes, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let tenant = principal
+        .tenant
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let branch = principal.branch.clone();
+    let config = session_config(&st, &principal, &session);
+    let identity = SessionIdentity::new(&tenant, &branch, &session, &config);
+    // Serialize every op on this session: worker call + durable commit.
+    let lock_key = format!("{tenant}\u{0}{branch}\u{0}{session}");
+    let session_lock = {
+        let mut locks = st.session_locks.lock().unwrap();
+        locks
+            .entry(lock_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = session_lock.lock().await;
+    // Durable op log: committed frames for rehydration + this commit's
+    // parentage. A store read failure fails closed — replaying an
+    // unknown head would silently diverge the session.
+    let log = match load_session_log(&st, &principal, &session) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::debug!(error = %e, "session_log_load_failed");
+            return err(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable");
+        }
+    };
+    let reply = match st
+        .pool
+        .call_scoped_session_admitted(
+            &tenant,
+            &identity,
+            &frame_bytes,
+            &config,
+            &log.entries,
+            &admission,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return pool_error_response(&e),
+    };
+    let mut reply_json: Value = match serde_json::from_slice(&reply) {
+        Ok(v) => v,
+        Err(_) => return err(StatusCode::BAD_GATEWAY, "protocol_violation"),
+    };
+    if reply_json.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        // The worker's `_replay_frame` is service-internal (durable op
+        // log material) — strip it before ANY response leaves.
+        let replay_frame = reply_json
+            .as_object_mut()
+            .and_then(|o| o.remove("_replay_frame"))
+            .and_then(|v| v.as_str().map(str::to_string));
+        if DECISION_OPS.contains(&op.as_str()) {
+            // Fail closed on durable-write failure: the worker's warm
+            // binding now mismatches the store head, so the next call
+            // rehydrates cleanly from the authoritative log.
+            if let Err((status, code)) = persist_session_op(
+                &st,
+                &principal,
+                &op,
+                &session,
+                &reply_json,
+                replay_frame.as_deref(),
+                &config,
+                &log,
+            ) {
+                return err(status, code);
+            }
+        }
+        return (StatusCode::OK, Json(reply_json)).into_response();
+    }
+    // Engine error reply: fixed code only — never echo payload text.
+    let code = reply_json
+        .get("error")
+        .and_then(|x| x.as_str())
+        .unwrap_or("engine_error");
+    engine_error_response(code)
+}
+
+/// The `session_config` object embedded in the worker's session-switch
+/// `reset` frame — the host-minted identity the engine session runs
+/// under. Rights come straight from the authenticated principal.
+fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
+    // Per-session handle-signing key: SHA-256 over the persisted master
+    // key and the canonical (tenant, branch, session) identity — stable
+    // across restarts, distinct per session, never leaves the service.
+    let tenant = p.tenant.clone().unwrap_or_else(|| "default".to_string());
+    let handle_key_hex = derive_handle_key_hex(&st.signing_key, &tenant, &p.branch, session);
+    json!({
+        "tenant": p.tenant,
+        "branch": p.branch,
+        "session_id": session,
+        "principal": p.name,
+        "rights": p.rights.iter().collect::<Vec<_>>(),
+        "epoch": p.epoch,
+        "handle_key_hex": handle_key_hex,
+        "policy": {
+            "strategy": st.defaults.strategy,
+            "budget_tokens": st.defaults.budget_tokens,
+            "pin_count": st.defaults.pin_count,
+            "policy_epoch": st.defaults.policy_epoch,
+            "workspace_fingerprint": st.defaults.workspace_fingerprint,
+        },
+    })
+}
+
+// ------------------------------------------------------------- responses
+
+fn engine_error_response(code: &str) -> Response {
+    let status = match code {
+        "unauthorised" | "forbidden" | "missing_right" => StatusCode::FORBIDDEN,
+        "quota_exceeded" => StatusCode::TOO_MANY_REQUESTS,
+        "internal_error" => StatusCode::BAD_GATEWAY,
+        "stale_parent" | "stale_lease_epoch" | "stale_policy" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    err(status, code)
+}
+
+fn pool_error_response(e: &PoolError) -> Response {
+    use PoolError::*;
+    let (code, msg) = match e {
+        QueueFull | AtCapacity => (StatusCode::TOO_MANY_REQUESTS, "queue_saturated"),
+        OversizeRequest { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+        OversizeResponse { .. } => (StatusCode::BAD_GATEWAY, "response_too_large"),
+        PoisonRefused => (StatusCode::FORBIDDEN, "poison_refused"),
+        InvalidRequest(c) => (StatusCode::BAD_REQUEST, *c),
+        AcquireTimeout => (StatusCode::SERVICE_UNAVAILABLE, "acquire_timeout"),
+        WorkerTimeout | WorkerDied(_) => (StatusCode::BAD_GATEWAY, "worker_failed"),
+        ProtocolViolation(_) => (StatusCode::BAD_GATEWAY, "protocol_violation"),
+        Handshake(_) | SpawnFailed(_) | BundleMismatch { .. } | Config(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable")
+        }
+        Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
+    };
+    err(code, msg)
+}
+
+// ------------------------------------------------- durable op log + CAS
+
+/// Mirror lineage branch/scope name for a `(branch, session)` pair:
+/// `svc-<branch24>-<session24>-<hash8>` where the hash binds BOTH names
+/// — two principals on different branches sharing a session name get
+/// isolated mirror lineages. CAS genesis commits may only land on a
+/// scope's own branch, so each session mirror gets its own
+/// `(tenant, svc-*)` scope partition. Public so operators and tests can
+/// locate mirror lineage.
+pub fn mirror_branch_name(branch: &str, session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{branch}\u{0}{session}").as_bytes());
+    let suffix: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let prefix = |s: &str| sanitize_branch(s).chars().take(24).collect::<String>();
+    format!("svc-{}-{}-{}", prefix(branch), prefix(session), suffix)
+}
+
+/// The durable per-session op log as loaded from the CAS head.
+struct SessionLog {
+    /// Durable ops, oldest first — replayed to rehydrate.
+    entries: Vec<CommittedOp>,
+    /// Content address of the head op-log node (or legacy manifest) —
+    /// the next `svc-oplog/3` node links `prev` to it.
+    head_node_ref: Option<String>,
+    /// Current mirror head checkpoint id (parent link for the next commit).
+    head_checkpoint_id: Option<String>,
+    /// Store-assigned head revision + state digest (CAS parent tuple).
+    head_revision: Option<i64>,
+    head_digest: Option<String>,
+}
+
+impl SessionLog {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            head_node_ref: None,
+            head_checkpoint_id: None,
+            head_revision: None,
+            head_digest: None,
+        }
+    }
+}
+
+/// Service-minted mirror `AuthContext`: full durability rights on the
+/// internal `svc-*` scope regardless of the caller's own rights — a
+/// read-only principal may still trigger rehydration of a committed
+/// session. The engine worker separately enforces the caller's exact
+/// rights; this context only ever touches the mirror lineage.
+fn mirror_auth_context(p: &Principal, mirror_branch: &str) -> AuthContext {
+    AuthContext {
+        principal: format!("svc-mirror:{}", p.name),
+        rights: ["read", "commit", "blob_write", "lease"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        branch: mirror_branch.to_string(),
+        epoch: p.epoch,
+        tenant: p.tenant.clone(),
+    }
+}
+
+fn mirror_scope(p: &Principal, mirror_branch: &str, session: &str) -> ScopeKey {
+    ScopeKey {
+        tenant: p.tenant.clone(),
+        branch: mirror_branch.to_string(),
+        session: session.to_string(),
+    }
+}
+
+/// Load the session's durable op log: mirror head → `oplog:` checkpoint
+/// → content-addressed manifest blob → per-op frame blobs. Returns
+/// `Err` on any store/parse failure — callers fail closed rather than
+/// rehydrate an unknown head. A scope that does not exist yet yields
+/// an empty log WITHOUT allocating the scope row.
+fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<SessionLog, String> {
+    let mirror_branch = mirror_branch_name(&p.branch, session);
+    let auth = mirror_auth_context(p, &mirror_branch);
+    let scope = mirror_scope(p, &mirror_branch, session);
+    match st.store.scope_exists(&scope) {
+        Ok(true) => {}
+        Ok(false) => return Ok(SessionLog::empty()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let heads = st.store.heads(&auth, &scope).map_err(|e| e.to_string())?;
+    let head_cp = heads.get(&mirror_branch).cloned();
+    let revisions = st
+        .store
+        .head_revisions(&auth, &scope)
+        .map_err(|e| e.to_string())?;
+    let (head_revision, head_digest) = revisions
+        .get(&mirror_branch)
+        .map(|(r, d)| (Some(*r), Some(d.clone())))
+        .unwrap_or((None, None));
+    let mut entries = Vec::new();
+    let mut head_node_ref = None;
+    if let Some(cp) = &head_cp {
+        if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
+            // checkpoint_id = "oplog:<ref_id>:s<seq>"; ref_id is the
+            // 64-hex content address before the last ':'.
+            let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
+            if is_hex64(ref_id) {
+                entries = load_oplog_chain(st, &auth, ref_id)?;
+                head_node_ref = Some(ref_id.to_string());
+            }
+        }
+        // A head without an `oplog:` checkpoint (pre-oplog lineage or a
+        // foreign commit) yields an empty log — the next commit writes
+        // the first node and the lineage self-heals.
+    }
+    Ok(SessionLog {
+        entries,
+        head_node_ref,
+        head_checkpoint_id: head_cp.map(|c| c.checkpoint_id),
+        head_revision,
+        head_digest,
+    })
+}
+
+/// Walk the `svc-oplog/3` linked-node chain from the head ref back to
+/// the genesis node, returning entries oldest-first. A `prev` pointer
+/// may legitimately name a terminal legacy manifest (`svc-oplog/2` with
+/// per-entry `frame_ref`s, or `svc-oplog/1` with inline `frame_b64`),
+/// which is expanded in place after a format upgrade. A repeated ref
+/// (cycle) or malformed node fails closed.
+fn load_oplog_chain(
+    st: &ApiState,
+    auth: &AuthContext,
+    head_ref: &str,
+) -> Result<Vec<CommittedOp>, String> {
+    // Newest-first accumulator of raw entry objects.
+    let mut rev_entries: Vec<Value> = Vec::new();
+    let mut cur = Some(head_ref.to_string());
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(r) = cur {
+        if !visited.insert(r.clone()) {
+            return Err("bad_oplog".into());
+        }
+        let blob = st
+            .store
+            .read_range(auth, &r, 0, None, None)
+            .map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_slice(&blob).map_err(|e| e.to_string())?;
+        let schema = v.get("schema").and_then(|x| x.as_str()).unwrap_or("");
+        if schema == "svc-oplog/3" {
+            let entry = v.get("entry").cloned().ok_or("bad_oplog")?;
+            rev_entries.push(entry);
+            cur = match v.get("prev") {
+                Some(Value::Null) | None => None,
+                Some(Value::String(p)) if is_hex64(p) => Some(p.clone()),
+                _ => return Err("bad_oplog".into()),
+            };
+        } else {
+            // Terminal legacy manifest: its entries are already
+            // oldest-first inside the blob — push them reversed so the
+            // global reverse below restores chronological order.
+            let arr = v
+                .get("entries")
+                .and_then(|x| x.as_array())
+                .ok_or("bad_oplog")?;
+            for e in arr.iter().rev() {
+                rev_entries.push(e.clone());
+            }
+            break;
+        }
+    }
+    rev_entries.reverse();
+    rev_entries
+        .iter()
+        .map(|e| oplog_entry_to_op(st, auth, e))
+        .collect()
+}
+
+/// Convert one op-log entry (`svc-oplog/3` node entry or a legacy
+/// manifest entry) into a `CommittedOp`, fetching the replay frame from
+/// its CAS blob (`frame_ref`) or decoding inline `frame_b64`
+/// (`svc-oplog/1`).
+fn oplog_entry_to_op(st: &ApiState, auth: &AuthContext, e: &Value) -> Result<CommittedOp, String> {
+    let revision = e
+        .get("revision")
+        .and_then(|x| x.as_i64())
+        .ok_or("bad_oplog")?;
+    let state_digest = e
+        .get("state_digest")
+        .and_then(|x| x.as_str())
+        .ok_or("bad_oplog")?
+        .to_string();
+    let session_config = e.get("session_config").cloned().ok_or("bad_oplog")?;
+    let kind = if e.get("kind").and_then(|x| x.as_str()) == Some("step") {
+        OpKind::Step
+    } else {
+        OpKind::Commit
+    };
+    let frame = if let Some(frame_ref) = e.get("frame_ref").and_then(|x| x.as_str()) {
+        if !is_hex64(frame_ref) {
+            return Err("bad_oplog".into());
+        }
+        st.store
+            .read_range(auth, frame_ref, 0, None, None)
+            .map_err(|err| err.to_string())?
+    } else {
+        // Legacy svc-oplog/1 inline frame.
+        let frame_b64 = e
+            .get("frame_b64")
+            .and_then(|x| x.as_str())
+            .ok_or("bad_oplog")?;
+        base64::engine::general_purpose::STANDARD
+            .decode(frame_b64)
+            .map_err(|_| "bad_oplog".to_string())?
+    };
+    Ok(CommittedOp {
+        kind,
+        revision,
+        state_digest,
+        session_config,
+        frame,
+    })
+}
+
+/// Map a store failure to the HTTP error the caller must see — durable
+/// persistence is fail-CLOSED: `quota_exceeded` surfaces as 429, every
+/// other store fault as 503 `store_unavailable`.
+fn store_persist_error(e: &StoreError) -> (StatusCode, &'static str) {
+    match e {
+        StoreError::Rejected(r) if r.reason == "quota_exceeded" => {
+            (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        }
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"),
+    }
+}
+
+/// Persist one durable op (commit OR qualifying step) and CAS-mirror
+/// it. Each op's worker-redacted replay frame is stored ONCE as its own
+/// content-addressed blob plus a tiny `svc-oplog/3` linked node —
+/// O(1) metadata and storage per op, never cumulative manifests.
+/// Returns `Err((status, code))` on any durable-write failure — the
+/// caller refuses the 200 and the next request self-heals by
+/// rehydrating from the authoritative store head.
+#[allow(clippy::too_many_arguments)]
+fn persist_session_op(
+    st: &ApiState,
+    p: &Principal,
+    op: &str,
+    session: &str,
+    reply: &Value,
+    replay_frame: Option<&str>,
+    config: &Value,
+    log: &SessionLog,
+) -> Result<(), (StatusCode, &'static str)> {
+    let ok = reply.get("ok").and_then(|x| x.as_bool()) == Some(true);
+    let committed = reply.get("committed").and_then(|x| x.as_bool()) == Some(true);
+    let reply_revision = reply.get("revision").and_then(|x| x.as_i64()).unwrap_or(0);
+    let reply_digest = reply
+        .get("state_digest")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let commit_ok = committed && reply_revision > 0 && is_hex64(&reply_digest);
+    // A committing op records its own (revision, state_digest); a
+    // non-committing step records the durable head it was pinned under
+    // (genesis digest before the first commit) — but ONLY when the
+    // worker attached replay material, which it does exactly for
+    // persistable steps (acted or pinned lossy evidence, never
+    // denied/rejected/no-op). Anything else writes zero bytes.
+    let (kind, revision, state_digest) = if commit_ok {
+        (OpKind::Commit, reply_revision, reply_digest)
+    } else if op == "step" && ok {
+        let rejected = reply.get("reject_reason").is_some_and(|x| !x.is_null())
+            || reply.get("security_reject").and_then(|x| x.as_bool()) == Some(true);
+        if rejected || replay_frame.is_none() {
+            return Ok(());
+        }
+        (
+            OpKind::Step,
+            log.head_revision.unwrap_or(0),
+            log.head_digest.clone().unwrap_or_else(|| sha256_bytes(b"")),
+        )
+    } else {
+        return Ok(());
+    };
+    // The durable frame MUST be the worker-redacted replay form — raw
+    // caller bytes are never persisted — and it must still fit the v4
+    // decoder limits, or replay would fail on a frame we wrote.
+    let Some(frame_str) = replay_frame else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"));
+    };
+    let frame_bytes = frame_str.as_bytes();
+    if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
+    }
+    if validate_frame(frame_bytes).is_err() {
+        return Err((StatusCode::BAD_GATEWAY, "protocol_violation"));
+    }
+    let mirror_branch = mirror_branch_name(&p.branch, session);
+    let auth = mirror_auth_context(p, &mirror_branch);
+    let scope = mirror_scope(p, &mirror_branch, session);
+    let seq = (log.entries.len() + 1) as i64;
+
+    // Key material never enters the durable log.
+    let mut stored_config = config.clone();
+    if let Some(o) = stored_config.as_object_mut() {
+        o.remove("handle_key_hex");
+    }
+
+    // 1. This op's replay frame as its own content-addressed blob.
+    let frame_sha = sha256_bytes(frame_bytes);
+    let frame_ref = st
+        .store
+        .put_blob(
+            &auth,
+            &scope,
+            frame_bytes,
+            Some(&BlobPolicy {
+                source_key: Some(format!(
+                    "svc-op:{mirror_branch}:seq:{seq}:{}",
+                    &frame_sha[..16]
+                )),
+                retention_class: "default".to_string(),
+                ..BlobPolicy::default()
+            }),
+        )
+        .map_err(|e| store_persist_error(&e))?;
+
+    // 2. The linked node: ~400 bytes naming this op and pointing at the
+    //    previous head — the only per-op metadata ever written.
+    let node_value = json!({
+        "schema": "svc-oplog/3",
+        "prev": log.head_node_ref,
+        "entry": {
+            "seq": seq,
+            "kind": if kind == OpKind::Commit { "commit" } else { "step" },
+            "revision": revision,
+            "state_digest": state_digest,
+            "session_config": stored_config,
+            "frame_ref": frame_ref.ref_id,
+        },
+    });
+    let node_bytes = serde_json::to_vec(&node_value)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"))?;
+    let node_sha = sha256_bytes(&node_bytes);
+    let node_ref = st
+        .store
+        .put_blob(
+            &auth,
+            &scope,
+            &node_bytes,
+            Some(&BlobPolicy {
+                source_key: Some(format!(
+                    "svc-oplog:{mirror_branch}:seq:{seq}:{}",
+                    &node_sha[..16]
+                )),
+                retention_class: "default".to_string(),
+                ..BlobPolicy::default()
+            }),
+        )
+        .map_err(|e| store_persist_error(&e))?;
+
+    // 3. CAS checkpoint pinning ONLY this node + its frame — two blobs
+    //    per commit, so storage and metadata stay O(1) per op. Every
+    //    historical node and frame was pinned by its own commit's
+    //    referenced_blobs, so the whole `prev` chain stays protected
+    //    while per-op storage stays O(1).
+    let checkpoint_id = format!("oplog:{}:s{seq}", node_ref.ref_id);
+    let checkpoint = Checkpoint {
+        checkpoint_id,
+        branch: mirror_branch.clone(),
+        state_digest: state_digest.clone(),
+        created_seq: seq,
+        record_count: 0,
+        parent: log.head_checkpoint_id.clone(),
+        authority_floor: None,
+    };
+    let payload_digest = checkpoint.payload_digest();
+    let commit_id = format!("{mirror_branch}-s{seq}-{}", &node_sha[..16]);
+    let idempotency_key = format!("{mirror_branch}-idem-s{seq}-{}", &node_sha[..16]);
+    let referenced = vec![node_ref.ref_id.clone(), frame_ref.ref_id.clone()];
+
+    // Parent + lease, with one retry on stale_lease_epoch.
+    for attempt in 0..2 {
+        let lease_epoch = match ensure_mirror_lease(st, &auth, &scope) {
+            Some(e) => e,
+            None => return Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable")),
+        };
+        let req = StoreCommitRequest {
+            commit_id: commit_id.chars().take(128).collect(),
+            idempotency_key: idempotency_key.chars().take(256).collect(),
+            scope: scope.clone(),
+            branch: mirror_branch.clone(),
+            parent_revision: log.head_revision,
+            parent_digest: log.head_digest.clone(),
+            checkpoint: checkpoint.clone(),
+            payload_digest: payload_digest.clone(),
+            lease_epoch,
+            policy_epoch: st.defaults.policy_epoch,
+            referenced_blobs: referenced.clone(),
+            is_fork: false,
+            fork_parent_branch: None,
+            merged_branches: Vec::new(),
+        };
+        match st.store.commit(&auth, &req) {
+            Ok(c) => {
+                if c.deduplicated && c.checkpoint.state_digest != state_digest {
+                    tracing::warn!("oplog_dedup_digest_mismatch");
+                }
+                return Ok(());
+            }
+            Err(StoreError::Rejected(r)) if r.reason == "stale_lease_epoch" && attempt == 0 => {
+                let scope_id = scope.scope_id();
+                st.mirror_leases.lock().unwrap().remove(&scope_id);
+                continue;
+            }
+            Err(e) => return Err(store_persist_error(&e)),
+        }
+    }
+    Err((StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"))
+}
+
+/// Return a live lease epoch for the scope, acquiring one when missing
+/// or expired. `None` on store rejection (caller skips the mirror).
+fn ensure_mirror_lease(st: &ApiState, auth: &AuthContext, scope: &ScopeKey) -> Option<i64> {
+    let scope_id = scope.scope_id();
+    let now = unix_now();
+    {
+        let leases = st.mirror_leases.lock().unwrap();
+        if let Some((epoch, expires)) = leases.get(&scope_id) {
+            if *expires > now {
+                return Some(*epoch);
+            }
+        }
+    }
+    match st
+        .store
+        .acquire_lease(auth, scope, st.mirror_lease_ttl_seconds)
+    {
+        Ok(lease) => {
+            st.mirror_leases
+                .lock()
+                .unwrap()
+                .insert(scope_id, (lease.epoch, now + st.mirror_lease_ttl_seconds));
+            Some(lease.epoch)
+        }
+        Err(_) => None,
+    }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+// ------------------------------------------------- signing key (handles)
+
+/// Internal scope holding the persisted handle-signing master key.
+fn signing_scope() -> ScopeKey {
+    ScopeKey {
+        tenant: None,
+        branch: "svc-internal-signing-key".to_string(),
+        session: "master".to_string(),
+    }
+}
+
+/// Service-minted auth for the signing-key scope — full durability
+/// rights, independent of any caller principal.
+fn signing_auth_context() -> AuthContext {
+    AuthContext {
+        principal: "svc-signing".to_string(),
+        rights: ["read", "commit", "blob_write", "lease"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        branch: "svc-internal-signing-key".to_string(),
+        epoch: 1,
+        tenant: None,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Per-session restore-handle key: SHA-256 over the persisted master
+/// key and the canonical (tenant, branch, session) identity — stable
+/// across restarts, distinct per session.
+fn derive_handle_key_hex(master: &[u8; 32], tenant: &str, branch: &str, session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(master);
+    h.update(b"\0");
+    h.update(tenant.as_bytes());
+    h.update(b"\0");
+    h.update(branch.as_bytes());
+    h.update(b"\0");
+    h.update(session.as_bytes());
+    hex_encode(&h.finalize())
+}
+
+/// Load the persisted 32-byte handle-signing master key, generating and
+/// pinning one on first boot. On store failure falls back to an
+/// ephemeral key — handles then verify only within this process and
+/// restore fails closed after a restart, never silently under a
+/// different key.
+fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
+    use rand::RngCore;
+    let scope = signing_scope();
+    let auth = signing_auth_context();
+    // Load path: head checkpoint "signkey:<ref>:s<n>" → 64-hex blob.
+    if let Ok(heads) = store.heads(&auth, &scope) {
+        if let Some(cp) = heads.values().next() {
+            if let Some(rest) = cp.checkpoint_id.strip_prefix("signkey:") {
+                let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
+                if is_hex64(ref_id) {
+                    if let Ok(blob) = store.read_range(&auth, ref_id, 0, None, None) {
+                        if let Ok(text) = String::from_utf8(blob) {
+                            if let Some(raw) = hex_decode(text.trim()) {
+                                if let Ok(key) = <[u8; 32]>::try_from(raw.as_slice()) {
+                                    return key;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Create path: random key → 64-hex blob → checkpoint pin.
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let key_hex = hex_encode(&key);
+    let blob = match store.put_blob(
+        &auth,
+        &scope,
+        key_hex.as_bytes(),
+        Some(&BlobPolicy {
+            source_key: Some("master".to_string()),
+            retention_class: "default".to_string(),
+            ..BlobPolicy::default()
+        }),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_persist_failed");
+            return key;
+        }
+    };
+    // CAS parent tuple when the scope already has a head (defensive —
+    // first boot normally has none).
+    let (parent_revision, parent_digest) = store
+        .head_revisions(&auth, &scope)
+        .ok()
+        .and_then(|r| r.get(&scope.branch).cloned())
+        .map(|(r, d)| (Some(r), Some(d)))
+        .unwrap_or((None, None));
+    let parent = store
+        .heads(&auth, &scope)
+        .ok()
+        .and_then(|h| h.get(&scope.branch).map(|c| c.checkpoint_id.clone()));
+    let checkpoint = Checkpoint {
+        checkpoint_id: format!("signkey:{}:s1", blob.ref_id),
+        branch: scope.branch.clone(),
+        state_digest: sha256_bytes(key_hex.as_bytes()),
+        created_seq: 1,
+        record_count: 0,
+        parent,
+        authority_floor: None,
+    };
+    let payload_digest = checkpoint.payload_digest();
+    let lease = match store.acquire_lease(&auth, &scope, 300.0) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_lease_failed");
+            return key;
+        }
+    };
+    let req = StoreCommitRequest {
+        commit_id: format!("svc-signing-{}", &blob.ref_id[..16]),
+        idempotency_key: format!("svc-signing-idem-{}", &blob.ref_id[..16]),
+        scope: scope.clone(),
+        branch: scope.branch.clone(),
+        parent_revision,
+        parent_digest,
+        checkpoint,
+        payload_digest,
+        lease_epoch: lease.epoch,
+        policy_epoch: 1,
+        referenced_blobs: vec![blob.ref_id],
+        is_fork: false,
+        fork_parent_branch: None,
+        merged_branches: Vec::new(),
+    };
+    match store.commit(&auth, &req) {
+        Ok(_) => key,
+        Err(e) => {
+            tracing::warn!(error = %e, "signing_key_commit_failed");
+            key
+        }
+    }
+}
+
+/// Branch-safe session id: `[A-Za-z0-9._-]`, ≤64 chars.
+fn sanitize_branch(session: &str) -> String {
+    let cleaned: String = session
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
