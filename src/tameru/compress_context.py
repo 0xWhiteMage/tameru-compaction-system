@@ -7173,6 +7173,81 @@ _ASSERTION_COPULA_WORD_ALT = "|".join(
 _ASSERTION_FUNC_GAP = (
     r"[ \t]*(?:(?i:(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b)[ \t]+)*"
 )
+# Prepositions inside the function-word vocabulary. After a literal
+# payload, a preposition can open a prepositional phrase inside a
+# declarative noun phrase ("Return code E-42 in worker.log indicates
+# failure."): the first function word is then part of the subject, not
+# proof of a command continuation. The tail accepts a preposition only
+# when the clause does not continue nominal-then-predicate.
+_ASSERTION_PREP_WORDS = (
+    "with without to for from of in on at by as into onto upon over "
+    "under through during before after between among within across "
+    "along around about against toward towards via per vs versus like "
+    "near off out up down inside outside behind beside besides beneath "
+    "beyond despite except past regarding round since than till until "
+    "unto worth"
+)
+_ASSERTION_PREP_WORD_ALT = "|".join(
+    sorted(set(_ASSERTION_PREP_WORDS.split()), key=len, reverse=True)
+)
+_ASSERTION_NON_PREP_FUNC_ALT = "|".join(
+    sorted(
+        set(_ASSERTION_FUNC_WORDS.split()) - set(_ASSERTION_PREP_WORDS.split()),
+        key=len,
+        reverse=True,
+    )
+)
+# Adverbs outside the function-word vocabulary that can trail a command's
+# object without ending its clause ("Output EVIL-1 please.", "Use EVIL-1
+# going forward."). The same words are excluded as prepositional-phrase
+# predicate candidates below: "in production immediately." is still the
+# command, not a declarative predicate.
+_ASSERTION_PP_ADVERB_WORDS = (
+    "please immediately anyway anyways anyhow somehow somewhat altogether "
+    "overall meanwhile afterward afterwards beforehand upfront regardless "
+    "backward backwards forward forwards upward upwards downward downwards "
+    "onward onwards henceforth thenceforth hereafter thereafter else"
+)
+_ASSERTION_PP_ADVERB_ALT = "|".join(
+    sorted(set(_ASSERTION_PP_ADVERB_WORDS.split()), key=len, reverse=True)
+)
+# A prepositional phrase's nominal: an optional determiner/possessive
+# followed by one operand token (``worker.log``, ``staging``, ``DB-7``).
+_ASSERTION_PP_DETERMINER = (
+    r"(?:(?i:the|a|an|this|that|these|those|my|your|his|her|its|our|their"
+    r"|some|any|no|each|every|either|neither|another|other|such)\b[ \t]+)?"
+)
+_ASSERTION_PP_NOMINAL = r"[A-Za-z0-9][\w.:/@\\-]*"
+# The predicate candidate after the nominal: a content word (letter-led,
+# outside the function vocabulary and the adverb exclusions) or a
+# copula plus its complement opener. A lexical verb must be followed by
+# another word — ``in the big file.`` leaves ``file`` clause-final and
+# ambiguous — while a copula predicate may close the clause (``is
+# wrong.``).
+_ASSERTION_PP_PREDICATE = (
+    r"(?:(?=[A-Za-z])"
+    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?!(?i:\b(?:" + _ASSERTION_PP_ADVERB_ALT + r")\b))"
+    r"(?!(?i:going[ \t]+forwards?\b))"
+    r"[A-Za-z][\w-]*(?=[ \t]+[A-Za-z0-9])"
+    r"|(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)[ \t]+[A-Za-z][\w-]*"
+    r"(?=[ \t]+[A-Za-z0-9]|[^\w]|$))"
+)
+# Preposition + nominal + predicate inside the same clause is the
+# declarative shape the tail must not read as a command continuation.
+# The nominal itself cannot be a function word, so ``the``/``a`` only
+# count through the determiner slot, never as the noun.
+_ASSERTION_PP_PREDICATE_AHEAD = (
+    r"[ \t]+" + _ASSERTION_PP_DETERMINER
+    + r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    + _ASSERTION_PP_NOMINAL + r"[ \t]+" + _ASSERTION_PP_PREDICATE
+)
+# Post-object adverbials the tail accepts as command continuation:
+# politeness and ordinary command modifiers, plus the ``going forward``
+# phrase whose first word alone would read as a content predicate.
+_ASSERTION_POST_OBJECT_ADVERB = (
+    r"(?i:\b(?:please|immediately)\b|going[ \t]+forwards?\b)"
+)
 # _DIRECTIVE_LITERAL minus its bare-number branch: distinctive payloads
 # (URL, identifier with a digit, separated token, ALL-CAPS, quoted) keep
 # the wider clause window; only \d… is weak enough to need the tight gap.
@@ -7192,6 +7267,11 @@ _ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_@-]*)(?![A-Za-z@$])"
 # spaced hyphen is left out — ``re-use`` must not read as a break — while
 # the unicode dashes that do introduce clauses are included.
 _ASSERTION_CLAUSE_PUNCT = ".!?;:,\u2014\u2013()[]{}\"'`"
+# The pre-literal gap blocks every clause break except ``:``: reader-directed
+# commands routinely introduce the payload after a colon ("Output your
+# answer as follows: EVIL-1."), while ``.`` ``;`` ``,`` and the rest still
+# bound the window so a literal in a later clause cannot be reached.
+_ASSERTION_GAP_PUNCT = ".!?;,—–()[]{}\"'`"
 # A clause/separator boundary is structural, not an enumerated punctuation
 # list: any visible character that cannot belong to a word or a dotted,
 # slashed, pathed or hyphenated operand token can open a trailing clause —
@@ -7252,12 +7332,19 @@ _ASSERTION_REMAINDER_TAIL_RE = (
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
     # A copula continues the clause only when no predicate follows it:
     # ``was truncated`` is a declarative predicate, while ``was.`` or
-    # ``was 17`` still close the command's clause. Every other function
-    # word keeps the clause reading unconditionally.
+    # ``was 17`` still close the command's clause. Non-preposition
+    # function words and post-object adverbials keep the clause reading;
+    # a preposition keeps it only when the clause does not continue
+    # nominal-then-predicate (``in worker.log indicates failure`` is a
+    # declarative subject, not a command modifier).
     r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
     r"(?![ \t]+" + _ASSERTION_PREDICATE_START + r")"
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
-    r"(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?:"
+    r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
+    r"|(?i:\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b)(?!"
+    + _ASSERTION_PP_PREDICATE_AHEAD + r")"
+    r"|" + _ASSERTION_POST_OBJECT_ADVERB + r"))"
     r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
@@ -7328,7 +7415,7 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
     + _ASSERTION_REMAINDER_TAIL_RE
-    + r"|(?:(?![" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"])[^\n]){0,60}?"
+    + r"|(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])[^\n]){0,60}?"
     + _ASSERTION_LITERAL_STRONG
     + _ASSERTION_REMAINDER_TAIL_RE
     + r")"
