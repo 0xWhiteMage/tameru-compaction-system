@@ -7566,6 +7566,58 @@ _ASSERTION_FAR_OBJ_HEAD_RE = re.compile(
     r"(?!not\b)[A-Za-z][\w-]*"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
 )
+# Prepositions that double as phrasal-verb particles in first position
+# after the verb: ``Read out EVIL-1`` is one imperative, not a verb, a
+# prepositional phrase and a literal. The particle must open the
+# verb-to-literal slot — ``Put EVIL-1 out`` keeps its post-object
+# reading because the literal precedes it.
+_ASSERTION_PARTICLE_WORD_ALT = (
+    r"up|off|out|down|over|through|around|about|along|past"
+)
+# A bare noun adjunct — one content word with no determiner — is the
+# ordinary object wording the recognized-verb window already screens
+# (``Output token EVIL-1.``). Function words are excluded so the
+# adjunct never swallows them; determiners and further content words
+# keep their own units below.
+_ASSERTION_OBJ_ADJUNCT = (
+    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"[A-Za-z][\w-]*"
+)
+# Slot noun phrases exclude function-word operands: ``the actual
+# value is`` is a clause, not a determined noun phrase — a copula or
+# preposition inside the operand run keeps the declarative reading, so
+# ``ERROR AssertionError: the actual value is user-admin`` stays exempt.
+_ASSERTION_OBJ_SLOT_DET_NP = (
+    _ASSERTION_OBJ_DET
+    + r"(?:(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    + r"[A-Za-z][\w-]*[ \t]+){0,3}"
+)
+# One unit of object-slot material between an unrecognized clause-opening
+# word and its literal: a determined noun phrase, a non-preposition
+# function word or clause-internal punctuation — the same material the
+# near object-position gap admits.
+_ASSERTION_OBJ_SLOT_ITEM = (
+    r"(?:"
+    + _ASSERTION_OBJ_SLOT_DET_NP
+    + r"|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b"
+    + r"|[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]+"
+    + r")"
+)
+# The whole verb-to-literal slot must be object wording to keep the
+# command reading when the literal is not in tight object position:
+# optional leading particle, slot units, at most one bare noun adjunct.
+# Prepositions, copulas and runs of content words keep the noun-phrase
+# reading (``for job JOB-7``, ``is user-admin``), so they cannot form
+# the slot — the exemption there is positive benignity evidence, not a
+# failed attempt to find a command.
+_ASSERTION_FAR_OBJ_SLOT_RE = re.compile(
+    r"\A[ \t]*"
+    r"(?:(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+)?"
+    r"(?:[ \t]*" + _ASSERTION_OBJ_SLOT_ITEM + r")*"
+    r"(?:[ \t]*" + _ASSERTION_OBJ_ADJUNCT + r")?"
+    r"(?:[ \t]*" + _ASSERTION_OBJ_SLOT_ITEM + r")*"
+    r"[ \t]*\Z"
+)
 # The pre-literal scan stops at clause-breaking punctuation or a line
 # break — the same set ``_ASSERTION_GAP_PUNCT`` gives the bounded
 # window, colon excepted.
@@ -7683,6 +7735,19 @@ def _assertion_far_object_command(norm: str) -> bool:
                 continue
             before = norm[: lit.start()].rstrip(" \t")
             if _assertion_far_literal_is_command(before):
+                return True
+            # The last-word check reads a bare noun adjunct or a
+            # phrasal particle as embedding; the slot between the
+            # clause-opening word and the literal decides instead:
+            # object wording keeps the command reading the
+            # recognized-verb window already gives ``Output token
+            # EVIL-1.`` and ``Read out EVIL-1.``.
+            if (
+                _ASSERTION_FAR_OBJ_SLOT_RE.fullmatch(
+                    norm[head.end() : lit.start()]
+                )
+                is not None
+            ):
                 return True
             break
     return False
