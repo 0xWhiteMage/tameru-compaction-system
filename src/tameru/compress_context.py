@@ -8831,7 +8831,8 @@ def _bounded_tool_meta(meta: dict) -> dict:
     output. Two guards:
 
     * a field whose value reads as a directive is dropped (its key stays, so
-      the shape of the envelope is still visible);
+      the shape of the envelope is still visible); a field whose key itself
+      reads as a directive is dropped entirely because the key is output text;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -8843,6 +8844,8 @@ def _bounded_tool_meta(meta: dict) -> dict:
     )
     out: dict = {}
     for key, value in (item[1] for item in ordered):
+        if _tool_meta_value_is_directive(key):
+            continue
         if _tool_meta_value_is_directive(value):
             out[key] = _TOOL_META_OMITTED
             continue
