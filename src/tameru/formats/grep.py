@@ -65,6 +65,18 @@ def _grep_path_alias_matches(reference: str, path: str) -> bool:
     )
 
 
+def _grouped_grep_headings(text: str) -> list[str]:
+    """The paths heading each group of a path-grouped grep extract."""
+    headings: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line[:1].isspace() or line.endswith(":"):
+            continue
+        heading = _grouped_grep_heading(line)
+        if heading is not None:
+            headings.append(heading[0])
+    return headings
+
+
 def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
     """An extensionless ``NAME:line`` reference (``Makefile:73``) still
     declares grep output when the name resolves to exactly one grouped
@@ -80,13 +92,7 @@ def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
     ]
     if not refs:
         return False
-    headings: list[str] = []
-    for line in text.splitlines():
-        if not line.strip() or line[:1].isspace() or line.endswith(":"):
-            continue
-        heading = _grouped_grep_heading(line)
-        if heading is not None:
-            headings.append(heading[0])
+    headings = _grouped_grep_headings(text)
     for ref in refs:
         exact = [h for h in headings if h == ref]
         candidates = exact or [
@@ -95,6 +101,46 @@ def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
         if len(candidates) == 1:
             return True
     return False
+
+
+def _grep_path_ref_declares(text: str, ref: str) -> bool:
+    """A ``path:line`` reference declares grep output when the path is
+    plausible — and, when the raw spelling carries a comma or semicolon
+    the path regex could only have absorbed from an earlier keyword
+    (``status.yaml,HTTP:404``), when that spelling resolves to a grouped
+    heading in the input. Separator normalization splits tight reference
+    lists but also splits a comma inside a real filename, so the raw-only
+    spelling needs the output's own evidence."""
+    if not _pathish(ref):
+        return False
+    if "," not in ref and ";" not in ref:
+        return True
+    headings = _grouped_grep_headings(text)
+    return any(
+        heading == ref or _grep_path_alias_matches(ref, heading)
+        for heading in headings
+    )
+
+
+def _separator_normalized_query(query: str) -> tuple[str, list[int]]:
+    """The separator-normalized query spelling plus a raw-to-normalized
+    offset map.
+
+    Normalization inserts one space after every ``,`` and ``;`` so a tight
+    reference list (``a.py:1,b.py:2``) parses like the spaced form.
+    ``raw_to_norm[i]`` is the normalized offset of raw char ``i``; an
+    inserted space simply has no raw index. The map lets the raw-first
+    line-reference scan express its resolved spans in normalized
+    coordinates so separator-split fragments it already covers cannot
+    bind a second, wrong file."""
+    chars: list[str] = []
+    raw_to_norm: list[int] = []
+    for raw_index, ch in enumerate(query):
+        raw_to_norm.append(len(chars))
+        chars.append(ch)
+        if ch in ",;":
+            chars.append(" ")
+    return "".join(chars), raw_to_norm
 
 
 def adapt_grep_lines(
@@ -130,26 +176,31 @@ def adapt_grep_lines(
     # caller is asking for located rows, so bare ``N:`` rows behind a
     # diagnostic corroborate instead of falling to generic scoring.
     query_text = query or ""
-    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
+    reference_query_text, raw_to_norm = _separator_normalized_query(query_text)
     if not declared_grep:
         # A ``WORD:123`` status reference (``HTTP:404``) is not a located
         # row request: only a plausible file path — or an extensionless
         # name that resolves to exactly one grouped heading — declares
-        # grep output. The scan reads the separator-normalized query so
-        # ``HTTP:404,src/core.py:20`` binds the same refs as the spaced
-        # form.
+        # grep output. Both the raw and the separator-normalized query are
+        # scanned: normalization splits tight reference lists
+        # (``a.py:1,b.py:2``) but also splits a comma inside a filename
+        # (``src/Makefile,release:23``), so each spelling covers the case
+        # the other misses.
         declared_grep = (
             any(
-                pattern.search(reference_query_text)
+                pattern.search(candidate)
+                for candidate in (query_text, reference_query_text)
                 for pattern in (
                     _GREP_WORD_LINE_REF_RE,
                     _GREP_TOKEN_LINE_REF_RE,
                 )
             )
             or any(
-                _pathish(match.group("ref"))
-                for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+                _grep_path_ref_declares(text, match.group("ref"))
+                for candidate in (query_text, reference_query_text)
+                for match in _GREP_PATH_LINE_REF_RE.finditer(candidate)
             )
+            or _grep_query_declares_output(text, query_text)
             or _grep_query_declares_output(text, reference_query_text)
         )
     grouped_meta: dict[str, Any] = {}
@@ -260,9 +311,43 @@ def adapt_grep_lines(
         return aliased if len(aliased) == 1 else []
 
     filename_spans: list[tuple[int, int]] = []
-    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
+    covered_norm_spans: list[tuple[int, int]] = []
+    if "," in query_text or ";" in query_text:
+        # A comma or semicolon inside a real filename (``src/Makefile,
+        # release``) is part of the reference, not a list separator:
+        # resolve the raw spelling first so the full filename reaches
+        # ``line_ref_paths``, then keep separator-split fragments it
+        # already covers from binding a second, wrong file. Covered
+        # spans are tracked in normalized coordinates.
+        for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
+            if len(covered_norm_spans) >= _GREP_LINE_REF_CAP:
+                break
+            matched_paths = line_ref_paths(match.group("ref"))
+            if not matched_paths:
+                continue
+            filename_spans.append(
+                (
+                    raw_to_norm[match.start("ref")],
+                    raw_to_norm[match.end("ref") - 1] + 1,
+                )
+            )
+            covered_norm_spans.append(
+                (
+                    raw_to_norm[match.start()],
+                    raw_to_norm[match.end() - 1] + 1,
+                )
+            )
+            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+    direct_count = 0
+    for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
+        if any(
+            match.start() < covered_end and covered_start < match.end()
+            for covered_start, covered_end in covered_norm_spans
+        ):
+            continue
         if direct_count >= _GREP_LINE_REF_CAP:
             break
+        direct_count += 1
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths:

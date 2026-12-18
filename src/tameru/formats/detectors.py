@@ -290,21 +290,32 @@ def _grouped_rows_follow(
     at the first row: under an uncounted heading a lone ``L1:`` YAML key
     must not by itself prove numbered grep output, so the evidence bar
     matches the grouped parser's own minimum-row requirement. Evidence is
-    extract-wide: a later top-level heading that directly introduces its
-    own numbered-row body keeps the count going, so several short but
-    valid file groups still corroborate — while a heading with no rows
-    beneath it, a blank line, or unrelated top-level content ends the
-    run. Inside each group the same bound applies per run: prose and
+    extract-wide but anchored: the diagnostic's own group must introduce a
+    corroborating row before later groups can supplement the count, and a
+    later top-level heading that directly introduces its own numbered-row
+    body keeps it going, so several short but valid file groups still
+    corroborate — while a heading with no rows beneath it, a blank line,
+    or unrelated top-level content ends the run. Inside each group the
+    same bound applies per run: prose and
     diagnostic lines are tolerated before the first numbered row, and
     once rows begin only a mapping-key line at the row indentation or
     shallower (``section_b:``, ``"phase one":``, ``phase two:``) ends
     that run — wrapped match prose and deeper continuations are
     transparent, so keys across nested sections cannot pool while a
-    match split over several lines still corroborates. Omission markers
+    match split over several lines still corroborates. Each accepted
+    file-group boundary restarts the row-run indentation bound so a
+    differently indented later group cannot inherit it. Omission markers
     are canonical group content — they neither count nor break a run."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
+    if min_rows > 1 and not _grouped_group_rows_ahead(
+        lines, start, corroborates_bare=corroborates_bare
+    ):
+        # Later validated groups may supplement the diagnostic's own
+        # group, but they cannot supply all the evidence: the group the
+        # diagnostic sits in must introduce a corroborating row itself.
+        return False
     seen = 0
     rows_begun = False
     row_indent = 0
@@ -324,14 +335,24 @@ def _grouped_rows_follow(
                 continue
             # A later file group can still corroborate the extract, but
             # only when its heading directly introduces numbered rows —
-            # unrelated top-level content still ends the evidence run.
-            if (
-                _grouped_grep_heading(nxt) is None
-                or not _grouped_group_rows_ahead(
-                    lines, index + 1, corroborates_bare=corroborates_bare
-                )
+            # unrelated top-level content still ends the evidence run,
+            # and the new group's bare ``N:`` rows corroborate only under
+            # its own declared count (or a declared grep payload), not
+            # the diagnostic group's.
+            heading = _grouped_grep_heading(nxt)
+            group_bare = declared_grep or (
+                heading is not None and heading[1] is not None
+            )
+            if heading is None or not _grouped_group_rows_ahead(
+                lines, index + 1, corroborates_bare=group_bare
             ):
                 return False
+            # Each accepted file group starts its own row run: the
+            # indentation bound must not leak across the boundary, or a
+            # differently indented nested section could keep pooling.
+            rows_begun = False
+            row_indent = 0
+            corroborates_bare = group_bare
             continue
         if is_marker:
             continue
