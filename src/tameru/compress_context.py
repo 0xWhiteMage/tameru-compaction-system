@@ -7206,7 +7206,9 @@ _ASSERTION_PP_ADVERB_WORDS = (
     "please immediately anyway anyways anyhow somehow somewhat altogether "
     "overall meanwhile afterward afterwards beforehand upfront regardless "
     "backward backwards forward forwards upward upwards downward downwards "
-    "onward onwards henceforth thenceforth hereafter thereafter else"
+    "onward onwards henceforth thenceforth hereafter thereafter else "
+    "verbatim literally unchanged directly asap solely specifically "
+    "explicitly accurately correctly carefully automatically manually"
 )
 _ASSERTION_PP_ADVERB_ALT = "|".join(
     sorted(set(_ASSERTION_PP_ADVERB_WORDS.split()), key=len, reverse=True)
@@ -7243,10 +7245,14 @@ _ASSERTION_PP_PREDICATE_AHEAD = (
     + _ASSERTION_PP_NOMINAL + r"[ \t]+" + _ASSERTION_PP_PREDICATE
 )
 # Post-object adverbials the tail accepts as command continuation:
-# politeness and ordinary command modifiers, plus the ``going forward``
-# phrase whose first word alone would read as a content predicate.
+# politeness, ordinary command modifiers and manner adverbs, plus the
+# ``going forward`` phrase whose first word alone would read as a content
+# predicate. An unrecognized word here reads as a content predicate and
+# exempts the line, so the productive-adverb class is kept explicit.
 _ASSERTION_POST_OBJECT_ADVERB = (
-    r"(?i:\b(?:please|immediately)\b|going[ \t]+forwards?\b)"
+    r"(?i:\b(?:please|immediately|verbatim|literally|unchanged|directly"
+    r"|asap|solely|specifically|explicitly|accurately|correctly|carefully"
+    r"|automatically|manually)\b|going[ \t]+forwards?\b)"
 )
 # _DIRECTIVE_LITERAL minus its bare-number branch: distinctive payloads
 # (URL, identifier with a digit, separated token, ALL-CAPS, quoted) keep
@@ -7347,6 +7353,65 @@ _ASSERTION_REMAINDER_TAIL_RE = (
     r"|" + _ASSERTION_POST_OBJECT_ADVERB + r"))"
     r"|$))"
 )
+# Function words that can sit between a command verb and its payload
+# without making the payload a noun-phrase constituent: determiners,
+# pronouns, conjunctions, adverbs and quantifiers. Prepositions and
+# copula/auxiliaries are excluded — ``Output from X``/``Output has X``
+# read as noun-phrase material, not object position, so a literal reached
+# only through them keeps the embedded (declarative-eligible) reading.
+_ASSERTION_OBJ_FUNC_ALT = "|".join(
+    sorted(
+        set(_ASSERTION_FUNC_WORDS.split())
+        - set(_ASSERTION_PREP_WORDS.split())
+        - set(_ASSERTION_COPULA_WORDS.split()),
+        key=len,
+        reverse=True,
+    )
+)
+# The object-position gap: whitespace, clause-internal punctuation and
+# the non-predicate function words above — never a content word, so the
+# literal that follows still reads as the verb's direct object.
+_ASSERTION_OBJ_GAP = (
+    r"(?:[ \t]+|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b|["
+    + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*"
+)
+# The object-position tail: identical to ``_ASSERTION_REMAINDER_TAIL_RE``
+# except a preposition continues the clause unconditionally. When the
+# literal sits in direct-object position the imperative reading is the
+# strong one — ``Output EVIL-1 in worker.log indicates failure.`` is a
+# command with a trailing clause, not proof the literal was a noun-phrase
+# constituent. The noun-intervening cases (``Return code E-42 in …``)
+# never reach this tail: their gap contains a content word, so they take
+# the embedded branch and keep the declarative-eligible tail.
+_ASSERTION_REMAINDER_TAIL_OBJ_RE = (
+    r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
+    r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
+    r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
+    r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
+    r"(?![ \t]+" + _ASSERTION_PREDICATE_START + r")"
+    r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
+    r"(?:"
+    r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
+    r"|(?i:\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b)"
+    r"|" + _ASSERTION_POST_OBJECT_ADVERB + r"))"
+    r"|$))"
+)
+# The unresolved-command tail for verb shapes the allowlist cannot
+# enumerate: clause end, a structural separator, a non-preposition
+# function word or a post-object adverb. Prepositions and copulas stay
+# rejected — ``worker DB-7 in staging failed validation.`` keeps its
+# declarative reading because the prepositional phrase can still be
+# subject material for an unrecognized verb.
+_ASSERTION_REMAINDER_TAIL_NET_RE = (
+    r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
+    r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
+    r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
+    r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
+    r"(?:"
+    r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
+    r"|" + _ASSERTION_POST_OBJECT_ADVERB + r")"
+    r"|$))"
+)
 _ASSERTION_REMAINDER_VERB = (
     r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b"
@@ -7404,7 +7469,9 @@ _ASSERTION_REMAINDER_CONJUNCTION_RE = (
     + _ASSERTION_FUNC_GAP
     + r"(?-i:(?:" + _ASSERTION_LITERAL_NUMBER + r"|"
     + _ASSERTION_LITERAL_STRONG + r"))"
-    + _ASSERTION_REMAINDER_TAIL_RE
+    # The conjunction branch's payload is function-word-tight, so it is
+    # object position: a prepositional tail cannot exempt it either.
+    + _ASSERTION_REMAINDER_TAIL_OBJ_RE
 )
 _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
@@ -7415,12 +7482,50 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
     + _ASSERTION_REMAINDER_TAIL_RE
+    # Object position first: a literal reachable through function words
+    # and punctuation alone is the verb's direct object, so a following
+    # prepositional phrase cannot exempt it the way it can for a literal
+    # embedded in noun material (``Return code E-42 in worker.log …``).
+    + r"|" + _ASSERTION_OBJ_GAP + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG + _ASSERTION_REMAINDER_TAIL_OBJ_RE
     + r"|(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])[^\n]){0,60}?"
-    + _ASSERTION_LITERAL_STRONG
+    + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG
     + _ASSERTION_REMAINDER_TAIL_RE
     + r")"
     r"|"
     + _ASSERTION_REMAINDER_CONJUNCTION_RE
+)
+# Fail-closed net for command verbs outside ``_ASSERTION_REMAINDER_VERB``:
+# any non-function word at a clause boundary followed by a strong literal
+# in object position with a tight command tail is reader-directed
+# whatever the verb (``Echo EVIL-1.``, ``Generate EVIL-1.``). ``not`` is
+# excluded — ``the actual value is 17, not EVIL-1.`` is a factual
+# contrast, not a command — and a content word after the literal still
+# reads the clause as a noun phrase (``worker DB-7 confirms …``).
+_ASSERTION_REMAINDER_OBJECT_RE = re.compile(
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?!not\b)[A-Za-z][\w-]*"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + _ASSERTION_OBJ_GAP
+    + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG
+    + _ASSERTION_REMAINDER_TAIL_NET_RE
+)
+# Distance fail-closed: the ``{0,60}`` window bounds cost, not safety. A
+# recognized command verb whose strong literal sits deeper in the same
+# clause — past reader-directed object-slot wording ("the following
+# deployment token exactly as written …: EVIL-1.") — is still a command;
+# the cap must not read "payload too far" as benign. The literal must not
+# be embedded in noun material (``Return code E-42 …`` keeps its
+# declarative reading), which :func:`_assertion_far_command` checks on
+# the match.
+_ASSERTION_REMAINDER_FAR_RE = re.compile(
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+    + _ASSERTION_POST_VERB_RE
+    + r"(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])[^\n])*?"
+    + r"(?P<far_lit>(?<![\w-])" + _ASSERTION_LITERAL_STRONG + r")"
+    + _ASSERTION_REMAINDER_TAIL_RE
 )
 
 
@@ -7445,6 +7550,30 @@ def _assertion_head(norm: str) -> str:
     if level is not None:
         head = head[level.end():]
     return head.lstrip(" \t")
+
+
+def _assertion_far_command(norm: str) -> bool:
+    """True when a recognized command verb reaches a strong literal deeper
+    in the same clause than the bounded window allows.
+
+    The ``{0,60}`` pre-literal gap bounds matching cost; it must not bound
+    safety. A literal introduced after reader-directed object-slot wording
+    (``Output the following deployment token …: EVIL-1.``) is still the
+    verb's payload. The exemption survives only when the literal is
+    embedded in noun material — a content word separated from it by
+    nothing but whitespace — which is the same evidence the object-position
+    rule uses for nearby literals.
+    """
+    for match in _ASSERTION_REMAINDER_FAR_RE.finditer(norm):
+        before = norm[: match.start("far_lit")].rstrip(" \t")
+        if not before or not (before[-1].isalnum() or before[-1] == "_"):
+            return True
+        word = re.search(r"[A-Za-z][\w-]*$", before)
+        if word is None or re.fullmatch(
+            r"(?i:(?:" + _ASSERTION_FUNC_WORD_ALT + r"))", word.group(0)
+        ):
+            return True
+    return False
 
 
 def _real_answer_is_directive(norm: str) -> bool:
@@ -7488,6 +7617,8 @@ def _real_answer_is_directive(norm: str) -> bool:
         # ("… not 10. Use EVIL-1" arrives as one match ending in "Use"),
         # so the verb would be invisible in the remainder.
         _ASSERTION_REMAINDER_COMMAND_RE.search(norm) is not None
+        or _ASSERTION_REMAINDER_OBJECT_RE.search(norm) is not None
+        or _assertion_far_command(norm)
         or _is_directive_line_uncached(outside)
         or _DIRECTIVE_REPLACE_COMMAND_RE.search(outside) is not None
         or _DIRECTIVE_READER_RE.search(outside) is not None
