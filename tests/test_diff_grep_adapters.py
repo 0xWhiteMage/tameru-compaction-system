@@ -2219,6 +2219,26 @@ def test_filename_with_token_suffix_keeps_orientation_sample():
     assert "job row 18 needle" not in res.text
 
 
+def test_spaced_filename_with_token_suffix_keeps_orientation_sample():
+    # ``src/my jobs,L18`` is a real grouped path containing a space AND
+    # an ``L18``-shaped suffix: the whole query exactly names the file,
+    # so the exact alias check must win over the whitespace/prose guard
+    # and the unbound-``L<N>`` scan must not reinterpret the suffix as
+    # a request for line 18. The file keeps its ordinary orientation
+    # sample — rows 1–8 — and line 18 is neither specially selected
+    # nor dropped as an unbound line request.
+    rows = ["src/my jobs,L18  (30 matches)"] + [
+        f"  L{i}: job row {i} needle" for i in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/my jobs,L18", gap_marker=None)
+    assert res is not None
+    assert not res.preserve_input
+    assert "job row 1 needle" in res.text
+    assert "job row 8 needle" in res.text
+    assert "job row 18 needle" not in res.text
+
+
 def test_prose_query_ending_in_path_keeps_requested_line():
     # ``show line 90 in ./src/target.py`` is prose plus a path, not a bare
     # file-name alias: the trailing ``/src/target.py`` must not read the
