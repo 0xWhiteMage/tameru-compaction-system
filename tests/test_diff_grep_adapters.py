@@ -2664,3 +2664,48 @@ def test_unbound_line_ref_cap_counts_distinct_ranges():
     assert over.hit is True
     assert over.preserve_input is True
     assert over.text == rows
+
+
+def test_line_ref_cap_overflow_does_not_leak_endpoints_end_to_end():
+    # End to end the deduplicated cap keeps the repeated-reference query
+    # identical to its two-reference control: the 129th mention's
+    # endpoint stays masked, so ``999`` never becomes a content selector
+    # and the unrelated ``other.py`` rows are not kept. Genuinely
+    # distinct references past the cap preserve the whole input — that
+    # contract lives at the adapter boundary (selector preprocessing
+    # collapses a query of distinct ``path:line`` mentions before
+    # ``apply_agent_adapters`` sees it), and is covered by the
+    # ``adapt_grep_lines`` assertions above.
+    rows = _cap_fixture_rows()
+    dup = compress_context(
+        rows, " ".join(["f.py:1"] * 128 + ["src/auth.py:999"]),
+        ccr=False, citations=False,
+    )
+    control = compress_context(
+        rows, "f.py:1 src/auth.py:999", ccr=False, citations=False,
+    )
+    assert dup.compressed_text == control.compressed_text
+    assert dup.compressed_text.count("needle beta") == 8
+
+    unbound_rows = "\n".join(
+        ["src/auth.py:1:needle alpha filler " + "x" * 100]
+        + [
+            f"src/auth.py:{n}:needle alpha " + "x" * 100
+            for n in range(20, 35)
+        ]
+        + [
+            f"src/other.py:{n}:needle beta 999 " + "x" * 100
+            for n in range(20, 35)
+        ]
+    )
+    dup = compress_context(
+        unbound_rows,
+        "src/auth.py " + " ".join(["lines 1"] * 128 + ["lines 999"]),
+        ccr=False, citations=False,
+    )
+    control = compress_context(
+        unbound_rows, "src/auth.py lines 1 lines 999",
+        ccr=False, citations=False,
+    )
+    assert dup.compressed_text == control.compressed_text
+    assert dup.compressed_text.count("needle beta") == 8
