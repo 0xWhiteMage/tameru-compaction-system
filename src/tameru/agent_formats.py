@@ -4274,8 +4274,8 @@ def _status_table_median(values):
     return (values[mid - 1] + values[mid]) / 2.0
 
 _DOCKER_CLASSIC_STEP_RE = re.compile(r"^Step \d+/\d+ : ")
-_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d+) ")
-_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d+ \[")
+_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d{1,18}) ")
+_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d{1,18} \[")
 _DOCKER_FAIL_RE = re.compile(
     r"\bERROR\b|\berror:|returned a non-zero code|"
     r"did not complete successfully|exit code: [1-9]"

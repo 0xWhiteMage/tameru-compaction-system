@@ -70,6 +70,23 @@ def test_buildkit_failure_keeps_error():
     assert "exit code: 1" in out
 
 
+def test_oversized_buildkit_step_number_preserves_input():
+    number = "1" * 5000
+    text = "\n".join([
+        "#" + number + " [1/5] FROM alpine",
+        "#1 [2/5] RUN needle alpha",
+        "#2 [2/5] RUN beta",
+        "#3 [3/5] RUN gamma",
+        "#4 [4/5] RUN delta",
+        "#5 [5/5] RUN epsilon",
+        "#6 DONE 1.0s",
+        "#7 DONE 1.0s",
+    ])
+    result = compress_context(text, "needle", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_kubectl_pods_and_prose_detection():
     text = "\n".join([
         "NAME   READY   STATUS   RESTARTS   AGE",
