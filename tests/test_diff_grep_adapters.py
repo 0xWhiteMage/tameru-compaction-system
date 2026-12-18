@@ -2384,3 +2384,77 @@ def test_spaced_filename_with_token_suffix_keeps_orientation_sample():
     assert "job row 1 needle" in res.text
     assert "job row 8 needle" in res.text
     assert "job row 18 needle" not in res.text
+
+
+def test_prior_l_key_before_diagnostic_meets_same_evidence_bar():
+    # The already-seen side of the diagnostic check answers to the same
+    # corroboration rules as the lookahead: one uncounted ``L1:`` YAML
+    # key collected before the indented diagnostic sits below the
+    # minimum-row bar, so it cannot pin the extract — the same single
+    # key after the diagnostic does not flag either.
+    yamlish = (
+        "config/status.yaml\n"
+        "  L1: API primary endpoint\n"
+        "  description: API operation details for the primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(2, 30)
+        )
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+    res = adapt_grep_lines(yamlish, "primary endpoint")
+    assert res is None or not res.preserve_input
+
+    # Positive control: five explicit ``L<N>`` keys collected before the
+    # diagnostic meet the bar and still flag.
+    grepish = (
+        "config/status.yaml\n"
+        + "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 6))
+        + "\n  description: API operation details for the primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(6, 30)
+        )
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grepish, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
+def test_prior_group_rows_do_not_validate_empty_diagnostic_heading():
+    # Rows already collected in an earlier valid group are not evidence
+    # for a later heading that has introduced none: the diagnostic's own
+    # group must contribute a corroborating row before the extract-wide
+    # count can flag, so an empty heading followed by prose cannot pin
+    # the extract on another group's rows.
+    text = (
+        "src/a.py\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "  L3: FIXME hit a3\n  L4: FIXME hit a4\n"
+        "  L5: FIXME hit a5\n"
+        "src/b.py\n"
+        "  note: output partially truncated\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert "diagnostic" not in meta
+    res = adapt_grep_lines(text, "needle")
+    assert res is None or not res.preserve_input
+
+    # Positive control: when the diagnostic's own group DID introduce
+    # corroborating rows before the diagnostic, the same extract-wide
+    # count still flags.
+    own_rows = (
+        "src/a.py\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "src/b.py\n"
+        "  L3: FIXME hit b3\n  L4: FIXME hit b4\n"
+        "  L5: FIXME hit b5\n  L6: FIXME hit b6\n"
+        "  L7: FIXME hit b7\n"
+        "  note: output partially truncated\n"
+    )
+    meta_o = {}
+    assert _grouped_grep_parsed(own_rows, meta_o) is None
+    assert meta_o.get("diagnostic") is True

@@ -772,6 +772,41 @@ def _grouped_group_rows_ahead(
     return False
 
 
+def _grouped_prior_rows_corroborate(
+    grouped: list[list],
+    *,
+    declared_grep: bool,
+    min_rows: int,
+) -> bool:
+    """Rows already collected before an indented diagnostic line answer
+    to the same evidence rules the forward lookahead applies.
+
+    Each row corroborates through its own group's eligibility — explicit
+    ``L<N>`` and ``N-`` rows always, bare ``N:`` rows only when that
+    group's heading declared a match count or the caller declared grep
+    output. The diagnostic's own group — the last entry — must contribute
+    a corroborating row before the extract-wide count can reach
+    ``min_rows``: rows confined to earlier groups cannot validate a later
+    heading that has introduced none, and raw row presence anywhere in
+    the extract is not proof on its own.
+    """
+    seen = 0
+    own = grouped[-1]
+    own_corroborated = False
+    for entry in grouped:
+        group_bare = declared_grep or entry[1] is not None
+        for row in entry[2]:
+            explicit = row.group(0).lstrip().startswith("L")
+            if not (explicit or row.group(2) == "-" or group_bare):
+                continue
+            seen += 1
+            if entry is own:
+                own_corroborated = True
+            if own_corroborated and seen >= min_rows:
+                return True
+    return False
+
+
 def _grouped_grep_parsed(
     text: str, meta: dict | None = None, *, declared_grep: bool = False
 ) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
@@ -846,7 +881,12 @@ def _grouped_grep_parsed(
             # caller declares grep output — under an uncounted path they
             # are indistinguishable from YAML numeric keys, so unhinted
             # input needs the parser's minimum-row evidence instead: a
-            # lone ``L1:`` key must not pin the whole document.
+            # lone ``L1:`` key must not pin the whole document. Rows
+            # already seen before the diagnostic answer to the same bar —
+            # each corroborates only through its own group's eligibility,
+            # the diagnostic's own group must contribute one, and the
+            # extract-wide count must reach the same minimum, so raw row
+            # presence earlier in the extract is not proof either.
             if not (
                 _GROUPED_GREP_ANY_MARKER_RE.search(line)
                 or _GROUPED_GREP_BARE_MARKER_RE.match(line)
@@ -855,18 +895,19 @@ def _grouped_grep_parsed(
                     bare_corroborates = (
                         grouped[-1][1] is not None or declared_grep
                     )
-                    if any(entry[2] for entry in grouped) or (
-                        _grouped_rows_follow(
-                            lines,
-                            index + 1,
-                            bare_ok=bare_corroborates,
-                            declared_grep=declared_grep,
-                            min_rows=(
-                                1
-                                if bare_corroborates
-                                else _GROUPED_GREP_MIN_ROWS
-                            ),
-                        )
+                    min_rows = (
+                        1 if bare_corroborates else _GROUPED_GREP_MIN_ROWS
+                    )
+                    if _grouped_prior_rows_corroborate(
+                        grouped,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
+                    ) or _grouped_rows_follow(
+                        lines,
+                        index + 1,
+                        bare_ok=bare_corroborates,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
                     ):
                         meta["diagnostic"] = True
                 return None
