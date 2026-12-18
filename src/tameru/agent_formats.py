@@ -1603,6 +1603,11 @@ def adapt_grep_lines(
         return AdapterResult("grep", text, reason="unparsed lines; unchanged")
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
+    # Normalized-coordinate spans of line numbers claimed as ``path:line``
+    # or ``lines N`` requests. Once claimed, a number is structural — it
+    # must not also act as a content selector hitting unrelated rows.
+    claimed_spans: list[tuple[int, int]] = []
+    selector_query = query or ""
 
     def add_line_ref(path: str, start: str, end: str | None) -> None:
         first = int(start)
@@ -1653,6 +1658,12 @@ def adapt_grep_lines(
                 )
             )
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+            claimed_spans.append(
+                (
+                    raw_to_norm[match.start("start") - 1],
+                    raw_to_norm[match.end() - 1] + 1,
+                )
+            )
     direct_count = 0
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         if any(
@@ -1677,6 +1688,7 @@ def adapt_grep_lines(
                 preserve_input=True)
         filename_spans.append(match.span("ref"))
         add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+        claimed_spans.append((match.start("start") - 1, match.end()))
 
     path_hits = [path for path in per_file if matcher.hit(path)]
     # A path named in prose (``inspect src/foo[L18].py``) is a filename
@@ -1716,6 +1728,7 @@ def adapt_grep_lines(
                 )
 
     unbound_refs: list[tuple[int, int]] = []
+    unbound_spans: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         # Same separator normalization as the path-bound scan: ``TARGET,L18``
         # and ``TARGET, L18`` must bind the same requested row. A token
@@ -1731,6 +1744,7 @@ def adapt_grep_lines(
             last = int(match.group(2)) if match.group(2) is not None else first
             if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
                 unbound_refs.append((first, last))
+                unbound_spans.append(match.span())
     if unbound_refs:
         # Selector extraction splits an alias at its own comma/semicolon
         # (``Makefile,release`` never becomes a selector), so the generic
@@ -1769,6 +1783,20 @@ def adapt_grep_lines(
             and not _grep_path_alias_matches(query_text, path_hits[0])
         ):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
+            claimed_spans.extend(unbound_spans)
+
+    if claimed_spans:
+        # Mask claimed line numbers out of the selector query (raw
+        # coordinates): a resolved ``path:line`` whose row is absent must
+        # not let its endpoint digits satisfy unrelated file content.
+        masked = list(query_text)
+        for norm_start, norm_end in claimed_spans:
+            raw_start = bisect.bisect_left(raw_to_norm, norm_start)
+            raw_end = bisect.bisect_left(raw_to_norm, norm_end)
+            for i in range(raw_start, raw_end):
+                masked[i] = " "
+        selector_query = "".join(masked)
+        matcher = _matcher_for(selector_query)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
         return any(start <= lineno <= end for start, end in line_refs.get(path, ()))
@@ -1788,7 +1816,7 @@ def adapt_grep_lines(
             saturated = True
             from .format_adapters import _query_selectors
 
-            selectors = tuple(_query_selectors(query or ""))
+            selectors = tuple(_query_selectors(selector_query))
             remaining: list[str] = []
             for selector in selectors:
                 selector_matcher = _Matcher((selector,))
@@ -2040,7 +2068,11 @@ def adapt_grep_lines(
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
-                    if path_hit and orient:
+                    # Orientation rows satisfy a path-name query, never a
+                    # line-specific one: when this file carried explicit
+                    # `path:line` requests and none of them hit, the opening
+                    # sample is not evidence the requested lines survived.
+                    if path_hit and orient and not line_refs.get(path):
                         any_hit[0] = True
                 for i, r in enumerate(recs):
                     if r.raw in protected_originals:

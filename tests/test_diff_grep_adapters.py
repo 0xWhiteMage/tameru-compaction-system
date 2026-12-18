@@ -2494,3 +2494,36 @@ def test_unmatched_path_line_ref_preserves_input():
     for query in ("missing.py:25", "missing.py:999"):
         result = compress_context(rows, query, ccr=False, citations=False)
         assert result.compressed_text == rows, query
+
+
+def test_resolved_line_ref_endpoint_is_not_a_content_selector():
+    # ``src/auth.py:999`` resolves its path but line 999 does not exist:
+    # the claimed endpoint must not degrade to a generic selector that
+    # keeps unrelated ``other.py`` rows merely because they contain
+    # ``999``. The adapter reports no hit instead of a confident extract.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    result = adapt_grep_lines(rows, "src/auth.py:999", gap_marker=None)
+    assert result.hit is False
+    assert result.preserve_input is False
+
+    # The word form claims the same span: ``lines 25`` binds auth.py but
+    # unrelated rows containing ``25`` are not line-request evidence.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 25 x DB-7" for n in range(20, 35)]
+    )
+    missing = adapt_grep_lines(rows, "show src/auth.py lines 999", gap_marker=None)
+    assert missing.hit is False
+    present = adapt_grep_lines(rows, "show src/auth.py lines 25", gap_marker=None)
+    assert present.hit is True
+    assert "L25: needle alpha" in present.text
+
+    # Independent strong content terms still select: masking only
+    # removes the claimed endpoint, so ``DB-7`` keeps working alongside
+    # the absent line request.
+    mixed = adapt_grep_lines(rows, "src/auth.py:999 DB-7", gap_marker=None)
+    assert mixed.hit is True
+    assert "DB-7" in mixed.text
