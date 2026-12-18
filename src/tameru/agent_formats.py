@@ -1322,8 +1322,12 @@ _GREP_UNBOUND_RANGE_RE = re.compile(
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
-    ref = reference.strip("'\"`(),;[]<>").casefold()
-    candidate = path.casefold()
+    # ``_grep_separator_normalize`` treats ``,`` and ``;`` as the same query
+    # separator, so an alias spelled with either one names the same file:
+    # fold them before comparing or a ``Makefile;release`` reference can
+    # never resolve a ``src/Makefile,release`` path.
+    ref = reference.strip("'\"`(),;[]<>").casefold().replace(";", ",")
+    candidate = path.casefold().replace(";", ",")
     # An exact match names the file even when the name itself contains
     # spaces (``src/my jobs,L18``); the whitespace guard below rejects
     # prose references, which can never equal a whole path.
@@ -1634,7 +1638,28 @@ def adapt_grep_lines(
                 unbound_refs.append((first, last))
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
-        if len(path_hits) > 1:
+        # Selector extraction splits an alias at its own comma/semicolon
+        # (``Makefile,release`` never becomes a selector), so the generic
+        # matcher cannot see an explicit file reference the query still
+        # carries. Resolve each whitespace-separated reference token with
+        # the same exact-then-unique-alias rule ``path:line`` references
+        # use; an alias several files answer is ambiguity evidence, not
+        # silence.
+        ambiguous_alias = False
+        for token in query_text.split():
+            reference = token.strip("'\"`(),;[]<>")
+            if not reference:
+                continue
+            exact = [path for path in per_file if path == reference]
+            candidates = exact or [
+                path for path in per_file if _grep_path_alias_matches(token, path)
+            ]
+            if len(candidates) == 1:
+                if candidates[0] not in path_hits:
+                    path_hits.append(candidates[0])
+            elif len(candidates) > 1:
+                ambiguous_alias = True
+        if ambiguous_alias or len(path_hits) > 1:
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
                 preserve_input=True)

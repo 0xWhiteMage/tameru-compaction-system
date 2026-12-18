@@ -2426,6 +2426,43 @@ def test_comma_filename_line_ref_declares_grep_for_diagnostic():
     assert res2 is None or not res2.preserve_input
 
 
+def test_separator_bearing_basename_alias_binds_word_range():
+    # ``Makefile,release lines 100 to 102`` names the file by a basename
+    # alias whose own comma the selector extractor splits away, so the
+    # generic matcher never hits the path and the parsed range was never
+    # bound: only the endpoint rows mentioning ``100``/``102`` survived.
+    # The explicit alias must resolve through the same exact-then-unique
+    # rule ``path:line`` references use, and ``;`` spells the same query
+    # separator as ``,``.
+    rows = "\n".join(
+        f"src/Makefile,release:{n}:needle row {n}" for n in range(90, 121)
+    )
+    for query in (
+        "show Makefile,release lines 100 to 102",
+        "show Makefile;release lines 100 to 102",
+        "show src/Makefile,release lines 100 to 102",
+    ):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text, query
+        assert "L99:" not in result.compressed_text
+        assert "L103:" not in result.compressed_text
+
+
+def test_ambiguous_basename_alias_range_preserves_input():
+    # Two files answer the same separator-bearing alias: the line request
+    # cannot pick a winner, so the adapter preserves the input verbatim
+    # rather than binding the range to whichever file the matcher saw.
+    rows = []
+    for path in ("src/Makefile,release", "tools/Makefile,release"):
+        rows.append(f"{path}  (30 matches)")
+        rows += [f"  L{i}: build row {i} needle" for i in range(1, 31)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "Makefile,release lines 5 to 7", gap_marker=None)
+    assert res is not None and res.preserve_input and res.text == text
+
+
 def test_empty_first_heading_does_not_pool_later_group_evidence():
     # The diagnostic's own group must introduce rows before later groups
     # can supplement the count: an empty first heading followed by one
