@@ -1586,11 +1586,12 @@ def adapt_grep_lines(
     # they resolve to a real output path — ``status.yaml,HTTP:404`` still
     # invents nothing.
     claimed_spans: list[tuple[int, int]] = []
-    direct_count = 0
+    # The cap counts distinct ``(path, first, last)`` bindings, not raw
+    # mentions: ``f.py:1`` repeated is one request, while genuinely
+    # distinct references past the cap decline the input rather than
+    # silently leaving later endpoints unmasked as content selectors.
+    bound_line_refs: set[tuple[str, int, int]] = set()
     for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
-        if direct_count >= _GREP_LINE_REF_CAP:
-            break
-        direct_count += 1
         matched_paths = line_ref_paths(match.group("ref"))
         if not matched_paths:
             # An explicit ``path:line`` reference that resolves to no
@@ -1609,13 +1610,22 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="reversed line range; unchanged",
                 preserve_input=True)
+        binding = (
+            matched_paths[0],
+            int(match.group("start")),
+            int(end) if end is not None else int(match.group("start")),
+        )
+        if binding not in bound_line_refs:
+            if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                return AdapterResult(
+                    "grep", text,
+                    reason="too many line references; unchanged",
+                    preserve_input=True)
+            bound_line_refs.add(binding)
         add_line_ref(matched_paths[0], match.group("start"), end)
         claimed_spans.append((match.start(), match.end()))
         line_mask_spans.append((match.start("start") - 1, match.end()))
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
-        if direct_count >= _GREP_LINE_REF_CAP:
-            break
-        direct_count += 1
         raw_start = reference_norm_map[match.start()]
         raw_end = reference_norm_map[match.end()]
         if any(raw_start < end and raw_end > start for start, end in claimed_spans):
@@ -1634,6 +1644,18 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="reversed line range; unchanged",
                 preserve_input=True)
+        binding = (
+            matched_paths[0],
+            int(match.group("start")),
+            int(end) if end is not None else int(match.group("start")),
+        )
+        if binding not in bound_line_refs:
+            if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                return AdapterResult(
+                    "grep", text,
+                    reason="too many line references; unchanged",
+                    preserve_input=True)
+            bound_line_refs.add(binding)
         add_line_ref(matched_paths[0], match.group("start"), end)
         claimed_spans.append((raw_start, raw_end))
         line_mask_spans.append(
@@ -1645,6 +1667,7 @@ def adapt_grep_lines(
 
     unbound_refs: list[tuple[int, int]] = []
     unbound_spans: list[tuple[int, int]] = []
+    unbound_seen: set[tuple[int, int]] = set()
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         # Same separator normalization as the path-bound scan: ``TARGET,L18``
         # and ``TARGET, L18`` must bind the same requested row.
@@ -1658,9 +1681,15 @@ def adapt_grep_lines(
                 return AdapterResult(
                     "grep", text, reason="reversed line range; unchanged",
                     preserve_input=True)
-            if len(unbound_refs) < _GREP_LINE_REF_CAP:
+            unbound_spans.append(match.span())
+            if (first, last) not in unbound_seen:
+                if len(unbound_seen) >= _GREP_LINE_REF_CAP:
+                    return AdapterResult(
+                        "grep", text,
+                        reason="too many line references; unchanged",
+                        preserve_input=True)
+                unbound_seen.add((first, last))
                 unbound_refs.append((first, last))
-                unbound_spans.append(match.span())
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
         # Selector extraction splits an alias at its own comma/semicolon

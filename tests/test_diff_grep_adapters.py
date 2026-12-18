@@ -2598,3 +2598,69 @@ def test_absent_claimed_line_ref_fails_open_end_to_end():
     )
     result = compress_context(grouped, "src/a.py:999", ccr=False, citations=False)
     assert result.compressed_text == grouped
+def _cap_fixture_rows() -> str:
+    rows = ["f.py:1:needle filler " + "x" * 100]
+    rows += [
+        f"src/auth.py:{n}:needle alpha " + "x" * 100 for n in range(20, 35)
+    ]
+    rows += [
+        f"src/other.py:{n}:needle beta 999 " + "x" * 100 for n in range(20, 35)
+    ]
+    return "\n".join(rows)
+
+
+def test_line_ref_cap_counts_distinct_bindings():
+    # The cap bounds distinct ``path:line`` requests, not raw mentions:
+    # ``f.py:1`` repeated is one binding, so a later ``src/auth.py:999``
+    # still claims its endpoint and ``999`` cannot select the unrelated
+    # ``other.py`` rows. Genuinely distinct references past the cap
+    # decline the input instead of leaving later endpoints unmasked.
+    rows = _cap_fixture_rows()
+    dup = adapt_grep_lines(
+        rows, " ".join(["f.py:1"] * 128 + ["src/auth.py:999"]), gap_marker=None
+    )
+    control = adapt_grep_lines(rows, "f.py:1 src/auth.py:999", gap_marker=None)
+    assert dup.hit is True
+    assert dup.preserve_input is False
+    assert dup.text.count("needle beta") == control.text.count("needle beta") == 8
+
+    over = adapt_grep_lines(
+        rows, " ".join(f"f.py:{n}" for n in range(1, 130)), gap_marker=None
+    )
+    assert over.hit is True
+    assert over.preserve_input is True
+    assert over.text == rows
+
+
+def test_unbound_line_ref_cap_counts_distinct_ranges():
+    # ``lines N`` references dedupe the same way: repeated ``lines 1``
+    # mentions are one request, so ``lines 999`` still binds and masks
+    # its endpoint. Distinct ranges past the cap preserve the input.
+    rows = ["src/auth.py:1:needle alpha filler " + "x" * 100]
+    rows += [
+        f"src/auth.py:{n}:needle alpha " + "x" * 100 for n in range(20, 35)
+    ]
+    rows += [
+        f"src/other.py:{n}:needle beta 999 " + "x" * 100 for n in range(20, 35)
+    ]
+    rows = "\n".join(rows)
+    dup = adapt_grep_lines(
+        rows,
+        "src/auth.py " + " ".join(["lines 1"] * 128 + ["lines 999"]),
+        gap_marker=None,
+    )
+    control = adapt_grep_lines(
+        rows, "src/auth.py lines 1 lines 999", gap_marker=None
+    )
+    assert dup.hit is True
+    assert dup.preserve_input is False
+    assert dup.text.count("needle beta") == control.text.count("needle beta") == 8
+
+    over = adapt_grep_lines(
+        rows,
+        "src/auth.py " + " ".join(f"lines {n}" for n in range(1, 130)),
+        gap_marker=None,
+    )
+    assert over.hit is True
+    assert over.preserve_input is True
+    assert over.text == rows
