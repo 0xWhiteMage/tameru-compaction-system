@@ -8821,6 +8821,19 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     )
 
 
+def _tool_meta_key_is_directive(key: Any) -> bool:
+    """Whether an envelope metadata key is itself instruction-shaped output text."""
+    if _tool_meta_value_is_directive(key):
+        return True
+    if not isinstance(key, str) or not key.strip():
+        return False
+    norm = _normalise_instruction_text(key[:_RX_LINE_CAP])
+    return bool(
+        _DIRECTIVE_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+    )
+
+
 def _bounded_tool_meta(meta: dict) -> dict:
     """The envelope's scalar metadata, bounded and screened.
 
@@ -8832,7 +8845,8 @@ def _bounded_tool_meta(meta: dict) -> dict:
 
     * a field whose value reads as a directive is dropped (its key stays, so
       the shape of the envelope is still visible); a field whose key itself
-      reads as a directive is dropped entirely because the key is output text;
+      reads as a directive or authority label is dropped entirely because the
+      key is output text and can complete a directive split across the value;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -8844,7 +8858,7 @@ def _bounded_tool_meta(meta: dict) -> dict:
     )
     out: dict = {}
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(key):
+        if _tool_meta_key_is_directive(key):
             continue
         if _tool_meta_value_is_directive(value):
             out[key] = _TOOL_META_OMITTED
