@@ -186,6 +186,36 @@ def test_v5_timeout_bounds_verify_return() -> None:
     assert elapsed < 2.0  # nowhere near the hook's 5s block
 
 
+def test_v5_malformed_timeout_budget_fails_closed() -> None:
+    """NaN, infinite, platform-out-of-range and wrong-type timeout
+    budgets are malformed input: ``verify`` must return a total
+    GateResult (``v5_malformed``) without invoking the hook — these
+    values once reached ``thread.join`` and raised instead."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    bad_timeouts: list[Any] = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**20,                # finite, far past join's time_t range
+        3_000_000_000,         # finite ms count past the accepted bound
+        "nan",                 # parses to NaN through float()
+        "soon",                # wrong type float() rejects
+        None,
+        object(),
+    ]
+    for bad in bad_timeouts:
+        calls["n"] = 0
+        out = verify(_v5_prep(hook, V5Budget(timeout_ms=bad)))
+        assert not out.passed and out.rejecting_gate == "V5", bad
+        assert "v5_malformed" in out.reason_codes, bad
+        assert calls["n"] == 0, bad  # the hook was never invoked
+
+
 def test_v5_attempts_are_bounded_and_counted() -> None:
     calls = {"n": 0}
 

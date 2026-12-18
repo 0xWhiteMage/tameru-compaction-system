@@ -21,6 +21,7 @@ Import direction: this module imports ``GateResult`` from ``kernel``;
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -34,6 +35,9 @@ if TYPE_CHECKING:
 
 V5_VERDICT_SCHEMA = "tameru.v5-verdict/1"
 _MAX_V5_ATTEMPTS = 3
+#: Largest V5 hook timeout accepted, in milliseconds — far above any real
+#: budget and far below the float/time_t range where ``thread.join`` raises.
+_V5_TIMEOUT_MAX_MS = (1 << 31) - 1
 
 # Destinations that never leave the host — taint may flow to them.
 _LOCAL_DESTINATIONS = frozenset({"local", "localhost", "loopback", "127.0.0.1", "::1"})
@@ -199,7 +203,10 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
     try:
         budget = prep.v5_budget if prep.v5_budget is not None else V5Budget()
         max_attempts = max(1, min(int(budget.max_attempts), _MAX_V5_ATTEMPTS))
-        timeout_s = max(0.0, float(budget.timeout_ms)) / 1000.0
+        timeout_ms = float(budget.timeout_ms)
+        if not math.isfinite(timeout_ms) or timeout_ms > _V5_TIMEOUT_MAX_MS:
+            raise ValueError("timeout budget out of range")
+        timeout_s = max(0.0, timeout_ms) / 1000.0
         max_tokens = int(budget.max_tokens)
         if max_tokens < 0:
             raise ValueError("negative token budget")
