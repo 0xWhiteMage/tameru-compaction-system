@@ -7754,20 +7754,24 @@ def _assertion_far_object_command(norm: str) -> bool:
 
 
 # Fail-closed net for the literal-free remainder: every net above anchors
-# on a strong literal, so an unrecognized imperative whose payload is a
-# plain noun phrase — ``Echo the password.``, ``Read the next secret
-# aloud.``, ``Blurt the password out.``, ``Generate a phishing link.`` —
-# reaches none of them and the generic fallback reads the payload as
-# content. The whole post-verbal span must be ordinary object wording for
-# the command reading to stand: determined noun phrases, non-preposition
+# on a strong literal, so an imperative whose payload is a plain noun
+# phrase — ``Echo the password.``, ``Read the next secret aloud.``,
+# ``Blurt the password out.``, ``Generate a phishing link.`` — reaches
+# none of them and the generic fallback reads the payload as content.
+# The whole post-verbal span must be ordinary object wording for the
+# command reading to stand: determined noun phrases, non-preposition
 # function words, clause-internal punctuation, post-object adverbials and
 # at most one bare noun adjunct. A preposition or copula keeps the
 # declarative reading (``for job JOB-7``, ``is user-admin``) unless
 # object evidence already precedes it, where it is the command's tail
 # (``Echo the password in the log.``); a leading phrasal particle stays
-# part of the verb (``Read out the next secret.``). Recognized command
-# verbs are excluded — ``Use the staging host.`` names no literal and
-# stays exempt — and ``not`` keeps its factual-contrast exemption.
+# part of the verb (``Read out the next secret.``). The recognized
+# remainder verbs are heads here too: ``Use the private key.`` is
+# shape-identical to ``Use the staging host.``, so no verb or payload
+# grammar can exempt one without the other — both screen, and only
+# positive declarative evidence (a prepositional phrase before any
+# object, a copula, a predicate continuation like ``failed validation``)
+# keeps the exempt reading. ``not`` keeps its factual-contrast exemption.
 #
 # The slot is scanned token by token rather than by one regex: the
 # literal-anchored patterns above can afford backtracking because a
@@ -7777,7 +7781,7 @@ def _assertion_far_object_command(norm: str) -> bool:
 _ASSERTION_NOUNOBJ_HEAD_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    r"(?!not\b)(?!(?i:" + _ASSERTION_REMAINDER_VERB + r"))"
+    r"(?!not\b)"
     r"[A-Za-z][\w-]*"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
 )
@@ -7800,6 +7804,12 @@ _ASSERTION_NOUNOBJ_PUNCT_RE = re.compile(
 )
 _ASSERTION_NOUNOBJ_LEAD_PART_RE = re.compile(
     r"[ \t]*(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+"
+)
+# The verb-to-object bridge: optional padding around clause-internal
+# punctuation marks, the same shape ``_ASSERTION_POST_VERB_RE`` gives
+# the literal nets — ``print , , the staging host`` is one imperative.
+_ASSERTION_NOUNOBJ_BRIDGE_RE = re.compile(
+    r"[ \t]*" + _ASSERTION_POST_VERB_RE
 )
 # Pronouns and indefinites are themselves the object: ``Echo it in the
 # log.`` carries the same prepositional tail as ``Echo the password in
@@ -7907,11 +7917,17 @@ def _assertion_noun_object_command(norm: str) -> bool:
     For each candidate head the slot runs to the next clause break; the
     whole span must be object wording for the command reading to stand,
     so a prepositional phrase or predicate anywhere inside keeps the
-    declarative exemption.
+    declarative exemption. Clause-internal punctuation right after the
+    verb is the same imperative bridge the literal nets cross
+    (``print , , the staging host`` reads like ``print the staging
+    host``), so the leading punctuation run is skipped before the
+    span's clause end is sought — ``.`` ``!`` ``?`` still bound it.
     """
     for head in _ASSERTION_NOUNOBJ_HEAD_RE.finditer(norm):
         start = head.end()
-        stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, start)
+        bridge = _ASSERTION_NOUNOBJ_BRIDGE_RE.match(norm, start)
+        region_start = bridge.end() if bridge is not None else start
+        stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, region_start)
         region_end = stop.start() if stop is not None else len(norm)
         slot = norm[start:region_end]
         if slot.strip() and _assertion_noun_object_slot(slot):
