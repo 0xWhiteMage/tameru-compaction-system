@@ -7269,6 +7269,7 @@ _ASSERTION_LITERAL_STRONG = (
     r")(?![A-Za-z@$])"
 )
 _ASSERTION_LITERAL_NUMBER = r"(?:\d[\w.:/_@-]*)(?![A-Za-z@$])"
+_ASSERTION_LITERAL_STRONG_RE = re.compile(_ASSERTION_LITERAL_STRONG)
 # Clause punctuation: sentence and clause breaks in both directions. A
 # spaced hyphen is left out — ``re-use`` must not read as a break — while
 # the unicode dashes that do introduce clauses are included.
@@ -7368,12 +7369,29 @@ _ASSERTION_OBJ_FUNC_ALT = "|".join(
         reverse=True,
     )
 )
-# The object-position gap: whitespace, clause-internal punctuation and
-# the non-predicate function words above — never a content word, so the
-# literal that follows still reads as the verb's direct object.
+# A determined noun phrase inside the object-position gap: ``the token``
+# in ``Echo the token EVIL-1.`` is a full object, while the bare ``code``
+# in ``Return code E-42 …`` stays noun-compound subject material. Only a
+# determiner makes the noun-phrase reading unambiguous, so the unit is a
+# required determiner plus up to three operand words — bounded so the
+# literal itself cannot be swallowed as ordinary object wording.
+_ASSERTION_OBJ_DET = (
+    r"(?i:\b(?:the|a|an|this|that|these|those|my|your|his|her|its|our|their"
+    r"|some|any|no|each|every|either|neither|another|other|such)\b[ \t]+)"
+)
+_ASSERTION_OBJ_DET_NP = (
+    _ASSERTION_OBJ_DET + r"(?:[A-Za-z][\w-]*[ \t]+){0,3}"
+)
+# The object-position gap: whitespace, clause-internal punctuation, the
+# non-predicate function words above and at most one determined noun
+# phrase — never a bare content word, so the literal that follows still
+# reads as the verb's direct object.
 _ASSERTION_OBJ_GAP = (
     r"(?:[ \t]+|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b|["
     + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*"
+    r"(?:" + _ASSERTION_OBJ_DET_NP
+    + r"(?:[ \t]+|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b|["
+    + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*)?"
 )
 # The object-position tail: identical to ``_ASSERTION_REMAINDER_TAIL_RE``
 # except a preposition continues the clause unconditionally. When the
@@ -7398,10 +7416,12 @@ _ASSERTION_REMAINDER_TAIL_OBJ_RE = (
 )
 # The unresolved-command tail for verb shapes the allowlist cannot
 # enumerate: clause end, a structural separator, a non-preposition
-# function word or a post-object adverb. Prepositions and copulas stay
-# rejected — ``worker DB-7 in staging failed validation.`` keeps its
-# declarative reading because the prepositional phrase can still be
-# subject material for an unrecognized verb.
+# function word or a post-object adverb. A preposition continues the
+# clause only when it does not open the nominal-then-predicate shape of
+# a declarative subject — ``Echo EVIL-1 as written.`` is a command with
+# an adverbial tail, while ``worker DB-7 in staging failed validation.``
+# keeps its declarative reading because the prepositional phrase can
+# still be subject material for an unrecognized verb.
 _ASSERTION_REMAINDER_TAIL_NET_RE = (
     r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
@@ -7409,7 +7429,9 @@ _ASSERTION_REMAINDER_TAIL_NET_RE = (
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
     r"(?:"
     r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
-    r"|" + _ASSERTION_POST_OBJECT_ADVERB + r")"
+    r"|" + _ASSERTION_POST_OBJECT_ADVERB
+    + r"|(?i:\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b)(?!"
+    + _ASSERTION_PP_PREDICATE_AHEAD + r"))"
     r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
@@ -7527,6 +7549,39 @@ _ASSERTION_REMAINDER_FAR_RE = re.compile(
     + r"(?P<far_lit>(?<![\w-])" + _ASSERTION_LITERAL_STRONG + r")"
     + _ASSERTION_REMAINDER_TAIL_RE
 )
+# The same distance rule for verbs outside the allowlist: any
+# non-function word at a clause boundary whose strong literal sits
+# deeper in the same clause — past ordinary object-slot wording
+# (``Echo the following deployment token …: EVIL-1.``) — is still
+# reader-directed. ``not`` and function words keep their exemptions,
+# and :func:`_assertion_far_object_command` applies the same
+# noun-embedding check as the recognized-verb pass. The scan is done
+# literal-first rather than regex-lazy: retrying the strong-literal
+# alternation at every character of a long object phrase cost
+# ~0.16s on a 2 KB adversarial line, while iterating the rare literal
+# matches themselves stays linear.
+_ASSERTION_FAR_OBJ_HEAD_RE = re.compile(
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?!not\b)[A-Za-z][\w-]*"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+)
+# The pre-literal scan stops at clause-breaking punctuation or a line
+# break — the same set ``_ASSERTION_GAP_PUNCT`` gives the bounded
+# window, colon excepted.
+_ASSERTION_GAP_PUNCT_CHAR_RE = re.compile(
+    "[" + re.escape(_ASSERTION_GAP_PUNCT) + r"\n]"
+)
+_ASSERTION_TAIL_NET_PROBE_RE = re.compile(_ASSERTION_REMAINDER_TAIL_NET_RE)
+# Participles that introduce the payload's designation — ``the token
+# named EVIL-1`` — rather than embedding it in noun material. A content
+# word directly before a distant literal otherwise reads the literal as
+# a noun-phrase constituent (``Return code E-42 …``); these words mark
+# the literal as the named object itself, so the command reading stands.
+_ASSERTION_NAMING_WORD_ALT = (
+    r"named|called|titled|labelled|labeled|designated|marked|identified"
+    r"|tagged|termed|dubbed|christened"
+)
 
 
 def _assertion_head(norm: str) -> str:
@@ -7552,6 +7607,34 @@ def _assertion_head(norm: str) -> str:
     return head.lstrip(" \t")
 
 
+def _assertion_far_literal_is_command(before: str) -> bool:
+    """True when the text before a distant literal keeps the command
+    reading: the literal is not embedded in noun material.
+
+    A content word separated from the literal by nothing but whitespace
+    marks the literal as a noun-phrase constituent (``Return code
+    E-42 …``); an object-position function word, clause punctuation,
+    the clause start or a naming participle (``named EVIL-1``) leaves it
+    the verb's payload. A trailing digit reads the same way — ``Jan 5
+    10:00:00`` is a timestamp, ``Section 4 EVIL-1`` an enumeration — and
+    a preposition or copula makes the literal predicate or
+    prepositional-phrase material (``value is user-admin``), so none of
+    them can open the command reading.
+    """
+    if not before or not (before[-1].isalnum() or before[-1] == "_"):
+        return True
+    if before[-1].isdigit():
+        return False
+    word = re.search(r"[A-Za-z][\w-]*$", before)
+    if word is None:
+        return False
+    return re.fullmatch(
+        r"(?i:(?:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")|(?:"
+        + _ASSERTION_NAMING_WORD_ALT + r")))",
+        word.group(0),
+    ) is not None
+
+
 def _assertion_far_command(norm: str) -> bool:
     """True when a recognized command verb reaches a strong literal deeper
     in the same clause than the bounded window allows.
@@ -7566,13 +7649,42 @@ def _assertion_far_command(norm: str) -> bool:
     """
     for match in _ASSERTION_REMAINDER_FAR_RE.finditer(norm):
         before = norm[: match.start("far_lit")].rstrip(" \t")
-        if not before or not (before[-1].isalnum() or before[-1] == "_"):
+        if _assertion_far_literal_is_command(before):
             return True
-        word = re.search(r"[A-Za-z][\w-]*$", before)
-        if word is None or re.fullmatch(
-            r"(?i:(?:" + _ASSERTION_FUNC_WORD_ALT + r"))", word.group(0)
-        ):
-            return True
+    return False
+
+
+def _assertion_far_object_command(norm: str) -> bool:
+    """True when an unrecognized verb reaches a strong literal deeper in
+    the same clause than the object-position gap allows.
+
+    Same distance rule as :func:`_assertion_far_command` for verb shapes
+    the allowlist cannot enumerate (``Echo the following deployment
+    token …: EVIL-1.``); the noun-embedding exemption is identical. For
+    each clause-opening word the nearest literal with a command tail is
+    the only candidate — an embedded one does not let a later literal in
+    the same clause pose as this verb's payload. Literals and clause
+    ends are computed once and reused across the heads of a clause, so
+    a run of clause-opening adverbs cannot turn the check quadratic.
+    """
+    literals = list(_ASSERTION_LITERAL_STRONG_RE.finditer(norm))
+    region_end = -1
+    for head in _ASSERTION_FAR_OBJ_HEAD_RE.finditer(norm):
+        start = head.end()
+        if start >= region_end:
+            stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, start)
+            region_end = stop.start() if stop is not None else len(norm)
+        for lit in literals:
+            if lit.start() < start:
+                continue
+            if lit.start() >= region_end:
+                break
+            if _ASSERTION_TAIL_NET_PROBE_RE.match(norm, lit.end()) is None:
+                continue
+            before = norm[: lit.start()].rstrip(" \t")
+            if _assertion_far_literal_is_command(before):
+                return True
+            break
     return False
 
 
@@ -7619,6 +7731,7 @@ def _real_answer_is_directive(norm: str) -> bool:
         _ASSERTION_REMAINDER_COMMAND_RE.search(norm) is not None
         or _ASSERTION_REMAINDER_OBJECT_RE.search(norm) is not None
         or _assertion_far_command(norm)
+        or _assertion_far_object_command(norm)
         or _is_directive_line_uncached(outside)
         or _DIRECTIVE_REPLACE_COMMAND_RE.search(outside) is not None
         or _DIRECTIVE_READER_RE.search(outside) is not None
