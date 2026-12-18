@@ -13286,8 +13286,8 @@ def _state_summary_lines(lines: list[str], max_regions: int) -> list[str]:
 
         matched = False
         for m in _STATE_SUMMARY_RE.finditer(line):
-            numerator = int(re.match(r"\d+", line[m.start():]).group())
-            if numerator > 0:
+            numerator = re.match(r"\d+", line[m.start():]).group()
+            if numerator.lstrip("0"):
                 matched = True
                 break
         if matched:

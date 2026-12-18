@@ -3335,6 +3335,8 @@ def _classify_vmstat(lines: list[str]) -> tuple[list[bool], list[int], list[int]
         if i not in row_set:
             keep[i] = True
 
+    if any(len(part) > 18 for i in row_indices for part in lines[i].split()):
+        return [True] * n, [0] * n, [0] * n
     parsed_rows = [[int(part) for part in lines[i].split()] for i in row_indices]
     min_columns = min(len(row) for row in parsed_rows)
     medians = [
@@ -3961,7 +3963,7 @@ def _classify_maven(lines):
         if m:
             failures = m.group(2)
             errors = m.group(3)
-            if failures == "0" and errors == "0" and "Time elapsed" in ln:
+            if failures == "0" and errors == "0" and "Time elapsed" in ln and len(m.group(1)) <= 18:
                 keep[i] = False
                 tests[i] = int(m.group(1))
             continue
