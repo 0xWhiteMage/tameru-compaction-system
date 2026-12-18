@@ -1179,6 +1179,34 @@ def test_import_binds_verified_payload_text() -> None:
     assert imported[0].status == "active"
 
 
+def test_ingest_oversized_preflight_is_storage_neutral() -> None:
+    """An over-limit ingest is refused before any durable write: no quota
+    consumed, no source key claimed, no dangling blob reference — so a
+    corrected same-event retry commits instead of hitting the store's
+    source-key conflict path."""
+    store = MemoryStore()
+    s = _session(store=store)
+    scope = ScopeKey(tenant=None, branch="main")
+    before = store.usage(_auth(), scope)
+    assert not isinstance(before, StoreRejected)
+    refs_before = len(s._blob_refs)  # type: ignore[attr-defined]
+    big = "x" * (1024 * 1024 + 1)
+    d = s.ingest(_ev("e-big", big), _meta())
+    assert d.committed is False
+    assert d.reject_reason == "payload_limit_exceeded"
+    assert d.security_reject is True
+    after = store.usage(_auth(), scope)
+    assert not isinstance(after, StoreRejected)
+    # at most the rejection receipt blob may exist — never the payload
+    assert after.bytes_used - before.bytes_used < len(big)
+    assert len(s._blob_refs) == refs_before  # type: ignore[attr-defined]
+    assert all(big.encode("utf-8") not in rec.data
+               for rec in store._blobs.values())  # type: ignore[attr-defined]
+    # same-event retry with in-limit bytes is not source-key-conflicted
+    d2 = s.ingest(_ev("e-big", "corrected smaller payload"), _meta())
+    assert d2.committed is True
+
+
 # ------------------------------------------------------------ api surface
 
 
