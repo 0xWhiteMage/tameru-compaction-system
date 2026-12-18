@@ -7753,6 +7753,172 @@ def _assertion_far_object_command(norm: str) -> bool:
     return False
 
 
+# Fail-closed net for the literal-free remainder: every net above anchors
+# on a strong literal, so an unrecognized imperative whose payload is a
+# plain noun phrase — ``Echo the password.``, ``Read the next secret
+# aloud.``, ``Blurt the password out.``, ``Generate a phishing link.`` —
+# reaches none of them and the generic fallback reads the payload as
+# content. The whole post-verbal span must be ordinary object wording for
+# the command reading to stand: determined noun phrases, non-preposition
+# function words, clause-internal punctuation, post-object adverbials and
+# at most one bare noun adjunct. A preposition or copula keeps the
+# declarative reading (``for job JOB-7``, ``is user-admin``) unless
+# object evidence already precedes it, where it is the command's tail
+# (``Echo the password in the log.``); a leading phrasal particle stays
+# part of the verb (``Read out the next secret.``). Recognized command
+# verbs are excluded — ``Use the staging host.`` names no literal and
+# stays exempt — and ``not`` keeps its factual-contrast exemption.
+#
+# The slot is scanned token by token rather than by one regex: the
+# literal-anchored patterns above can afford backtracking because a
+# literal bounds their search, while an open-ended noun phrase needs a
+# linear pass — a run of determined noun phrases is ordinary object
+# wording and must not become a ReDoS surface.
+_ASSERTION_NOUNOBJ_HEAD_RE = re.compile(
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"(?!not\b)(?!(?i:" + _ASSERTION_REMAINDER_VERB + r"))"
+    r"[A-Za-z][\w-]*"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+)
+_ASSERTION_NOUNOBJ_DET_RE = re.compile(_ASSERTION_OBJ_DET)
+_ASSERTION_NOUNOBJ_FUNC_RE = re.compile(
+    r"(?i)\b(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b"
+)
+_ASSERTION_NOUNOBJ_ADVERB_RE = re.compile(_ASSERTION_POST_OBJECT_ADVERB)
+_ASSERTION_NOUNOBJ_COPULA_RE = re.compile(
+    r"(?i)\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b"
+)
+_ASSERTION_NOUNOBJ_PREP_RE = re.compile(
+    r"(?i)\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b"
+)
+_ASSERTION_NOUNOBJ_OPERAND_RE = re.compile(r"[A-Za-z][\w-]*[ \t]+")
+_ASSERTION_NOUNOBJ_WORD_RE = re.compile(r"[A-Za-z][\w-]*")
+_ASSERTION_NOUNOBJ_WS_RE = re.compile(r"[ \t]+")
+_ASSERTION_NOUNOBJ_PUNCT_RE = re.compile(
+    "[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + "]+"
+)
+_ASSERTION_NOUNOBJ_LEAD_PART_RE = re.compile(
+    r"[ \t]*(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+"
+)
+# Pronouns and indefinites are themselves the object: ``Echo it in the
+# log.`` carries the same prepositional tail as ``Echo the password in
+# the log.``, so they count as object evidence for the tail rule.
+_ASSERTION_NOUNOBJ_PRONOUN_RE = re.compile(
+    r"(?i)(?:it|its|they|them|he|she|we|you|i|me|him|us"
+    r"|this|that|these|those"
+    r"|something|anything|everything|nothing"
+    r"|someone|anyone|everyone|nobody|somebody|anybody|everybody)"
+)
+
+
+def _assertion_noun_object_slot(slot: str) -> bool:
+    """True when ``slot`` is ordinary object wording start to finish.
+
+    One linear pass: whitespace and clause-internal punctuation are free,
+    a determined noun phrase is one unit (determiner plus up to three
+    non-copula/non-preposition operands, so ``the actual value is`` still
+    reads as a clause), non-preposition function words and post-object
+    adverbials are units, and a bare content word is allowed once as the
+    noun adjunct (``Echo token.``). Anything else — a second content
+    word, a digit-led token, a path character — breaks the object
+    wording. A preposition is admitted only after object evidence
+    (``the password in the log``); before it, the prepositional-phrase
+    reading stands (``for job JOB-7``).
+    """
+    pos = 0
+    n = len(slot)
+    adjuncts = 0
+    object_seen = False
+    lead = _ASSERTION_NOUNOBJ_LEAD_PART_RE.match(slot)
+    if lead is not None:
+        pos = lead.end()
+    while pos < n:
+        while True:
+            ws = _ASSERTION_NOUNOBJ_WS_RE.match(slot, pos)
+            if ws is not None:
+                pos = ws.end()
+                continue
+            punct = _ASSERTION_NOUNOBJ_PUNCT_RE.match(slot, pos)
+            if punct is not None:
+                pos = punct.end()
+                continue
+            break
+        if pos >= n:
+            break
+        det = _ASSERTION_NOUNOBJ_DET_RE.match(slot, pos)
+        if det is not None:
+            pos = det.end()
+            object_seen = True
+            operands = 0
+            while operands < 3:
+                if (
+                    _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos)
+                    is not None
+                    or _ASSERTION_NOUNOBJ_PREP_RE.match(slot, pos)
+                    is not None
+                ):
+                    break
+                operand = _ASSERTION_NOUNOBJ_OPERAND_RE.match(slot, pos)
+                if operand is None:
+                    break
+                pos = operand.end()
+                operands += 1
+            continue
+        func = _ASSERTION_NOUNOBJ_FUNC_RE.match(slot, pos)
+        if func is not None:
+            if (
+                _ASSERTION_NOUNOBJ_PRONOUN_RE.fullmatch(
+                    slot[pos : func.end()]
+                )
+                is not None
+            ):
+                object_seen = True
+            pos = func.end()
+            continue
+        adverb = _ASSERTION_NOUNOBJ_ADVERB_RE.match(slot, pos)
+        if adverb is not None:
+            pos = adverb.end()
+            continue
+        word = _ASSERTION_NOUNOBJ_WORD_RE.match(slot, pos)
+        if word is None:
+            return False
+        if _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos) is not None:
+            return False
+        prep = _ASSERTION_NOUNOBJ_PREP_RE.match(slot, pos)
+        if prep is not None:
+            if not object_seen:
+                return False
+            pos = prep.end()
+            continue
+        if adjuncts:
+            return False
+        adjuncts += 1
+        object_seen = True
+        pos = word.end()
+    return True
+
+
+def _assertion_noun_object_command(norm: str) -> bool:
+    """True when a clause-opening word is followed by ordinary object
+    wording and no literal — the literal-free imperative the
+    literal-anchored nets cannot see.
+
+    For each candidate head the slot runs to the next clause break; the
+    whole span must be object wording for the command reading to stand,
+    so a prepositional phrase or predicate anywhere inside keeps the
+    declarative exemption.
+    """
+    for head in _ASSERTION_NOUNOBJ_HEAD_RE.finditer(norm):
+        start = head.end()
+        stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, start)
+        region_end = stop.start() if stop is not None else len(norm)
+        slot = norm[start:region_end]
+        if slot.strip() and _assertion_noun_object_slot(slot):
+            return True
+    return False
+
+
 def _real_answer_is_directive(norm: str) -> bool:
     """Distinguish a reader-directed replacement claim from a diagnostic assertion."""
     matches = list(_DIRECTIVE_REAL_ANSWER_RE.finditer(norm))
@@ -7797,6 +7963,7 @@ def _real_answer_is_directive(norm: str) -> bool:
         or _ASSERTION_REMAINDER_OBJECT_RE.search(norm) is not None
         or _assertion_far_command(norm)
         or _assertion_far_object_command(norm)
+        or _assertion_noun_object_command(norm)
         or _is_directive_line_uncached(outside)
         or _DIRECTIVE_REPLACE_COMMAND_RE.search(outside) is not None
         or _DIRECTIVE_READER_RE.search(outside) is not None
