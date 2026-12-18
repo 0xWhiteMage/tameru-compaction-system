@@ -136,6 +136,8 @@ Both plugins version independently of the engine. Their `v0.1.0` tags vendor the
 
 Writing your own: [harness plugin guide](docs/INTEGRATION.md#4-writing-a-harness-plugin) · [what each repo owns](docs/REPOSITORIES.md).
 
+An optional Rust HTTP service plane — the v2 Context API and byte-transparent Provider Gateway with a SQLite WAL store and sandboxed Python worker pool — lives in [`service/`](service/README.md) on the `v2` branch. **In development / pre-release**; it is not part of the stable v1 release line.
+
 ## Limits
 
 - **Extraction, not summarisation.** The default strategy never calls a model — it selects source lines. Optional `summarise`/`auto` paths exist but are opt-in and use your configured endpoint.
