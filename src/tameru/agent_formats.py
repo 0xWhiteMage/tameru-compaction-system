@@ -637,22 +637,28 @@ def _grouped_rows_follow(
     matches the grouped parser's own minimum-row requirement. Evidence is
     extract-wide: a later top-level heading that directly introduces its
     own numbered-row body keeps the count going, so several short but
-    valid file groups still corroborate — while a heading with no rows
-    beneath it, a blank line, or unrelated top-level content ends the
-    run. Inside each group the same bound applies per run: prose and
-    diagnostic lines are tolerated before the first numbered row, and
-    once rows begin only a mapping-key line at the row indentation or
-    shallower (``section_b:``, ``"phase one":``, ``phase two:``) ends
-    that run — wrapped match prose and deeper continuations are
-    transparent, so keys across nested sections cannot pool while a
-    match split over several lines still corroborates. Omission markers
-    are canonical group content — they neither count nor break a run."""
+    valid file groups still corroborate — provided the diagnostic's own
+    group contributed a corroborating row first, and each later group's
+    bare-row eligibility follows its own heading's declared count. A
+    heading with no rows beneath it, a blank line, or unrelated top-level
+    content ends the run. Inside each group the same bound applies per
+    run: prose and diagnostic lines are tolerated before the first
+    numbered row, and once rows begin only a mapping-key line at the row
+    indentation or shallower (``section_b:``, ``"phase one":``,
+    ``phase two:``) ends that run — wrapped match prose and deeper
+    continuations are transparent. The run's indentation re-anchors at
+    each accepted file-group boundary, so section keys in a differently
+    indented later group bound their own runs instead of pooling across
+    it, while a match split over several lines still corroborates.
+    Omission markers are canonical group content — they neither count
+    nor break a run."""
     # Index walk, not ``lines[start:]``: a slice copies a reference per
     # remaining line, so marker-dense extracts paid quadratic lookahead.
     corroborates_bare = bare_ok or declared_grep
     seen = 0
     rows_begun = False
     row_indent = 0
+    own_group_corroborated = False
     for index in range(start, len(lines)):
         nxt = lines[index]
         if not nxt.strip():
@@ -669,14 +675,25 @@ def _grouped_rows_follow(
                 continue
             # A later file group can still corroborate the extract, but
             # only when its heading directly introduces numbered rows —
-            # unrelated top-level content still ends the evidence run.
-            if (
-                _grouped_grep_heading(nxt) is None
-                or not _grouped_group_rows_ahead(
-                    lines, index + 1, corroborates_bare=corroborates_bare
-                )
+            # unrelated top-level content still ends the evidence run,
+            # and the diagnostic's own group must have introduced a
+            # corroborating row before later groups may lend evidence.
+            heading = _grouped_grep_heading(nxt)
+            group_bare = declared_grep or (
+                heading is not None and heading[1] is not None
+            )
+            if heading is None or not _grouped_group_rows_ahead(
+                lines, index + 1, corroborates_bare=group_bare
             ):
                 return False
+            if not own_group_corroborated:
+                return False
+            # Keep the extract-wide count but re-anchor the row run: the
+            # next group's first row sets its own indentation, so its
+            # section keys bound runs per group.
+            rows_begun = False
+            row_indent = 0
+            corroborates_bare = group_bare
             continue
         if is_marker:
             continue
@@ -688,6 +705,7 @@ def _grouped_rows_follow(
             explicit = row.group(0).lstrip().startswith("L")
             if explicit or row.group(2) == "-" or corroborates_bare:
                 seen += 1
+                own_group_corroborated = True
                 if seen >= min_rows:
                     return True
             continue
@@ -1280,6 +1298,11 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
     ref = reference.strip("'\"`(),;[]<>").casefold()
     candidate = path.casefold()
+    # An exact match names the file even when the name itself contains
+    # spaces (``src/my jobs,L18``); the whitespace guard below rejects
+    # prose references, which can never equal a whole path.
+    if ref and ref == candidate:
+        return True
     # A spaced reference is prose (``show line 90 in ./src/x.py``), not a
     # bare file-name alias: its trailing ``/src/x.py`` must not swallow the
     # line request the prose carries.
@@ -1287,8 +1310,7 @@ def _grep_path_alias_matches(reference: str, path: str) -> bool:
         bool(ref)
         and not any(ch.isspace() for ch in ref)
         and (
-            ref == candidate
-            or candidate.endswith("/" + ref)
+            candidate.endswith("/" + ref)
             or candidate.endswith("\\" + ref)
             or ref.endswith("/" + candidate)
             or ref.endswith("\\" + candidate)
@@ -1296,19 +1318,31 @@ def _grep_path_alias_matches(reference: str, path: str) -> bool:
     )
 
 
-def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
+def _grep_query_declares_output(
+    text: str, reference_query_text: str, query_text: str
+) -> bool:
     """An extensionless ``NAME:line`` reference (``Makefile:73``) still
     declares grep output when the name resolves to exactly one grouped
     heading — ``src/Makefile`` heads the rows the query asks for. The
     spelling alone is not path-shaped (``HTTP:404`` must not declare), so
     the evidence is the output's own headings, matched with the same alias
     rule the row selection uses; ambiguous or absent aliases declare
-    nothing."""
+    nothing.
+
+    ``query_text`` is the unnormalized spelling: its references keep real
+    separators, so ``src/Makefile,release:23`` names one comma-containing
+    filename instead of the ``release`` fragment normalization leaves.
+    Raw references declare through the same unique-heading resolution, so
+    ``status.yaml,HTTP:404`` still cannot invent a file reference."""
     refs = [
         match.group("ref")
         for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
         if not _pathish(match.group("ref"))
     ]
+    refs.extend(
+        match.group("ref")
+        for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
+    )
     if not refs:
         return False
     headings: list[str] = []
@@ -1326,6 +1360,27 @@ def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
         if len(candidates) == 1:
             return True
     return False
+
+
+def _separator_normalized_query(query: str) -> tuple[str, list[int]]:
+    """The separator-normalized query spelling plus a raw-to-normalized
+    offset map.
+
+    Normalization inserts one space after every ``,`` and ``;`` so a tight
+    reference list (``a.py:1,b.py:2``) parses like the spaced form.
+    ``raw_to_norm[i]`` is the normalized offset of raw char ``i``; an
+    inserted space simply has no raw index. The map lets the raw-first
+    line-reference scan express its resolved spans in normalized
+    coordinates so separator-split fragments it already covers cannot
+    bind a second, wrong file."""
+    chars: list[str] = []
+    raw_to_norm: list[int] = []
+    for raw_index, ch in enumerate(query):
+        raw_to_norm.append(len(chars))
+        chars.append(ch)
+        if ch in ",;":
+            chars.append(" ")
+    return "".join(chars), raw_to_norm
 
 
 def adapt_grep_lines(
@@ -1360,7 +1415,7 @@ def adapt_grep_lines(
     # caller is asking for located rows, so bare ``N:`` rows behind a
     # diagnostic corroborate instead of falling to generic scoring.
     query_text = query or ""
-    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
+    reference_query_text, raw_to_norm = _separator_normalized_query(query_text)
     if not declared_grep:
         # A ``WORD:123`` status reference (``HTTP:404``) is not a located
         # row request: only a plausible file path — or an extensionless
@@ -1380,7 +1435,7 @@ def adapt_grep_lines(
                 _pathish(match.group("ref"))
                 for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
             )
-            or _grep_query_declares_output(text, reference_query_text)
+            or _grep_query_declares_output(text, reference_query_text, query_text)
         )
     grouped_meta: dict = {}
     grouped_parsed = _grouped_grep_parsed(
@@ -1479,9 +1534,50 @@ def adapt_grep_lines(
         return None if aliased else []
 
     filename_spans: list[tuple[int, int]] = []
-    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
+    covered_norm_spans: list[tuple[int, int]] = []
+    if "," in query_text or ";" in query_text:
+        # A comma or semicolon inside a real filename (``src/Makefile,
+        # release``) is part of the reference, not a list separator:
+        # resolve the raw spelling first so the full filename reaches
+        # ``line_ref_paths``, then keep separator-split fragments it
+        # already covers from binding a second, wrong file. Covered
+        # spans are tracked in normalized coordinates.
+        for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
+            if len(covered_norm_spans) >= _GREP_LINE_REF_CAP:
+                break
+            matched_paths = line_ref_paths(match.group("ref"))
+            if matched_paths is None:
+                # An ambiguous `path:line` alias cannot pick a file:
+                # preserve the input verbatim, same as the normalized
+                # scan below.
+                return AdapterResult(
+                    "grep", text, reason="ambiguous line reference; unchanged",
+                    preserve_input=True)
+            if not matched_paths:
+                continue
+            filename_spans.append(
+                (
+                    raw_to_norm[match.start("ref")],
+                    raw_to_norm[match.end("ref") - 1] + 1,
+                )
+            )
+            covered_norm_spans.append(
+                (
+                    raw_to_norm[match.start()],
+                    raw_to_norm[match.end() - 1] + 1,
+                )
+            )
+            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+    direct_count = 0
+    for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
+        if any(
+            match.start() < covered_end and covered_start < match.end()
+            for covered_start, covered_end in covered_norm_spans
+        ):
+            continue
         if direct_count >= _GREP_LINE_REF_CAP:
             break
+        direct_count += 1
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths is None:
