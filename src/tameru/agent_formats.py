@@ -1622,7 +1622,11 @@ def adapt_grep_lines(
                     reason="too many line references; unchanged",
                     preserve_input=True)
             bound_line_refs.add(binding)
-        add_line_ref(matched_paths[0], match.group("start"), end)
+            # One stored range per distinct binding: repeated mentions
+            # still claim their spans below, but appending a duplicate
+            # range per mention would multiply the per-row ``any()``
+            # walk in ``line_ref_hit`` past the cap's resource bound.
+            add_line_ref(matched_paths[0], match.group("start"), end)
         claimed_spans.append((match.start(), match.end()))
         line_mask_spans.append((match.start("start") - 1, match.end()))
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
@@ -1656,7 +1660,7 @@ def adapt_grep_lines(
                     reason="too many line references; unchanged",
                     preserve_input=True)
             bound_line_refs.add(binding)
-        add_line_ref(matched_paths[0], match.group("start"), end)
+            add_line_ref(matched_paths[0], match.group("start"), end)
         claimed_spans.append((raw_start, raw_end))
         line_mask_spans.append(
             (
