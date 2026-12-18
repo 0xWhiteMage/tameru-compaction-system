@@ -17,3 +17,6 @@ benchmarks/redteam/runs/
 
 # Local video exports (MP4s for separate use; the README uses the GIFs)
 assets/videos/
+
+# Rust service plane build output (service/)
+service/target/

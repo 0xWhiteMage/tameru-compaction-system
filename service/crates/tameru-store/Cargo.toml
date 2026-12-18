@@ -1,0 +1,16 @@
+[package]
+name = "tameru-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Durable SQLite WAL StoragePort implementation with CAS commits, lease fencing, idempotency dedup, content-addressed blobs and C12 conformance."
+
+[dependencies]
+tameru-wire.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
