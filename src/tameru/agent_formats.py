@@ -1607,6 +1607,11 @@ def adapt_grep_lines(
     # or ``lines N`` requests. Once claimed, a number is structural — it
     # must not also act as a content selector hitting unrelated rows.
     claimed_spans: list[tuple[int, int]] = []
+    # The cap counts distinct ``(path, first, last)`` bindings, not raw
+    # mentions: ``f.py:1`` repeated is one request, while genuinely
+    # distinct references past the cap decline the input rather than
+    # silently leaving later endpoints unmasked as content selectors.
+    bound_line_refs: set[tuple[str, int, int]] = set()
     selector_query = query or ""
 
     def add_line_ref(path: str, start: str, end: str | None) -> None:
@@ -1640,8 +1645,6 @@ def adapt_grep_lines(
         # already covers from binding a second, wrong file. Covered
         # spans are tracked in normalized coordinates.
         for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
-            if len(covered_norm_spans) >= _GREP_LINE_REF_CAP:
-                break
             matched_paths = line_ref_paths(match.group("ref"))
             if not matched_paths:
                 continue
@@ -1657,6 +1660,20 @@ def adapt_grep_lines(
                     raw_to_norm[match.end() - 1] + 1,
                 )
             )
+            binding = (
+                matched_paths[0],
+                int(match.group("start")),
+                int(match.group("end"))
+                if match.group("end") is not None
+                else int(match.group("start")),
+            )
+            if binding not in bound_line_refs:
+                if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                    return AdapterResult(
+                        "grep", text,
+                        reason="too many line references; unchanged",
+                        preserve_input=True)
+                bound_line_refs.add(binding)
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
             claimed_spans.append(
                 (
@@ -1664,16 +1681,12 @@ def adapt_grep_lines(
                     raw_to_norm[match.end() - 1] + 1,
                 )
             )
-    direct_count = 0
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         if any(
             match.start() < covered_end and covered_start < match.end()
             for covered_start, covered_end in covered_norm_spans
         ):
             continue
-        if direct_count >= _GREP_LINE_REF_CAP:
-            break
-        direct_count += 1
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if not matched_paths:
@@ -1687,6 +1700,20 @@ def adapt_grep_lines(
                 "grep", text, reason="unmatched line reference; unchanged",
                 preserve_input=True)
         filename_spans.append(match.span("ref"))
+        binding = (
+            matched_paths[0],
+            int(match.group("start")),
+            int(match.group("end"))
+            if match.group("end") is not None
+            else int(match.group("start")),
+        )
+        if binding not in bound_line_refs:
+            if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                return AdapterResult(
+                    "grep", text,
+                    reason="too many line references; unchanged",
+                    preserve_input=True)
+            bound_line_refs.add(binding)
         add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
         claimed_spans.append((match.start("start") - 1, match.end()))
 
@@ -1729,6 +1756,7 @@ def adapt_grep_lines(
 
     unbound_refs: list[tuple[int, int]] = []
     unbound_spans: list[tuple[int, int]] = []
+    unbound_seen: set[tuple[int, int]] = set()
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         # Same separator normalization as the path-bound scan: ``TARGET,L18``
         # and ``TARGET, L18`` must bind the same requested row. A token
@@ -1742,9 +1770,16 @@ def adapt_grep_lines(
                 continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
-            if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
-                unbound_refs.append((first, last))
+            if first <= last:
                 unbound_spans.append(match.span())
+                if (first, last) not in unbound_seen:
+                    if len(unbound_seen) >= _GREP_LINE_REF_CAP:
+                        return AdapterResult(
+                            "grep", text,
+                            reason="too many line references; unchanged",
+                            preserve_input=True)
+                    unbound_seen.add((first, last))
+                    unbound_refs.append((first, last))
     if unbound_refs:
         # Selector extraction splits an alias at its own comma/semicolon
         # (``Makefile,release`` never becomes a selector), so the generic
