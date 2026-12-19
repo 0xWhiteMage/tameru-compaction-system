@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import array
 import bisect
+import codecs
 import collections
 import contextvars
 import functools
@@ -44,6 +45,11 @@ from .agent_formats import (
     rejects_table,
     _env_is_sensitive,
     _env_match,
+    _grep_line_ref_query_spellings,
+    _grep_parse_line,
+    _GROUPED_GREP_ROW_RE,
+    _GROUPED_GREP_ANY_MARKER_RE,
+    _GROUPED_GREP_BARE_MARKER_RE,
 )
 from .contract_gates import (
     GENERIC_WORDS,
@@ -253,11 +259,20 @@ _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # ordinary diagnostic can end in the same parenthesized count, and stripping
 # that sentence would defeat an explicit pin. Space-free filenames and paths
 # (including paths whose interior after a separator contains spaces) still
-# match; prose without a path slash or file extension does not.
+# match; prose without a path slash or file extension does not. The path part
+# is colon-free apart from an optional drive prefix — the same grammar the
+# grep parser uses — so a real ``path:line:text`` record whose text happens
+# to end in ``  (N matches)`` is evidence, not compressor chrome. A
+# dash-delimited context record (``path-N-text``) has no colon to exclude,
+# so the line-level strip exempts any line that still parses as a grep
+# match/context record (``_GREP_GROUP_RE`` below).
 _GREP_GROUP_BODY = (
-    r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+    r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+    r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} matches?\)"
 )
+_GREP_GROUP_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:
 # no host's banner is named here). Index 0 is the elision marker, which
@@ -300,7 +315,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL),
+    _GREP_GROUP_RE,
 )
 
 # The fold lines whose claim the text can PROVE, and which therefore survive
@@ -530,6 +545,179 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     }
 
 
+def _grouped_grep_heading_positions(lines: list) -> set:
+    """Indices of ``path  (N matches)``-shaped lines followed — past any
+    leading indented ``[…]`` omission markers — by an indented ``N:``/
+    ``L<N>:`` row — grouped-grep headings. They are compressor chrome with
+    live provenance, never caller evidence, even when a rotated
+    ``-YYYY-MM-DD`` file name lets the flat parser read the heading as a
+    ``path-N-text`` context record. Adjacency is the classifier: flat grep
+    rows are never followed by indented rows, so a genuine ``path-N-text
+    (N matches)`` record keeps its evidence exemption. The renderer can
+    emit a group's omission marker before its first kept row, so the row
+    check looks past consecutive indented markers; anything else — another
+    heading, a blank line, EOF — ends the group and leaves the heading
+    unclassified."""
+    out: set = set()
+    for i, ln in enumerate(lines[:-1]):
+        if not _GREP_GROUP_RE.search(strip_ansi(ln)):
+            continue
+        j = i + 1
+        while j < len(lines):
+            # Denormalize brackets for the probe only: a re-fed extract's
+            # markers arrive fullwidth (``［…］``) after forged-marker
+            # neutralization, and they must still read as omission markers.
+            # The grouped-marker predicate covers the documented ASCII-dot
+            # spelling (``[... N of M chars omitted ...]``) that
+            # ``_ARTIFACT_NOISE_RES[0]`` does not.
+            probe = strip_ansi(lines[j]).translate(_BRACKET_DENORM)
+            if probe[:1].isspace() and _grouped_marker_line(probe):
+                j += 1
+                continue
+            break
+        if j < len(lines) and _GROUPED_GREP_ROW_RE.match(
+            strip_ansi(lines[j]).translate(_BRACKET_DENORM)
+        ):
+            out.add(i)
+    return out
+
+
+def _grouped_marker_line(probe: str) -> bool:
+    """Whole-line grouped-grep omission marker in either dot spelling.
+
+    The grouped parser accepts ``[…]``/``[...]`` shapes (the documented
+    ``gap_marker`` callback writes ASCII dots), so the anchor scans must
+    read an ASCII-dots marker as group content too. This classifies only —
+    the artifact strip itself stays narrow to the Unicode form."""
+    return (
+        _GROUPED_GREP_ANY_MARKER_RE.match(probe) is not None
+        or _GROUPED_GREP_BARE_MARKER_RE.match(probe) is not None
+    )
+
+
+def _grouped_grep_marker_positions(lines: list, headings: set) -> set:
+    """Indices of ``[…]`` omission markers inside a grouped-grep block: an
+    indented elision line reached from a heading through indented rows or
+    earlier markers. The adapter writes ``  [… N matches omitted …]`` beside
+    the kept rows, and the heading's ``(N matches)`` count includes the
+    omitted ones — stripping the marker while keeping the heading leaves a
+    total the remaining rows cannot support."""
+    out: set = set()
+    in_group = False
+    for index, ln in enumerate(lines):
+        # Same denormalized probe as the heading classifier: fullwidth
+        # ``［…］`` markers on refeed belong to the group they sit in.
+        clean = strip_ansi(ln).translate(_BRACKET_DENORM)
+        if index in headings:
+            in_group = True
+            continue
+        if not in_group:
+            continue
+        if _GROUPED_GREP_ROW_RE.match(clean):
+            continue
+        if clean[:1].isspace() and (
+            _ARTIFACT_NOISE_RES[0].match(clean) or _grouped_marker_line(clean)
+        ):
+            out.add(index)
+            continue
+        in_group = False
+    return out
+
+
+def _grouped_grep_cross_marker_positions(lines: list, headings: set) -> set:
+    """Indices of TOP-LEVEL ``[…] … omitted …]`` summaries at a grouped-grep
+    boundary. The adapter replays cross-file omissions unindented so the
+    parser cannot attribute them to the preceding file; without the same
+    exemption here the sparse strip drops a claim the extract still makes.
+    A marker qualifies only beside recognized group structure — indented
+    group content or a heading reachable past other summaries — and only
+    when no indented rows sit beneath it (the lookahead that tells a summary
+    from a bracketed path heading), so a standalone marker-shaped line in
+    ordinary text stays noise."""
+    if not headings:
+        return set()
+    total = len(lines)
+    # Probe every line once up front: the anchor scans used to re-strip and
+    # re-translate each line they crossed, so a run of consecutive top-level
+    # summaries made detection quadratic on re-fed extracts.
+    probes = [strip_ansi(ln).translate(_BRACKET_DENORM) for ln in lines]
+
+    # Boundary kinds for the anchor scans. Transparent lines — blanks and
+    # top-level ``[…] … omitted …]`` summaries that are not headings — are
+    # skipped; each scan stops at the first real line. A heading anchors in
+    # both directions, indented GROUP CONTENT anchors only the backward scan
+    # (forward it ends the lookahead, which is what tells a summary from a
+    # bracketed path heading), and any other line ends both. Group content
+    # means grep rows and ``[…]`` omission markers, not arbitrary indented
+    # prose: unrelated indented text in mixed output must not anchor an old
+    # summary into the new extract.
+    _TRANSPARENT, _HEADING, _INDENTED, _OTHER = range(4)
+    kinds = [0] * total
+    for i, probe in enumerate(probes):
+        if not probe.strip():
+            kinds[i] = _TRANSPARENT
+        elif i in headings:
+            kinds[i] = _HEADING
+        elif probe[:1].isspace():
+            kinds[i] = (
+                _INDENTED
+                if _GROUPED_GREP_ROW_RE.match(probe)
+                or _ARTIFACT_NOISE_RES[0].match(probe)
+                or _grouped_marker_line(probe)
+                else _OTHER
+            )
+        elif _ARTIFACT_NOISE_RES[0].match(probe) is not None:
+            kinds[i] = _TRANSPARENT
+        else:
+            kinds[i] = _OTHER
+
+    # Nearest non-transparent line on each side, so every marker's anchor
+    # lookup is O(1) instead of rescanning the marker run around it.
+    prev_real = [-1] * total
+    last = -1
+    for i in range(total):
+        prev_real[i] = last
+        if kinds[i] != _TRANSPARENT:
+            last = i
+    next_real = [-1] * total
+    following = -1
+    for i in range(total - 1, -1, -1):
+        next_real[i] = following
+        if kinds[i] != _TRANSPARENT:
+            following = i
+
+    out: set = set()
+    for i, clean in enumerate(probes):
+        if not clean.strip() or clean[:1].isspace():
+            continue
+        if _ARTIFACT_NOISE_RES[0].match(clean) is None:
+            continue
+        rows_below = False
+        for j in range(i + 1, total):
+            probe = probes[j]
+            if not probe.strip() or not probe[:1].isspace():
+                break
+            if _GROUPED_GREP_ROW_RE.match(probe):
+                rows_below = True
+                break
+        if rows_below:
+            continue
+        # Anchor: group content (indented rows and ``[…]`` markers) or a
+        # heading reachable past other top-level summaries, in either
+        # direction the original scans allowed.
+        anchored = False
+        j = prev_real[i]
+        if j >= 0 and kinds[j] in (_HEADING, _INDENTED):
+            anchored = True
+        else:
+            j = next_real[i]
+            if j >= 0 and kinds[j] == _HEADING:
+                anchored = True
+        if anchored:
+            out.add(i)
+    return out
+
+
 def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -538,19 +726,33 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     (``⟪DATABASE-CONNECTION-FAILED: …⟫``) is ambiguous — banners never look
     like failures — so keeping it costs one banner but never drops a
     reported error. Engine-authored spans (``[tameru:…]``, ``[…]``) stay
-    unconditional, and the exemption applies only when the foreign banner
-    is the SOLE reason the line matched — a host-declared marker or an
-    engine span on the same line still strips."""
+    unconditional, and each shape exemption applies only when it is the
+    SOLE reason the line matched — a host-declared marker or an engine
+    span on the same line still strips. A line whose only match is the
+    grep regroup header but which parses as a grep match/context record
+    (``path-N-text`` has no colon for the body grammar to exclude) is
+    caller evidence, not chrome, and survives — unless it heads a group of
+    indented rows, in which case it is a grouped-grep heading and counts
+    as chrome like any other."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    for index, ln in enumerate(lines):
         clean = strip_ansi(ln)
         if index in provenanced:
             continue  # a fold whose claim the text supports survives
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
-            all(rx is _FOREIGN_BANNER_RE for rx in matched)
-            and _is_error_line(clean)
+            (
+                all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                and _is_error_line(clean)
+            )
+            or (
+                all(rx is _GREP_GROUP_RE for rx in matched)
+                and index not in grouped_headings
+                and _grep_parse_line(clean) is not None
+            )
         ):
             out.append(ln)
     return out
@@ -567,7 +769,11 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
-    for index, ln in enumerate(text.split("\n")):
+    lines = text.split("\n")
+    grouped_headings = _grouped_grep_heading_positions(lines)
+    grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
+    grouped_cross = _grouped_grep_cross_marker_positions(lines, grouped_headings)
+    for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
         if in_fence is not None:
@@ -596,13 +802,36 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
                 kept.append(ln)
                 continue
             matched = [rx for rx in res if rx.search(clean)]
-            # Same exemption _artifact_noise_lines applies: a foreign-banner
+            # Same exemptions _artifact_noise_lines applies: a foreign-banner
             # line that also reads as a diagnostic is ambiguous — banners
             # never report failures — so it is kept unless an engine span or
-            # a host-declared marker also matched.
+            # a host-declared marker also matched; and a line whose only
+            # match is the grep regroup header is caller evidence, kept the
+            # same way — as a grouped-grep heading (it heads indented rows
+            # that carry no path of their own, so dropping it would orphan
+            # them) or as a flat ``path-N-text (N matches)`` record the
+            # parser still reads; an indented ``[…]`` omission marker inside
+            # the same block keeps the heading's match total honest.
+            # Counting and stripping differ on purpose: headings and their
+            # markers still count toward the recursion guard so dense
+            # grouped output no-ops, but a sparse strip must keep the path
+            # its rows hang from and the omission claims beside them.
             if not matched or (
-                all(rx is _FOREIGN_BANNER_RE for rx in matched)
-                and _is_error_line(clean)
+                (
+                    all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                    and _is_error_line(clean)
+                )
+                or (
+                    all(rx is _GREP_GROUP_RE for rx in matched)
+                    and (
+                        index in grouped_headings
+                        or _grep_parse_line(clean) is not None
+                    )
+                )
+                or (
+                    all(rx is _ARTIFACT_NOISE_RES[0] for rx in matched)
+                    and (index in grouped_markers or index in grouped_cross)
+                )
             ):
                 kept.append(ln)
     return "\n".join(kept)
@@ -8856,6 +9085,110 @@ def _bounded_tool_meta(meta: dict) -> dict:
     return out
 
 
+def _preserved_tool_envelope(
+    source_text: str,
+    caller_text: str,
+    field: str | None,
+    inner_text: str,
+    fallback: str,
+) -> str:
+    """Fail-open output for a preserved tool envelope.
+
+    ``source_text`` is the exact text the payload was unwrapped from — it
+    may be the artifact-cleaned ``analysis_text`` when a leading marker
+    line hid the envelope in the raw caller bytes, so reparsing
+    ``caller_text`` would fail where the unwrap succeeded. A fail-open
+    preserved payload (``preserve_input`` adapter result) still carries
+    the caller's own envelope — ``{"output": "...", "matches_by_file":
+    {...}}`` — and hosts may read sibling metadata. Rebuilding only the
+    payload field as ``meta + inner_text`` silently drops that shape.
+
+    The caller's original bytes come back unchanged when no envelope
+    value needs screening. When one does, only genuinely unsafe values
+    are transformed — a directive-shaped string becomes the omitted
+    marker and marker-shaped spans inside string values are neutralized —
+    inside the original JSON object: shape, key order, the payload field
+    re-emitted as the sanitized body and every value that needs no
+    screening survives, with equivalent screening applied inside nested
+    metadata so nesting is not a bypass. Screening runs per string value
+    before serialization, so structural JSON delimiters and metadata keys
+    are never rewritten; benign values keep their full length because the
+    envelope is the caller's tool result, not a summary line. When the
+    payload itself needed no transformation the caller's original string
+    (line endings and non-ASCII text included) is re-emitted rather than
+    the normalized snapshot. Serialization keeps ordinary Unicode compact
+    and re-escapes only lone surrogates, so the CLI never receives an
+    unencodable string or a serialization-only size increase. ``fallback``
+    (the screened meta line plus sanitized payload body) covers the case
+    where the original object cannot be rebuilt.
+    """
+    if not isinstance(source_text, str):
+        source_text = caller_text
+    try:
+        parsed = loads_for_rewrite(source_text.strip())
+    except (ValueError, RecursionError):
+        return fallback
+    if not isinstance(parsed, dict) or not isinstance(field, str) or field not in parsed:
+        return fallback
+    changed = False
+
+    def screen(value: Any) -> Any:
+        nonlocal changed
+        if isinstance(value, str):
+            if _tool_meta_value_is_directive(value):
+                changed = True
+                return _TOOL_META_OMITTED
+            neutralized = _neutralize_forged_markers(value)
+            if neutralized != value:
+                changed = True
+                return neutralized
+            return value
+        if isinstance(value, dict):
+            return {key: screen(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [screen(item) for item in value]
+        return value
+
+    payload_value = parsed.get(field)
+    if (
+        isinstance(payload_value, str)
+        and payload_value == strip_ansi(payload_value)
+        and _norm_newlines(payload_value) == inner_text
+    ):
+        # Only sibling metadata needed screening — the payload itself is
+        # the sanitized snapshot of the caller's original string, so
+        # re-emit that original: its CRLF endings and non-ASCII text
+        # survive byte-faithfully instead of the normalized copy.
+        payload_out = payload_value
+    else:
+        payload_out = inner_text
+        # The payload itself was transformed — a screened body, stripped
+        # ANSI, removed noise lines or neutralized markers — so the
+        # rebuild counts as a change even when every sibling value
+        # screened clean. Without this the caller's unscreened bytes
+        # would come back verbatim, restoring exactly what the pipeline
+        # rewrote.
+        changed = True
+    try:
+        out = {
+            key: payload_out if key == field else screen(value)
+            for key, value in parsed.items()
+        }
+    except RecursionError:
+        return fallback
+    if not changed:
+        return caller_text
+    serialized = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        # ensure_ascii=False keeps ordinary Unicode compact but emits lone
+        # surrogates raw; backslashreplace re-escapes exactly those as
+        # \uXXXX so the re-emitted object stays UTF-8 encodable.
+        serialized = serialized.encode("utf-8", "backslashreplace").decode("utf-8")
+    return serialized
+
+
 def _score_one_block(
     idx: int,
     b: dict[str, Any],
@@ -10170,8 +10503,10 @@ def _prune_query(query: str, source: str) -> str:
     ranked by how rarely they occur in the text (fewest occurrences first, then the longer term, then the term
     itself, so the order is fixed) and fill up to the cap. Only the query's own terms are ranked, never anything
     the text offers, and text that only a trust-risk line holds is not present. Terms the text lacks are dropped:
-    they cannot match, and they used to hold confidence down. A query with no term in the text is returned
-    unchanged (that is the "absent objective" case). No tokenizing pass over the text: one ``str.count`` per term."""
+    they cannot match, and they used to hold confidence down — except line-reference spellings (``path:line``,
+    ``lines N``, ``L N``), which select structurally and are carried through verbatim. A query with no term in
+    the text is returned unchanged (that is the "absent objective" case). No tokenizing pass over the text: one
+    ``str.count`` per term."""
     terms = _extract_terms(query)
     if len(terms) <= _QUERY_TERM_CAP:
         return query
@@ -10185,7 +10520,14 @@ def _prune_query(query: str, source: str) -> str:
     others = sorted((c, -len(t), t) for c, t in present if not _IDENTIFIER_RE.search(t))
     room = max(0, _QUERY_TERM_CAP - len(identifiers))
     kept = identifiers + [t for _c, _n, t in others[:room]]
-    return " ".join(dict.fromkeys([*ents, *kept]))
+    # Line-reference spellings (``path:line``, ``lines N``, ``L N`` — bound,
+    # unbound or malformed) are structural, not terms: a ``path:line`` ref
+    # selects by line number, so "absent from the text" is not a reason to
+    # drop it, and term-joining would destroy the shape the grep adapter's
+    # caps and fail-open guards parse. Carry the raw spellings through so
+    # pruning cannot make the hardening depend on query length.
+    spellings = _grep_line_ref_query_spellings(query)
+    return " ".join(dict.fromkeys([*spellings, *ents, *kept]))
 
 
 _LOCATOR_RE = re.compile(r"[\w./\\-]+\.[A-Za-z]{1,5}:\d+|[A-Za-z_][\w.$]*(?:Error|Exception)\b|\b[A-Za-z_][\w.]{3,}\b")
@@ -14341,9 +14683,13 @@ def _apply_cost_gates(
     savings_gate,
     scored,
     source_pin_texts,
+    tool_payload=None,
+    tool_meta_line="",
+    tool_inner_text="",
+    tool_envelope_source=None,
     body_empty=False,
 ):
-    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall)``."""
+    """Token counts and the fail-open gates on the result: net-negative size, too little savings, and lost pinned source text. Returns ``(original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved)``."""
     # An empty extract is the worst possible outcome: the agent is handed
     # nothing while the receipt claims 100% saved and no fail-open. It is
     # reachable whenever every scored block carries the trust flag — one
@@ -14374,6 +14720,37 @@ def _apply_cost_gates(
     original_tokens = estimate_tokens(original_text)
     kept_tokens = estimate_tokens(compressed)
 
+    screened_preserved = False
+    if (
+        not fail_open
+        and adapter_info is not None
+        and adapter_info.get("preserved")
+        and not trust_filtered
+    ):
+        # The adapter preserved its input verbatim because the query
+        # named rows it could not safely select (ambiguous grep line
+        # references): no rows were removed, so any apparent savings is
+        # envelope unwrapping or scoring noise, not compaction. Return
+        # the caller's original bytes unless a safety policy already
+        # forced a change; for a wrapped payload keep the caller's JSON
+        # object shape and screen every metadata value (nested included),
+        # falling back to the meta-line form only when the envelope cannot
+        # be re-parsed.
+        if tool_payload is not None and tool_payload.wrapped:
+            compressed = _preserved_tool_envelope(
+                tool_envelope_source,
+                caller_text,
+                tool_payload.field,
+                tool_inner_text,
+                tool_meta_line + tool_inner_text,
+            )
+            screened_preserved = compressed != caller_text
+        else:
+            compressed = caller_text
+        kept = {b["id"] for b in scored}
+        fail_open = True
+        risk = "high"
+        kept_tokens = estimate_tokens(compressed)
     # Cost gate: if the compressed output is LARGER than the original
     # (net-negative savings), fail open. This happens when citations and
     # the CCR marker add more tokens than the dropped blocks saved.
@@ -14437,10 +14814,15 @@ def _apply_cost_gates(
         recall = 0.0
         kept_tokens = estimate_tokens(compressed)
 
-    if fail_open and compressed != caller_text and not trust_filtered:
+    if (
+        fail_open
+        and compressed != caller_text
+        and not trust_filtered
+        and not screened_preserved
+    ):
         compressed = caller_text
         kept_tokens = estimate_tokens(compressed)
-    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall
+    return original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved
 
 
 def _render_and_check_recall(
@@ -15198,6 +15580,12 @@ def _compress_auto_ladder(
     )
     base = compress_context(caller_text, query_as_given, strategy="extract", **ladder_kwargs)
     if not base.fail_open:
+        return base
+    if ((base.receipt or {}).get("adapter") or {}).get("preserved"):
+        # Verbatim preservation is terminal, not a failed reduction: the
+        # adapter already decided every row must survive (ambiguous grep
+        # line references), so a summary that drops row contents would
+        # report success while losing the evidence the query named.
         return base
     return compress_context(
         caller_text,
@@ -15960,6 +16348,11 @@ def _compress_context_impl(
     # v1.4.0 (G9): keep the wrapper's scalar metadata (exit_code, error,
     # total_lines, ...) so it can be re-emitted ahead of the compressed body.
     tool_payload = unwrap_tool_payload(text)
+    # The exact text the envelope was unwrapped from: a preserved
+    # fail-open rebuilds the JSON object from this source, which may be
+    # the artifact-cleaned copy when a leading marker hid it in the raw
+    # caller bytes.
+    tool_envelope_source = text
     if (
         not tool_payload.wrapped
         and artifact_contaminated
@@ -15985,6 +16378,7 @@ def _compress_context_impl(
                     requested_mode=requested_mode,
                 )
             tool_payload = cleaned_payload
+            tool_envelope_source = analysis_text
     # Plain CRLF input is scanned in a normalized LF shadow, but extracted
     # lines are caller source text. Re-emit successful extracts with the
     # caller's uniform newline convention instead of silently transliterating
@@ -16050,6 +16444,10 @@ def _compress_context_impl(
     # v1.4.0 (E5): diff and grep/rg output get their own adapters (whole hunks,
     # grouped matches) ahead of generic segmentation. The adapter's output is
     # the selection: scoring below must not undo it (see `adapter_info`).
+    # ``tool_inner_text`` snapshots the sanitized payload body the adapter
+    # sees: a preserved decline inside a JSON envelope re-emits this screened
+    # body, never the raw decoded inner.
+    tool_inner_text = text
     text, adapter_info = _select_format_adapter(
         adapter_gap=adapter_gap, caller_text=caller_text, content_hint=content_hint,
         industrial=industrial, payload_industrial=payload_industrial, query=gated_query,
@@ -16372,11 +16770,14 @@ def _compress_context_impl(
         if newline_output_indices is not None:
             newline_output_indices = [None] + newline_output_indices
 
-    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall = _apply_cost_gates(
+    original_tokens, kept_tokens, trust_filtered, compressed, kept, fail_open, risk, savings_gate, source_pin_loss, recall, screened_preserved = _apply_cost_gates(
         adapter_info=adapter_info, caller_text=caller_text, compressed=compressed,
         fail_open=fail_open, kept=kept, min_savings_ratio=min_savings_ratio,
         original_text=original_text, recall=recall, risk=risk, savings_gate=savings_gate,
         scored=scored, source_pin_texts=source_pin_texts,
+        tool_payload=tool_payload, tool_meta_line=tool_meta_line,
+        tool_inner_text=tool_inner_text,
+        tool_envelope_source=tool_envelope_source,
         body_empty=body_empty,
     )
 
@@ -16479,7 +16880,9 @@ def _compress_context_impl(
         verifier=verifier,
         confidence_basis=basis,
         fact_lines_dropped=fact_lines_dropped,
-        screened=bool(trust_filtered and compressed != caller_text),
+        screened=bool(
+            (trust_filtered and compressed != caller_text) or screened_preserved
+        ),
     )
 
     receipt, query_hash = _build_receipt(
@@ -17293,6 +17696,25 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     return _run_cli(_parse_args(argv))
 
 
+def _cli_json_escape(exc: UnicodeEncodeError):
+    """Error-handler replacement for characters the output encoding cannot
+    represent: ``\\uXXXX`` escapes — surrogate pairs for astral code points —
+    which stay valid inside JSON strings. ``backslashreplace`` would emit
+    Python-only ``\\UXXXXXXXX``/``\\xNN`` forms that a JSON reader rejects."""
+    out = []
+    for ch in exc.object[exc.start : exc.end]:
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            out.append("\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)))
+        else:
+            out.append("\\u%04x" % cp)
+    return "".join(out), exc.end
+
+
+codecs.register_error("tameru-json-escape", _cli_json_escape)
+
+
 def _cli_read(stream) -> str:
     """Read a text ``stream`` to completion. Text mode keeps the
     stream's configured encoding (``PYTHONIOENCODING`` on stdin) and
@@ -17305,6 +17727,23 @@ def _cli_read(stream) -> str:
 
 def _run_cli(args) -> int:
     import sys as _sys
+    # The extract is UTF-8 text. A redirected stdout is a byte stream a
+    # UTF-8 consumer reads, so force UTF-8 there even when PYTHONIOENCODING
+    # picked a legacy code page for the pipe: codepage bytes would be
+    # undecodable to the UTF-8 reader, while stdin still honors the caller's
+    # encoding for their own file. An interactive terminal keeps its own
+    # code page — forcing UTF-8 there garbles text the terminal could
+    # display — and only needs protection for characters it cannot encode.
+    # Both paths escape through ``tameru-json-escape`` so any residual
+    # ``\uXXXX`` stays valid inside JSON. ASCII output is byte-identical
+    # either way.
+    try:
+        if _sys.stdout.isatty():
+            _sys.stdout.reconfigure(errors="tameru-json-escape")
+        else:
+            _sys.stdout.reconfigure(encoding="utf-8", errors="tameru-json-escape")
+    except (AttributeError, OSError, ValueError):
+        pass
     if args.context_file == "-":
         try:
             ctx = _cli_read(_sys.stdin)
@@ -17370,7 +17809,19 @@ def _run_cli(args) -> int:
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
-    print(out.compressed_text)
+    try:
+        print(out.compressed_text)
+    except UnicodeEncodeError:
+        # stdout could not be reconfigured (a replaced stream) and still
+        # cannot encode the result: write UTF-8 bytes directly so the
+        # extract stays lossless instead of crashing with no output.
+        buffer = getattr(_sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        buffer.write(
+            out.compressed_text.encode("utf-8", "backslashreplace") + b"\n"
+        )
+        buffer.flush()
     # Persist decision cache if provided
     if args.decision_cache and decision_cache is not None:
         dc_path = Path(args.decision_cache)
