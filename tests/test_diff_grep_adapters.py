@@ -6,6 +6,7 @@ import time
 import pytest
 
 from tameru.agent_formats import (
+    _grep_line_ref_query_spellings,
     _grep_parse_lines,
     _grouped_grep_parsed,
     adapt_grep_lines,
@@ -2752,6 +2753,42 @@ def test_repeated_path_line_refs_do_not_multiply_selection_work():
     assert repeated <= single * 2
 
 
+def test_compact_line_ref_lists_do_not_rescan_the_query():
+    # Deterministic work bound, no wall clock: count line-events inside
+    # ``_grep_line_ref_query_spellings``. A compact comma-separated
+    # reference list has no whitespace between references, so expanding
+    # every match outward to its raw token boundary used to rescan the
+    # whole list once per reference — quadratic work inside
+    # ``_prune_query``, before the query-length preflight and the
+    # too-many-references fail-open could engage. The whitespace
+    # boundaries are now precomputed once, so 4x references cost ~4x
+    # boundary work (measured ~4.0; the quadratic scan measured ~16).
+    def spellings_events(query: str) -> int:
+        events = [0]
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_grep_line_ref_query_spellings":
+                if event == "line":
+                    events[0] += 1
+                return tracer
+            return None
+
+        sys.settrace(tracer)
+        try:
+            spellings = _grep_line_ref_query_spellings(query)
+        finally:
+            sys.settrace(None)
+        assert spellings, "expected the compact list to produce a spelling"
+        return events[0]
+
+    def compact_refs(n: int) -> str:
+        return ",".join(f"src/auth.py:{i}" for i in range(1, n + 1))
+
+    small = spellings_events(compact_refs(256))
+    large = spellings_events(compact_refs(1024))
+    assert large < small * 6
+
+
 def test_over_width_line_refs_preserve_input_end_to_end():
     # Grouped rows accept wider digit runs than the bounded query patterns
     # (``\d{1,10}``), so ``L10000000000`` names a real row the parsers
@@ -3220,6 +3257,18 @@ def test_pruned_query_preserves_line_reference_spellings():
     # Every explicitly requested row survives a 24-reference query.
     res = compress_context(
         rows, " ".join(f"src/auth.py:{n}" for n in range(1, 25)),
+        ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in range(1, 25):
+        assert f"L{n}: alpha beta" in res.compressed_text
+    assert "L25:" not in res.compressed_text
+
+    # The same 24 references in compact comma-separated form — no
+    # whitespace inside the list — bind the same rows: separator
+    # normalization splits the list for the adapter while the carried
+    # spelling stays whole.
+    res = compress_context(
+        rows, ",".join(f"src/auth.py:{n}" for n in range(1, 25)),
         ccr=False, citations=False)
     assert res.compressed_text != rows
     for n in range(1, 25):
