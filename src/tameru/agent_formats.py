@@ -1361,17 +1361,22 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"|\d{1,10}:\d+[^\W\d]"
     r"|\d{1,10}:\d+\.\d"
     r"|\d{1,10}:(?!\d)"
-    # ``:column`` must end the numeric spec: a range separator or
-    # second colon after it is malformed, not a column plus digits
-    # the selector could still claim (``:101:3-5``, ``:101:3:5``).
-    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}\s*[-–—]\s*\d"
-    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}:"
-    # ``..``/``~``/``to`` read as ranges the grammar cannot bind:
-    # without the guard the parser keeps one endpoint and the other
-    # stays behind as unrelated content digits.
+    # ``:column`` must end the numeric spec: ANY range separator or a
+    # second colon after it is malformed — ``:101:3-``, ``:101:3--5``,
+    # ``:101:3~`` and ``:101:3 to`` are the same incomplete-shape class
+    # as ``:101:3-5`` and ``:101:3:5``, not a column plus tail digits
+    # the selector could still claim. No digit follower is required:
+    # an endpoint that never arrives leaves the same ambiguous
+    # partial binding.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}\s*[-–—:]"
+    # ``..``/``~``/prose ``to`` read as ranges the grammar cannot
+    # bind: without the guard the parser keeps one endpoint and the
+    # other stays behind as unrelated content digits. The separator
+    # needs no digit follower — ``100..``, ``100~`` and ``100 to``
+    # are equally unbound incomplete spellings.
     r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*\.\."
-    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*~\s*\d"
-    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s+(?i:to)\s*\d"
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*~"
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s+(?i:to)\b"
     r")"
 )
 # The ``L``/``lines`` grammars have the same partial-parse hazard on
@@ -1395,12 +1400,15 @@ _GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
     r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
     # ``..``/``~`` are range-shaped but not separators in these
     # grammars: ``lines 100..102`` used to bind ``100`` while ``102``
-    # stayed behind as a content selector. The optional spec groups
-    # cover the same position after a bound range.
+    # stayed behind as a content selector, and ``lines 100~`` /
+    # ``L100~`` kept the bare endpoint with the tilde tail outside the
+    # masked span. The optional spec groups cover the same position
+    # after a bound range, and no digit follower is required — an
+    # endpoint that never arrives is the same unbound spelling.
     r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*\.\.)"
-    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*~\s*\d)"
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*~)"
     r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*\.\."
-    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*~\s*\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*~"
     r")"
 )
 
