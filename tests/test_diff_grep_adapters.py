@@ -3076,6 +3076,35 @@ def test_column_tail_line_refs_preserve_input_end_to_end():
     assert "alpha beta row 101" in res.compressed_text
 
 
+def test_missing_column_after_range_preserves_input_end_to_end():
+    # ``path:range:`` with no numeric column used to bind the range while
+    # the dangling colon stayed behind as content: ``:3-8:``, ``:3-8::``,
+    # ``:3-8:to`` and ``:3-8:-`` all extracted rows 3-8 of an ambiguous
+    # reference. A colon after a bound range is only valid when digits
+    # follow it, so the malformed guard now declines the whole spelling.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:3-8:",
+        "src/auth.py:3-8::",
+        "src/auth.py:3-8:to",
+        "src/auth.py:3-8:-",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``range:column`` and bare ``range`` still bind their rows.
+    res = compress_context(rows, "src/auth.py:3-8:2", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+    assert "alpha beta row 9" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py:3-8", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+
+
 def test_unsupported_range_spellings_preserve_input_end_to_end():
     # ``..``/``~``/prose-``to`` read as ranges but are not separators
     # in any line-reference grammar: ``src/auth.py:100..102`` used to
