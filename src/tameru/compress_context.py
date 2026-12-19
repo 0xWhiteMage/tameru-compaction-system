@@ -8828,9 +8828,15 @@ def _tool_meta_key_is_directive(key: Any) -> bool:
     if not isinstance(key, str) or not key.strip():
         return False
     norm = _normalise_instruction_text(key[:_RX_LINE_CAP])
+    # JSON supplies the label colon at emission: a bare ``TOOL RESULT`` key
+    # serializes as ``"TOOL RESULT":`` even though the decoded key itself has
+    # no colon. Bare generic labels such as ``user``/``system`` stay ordinary
+    # metadata; they only matter when their value completes a directive.
+    emitted = norm + ":"
     return bool(
         _DIRECTIVE_LABEL_RE.search(norm)
         or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(emitted)
     )
 
 
@@ -8876,13 +8882,23 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # every suffix at an emitted fragment boundary: ordinary metadata at
         # the front must not keep a later key/value pair from recognising its
         # own anchored authority label.
-        candidate_fragments = [
-            part if isinstance(part, str) else _compact_json(part)
-            for item in candidate.items()
-            for part in item
-        ]
+        candidate_fragments = []
+        structural_fragments = []
+        for item in candidate.items():
+            key_part, value_part = (
+                part if isinstance(part, str) else _compact_json(part)
+                for part in item
+            )
+            candidate_fragments.extend((key_part, value_part))
+            # JSON emits the key/value colon even though the decoded key does
+            # not carry it: ``"TOOL RESULT":"the endpoint is …"`` is an
+            # authority-label line in the output whether or not the attacker
+            # began the value with its own colon. Screen that structural form
+            # beside the punctuation-free completion form.
+            structural_fragments.extend((key_part + ":", value_part))
         if any(
             _is_directive_line(" ".join(candidate_fragments[start:]))
+            or _is_directive_line(" ".join(structural_fragments[start:]))
             for start in range(len(candidate_fragments))
         ):
             continue
