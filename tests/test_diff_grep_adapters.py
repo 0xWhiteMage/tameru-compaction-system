@@ -2986,3 +2986,81 @@ def test_descending_line_ranges_preserve_input_end_to_end():
     for query in ("src/auth.py:8-10", "src/auth.py:8-8", "src/auth.py L8-L10"):
         res = compress_context(rows, query, ccr=False, citations=False)
         assert res.compressed_text != rows
+
+
+def test_column_tail_line_refs_preserve_input_end_to_end():
+    # ``path:line:col`` accepts one numeric column and nothing after
+    # it: ``:101:3-5`` and ``:101:3:5`` used to bind through ``:3``
+    # while ``-5``/``:5`` stayed outside the masked span as unrelated
+    # digits — a confident partial extract of an ambiguous reference.
+    # The malformed guard now rejects a range separator or second
+    # colon after the column, including after a bound range, and the
+    # same stray-tail shapes behind ``..``/``~``/``to``.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:101:3-5",
+        "src/auth.py:101:3:5",
+        "src/auth.py:105-108:3-7",
+        "src/auth.py:105-108:3:7",
+        "src/auth.py:101:3 to 5",
+        "src/auth.py:101:3~5",
+        "src/auth.py:101:3..5",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``:column`` alone and ``range:column`` still bind their rows.
+    res = compress_context(rows, "src/auth.py:101:3", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 101" in res.compressed_text
+    assert "alpha beta row 100" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py:100-105:3", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 105" in res.compressed_text
+    assert "alpha beta row 106" not in res.compressed_text
+
+
+def test_unsupported_range_spellings_preserve_input_end_to_end():
+    # ``..``/``~``/prose-``to`` read as ranges but are not separators
+    # in any line-reference grammar: ``src/auth.py:100..102`` used to
+    # bind ``100`` while ``102`` stayed behind as a content selector,
+    # keeping the endpoints and dropping the middle row. Every grammar
+    # now declines the whole spelling instead of half-binding it.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:100..102",
+        "src/auth.py:100...102",
+        "src/auth.py:100~102",
+        "src/auth.py:100 to 102",
+        "src/auth.py:100-102..200",
+        "src/auth.py lines 100..102",
+        "lines 100..102 of src/auth.py",
+        "src/auth.py lines 100 .. 102",
+        "src/auth.py lines 100~102",
+        "src/auth.py L100..102",
+        "L100..102 src/auth.py",
+        "src/auth.py L100 .. 102",
+        "src/auth.py L100~102",
+        "src/auth.py L100:3..5",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Supported spellings still bind: dash ranges, ``L`` endpoints,
+    # ``to`` in the word grammar, and a terminal sentence dot.
+    for query in (
+        "src/auth.py:100-102",
+        "src/auth.py:100-L102",
+        "src/auth.py lines 100-102",
+        "src/auth.py lines 100 to 102",
+        "src/auth.py L100-L102",
+        "src/auth.py:100.",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
