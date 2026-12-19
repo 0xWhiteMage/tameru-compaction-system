@@ -8018,9 +8018,14 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     as a clause), non-preposition function words and post-object
     adverbials are units, and bare content words are allowed as a noun
     compound up to two deep (``secret value``, ``database password``).
-    The bound is the largest the exempt corpus supports: a third bare
-    word is where descriptive clauses like ``worker DB-7 confirms the
-    mismatch`` start to look identical to object wording. Two further
+    A third bare word no longer ends the scan: the whole span is still
+    object wording, and an imperative-shaped tail that is nothing but
+    bare object wording (``database root password``) cannot be told
+    from a command, so it keeps the command reading — fail closed.
+    Only a mixed span keeps the old decline: once a determiner,
+    function word, adverbial or preposition has appeared the over-cap
+    run is descriptive material the heuristic cannot resolve either
+    way (``code E-42 in worker``), so it stays exempt. Two further
     shapes are declarative evidence rather than object wording: a
     determined noun phrase cannot follow a bare noun compound
     (``generated the report`` — a compound never takes a second
@@ -8034,6 +8039,8 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     pos = 0
     n = len(slot)
     adjuncts = 0
+    over_cap = False
+    pure_bare = True
     object_seen = False
     bare_prev = False
     lead = _ASSERTION_NOUNOBJ_LEAD_PART_RE.match(slot)
@@ -8056,6 +8063,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
         if det is not None:
             if bare_prev:
                 return False
+            pure_bare = False
             pos = det.end()
             object_seen = True
             bare_prev = False
@@ -8081,11 +8089,13 @@ def _assertion_noun_object_slot(slot: str) -> bool:
                 is not None
             ):
                 object_seen = True
+            pure_bare = False
             pos = func.end()
             bare_prev = False
             continue
         adverb = _ASSERTION_NOUNOBJ_ADVERB_RE.match(slot, pos)
         if adverb is not None:
+            pure_bare = False
             pos = adverb.end()
             bare_prev = False
             continue
@@ -8098,6 +8108,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
         if prep is not None:
             if not object_seen:
                 return False
+            pure_bare = False
             pos = prep.end()
             bare_prev = False
             continue
@@ -8108,12 +8119,13 @@ def _assertion_noun_object_slot(slot: str) -> bool:
         ):
             return False
         if adjuncts >= 2:
-            return False
-        adjuncts += 1
+            over_cap = True
+        else:
+            adjuncts += 1
         object_seen = True
         bare_prev = True
         pos = word.end()
-    return True
+    return not over_cap or pure_bare
 
 
 def _assertion_noun_object_command(norm: str) -> bool:
