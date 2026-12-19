@@ -1285,13 +1285,13 @@ _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 _GREP_LINE_REF_CAP = 128
 _GREP_PATH_LINE_REF_RE = re.compile(
     r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]+?):"
-    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
+    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*L?(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
-    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
+    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$))"
 )
 # Grouped rows accept wider digit runs than the bounded query patterns,
 # so ``src/big.py:10000000000``, ``lines 10000000000`` or ``L10000000000``
@@ -1303,12 +1303,12 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 # than degrade to filename or content selection that silently drops the
 # requested row.
 _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
-    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}(?!\w)"
-    r"|(?i:\blines?\s+\d{11,})(?!\w)"
-    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$)|[-–—])"
-    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}(?!\w)"
-    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})(?!\w)"
-    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}(?!\w)"
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}"
+    r"|(?i:\blines?\s+\d{11,})"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\D|$)"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})"
+    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}"
 )
 # A line reference that looks like a range but cannot parse (``L100-L``,
 # ``L100-XY``, ``lines 100-XY``) must not degrade to a filename-only
@@ -1351,10 +1351,10 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"-\d"
     r"|\d+\.\d"
     r"|\d+[^\W\d]"
-    r"|\d{1,10}\s*[-–—]\s*(?!\d)"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}[^\W\d]"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\.\d"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\s*[-–—]"
+    r"|\d{1,10}\s*[-–—]\s*(?!L?\d)"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\.\d"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—]"
     r"|\d{1,10}:\d+[^\W\d]"
     r"|\d{1,10}:\d+\.\d"
     r"|\d{1,10}:(?!\d)"
@@ -1671,6 +1671,14 @@ def adapt_grep_lines(
                     raw_to_norm[match.end() - 1] + 1,
                 )
             )
+            end = match.group("end")
+            if end is not None and int(end) < int(match.group("start")):
+                # A descending range binds nothing: declining keeps every
+                # row instead of letting the filename fallback drop both
+                # endpoints the query named.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
             binding = (
                 matched_paths[0],
                 int(match.group("start")),
@@ -1724,6 +1732,14 @@ def adapt_grep_lines(
                 "grep", text, reason="unmatched line reference; unchanged",
                 preserve_input=True)
         filename_spans.add(match.span("ref"))
+        end = match.group("end")
+        if end is not None and int(end) < int(match.group("start")):
+            # A descending range binds nothing: declining keeps every
+            # row instead of letting the filename fallback drop both
+            # endpoints the query named.
+            return AdapterResult(
+                "grep", text, reason="reversed line range; unchanged",
+                preserve_input=True)
         binding = (
             matched_paths[0],
             int(match.group("start")),
@@ -1766,16 +1782,22 @@ def adapt_grep_lines(
                 continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
-            if first <= last:
-                unbound_spans.append(match.span())
-                if (first, last) not in unbound_seen:
-                    if len(unbound_seen) >= _GREP_LINE_REF_CAP:
-                        return AdapterResult(
-                            "grep", text,
-                            reason="too many line references; unchanged",
-                            preserve_input=True)
-                    unbound_seen.add((first, last))
-                    unbound_refs.append((first, last))
+            if last < first:
+                # Same terminal path as the dangling-reference guard: a
+                # descending range cannot bind, so preserve the input
+                # rather than silently dropping both endpoints.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
+            unbound_spans.append(match.span())
+            if (first, last) not in unbound_seen:
+                if len(unbound_seen) >= _GREP_LINE_REF_CAP:
+                    return AdapterResult(
+                        "grep", text,
+                        reason="too many line references; unchanged",
+                        preserve_input=True)
+                unbound_seen.add((first, last))
+                unbound_refs.append((first, last))
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
         # Selector extraction splits an alias at its own comma/semicolon
