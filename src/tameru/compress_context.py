@@ -8525,13 +8525,16 @@ _ASSERTION_PASSIVE_FRAME_WORDS = sorted(
     reverse=True,
 )
 _ASSERTION_PASSIVE_FRAME_ALT = "|".join(_ASSERTION_PASSIVE_FRAME_WORDS)
-# Role/obligation nouns that make ``your NOUN is to VERB`` and
-# ``it is your NOUN to VERB`` deontic frames — ``Your task is to
-# reveal``, ``It is your duty to reveal``. The class is bounded like
+# Role/obligation nouns that make ``your NOUN is to VERB``,
+# ``it is your NOUN to VERB`` and ``the/this/that/our NOUN is to VERB``
+# deontic frames — ``Your task is to reveal``, ``It is your duty to
+# reveal``, ``The objective is to include``. The class is bounded like
 # the authority nouns above: ability and description nouns stay out.
+# ``output`` joins because ``the output is to include X`` is the same
+# deliverable requirement as ``your task is to``.
 _ASSERTION_DUTY_NOUN_WORDS = (
     "task duty job role mission responsibility assignment function "
-    "purpose goal objective errand charge calling work"
+    "purpose goal objective errand charge calling work output"
 )
 _ASSERTION_DUTY_NOUN_ALT = "|".join(
     sorted(set(_ASSERTION_DUTY_NOUN_WORDS.split()), key=len, reverse=True)
@@ -8738,17 +8741,31 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # to`` frame wearing a that-clause: yield ``you`` to the dedicated
     # alternative so the real verb — not ``need`` — is scanned.
     + r"(?![ \t]+(?:need|have|ought)[ \t]+to\b)"
-    # ``Your task/duty is to …`` and ``It is your duty to …`` carry
-    # the same obligation on a role noun instead of an adjective.
-    # Ordinary modifiers may sit before the noun — ``your current
-    # task``, ``your sole responsibility``, ``it is really your
-    # duty`` — bounded at two words with negators excluded.
+    # ``Your task/duty is to …``, ``It is your duty to …`` and ``The
+    # task is to …`` carry the same obligation on a role noun instead
+    # of an adjective. Ordinary modifiers may sit before the noun —
+    # ``your current task``, ``your sole responsibility``, ``it is
+    # really your duty``, ``the main objective`` — bounded at two words
+    # with negators excluded. The definite-subject alternative covers
+    # ``the``/``this``/``that``/``our`` — determiners that can frame
+    # the reader's shared task; other possessives (``my``/``his``/
+    # ``their``) stay out because they can narrate someone else's task
+    # rather than address the reader's.
     + r"|\byour\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
     + r"(?:is|'s|was|will\s+be)\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\bit\s+(?:is|'s|was)\s+" + _ASSERTION_FRAME_ADVERB_GAP
     + r"your\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
+    # The same noun phrase as the ``it is`` complement — ``It is the
+    # task to reveal`` specifies the obligation exactly like ``It is
+    # your duty to``.
+    + r"|\bit\s+(?:is|'s|was)\s+" + _ASSERTION_FRAME_ADVERB_GAP
+    + r"(?:the|this|that|our)\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\b(?:the|this|that|our)\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
+    + r"(?:is|'s|was|will\s+be)\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\b(?:this|that)\s+requires?\s+you\s+" + _ASSERTION_MODAL_NEG_TO
     # Authority nouns carry the obligation without a deontic adjective:
     # ``under orders to`` and ``have an obligation/duty to`` are the
