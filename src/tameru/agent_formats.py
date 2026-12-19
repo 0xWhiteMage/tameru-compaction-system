@@ -1685,7 +1685,13 @@ def adapt_grep_lines(
                         reason="too many line references; unchanged",
                         preserve_input=True)
                 bound_line_refs.add(binding)
-            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+                # One stored range per distinct binding: repeated
+                # mentions still claim their spans below, but a
+                # duplicate range per mention would multiply the
+                # per-row ``any()`` walk in ``line_ref_hit``.
+                add_line_ref(
+                    matched_paths[0], match.group("start"),
+                    match.group("end"))
             claimed_spans.append(
                 (
                     raw_to_norm[match.start("start") - 1],
@@ -1732,7 +1738,7 @@ def adapt_grep_lines(
                     reason="too many line references; unchanged",
                     preserve_input=True)
             bound_line_refs.add(binding)
-        add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
         claimed_spans.append((match.start("start") - 1, match.end()))
 
     # The unbound token scan only asks whether a ``lines N``/``L N`` digit
