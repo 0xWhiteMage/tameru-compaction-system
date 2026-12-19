@@ -2633,18 +2633,42 @@ def test_unbound_line_ref_cap_counts_distinct_ranges():
 
 
 def test_repeated_path_line_refs_do_not_multiply_selection_work():
-    # The cap counts distinct bindings, and stored ranges dedupe the same
-    # way: ``src/big.py:1`` repeated must not append one range per mention
-    # for ``line_ref_hit`` to walk on every candidate row. Before the fix
-    # this shape took ~0.8s; the deduplicated path stays ~0.2s.
+    # Deterministic work bound, no wall clock: count line-events inside
+    # the ``line_ref_hit`` range walk. ``src/big.py:1`` repeated is one
+    # stored binding, so hundreds of mentions must cost the same per-row
+    # ``any()`` walk as a single mention; before the dedupe every mention
+    # appended a range and the walk multiplied with them.
     text = "\n".join(
-        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 4001)
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 501)
     )
-    query = " ".join(["src/big.py:1"] * 2048)
-    start = time.monotonic()
-    res = adapt_grep_lines(text, query, gap_marker=None)
-    assert time.monotonic() - start < 0.6
-    assert res.hit is True
+
+    def walk_events(query: str) -> int:
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith("src/tameru/agent_formats.py"):
+                return None
+            if (
+                event == "line"
+                and frame.f_code.co_name == "<genexpr>"
+                and "line_ref_hit" in frame.f_code.co_qualname
+            ):
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            res = adapt_grep_lines(text, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        assert res.hit is True
+        return events[0]
+
+    single = walk_events("src/big.py:1")
+    repeated = walk_events(" ".join(["src/big.py:1"] * 128))
+    assert single > 0
+    assert repeated <= single * 2
 
 
 def test_repeated_filename_spans_do_not_multiply_unbound_scan():
