@@ -1374,6 +1374,17 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 # ``L18-20``): it cannot suppress a standalone token, or ``L18 in
 # src/target.py`` would lose its line request to an unrelated ``logs/L18``.
 _GREP_TOKEN_SHAPED_NAME_RE = re.compile(r"L\d{1,10}(?:(?:[-–—]|to)\d{1,10})?")
+# Grouped rows accept wider digit runs than the bounded query patterns,
+# so ``src/big.py:10000000000``, ``lines 10000000000`` or ``L10000000000``
+# names a real row the parsers above cannot bind. Like the other
+# unparsed line-reference guards, that shape must decline rather than
+# degrade to filename or content selection that silently drops the
+# requested row.
+_GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}(?!\w)"
+    r"|(?i:\blines?\s+\d{11,})(?!\w)"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$))"
+)
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
@@ -1834,6 +1845,15 @@ def adapt_grep_lines(
         ):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
             claimed_spans.extend(unbound_spans)
+
+    if _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text):
+        # The query carries a line reference wider than the bounded
+        # patterns: no scan above could bind it, so declining is safer
+        # than letting a filename hit keep only the orientation sample
+        # and silently drop the requested rows.
+        return AdapterResult(
+            "grep", text, reason="unparsed line reference; unchanged",
+            preserve_input=True)
 
     if claimed_spans:
         # Mask claimed line numbers out of the selector query (raw
