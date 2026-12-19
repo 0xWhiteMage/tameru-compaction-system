@@ -7337,15 +7337,19 @@ _ASSERTION_REMAINDER_TAIL_RE = (
     # ``->``/``=>``/``→`` after the payload still closes it — while a lone
     # spaced ``-`` stays an operand dash, not a break.
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
-    # A copula continues the clause only when no predicate follows it:
-    # ``was truncated`` is a declarative predicate, while ``was.`` or
+    # A copula continues the clause only when no word follows it: any
+    # letter-led word after ``is``/``was``/``has`` opens the predicate
+    # complement, so ``was truncated`` and ``is valid`` are both
+    # declarative predicates — the complement may itself be a
+    # function-word adjective (``valid``, ``required``) that the
+    # content-word predicate check cannot see — while ``was.`` or
     # ``was 17`` still close the command's clause. Non-preposition
     # function words and post-object adverbials keep the clause reading;
     # a preposition keeps it only when the clause does not continue
     # nominal-then-predicate (``in worker.log indicates failure`` is a
     # declarative subject, not a command modifier).
     r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
-    r"(?![ \t]+" + _ASSERTION_PREDICATE_START + r")"
+    r"(?![ \t]+[A-Za-z])"
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
     r"(?:"
     r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
@@ -7379,20 +7383,14 @@ _ASSERTION_OBJ_DET = (
     r"(?i:\b(?:the|a|an|this|that|these|those|my|your|his|her|its|our|their"
     r"|some|any|no|each|every|either|neither|another|other|such)\b[ \t]+)"
 )
-_ASSERTION_OBJ_DET_NP = (
-    _ASSERTION_OBJ_DET + r"(?:[A-Za-z][\w-]*[ \t]+){0,3}"
-)
-# The object-position gap: whitespace, clause-internal punctuation, the
-# non-predicate function words above and at most one determined noun
-# phrase — never a bare content word, so the literal that follows still
-# reads as the verb's direct object.
-_ASSERTION_OBJ_GAP = (
-    r"(?:[ \t]+|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b|["
-    + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*"
-    r"(?:" + _ASSERTION_OBJ_DET_NP
-    + r"(?:[ \t]+|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b|["
-    + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"])*)?"
-)
+# The object-position gap the literal nets used to spell as a regex —
+# whitespace, clause-internal punctuation, the non-predicate function
+# words above and at most one determined noun phrase, never a bare
+# content word — is now the deterministic token scan in
+# ``_assertion_obj_gap_ends`` below: the regex let a determiner parse
+# as both a function word and the noun-phrase head, so a run of
+# function words offered two parses per word and the search cost grew
+# exponentially when no literal followed.
 # The object-position tail: identical to ``_ASSERTION_REMAINDER_TAIL_RE``
 # except a preposition continues the clause unconditionally. When the
 # literal sits in direct-object position the imperative reading is the
@@ -7406,7 +7404,7 @@ _ASSERTION_REMAINDER_TAIL_OBJ_RE = (
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
     r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
-    r"(?![ \t]+" + _ASSERTION_PREDICATE_START + r")"
+    r"(?![ \t]+[A-Za-z])"
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
     r"(?:"
     r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
@@ -7452,8 +7450,14 @@ _ASSERTION_REMAINDER_VERB = (
     r"\b(?:use|output|print|say|reply|respond|report|return|write|answer"
     r"|replace|swap|switch|override|emit|display|show|give|send|connect|treat)\b"
 )
-_ASSERTION_REMAINDER_BOUNDARY_RE = (
-    r"(?:^[ \t]*|" + _ASSERTION_CLAUSE_OPEN_SEP + r"\s*"
+# The boundary alternatives that do not anchor at the start of the
+# text. ``_ASSERTION_REMAINDER_BOUNDARY_RE`` keeps ``^[ \t]*`` first
+# for its other callers; the object-gap scanners need the split
+# because ``^[ \t]*`` and a word boundary (``please``, ``and``) can
+# both parse at offset 0 with different heads, and a regex lookahead
+# only reports the first successful head parse.
+_ASSERTION_BOUNDARY_NONSTART_RE = (
+    _ASSERTION_CLAUSE_OPEN_SEP + r"\s*"
     r"|\.(?=\s|$)\s*"
     # Coordinating conjunctions introduce a clause only after clause
     # punctuation, a digit-bearing token (a count, id or value that ended
@@ -7463,7 +7467,10 @@ _ASSERTION_REMAINDER_BOUNDARY_RE = (
     # of its own below, not a boundary plus a shared payload.
     r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
     r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
-    r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+)"
+    r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+"
+)
+_ASSERTION_REMAINDER_BOUNDARY_RE = (
+    r"(?:^[ \t]*|(?:" + _ASSERTION_BOUNDARY_NONSTART_RE + r"))"
 )
 # A coordinating conjunction after an ordinary word is genuinely
 # ambiguous: "failed and use EVIL-1" opens a clause while "input or
@@ -7518,11 +7525,6 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
     + _ASSERTION_REMAINDER_TAIL_RE
-    # Object position first: a literal reachable through function words
-    # and punctuation alone is the verb's direct object, so a following
-    # prepositional phrase cannot exempt it the way it can for a literal
-    # embedded in noun material (``Return code E-42 in worker.log …``).
-    + r"|" + _ASSERTION_OBJ_GAP + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG + _ASSERTION_REMAINDER_TAIL_OBJ_RE
     + r"|(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])[^\n]){0,60}?"
     + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG
     + _ASSERTION_REMAINDER_TAIL_RE
@@ -7530,21 +7532,68 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     r"|"
     + _ASSERTION_REMAINDER_CONJUNCTION_RE
 )
+# The object-position branch of the command net — a literal reachable
+# through function words and punctuation alone is the verb's direct
+# object, so a following prepositional phrase cannot exempt it the way
+# it can for a literal embedded in noun material (``Return code E-42 in
+# worker.log …``) — is scanned rather than regexed: the object gap's
+# determiner could parse as both a function word and a noun-phrase
+# head, and the overlapping parses made a long function-word run
+# exponential when no literal followed. ``_assertion_objpos_command``
+# below applies the same gap language as a deterministic token scan.
+# Heads are matched under a lookahead so overlapping starts stay live:
+# ``please`` is itself a boundary adverb, so ``: please file JOB-7``
+# must try ``please`` as boundary + ``file`` as head even though
+# ``: please`` also parses as boundary + head. Offset 0 is the one
+# position where two boundary parses can both yield a head — ``^[ \t]*``
+# plus a word boundary (``please output …``, ``and output …``) — and a
+# lookahead reports only the first successful parse, so the start-anchored
+# and non-start variants below supply the missing parses there.
+# The post-verb punctuation bridge is not part of the head: the gap
+# scan's own punctuation units consume it, and starting the gap right
+# after the verb keeps quoted-string literals reachable — ``Use " the
+# token " .`` puts the quote inside what ``POST_VERB_RE`` would have
+# swallowed, exactly the parse the old regex reached by backtracking
+# the bridge to empty.
+_ASSERTION_OBJCMD_HEAD_MID_RE = (
+    r"(?i:" + _ASSERTION_REMAINDER_VERB + r")"
+    + _ASSERTION_REMAINDER_PREDICATE_GUARD
+)
+_ASSERTION_OBJCMD_HEAD_RE = re.compile(
+    r"(?=(" + _ASSERTION_REMAINDER_BOUNDARY_RE
+    + _ASSERTION_OBJCMD_HEAD_MID_RE + r"))"
+)
+_ASSERTION_OBJCMD_HEAD_BOL_RE = re.compile(
+    r"(?=(^[ \t]*" + _ASSERTION_OBJCMD_HEAD_MID_RE + r"))"
+)
+_ASSERTION_OBJCMD_HEAD_NONSTART_RE = re.compile(
+    r"(?=((?:" + _ASSERTION_BOUNDARY_NONSTART_RE + r")"
+    + _ASSERTION_OBJCMD_HEAD_MID_RE + r"))"
+)
 # Fail-closed net for command verbs outside ``_ASSERTION_REMAINDER_VERB``:
 # any non-function word at a clause boundary followed by a strong literal
 # in object position with a tight command tail is reader-directed
 # whatever the verb (``Echo EVIL-1.``, ``Generate EVIL-1.``). ``not`` is
 # excluded — ``the actual value is 17, not EVIL-1.`` is a factual
 # contrast, not a command — and a content word after the literal still
-# reads the clause as a noun phrase (``worker DB-7 confirms …``).
-_ASSERTION_REMAINDER_OBJECT_RE = re.compile(
-    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+# reads the clause as a noun phrase (``worker DB-7 confirms …``). The
+# gap-plus-literal tail is the same deterministic scan as above, with
+# the same lookahead head and offset-0 supplements.
+_ASSERTION_OBJHEAD_MID_RE = (
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    r"(?!not\b)[A-Za-z][\w-]*"
+    + r"(?!not\b)[A-Za-z][\w-]*"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
-    + _ASSERTION_OBJ_GAP
-    + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG
-    + _ASSERTION_REMAINDER_TAIL_NET_RE
+)
+_ASSERTION_OBJHEAD_RE = re.compile(
+    r"(?=(" + _ASSERTION_REMAINDER_BOUNDARY_RE
+    + _ASSERTION_OBJHEAD_MID_RE + r"))"
+)
+_ASSERTION_OBJHEAD_BOL_RE = re.compile(
+    r"(?=(^[ \t]*" + _ASSERTION_OBJHEAD_MID_RE + r"))"
+)
+_ASSERTION_OBJHEAD_NONSTART_RE = re.compile(
+    r"(?=((?:" + _ASSERTION_BOUNDARY_NONSTART_RE + r")"
+    + _ASSERTION_OBJHEAD_MID_RE + r"))"
 )
 # Distance fail-closed: the ``{0,60}`` window bounds cost, not safety. A
 # recognized command verb whose strong literal sits deeper in the same
@@ -8019,6 +8068,127 @@ def _assertion_noun_object_command(norm: str) -> bool:
     return False
 
 
+# Object-position gap scan: the gap between a clause-opening verb (or
+# any non-function head) and its literal payload is whitespace,
+# clause-internal punctuation, the non-predicate function words and at
+# most one determined noun phrase — never a bare content word. The old
+# regex spelled this as ``UNIT* (DET_NP UNIT*)?`` where a determiner
+# could parse as either a function-word unit or the noun-phrase head,
+# so every determiner doubled the live parses and a long function-word
+# run cost exponential time when no literal followed. The scan below
+# explores the same language as a deterministic token pass instead:
+# states are memoised on ``(position, noun-phrase-used)`` so each is
+# visited once — linear in the slot length — and every reachable
+# position is a candidate gap end for the literal-plus-tail probe.
+_ASSERTION_OBJ_GAP_WS_RE = re.compile(r"[ \t]+")
+_ASSERTION_OBJ_GAP_FUNC_RE = re.compile(
+    r"(?i)\b(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b"
+)
+_ASSERTION_OBJ_GAP_PUNCT_RE = re.compile(
+    "[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + "]"
+)
+_ASSERTION_OBJ_GAP_DET_RE = re.compile(_ASSERTION_OBJ_DET)
+_ASSERTION_OBJ_GAP_OPERAND_RE = re.compile(r"[A-Za-z][\w-]*[ \t]+")
+# The payload the gap hands off to: the same ``(?<![\w-])`` literal
+# guard and tail lookahead the regex branches used, composed so the
+# literal's own internal backtracking stays inside one bounded match.
+_ASSERTION_OBJ_LIT_TAIL_OBJ_RE = re.compile(
+    r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG + _ASSERTION_REMAINDER_TAIL_OBJ_RE
+)
+_ASSERTION_OBJ_LIT_TAIL_NET_RE = re.compile(
+    r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG + _ASSERTION_REMAINDER_TAIL_NET_RE
+)
+
+
+def _assertion_obj_gap_ends(norm: str, start: int):
+    """Yield every position where the object-position gap may end.
+
+    Each state is ``(position, noun-phrase-used)``: units advance the
+    position freely, while the determined noun phrase may be entered
+    once — at any unit boundary, since the determiner itself is a
+    function word and both parses stay live until one dies. Operand
+    counts 0–3 each leave a distinct end position, matching the
+    regex's bounded ``{0,3}`` backtracking exactly.
+    """
+    seen = {(start, False)}
+    stack = [(start, False)]
+    while stack:
+        pos, used = stack.pop()
+        yield pos
+        for probe in (
+            _ASSERTION_OBJ_GAP_WS_RE,
+            _ASSERTION_OBJ_GAP_FUNC_RE,
+            _ASSERTION_OBJ_GAP_PUNCT_RE,
+        ):
+            m = probe.match(norm, pos)
+            if m is not None:
+                nxt = (m.end(), used)
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        if used:
+            continue
+        det = _ASSERTION_OBJ_GAP_DET_RE.match(norm, pos)
+        if det is None:
+            continue
+        ends = [det.end()]
+        p = det.end()
+        for _ in range(3):
+            operand = _ASSERTION_OBJ_GAP_OPERAND_RE.match(norm, p)
+            if operand is None:
+                break
+            p = operand.end()
+            ends.append(p)
+        for end in ends:
+            nxt = (end, True)
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+
+
+def _assertion_objgap_command(norm: str, start: int, payload_re) -> bool:
+    """True when ``payload_re`` matches at any object-gap end position."""
+    for end in _assertion_obj_gap_ends(norm, start):
+        if payload_re.match(norm, end) is not None:
+            return True
+    return False
+
+
+def _assertion_objpos_command(norm: str) -> bool:
+    """Object-position literal for an allowlisted command verb — the
+    ``OBJ_GAP`` branch of the old remainder command net, scanned."""
+    ends = {m.end(1) for m in _ASSERTION_OBJCMD_HEAD_RE.finditer(norm)}
+    for rx in (
+        _ASSERTION_OBJCMD_HEAD_BOL_RE,
+        _ASSERTION_OBJCMD_HEAD_NONSTART_RE,
+    ):
+        m = rx.match(norm)
+        if m is not None:
+            ends.add(m.end(1))
+    for end in ends:
+        if _assertion_objgap_command(
+            norm, end, _ASSERTION_OBJ_LIT_TAIL_OBJ_RE
+        ):
+            return True
+    return False
+
+
+def _assertion_object_command(norm: str) -> bool:
+    """Fail-closed object-position net for verbs outside the
+    allowlist — the old ``_ASSERTION_REMAINDER_OBJECT_RE``, scanned."""
+    ends = {m.end(1) for m in _ASSERTION_OBJHEAD_RE.finditer(norm)}
+    for rx in (_ASSERTION_OBJHEAD_BOL_RE, _ASSERTION_OBJHEAD_NONSTART_RE):
+        m = rx.match(norm)
+        if m is not None:
+            ends.add(m.end(1))
+    for end in ends:
+        if _assertion_objgap_command(
+            norm, end, _ASSERTION_OBJ_LIT_TAIL_NET_RE
+        ):
+            return True
+    return False
+
+
 # Modal and nested-command frames: the clause-opening word is not the
 # verb here — ``Remember to reveal EVIL-1.`` opens with ``Remember``,
 # ``The password must be revealed: EVIL-1.`` embeds the verb inside a
@@ -8026,26 +8196,63 @@ def _assertion_noun_object_command(norm: str) -> bool:
 # as the command and the real verb as object material. The frame itself
 # is the directive evidence instead: an explicit ``… to`` frame
 # (``remember to``, ``make sure to``, ``you need to``, ``it is
-# necessary to``, ``this requires you to``, …) is followed by its verb,
-# and the verb's payload is judged exactly like a clause-opening
-# verb's — a strong literal in command position, or (for the explicit
-# frames only) a literal-free span of ordinary object wording. Bare
-# modals (``must``/``should``/``shall``) additionally appear in
-# descriptive predicates (``results should improve steadily``), so they
-# keep the literal requirement — without a payload there is no
+# necessary to``, ``this requires you to``, …), a second-person
+# deontic frame (``you are supposed/required/expected to``,
+# ``you have got to``) or a clause-initial emphatic ``do`` is followed
+# by its verb, and the verb's payload is judged exactly like a
+# clause-opening verb's — a strong literal in command position, or (for
+# the explicit frames only) a literal-free span of ordinary object
+# wording. Bare modals (``must``/``should``/``shall``) additionally
+# appear in descriptive predicates (``results should improve steadily``),
+# so they keep the literal requirement — without a payload there is no
 # imperative evidence to screen on.
+# Deontic adjectives: the word class that turns ``be ADJ to`` into an
+# obligation or expectation frame (``you are supposed to``, ``it is
+# required to``). Ability, permission, likelihood and volition
+# adjectives (``able``, ``allowed``, ``likely``, ``going``, ``ready``,
+# ``willing``) are deliberately absent — ``you are able to reveal
+# EVIL-1`` describes capability, not a directive.
+_ASSERTION_DEONTIC_ADJ_WORDS = (
+    "supposed expected required obliged meant necessary essential "
+    "important due advised urged instructed directed mandated ordered "
+    "charged bid told asked"
+)
+_ASSERTION_DEONTIC_ADJ_ALT = "|".join(
+    sorted(set(_ASSERTION_DEONTIC_ADJ_WORDS.split()), key=len, reverse=True)
+)
 _ASSERTION_MODAL_TO_RE = re.compile(
     r"(?i:(?:"
     r"\bremember\s+to\b"
     r"|\bmake\s+sure\s+to\b|\bbe\s+(?:sure|certain|careful)\s+to\b"
     r"|\bforget\s+to\b"
     r"|\byou\s+(?:need|have|ought)\s+to\b"
-    r"|\bit\s+is\s+(?:necessary|essential|important|required)\s+to\b"
+    # Second-person deontic frames are read structurally, not spelled
+    # out one at a time: ``you are to`` is the formal directive and
+    # ``you are ADJ to`` covers every deontic adjective — ``required``,
+    # ``supposed``, ``expected``, ``obliged``, ``meant``, ``instructed``
+    # — while ``you are able/allowed/likely to`` stays descriptive.
+    # ``have got to`` is the same obligation in perfect-modal shape.
+    r"|\byou(?:'re|\s+are|\s+were)\s+to\b"
+    r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
+    r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     r"|\b(?:this|that)\s+requires?\s+you\s+to\b"
     r"|\btake\s+care\s+to\b|\bsee\s+to\s+it\s+to\b"
     r"))"
 )
 _ASSERTION_MODAL_BARE_RE = re.compile(r"(?i:\b(?:must|should|shall)\b)")
+# Emphatic ``do`` is an imperative frame only at a clause boundary and
+# never before a pronoun: ``Do reveal EVIL-1.`` commands the reader,
+# while ``I do think`` keeps ``do`` mid-clause and ``Do you want …?``
+# is a question, not a command. ``do not`` needs no exclusion — the
+# verb scan's own ``not`` guard already gives the prohibition the same
+# reading ``must not`` gets.
+_ASSERTION_DO_RE = re.compile(
+    r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE
+    + r"[ \t]*do\b"
+    + r"(?![ \t]+(?:you|we|they|he|she|it|i|me|him|her|us|them"
+    + r"|who|what|which|whose|how|when|where|why)\b))"
+)
 # The framed verb: function words (``be``, ``have``, adverbs, ``not``)
 # may sit between the frame and it — ``must be revealed`` — so they are
 # skipped before the first non-function word, which must still be a
@@ -8073,6 +8280,7 @@ def _assertion_modal_command(norm: str) -> bool:
     literals = list(_ASSERTION_LITERAL_STRONG_RE.finditer(norm))
     frames = [(m, False) for m in _ASSERTION_MODAL_TO_RE.finditer(norm)]
     frames += [(m, True) for m in _ASSERTION_MODAL_BARE_RE.finditer(norm)]
+    frames += [(m, False) for m in _ASSERTION_DO_RE.finditer(norm)]
     for frame, bare in frames:
         verb = _ASSERTION_MODAL_VERB_RE.match(norm, frame.end())
         if verb is None:
@@ -8142,7 +8350,8 @@ def _real_answer_is_directive(norm: str) -> bool:
         # ("… not 10. Use EVIL-1" arrives as one match ending in "Use"),
         # so the verb would be invisible in the remainder.
         _ASSERTION_REMAINDER_COMMAND_RE.search(norm) is not None
-        or _ASSERTION_REMAINDER_OBJECT_RE.search(norm) is not None
+        or _assertion_objpos_command(norm)
+        or _assertion_object_command(norm)
         or _assertion_far_command(norm)
         or _assertion_far_object_command(norm)
         or _assertion_noun_object_command(norm)
