@@ -2993,9 +2993,11 @@ def test_column_tail_line_refs_preserve_input_end_to_end():
     # it: ``:101:3-5`` and ``:101:3:5`` used to bind through ``:3``
     # while ``-5``/``:5`` stayed outside the masked span as unrelated
     # digits — a confident partial extract of an ambiguous reference.
-    # The malformed guard now rejects a range separator or second
-    # colon after the column, including after a bound range, and the
-    # same stray-tail shapes behind ``..``/``~``/``to``.
+    # The malformed guard now rejects ANY range separator or second
+    # colon after the column, digit follower or not — ``:101:3-``,
+    # ``:101:3--5``, ``:101:3~`` and ``:101:3 to`` are the same
+    # incomplete-shape class — and the same stray-tail shapes behind
+    # ``..``/``~``/``to``.
     rows = "\n".join(
         ["src/auth.py (130 matches)"]
         + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
@@ -3008,6 +3010,11 @@ def test_column_tail_line_refs_preserve_input_end_to_end():
         "src/auth.py:101:3 to 5",
         "src/auth.py:101:3~5",
         "src/auth.py:101:3..5",
+        "src/auth.py:101:3-",
+        "src/auth.py:101:3--5",
+        "src/auth.py:101:3~",
+        "src/auth.py:101:3 to",
+        "src/auth.py:105-108:3-",
     ):
         res = compress_context(rows, query, ccr=False, citations=False)
         assert res.compressed_text == rows
@@ -3021,6 +3028,11 @@ def test_column_tail_line_refs_preserve_input_end_to_end():
     assert res.compressed_text != rows
     assert "alpha beta row 105" in res.compressed_text
     assert "alpha beta row 106" not in res.compressed_text
+    # A terminal sentence dot after the column is punctuation, not a
+    # range separator: ``:101:3.`` still binds its row.
+    res = compress_context(rows, "src/auth.py:101:3.", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 101" in res.compressed_text
 
 
 def test_unsupported_range_spellings_preserve_input_end_to_end():
@@ -3048,6 +3060,19 @@ def test_unsupported_range_spellings_preserve_input_end_to_end():
         "src/auth.py L100 .. 102",
         "src/auth.py L100~102",
         "src/auth.py L100:3..5",
+        # Incomplete tails: the separator never gets its endpoint, so
+        # the same unbound spelling must decline instead of keeping
+        # the bare endpoint and leaving ``~``/``to`` outside the span.
+        "src/auth.py:100~",
+        "src/auth.py:100 to",
+        "src/auth.py:100-50~200",
+        "src/auth.py:100-50 to",
+        "src/auth.py lines 100~",
+        "src/auth.py lines 100 to",
+        "src/auth.py L100~",
+        "src/auth.py L100 to",
+        "lines 100~ of src/auth.py",
+        "L100~ src/auth.py",
     ):
         res = compress_context(rows, query, ccr=False, citations=False)
         assert res.compressed_text == rows
