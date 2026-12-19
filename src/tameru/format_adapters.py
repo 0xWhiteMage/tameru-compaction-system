@@ -604,6 +604,35 @@ def _adapt_ndjson(
     kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):
         return _decline(text, "ndjson", "no selective record match", total_records=len(lines))
+    if (
+        flags[-1]
+        and any(line.startswith("\x1e") for line in lines)
+        and text.endswith(lines[-1])
+    ):
+        # A final record that arrived without its terminator may be clipped
+        # mid-value. Only an RFC 7464-framed stream carries the ``jq --seq``
+        # truncation hazard — plain JSON Lines need no terminator — and only
+        # a bare number flush against EOF can be a clipped value: structured
+        # values cannot hide the clip (a truncated object or string fails
+        # ``json.loads`` above), and trailing JSON whitespace proves the
+        # number already ended. Decline the extraction when that record is
+        # one of the kept ones.
+        tail = lines[-1][1:] if lines[-1].startswith("\x1e") else lines[-1]
+        if tail == tail.rstrip(" \t"):
+            try:
+                tail_value = json.loads(
+                    tail, object_pairs_hook=checked_object, parse_constant=reject_constant
+                )
+            except (ValueError, RecursionError):
+                tail_value = None
+            if isinstance(tail_value, (int, float)) and not isinstance(tail_value, bool):
+                return _decline(
+                    text,
+                    "ndjson",
+                    "unterminated final record",
+                    total_records=len(lines),
+                    structurally_valid=False,
+                )
     out_lines = kept if gap_marker is None else _with_gaps(lines, flags, "\n", gap_marker, len(text))
     separator = _line_separator(text)
     # RFC 7464 frames every record with a trailing LF — including the last —
