@@ -2491,3 +2491,32 @@ def test_unbound_line_ref_cap_counts_distinct_ranges():
     assert over.hit is True
     assert over.preserve_input is True
     assert over.text == rows
+
+
+def test_over_width_line_refs_preserve_input_end_to_end():
+    # Grouped rows accept wider digit runs than the bounded query patterns
+    # (``\d{1,10}``), so ``L10000000000`` names a real row the parsers
+    # cannot bind. Each over-width spelling must decline the grep parse
+    # instead of degrading to filename/content selection that drops the
+    # requested row. Before the guard all three returned an extract with
+    # ``WIDE ROW`` missing.
+    lines = ["src/big.py (30 matches)"]
+    for n in range(1, 31):
+        tag = "needle WIDE ROW" if n == 15 else f"filler row {n}"
+        num = 10000000000 if n == 15 else n
+        lines.append(f"  L{num}: {tag} beta gamma")
+    lines += ["src/other.py (6 matches)"]
+    lines += [f"  L{n}: decoy row {n} epsilon" for n in range(1, 7)]
+    rows = "\n".join(lines)
+    for query in (
+        "src/big.py:10000000000",
+        "src/big.py lines 10000000000",
+        "src/big.py L10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # A normal-width reference to the same file still binds its row.
+    res = compress_context(rows, "src/big.py:20", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "  L20: filler row 20 beta gamma" in res.compressed_text
