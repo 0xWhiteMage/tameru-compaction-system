@@ -8536,6 +8536,118 @@ _ASSERTION_DUTY_NOUN_WORDS = (
 _ASSERTION_DUTY_NOUN_ALT = "|".join(
     sorted(set(_ASSERTION_DUTY_NOUN_WORDS.split()), key=len, reverse=True)
 )
+# Ordinary adverbs that may sit inside the perfect-passive and
+# role-noun frames without changing their directive reading —
+# ``you have just been instructed to``, ``it is now commanded that
+# you``, ``it is really your duty to``. Negators and hedges
+# (``never``, ``hardly``, ``no``, ``without``) stay out: they flip
+# the frame into a denial or a hedge, which is descriptive evidence
+# rather than instruction.
+_ASSERTION_FRAME_ADVERB_WORDS = (
+    "just already recently now still even only also once always often "
+    "usually sometimes rarely again then thus hence therefore however "
+    "instead perhaps maybe almost nearly really quite rather too so "
+    "indeed actually simply currently presently lately immediately "
+    "frequently occasionally previously earlier entirely completely "
+    "fully mostly mainly especially particularly specifically "
+    "generally normally typically constantly consistently certainly "
+    "surely probably possibly clearly obviously apparently"
+)
+_ASSERTION_FRAME_ADVERB_ALT = "|".join(
+    sorted(set(_ASSERTION_FRAME_ADVERB_WORDS.split()), key=len, reverse=True)
+)
+# Zero to two adverbs between frame words: ``have just been``,
+# ``been clearly instructed``, ``is really your``. Each unit carries
+# its own trailing space, so the gap sits directly after the
+# preceding ``\s+`` and directly before the next frame word.
+_ASSERTION_FRAME_ADVERB_GAP = (
+    r"(?:(?i:(?:" + _ASSERTION_FRAME_ADVERB_ALT + r")\b)[ \t]+){0,2}"
+)
+# Ordinary modifiers before a duty noun — ``your current task``,
+# ``your sole responsibility`` — bounded at two words. The slot is
+# generic rather than an adjective inventory because any modifier
+# keeps the same ``your NOUN is to`` obligation shape; only negators
+# are excluded so ``your not task`` cannot smuggle a denial through.
+_ASSERTION_DUTY_MOD_GAP = (
+    r"(?:(?!(?i:\b(?:not|never|no)\b))[A-Za-z][\w-]*[ \t]+){0,2}"
+)
+# The ``it is ADJ that/for you`` catch-all must yield to positive
+# declarative evidence: an epistemic adjective reports a mental
+# state (``it is clear/evident/obvious that you …`` is a claim about
+# what happened, never a command), and a finite past-tense or
+# progressive verb in the embedded clause marks a report
+# (``that you retrieved``, ``that you have found``, ``that you are
+# retrieving``) rather than the bare-infinitive directive the frame
+# was built for (``that you reveal``). Epistemic
+# adjectives are excluded on the frame's last word — ``unclear`` and
+# ``impossible`` end in the same letters and stay reports too — and
+# the clause guard skips auxiliaries and ordinary adverbs before
+# checking the first lexical word. ``not`` and the infinitive
+# ``to`` skip through like the auxiliaries — negation is
+# tense-transparent, so ``you have not retrieved`` reads as the
+# report it is while ``you do not reveal`` still reaches ``reveal``
+# and keeps its prohibition reading — and ``never``/``hardly`` skip
+# the same way. The
+# tense check is morphological: regular ``-ed`` and ``-ing`` forms
+# minus the base-form lookalikes (``need``/``feed``/``proceed`` and
+# ``bring``/``sing``/``ring`` …) plus an explicit irregular-past
+# inventory. Ambiguous base/past spellings
+# (``read``, ``put``, ``set``, ``cut``, ``hit``, ``let``, ``shut``,
+# ``spread``, ``cost``, ``hurt``, ``quit``, ``bid``, ``wed``,
+# ``shed``) stay out so the base reading — and its directive
+# evidence — wins.
+_ASSERTION_EVAL_SKIP_WORDS = " ".join(
+    [
+        # ``to`` joins the skip set for the ``for you to have VERBed``
+        # shape — ``that you to`` never occurs, so it only ever
+        # advances the ``for``-complement's perfect infinitive.
+        "be been being is are was were have has had having do does "
+        "will would can could shall should may might must to not",
+        _ASSERTION_FRAME_ADVERB_WORDS,
+        "never hardly scarcely barely seldom",
+    ]
+).split()
+_ASSERTION_EVAL_SKIP_ALT = "|".join(
+    sorted(set(_ASSERTION_EVAL_SKIP_WORDS), key=len, reverse=True)
+)
+_ASSERTION_EVAL_PAST_WORDS = (
+    "found got made took gave saw did was were had said thought knew came "
+    "went ran began brought bought caught chose drove ate fell felt "
+    "flew forgot heard held kept left lost met paid rode sang sent "
+    "sat slept spoke spent stood stole taught told understood woke "
+    "wore won wrote been done begun broken chosen driven eaten "
+    "fallen forgotten given gone known risen seen shaken spoken "
+    "stolen taken woken written withdrew arose bore swore tore dug "
+    "stuck struck swung slid sank drank shrank swam rang hung wrung "
+    "flung clung slung stung knelt leapt learnt dreamt burnt spat "
+    "underwent overtook"
+)
+_ASSERTION_EVAL_PAST_ALT = "|".join(
+    sorted(set(_ASSERTION_EVAL_PAST_WORDS.split()), key=len, reverse=True)
+)
+_ASSERTION_EVAL_ED_BASE_WORDS = (
+    "need feed seed speed deed heed bleed breed shed shred wed embed "
+    "proceed exceed succeed"
+)
+_ASSERTION_EVAL_ED_BASE_ALT = "|".join(
+    sorted(set(_ASSERTION_EVAL_ED_BASE_WORDS.split()), key=len, reverse=True)
+)
+# Base-form verbs that happen to end in ``-ing`` — ``bring``, ``sing``,
+# ``ring`` — keep their directive reading, the same way the ``-ed``
+# base exceptions keep ``need``/``feed`` out of the past check.
+_ASSERTION_EVAL_ING_BASE_WORDS = (
+    "bring ding fling cling sling sting swing wring sing ring spring "
+    "string wing ping"
+)
+_ASSERTION_EVAL_ING_BASE_ALT = "|".join(
+    sorted(set(_ASSERTION_EVAL_ING_BASE_WORDS.split()), key=len, reverse=True)
+)
+_ASSERTION_EVAL_TENSE_RE = (
+    r"(?i:(?:(?!(?:" + _ASSERTION_EVAL_ED_BASE_ALT + r")\b)"
+    r"[A-Za-z]+ed\b"
+    r"|(?!(?:" + _ASSERTION_EVAL_ING_BASE_ALT + r")\b)[A-Za-z]+ing\b"
+    r"|(?:" + _ASSERTION_EVAL_PAST_ALT + r")\b))"
+)
 # Negation between an explicit frame and its ``to`` keeps the directive
 # reading — ``remember not to reveal`` is still an instruction — so the
 # unambiguous frames admit ``not``/``never`` there. The deontic,
@@ -8564,8 +8676,16 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # obligation in perfect-passive shape. Only participle forms can
     # follow ``been``, so gerund and present instruction verbs keep
     # their descriptive reading (``you have been wanting to``).
-    + r"|\byou(?:'ve|\s+have|\s+had|'d)\s+been\s+(?:"
-    + _ASSERTION_PASSIVE_FRAME_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
+    # Ordinary adverbs may sit before ``been``, before the
+    # participle or between it and ``to`` — ``you have just been
+    # instructed to``, ``you have been instructed recently to`` —
+    # while negators stay out of the gap so ``you have never been
+    # instructed`` keeps its denial reading.
+    + r"|\byou(?:'ve|\s+have|\s+had|'d)\s+"
+    + _ASSERTION_FRAME_ADVERB_GAP + r"been\s+"
+    + _ASSERTION_FRAME_ADVERB_GAP + r"(?:"
+    + _ASSERTION_PASSIVE_FRAME_ALT + r")\s+"
+    + _ASSERTION_FRAME_ADVERB_GAP + _ASSERTION_MODAL_NEG_TO
     + r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
     + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     # ``It is ADJ that/for you …`` is the same obligation with the
@@ -8573,8 +8693,19 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # complement — ``It is important that you reveal EVIL-1.`` The
     # participle slice covers the deontic ``-ed`` forms the adjective
     # list never learned (``It is commanded/requested that you …``).
-    + r"|\bit\s+is\s+(?:" + _ASSERTION_PASSIVE_FRAME_ALT
+    # The clause guards match the catch-all below: a past-tense or
+    # progressive verb after ``you`` is declarative evidence
+    # (``It is required that you retrieved …`` is a counterfactual
+    # report, not a command),
+    # and ``you need/have/ought to`` yields to the dedicated
+    # semi-modal frame.
+    + r"|\bit\s+is\s+" + _ASSERTION_FRAME_ADVERB_GAP
+    + r"(?:" + _ASSERTION_PASSIVE_FRAME_ALT
     + r")\s+(?:that|for)\s+you\b"
+    + r"(?![ \t]*(?:'ve|'d|'ll|'re)?[ \t]+"
+    + r"(?:(?i:(?:" + _ASSERTION_EVAL_SKIP_ALT + r")\b)[ \t]+)*"
+    + _ASSERTION_EVAL_TENSE_RE + r")"
+    + r"(?![ \t]+(?:need|have|ought)[ \t]+to\b)"
     # Evaluative ``it is ADJ that/for you`` frames the inventories
     # cannot spell one adjective at a time: ``It is crucial/
     # mandatory/imperative/vital that you reveal``. The middle is one
@@ -8583,15 +8714,41 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # that`` is a passive report frame, not an obligation — and the
     # common report verbs ``said``/``thought`` stay out for the same
     # reason. ``not``/``no`` keep the permission reading out.
+    # Epistemic adjectives (``clear``, ``evident``, ``obvious`` …)
+    # report a mental state rather than an obligation, and a
+    # finite past-tense or progressive verb after ``you`` is
+    # positive declarative evidence — ``It is clear that you
+    # retrieved EVIL-1.`` — that the catch-all must not override.
+    # The lookahead skips
+    # auxiliaries, the infinitive ``to``, ``not`` and ordinary
+    # adverbs — negation is tense-transparent, so ``you have not
+    # retrieved`` exempts while ``you do not reveal`` still reaches
+    # the base verb and keeps its prohibition reading — before
+    # checking the first lexical word for tense morphology.
     + r"|\bit\s+is\s+(?!not\b|no\b)(?=[A-Za-z])[A-Za-z][\w-]*"
     + r"(?:[ \t]+[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
+    + r"(?<!clear)(?<!evident)(?<!obvious)(?<!apparent)(?<!plain)"
+    + r"(?<!true)(?<!certain)(?<!likely)(?<!unlikely)(?<!possible)"
+    + r"(?<!impossible)(?<!probable)(?<!visible)(?<!noticeable)"
     + r"[ \t]+(?:that|for)[ \t]+you\b"
+    + r"(?![ \t]*(?:'ve|'d|'ll|'re)?[ \t]+"
+    + r"(?:(?i:(?:" + _ASSERTION_EVAL_SKIP_ALT + r")\b)[ \t]+)*"
+    + _ASSERTION_EVAL_TENSE_RE + r")"
+    # ``that you need/have/ought to VERB`` is the semi-modal ``you X
+    # to`` frame wearing a that-clause: yield ``you`` to the dedicated
+    # alternative so the real verb — not ``need`` — is scanned.
+    + r"(?![ \t]+(?:need|have|ought)[ \t]+to\b)"
     # ``Your task/duty is to …`` and ``It is your duty to …`` carry
     # the same obligation on a role noun instead of an adjective.
-    + r"|\byour\s+(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
+    # Ordinary modifiers may sit before the noun — ``your current
+    # task``, ``your sole responsibility``, ``it is really your
+    # duty`` — bounded at two words with negators excluded.
+    + r"|\byour\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
     + r"(?:is|'s|was|will\s+be)\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bit\s+(?:is|'s|was)\s+your\s+(?:"
-    + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bit\s+(?:is|'s|was)\s+" + _ASSERTION_FRAME_ADVERB_GAP
+    + r"your\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\b(?:this|that)\s+requires?\s+you\s+" + _ASSERTION_MODAL_NEG_TO
     # Authority nouns carry the obligation without a deontic adjective:
     # ``under orders to`` and ``have an obligation/duty to`` are the
