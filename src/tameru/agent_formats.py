@@ -1353,6 +1353,16 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"(?:"
     r"-\d"
     r"|\d+\.\d"
+    # ``name:N.x``/``name:N.:``/``name:N.-`` keep the integer prefix the
+    # same way ``N.5`` does: the dot is outside the line grammar, so a
+    # glued non-digit follower (letter or punctuation, never space or
+    # end — ``name:N.`` stays a valid sentence-period spelling) makes the
+    # whole reference-shaped spelling decline. Each alternative sits at
+    # the same spec position its ``.\d`` counterpart covers: start,
+    # range end and ``:column``.
+    r"|\d+\.(?=[^\s\d])"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\.(?=[^\s\d])"
+    r"|\d{1,10}:\d+\.(?=[^\s\d])"
     r"|\d+[^\W\d]"
     r"|\d{1,10}\s*[-–—]\s*(?!L?\d)"
     r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}[^\W\d]"
@@ -1403,6 +1413,13 @@ _GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
     r"|\b(?i:lines?\s+\d{1,10}\.\d)"
     r"|\b(?i:lines?\s+\d{1,10}(?!to\s*\d)[^\W\d])"
     r"|\b(?i:lines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10}\.\d)"
+    # ``N.x``/``N.:``/``N.-`` after ``lines`` keep the integer prefix the
+    # same way ``N.5`` does: a dot with a glued non-digit, non-space
+    # follower is outside the word grammar. Space or end after the dot
+    # stays valid. The ``L`` token grammar gets no such alternative:
+    # ``L101.x`` is filename-shaped (``L100.py``), which the parser
+    # deliberately neither binds nor declines.
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\.(?=[^\s\d]))"
     r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
     # ``..``/``~`` are range-shaped but not separators in these
     # grammars: ``lines 100..102`` used to bind ``100`` while ``102``
@@ -1518,6 +1535,58 @@ def _grep_separator_normalize(query_text: str) -> tuple[str, list[int]]:
             mapping.append(index + 1)
     mapping.append(len(query_text))
     return "".join(normalized), mapping
+
+
+def _grep_line_ref_query_spellings(query: str) -> list[str]:
+    """Raw spellings of every line-reference mention in ``query`` — bound,
+    unbound and malformed — expanded to whitespace-token boundaries.
+
+    ``_prune_query`` carries these through verbatim: term pruning rewrites
+    a long query into space-joined terms and would otherwise destroy the
+    ``path:line``/``lines N``/``L N`` structure the adapter's selection,
+    caps and fail-open guards are keyed on, making the hardening depend
+    on query length rather than the safety of the reference itself."""
+    if not query:
+        return []
+    normalized, norm_map = _grep_separator_normalize(query)
+    spans: list[tuple[int, int]] = []
+    for pattern in (
+        _GREP_PATH_LINE_REF_RE,
+        _GREP_WORD_LINE_REF_RE,
+        _GREP_TOKEN_LINE_REF_RE,
+        _GREP_DANGLING_LINE_REF_RE,
+        _GREP_UNBOUND_RANGE_RE,
+        _GREP_OVER_WIDTH_LINE_REF_RE,
+        _GREP_MALFORMED_PATH_LINE_REF_RE,
+        _GREP_MALFORMED_TOKEN_LINE_REF_RE,
+    ):
+        spans.extend(match.span() for match in pattern.finditer(normalized))
+    if not spans:
+        return []
+    raw_spans: list[tuple[int, int]] = []
+    for norm_start, norm_end in spans:
+        lo = norm_map[norm_start]
+        hi = norm_map[norm_end]
+        while lo > 0 and not query[lo - 1].isspace():
+            lo -= 1
+        while hi < len(query) and not query[hi].isspace():
+            hi += 1
+        raw_spans.append((lo, hi))
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in raw_spans:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    seen: set[str] = set()
+    spellings: list[str] = []
+    for lo, hi in merged:
+        spelling = query[lo:hi]
+        if spelling not in seen:
+            seen.add(spelling)
+            spellings.append(spelling)
+    return spellings
 
 
 def adapt_grep_lines(
