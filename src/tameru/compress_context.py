@@ -45,6 +45,7 @@ from .agent_formats import (
     rejects_table,
     _env_is_sensitive,
     _env_match,
+    _grep_line_ref_query_spellings,
     _grep_parse_line,
     _GROUPED_GREP_ROW_RE,
     _GROUPED_GREP_ANY_MARKER_RE,
@@ -10502,8 +10503,10 @@ def _prune_query(query: str, source: str) -> str:
     ranked by how rarely they occur in the text (fewest occurrences first, then the longer term, then the term
     itself, so the order is fixed) and fill up to the cap. Only the query's own terms are ranked, never anything
     the text offers, and text that only a trust-risk line holds is not present. Terms the text lacks are dropped:
-    they cannot match, and they used to hold confidence down. A query with no term in the text is returned
-    unchanged (that is the "absent objective" case). No tokenizing pass over the text: one ``str.count`` per term."""
+    they cannot match, and they used to hold confidence down — except line-reference spellings (``path:line``,
+    ``lines N``, ``L N``), which select structurally and are carried through verbatim. A query with no term in
+    the text is returned unchanged (that is the "absent objective" case). No tokenizing pass over the text: one
+    ``str.count`` per term."""
     terms = _extract_terms(query)
     if len(terms) <= _QUERY_TERM_CAP:
         return query
@@ -10517,7 +10520,14 @@ def _prune_query(query: str, source: str) -> str:
     others = sorted((c, -len(t), t) for c, t in present if not _IDENTIFIER_RE.search(t))
     room = max(0, _QUERY_TERM_CAP - len(identifiers))
     kept = identifiers + [t for _c, _n, t in others[:room]]
-    return " ".join(dict.fromkeys([*ents, *kept]))
+    # Line-reference spellings (``path:line``, ``lines N``, ``L N`` — bound,
+    # unbound or malformed) are structural, not terms: a ``path:line`` ref
+    # selects by line number, so "absent from the text" is not a reason to
+    # drop it, and term-joining would destroy the shape the grep adapter's
+    # caps and fail-open guards parse. Carry the raw spellings through so
+    # pruning cannot make the hardening depend on query length.
+    spellings = _grep_line_ref_query_spellings(query)
+    return " ".join(dict.fromkeys([*spellings, *ents, *kept]))
 
 
 _LOCATOR_RE = re.compile(r"[\w./\\-]+\.[A-Za-z]{1,5}:\d+|[A-Za-z_][\w.$]*(?:Error|Exception)\b|\b[A-Za-z_][\w.]{3,}\b")

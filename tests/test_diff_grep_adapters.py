@@ -2980,3 +2980,83 @@ def test_unsupported_range_spellings_preserve_input_end_to_end():
     ):
         res = compress_context(rows, query, ccr=False, citations=False)
         assert res.compressed_text != rows
+
+
+def test_fractional_tail_line_refs_preserve_input_end_to_end():
+    # ``name:N.x``/``name:N.a``/``name:N.:``/``name:N.-`` keep the integer
+    # prefix the same way ``N.5`` does: the dot and its glued follower are
+    # outside the line grammar, so honoring only ``N`` emits that one row
+    # and drops the rest. The ``lines`` word grammar has the same hole
+    # (``lines 101.x``). A dot followed by space or end stays a valid
+    # sentence-period boundary. ``L101.x`` is filename-shaped
+    # (``L100.py``), which the token grammar deliberately neither binds
+    # nor declines; ``L100-105.x`` still declines through the range
+    # guard's endpoint boundary.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:1.x",
+        "src/auth.py:1.a",
+        "src/auth.py:1.:",
+        "src/auth.py:1.-",
+        "src/auth.py:1-5.x",
+        "src/auth.py lines 101.x of src/auth.py",
+        "src/auth.py lines 101.a",
+        "src/auth.py lines 100-105.x",
+        "src/auth.py L100-105.x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Numeric fractions still decline, valid references still bind, a
+    # terminal sentence dot remains a valid boundary, and the
+    # filename-shaped ``L101.x`` neither binds nor declines.
+    for query in ("src/auth.py:1.5", "src/auth.py lines 101.5", "src/auth.py L101.5"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+    for query in (
+        "src/auth.py:1", "src/auth.py lines 101", "src/auth.py L101",
+        "src/auth.py:1.", "src/auth.py L101.x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_pruned_query_preserves_line_reference_spellings():
+    # ``_prune_query`` used to rewrite a >``_QUERY_TERM_CAP`` query into
+    # space-joined terms, destroying ``path:line`` structure before the
+    # adapter's caps and fail-open guards could see it: 24 requested rows
+    # degraded to the orientation sample, 129 references bypassed the
+    # too-many cap, and one unmatched reference inside a long query lost
+    # its fail-open. The spellings now survive pruning verbatim, so the
+    # adapter behaves exactly as it does for the same references in a
+    # short query.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  L{n}: alpha beta gamma delta value {n}" for n in range(1, 131)]
+    )
+
+    # Every explicitly requested row survives a 24-reference query.
+    res = compress_context(
+        rows, " ".join(f"src/auth.py:{n}" for n in range(1, 25)),
+        ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in range(1, 25):
+        assert f"L{n}: alpha beta" in res.compressed_text
+    assert "L25:" not in res.compressed_text
+
+    # 129 distinct references engage the too-many fail-open instead of
+    # bypassing it through the pruned terms.
+    res = compress_context(
+        rows, " ".join(f"src/auth.py:{n}" for n in range(1, 130)),
+        ccr=False, citations=False)
+    assert res.compressed_text == rows
+
+    # One unmatched reference inside a naturally long query fails open
+    # exactly like the same reference in a short query.
+    filler = " ".join(f"w{i}x" for i in range(24))
+    for ref in ("src/auth.py:999", "src/missing.py:25"):
+        res = compress_context(rows, f"{filler} {ref}", ccr=False, citations=False)
+        assert res.compressed_text == rows
