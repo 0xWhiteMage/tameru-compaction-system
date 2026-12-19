@@ -273,6 +273,25 @@ class TestGrep:
         assert result.fail_open
         assert result.compressed_text == text
 
+    def test_oversized_grouped_row_after_sparse_marker_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "[…]\nsrc/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_with_ansi_preserves_input(self):
+        number = "1" * 5000
+        coloured = "\x1b[31m" + "L" + number + "\x1b[0m"
+        rows = ["  L1: needle first", "  " + coloured + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "src/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
     def test_oversized_digit_line_in_flat_grep_output_is_not_grouped_row(self):
         number = "1" * 5000
         rows = [f"src/core.py:{n}: needle ordinary row" for n in range(1, 20)]

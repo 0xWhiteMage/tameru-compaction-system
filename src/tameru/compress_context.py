@@ -6664,6 +6664,7 @@ def preprocess_flat_records(text: str, query: str) -> str:
     return "\n".join(kept)
 
 
+_OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x18\x1a]*(?:\x07|\x1b\\|[\x18\x1a])"
 )
@@ -15665,28 +15666,63 @@ def _compress_context_impl(
     recursion_markers = _marker_tuple(recursion_markers)  # a generator is read once
     artifact_markers = _marker_tuple(artifact_markers, "artifact_markers")
     unwrapped_payload = unwrap_tool_payload(caller_text).inner
+    # Caller-declared artifact markers (a host's own compression banners) join
+    # the noise screen with the same sparse-strip / dominant-no-op treatment as
+    # the engine's spans. An internal sample screens every marker EXCEPT the
+    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
+    declared_markers = tuple(
+        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
+    )  # ANSI-stripped like the lines they must match: a colorized banner is
+    # still a banner.
+    declared_res = tuple(
+        re.compile(
+            _ARTIFACT_NOISE_LEAD + re.escape(m)
+            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
+        )
+        for m in declared_markers
+    )
+    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
+    noise_tokens = (
+        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
+    ) + declared_markers
     malformed_numeric_allowed = set()
     if content_hint in (None, "grep"):
         malformed_numeric_allowed.add("grep")
     if content_hint in (None, "test"):
         malformed_numeric_allowed.update(("docker_build", "maven", "vmstat"))
     malformed_scan_chars = (limits or IndustrialLimits()).max_input_chars
-    malformed_numeric_reason = (
-        malformed_numeric_agent_row(caller_text, frozenset(malformed_numeric_allowed))
-        if malformed_numeric_allowed and len(caller_text) <= malformed_scan_chars
-        else None
-    )
-    if (
-        malformed_numeric_reason is None
-        and unwrapped_payload != caller_text
-        and malformed_numeric_allowed
-        and len(caller_text) <= malformed_scan_chars
-        and len(unwrapped_payload) <= malformed_scan_chars
-    ):
-        malformed_numeric_reason = malformed_numeric_agent_row(
-            unwrapped_payload,
-            frozenset(malformed_numeric_allowed),
+    malformed_numeric_reason = None
+    malformed_sources = [caller_text]
+    if unwrapped_payload != caller_text:
+        malformed_sources.append(unwrapped_payload)
+    allowed_numeric_kinds = frozenset(malformed_numeric_allowed)
+    for malformed_source in malformed_sources:
+        if not malformed_numeric_allowed or len(malformed_source) > malformed_scan_chars:
+            continue
+        ansi_source = (
+            strip_ansi(malformed_source)
+            if "\x1b" in malformed_source
+            else malformed_source
         )
+        if _OVERLONG_DECIMAL_RE.search(ansi_source) is None:
+            continue
+        # A scan of only the raw input is not the scan format detection makes:
+        # adapters see ANSI-free text, with sparse artifact-marker lines
+        # removed. Check those same bounded views while the caller original
+        # remains the text any fail-open result returns.
+        numeric_views = [ansi_source]
+        cleaned_numeric_view = _strip_artifact_noise(ansi_source, noise_res)
+        if cleaned_numeric_view != ansi_source:
+            numeric_views.append(cleaned_numeric_view)
+        for numeric_view in numeric_views:
+            malformed_numeric_reason = malformed_numeric_agent_row(
+                numeric_view,
+                allowed_numeric_kinds,
+            )
+            if malformed_numeric_reason is not None:
+                break
+        if malformed_numeric_reason is not None:
+            break
     if malformed_numeric_reason is not None:
         # Exact fail-open needs no objective, and must not pay for or reuse the
         # recursive error-anchor probes ordinary resolution can run.
@@ -15818,25 +15854,6 @@ def _compress_context_impl(
     # archive it — so the strip is applied to the working text below, not
     # rebound here.
     artifact_contaminated = False
-    # Caller-declared artifact markers (a host's own compression banners) join
-    # the noise screen with the same sparse-strip / dominant-no-op treatment as
-    # the engine's spans. An internal sample screens every marker EXCEPT the
-    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
-    declared_markers = tuple(
-        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
-    )  # ANSI-stripped like the lines they must match: a colorized banner is
-    # still a banner.
-    declared_res = tuple(
-        re.compile(
-            _ARTIFACT_NOISE_LEAD + re.escape(m)
-            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
-        )
-        for m in declared_markers
-    )
-    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
-    noise_tokens = (
-        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
-    ) + declared_markers
     # The token gate judges the ANSI-stripped text too when escapes are present:
     # a color change inside the marker would otherwise hide it from the scan
     # that itself strips ANSI per line.
