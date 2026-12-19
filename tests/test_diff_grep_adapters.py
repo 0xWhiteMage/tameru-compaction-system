@@ -1,5 +1,6 @@
 """E5: unified-diff and grep/rg adapters."""
 import re
+import sys
 import time
 
 from tameru.agent_formats import (
@@ -2644,3 +2645,42 @@ def test_repeated_path_line_refs_do_not_multiply_selection_work():
     res = adapt_grep_lines(text, query, gap_marker=None)
     assert time.monotonic() - start < 0.6
     assert res.hit is True
+
+
+def test_repeated_filename_spans_do_not_multiply_unbound_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events inside agent_formats while adapting queries with R vs
+    # 2R repeated references. The filename-span containment used to cost
+    # unbound_matches x filename_spans; covered positions make the scan
+    # linear in the query, so doubling the mentions must stay well under
+    # the ~4x a quadratic scan would produce.
+    rows = "\n".join(
+        ["src/big.py (20 matches)"]
+        + [f"  L{n}: needle alpha filler {n}" for n in range(1, 21)]
+        + ["src/other.py (4 matches)"]
+        + [f"  L{n}: needle beta decoy {n}" for n in range(1, 5)]
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = " ".join(["src/big.py:1"] * reps + ["lines 1"] * reps)
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith("src/tameru/agent_formats.py"):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(rows, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(120)
+    double = genexpr_events(240)
+    assert single > 0
+    assert double <= single * 3

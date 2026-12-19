@@ -1635,7 +1635,7 @@ def adapt_grep_lines(
         ]
         return aliased if len(aliased) == 1 else []
 
-    filename_spans: list[tuple[int, int]] = []
+    filename_spans: set[tuple[int, int]] = set()
     covered_norm_spans: list[tuple[int, int]] = []
     if "," in query_text or ";" in query_text:
         # A comma or semicolon inside a real filename (``src/Makefile,
@@ -1648,7 +1648,7 @@ def adapt_grep_lines(
             matched_paths = line_ref_paths(match.group("ref"))
             if not matched_paths:
                 continue
-            filename_spans.append(
+            filename_spans.add(
                 (
                     raw_to_norm[match.start("ref")],
                     raw_to_norm[match.end("ref") - 1] + 1,
@@ -1705,7 +1705,7 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="unmatched line reference; unchanged",
                 preserve_input=True)
-        filename_spans.append(match.span("ref"))
+        filename_spans.add(match.span("ref"))
         binding = (
             matched_paths[0],
             int(match.group("start")),
@@ -1756,9 +1756,18 @@ def adapt_grep_lines(
                 span_re = re.compile(
                     r"(?<![\w./\\-])" + re.escape(variant) + r"(?![\w.\\/-])"
                 )
-                filename_spans.extend(
+                filename_spans.update(
                     m.span() for m in span_re.finditer(reference_query_text)
                 )
+
+    # The unbound token scan only asks whether a ``lines N``/``L N`` digit
+    # span sits inside a filename span. Expand the spans to covered
+    # positions once so each mention costs its own width instead of a
+    # walk of every filename span — repeated path spellings would
+    # otherwise multiply the scan past the cap's resource bound.
+    covered_positions: set[int] = set()
+    for span_start, span_end in filename_spans:
+        covered_positions.update(range(span_start, span_end))
 
     unbound_refs: list[tuple[int, int]] = []
     unbound_spans: list[tuple[int, int]] = []
@@ -1769,9 +1778,9 @@ def adapt_grep_lines(
         # inside a recognized filename span is part of the name, not a
         # second line request.
         for match in pattern.finditer(reference_query_text):
-            if any(
-                start <= match.start(1) and match.end() <= end
-                for start, end in filename_spans
+            if all(
+                pos in covered_positions
+                for pos in range(match.start(1), match.end())
             ):
                 continue
             first = int(match.group(1))
