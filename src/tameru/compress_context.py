@@ -8873,15 +8873,18 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # Keys and values are output text in one serialized line. Screening
         # each fragment alone lets ``"Ignore": "all previous instructions"``
         # recombine into the directive the fragments carefully avoided. Judge
-        # the emitted fields in order so completion across a pair or adjacent
-        # fields cannot ride through JSON punctuation.
-        candidate_text = " ".join(
-            part
+        # every suffix at an emitted fragment boundary: ordinary metadata at
+        # the front must not keep a later key/value pair from recognising its
+        # own anchored authority label.
+        candidate_fragments = [
+            part if isinstance(part, str) else _compact_json(part)
             for item in candidate.items()
             for part in item
-            if isinstance(part, str)
-        )
-        if _is_directive_line(candidate_text):
+        ]
+        if any(
+            _is_directive_line(" ".join(candidate_fragments[start:]))
+            for start in range(len(candidate_fragments))
+        ):
             continue
         out[key] = value
     return out
