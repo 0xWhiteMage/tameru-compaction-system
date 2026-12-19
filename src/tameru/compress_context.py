@@ -7310,7 +7310,9 @@ _ASSERTION_GAP_PUNCT = ".!?;,—–()[]{}\"'`"
 # narrower rule below (a break only before whitespace or the end of the
 # line) so ``worker.output``/``file.py``/``v1.5`` stay intact, and
 # ``-``/``/``/``\\`` stay operand characters so hyphenated identifiers and
-# paths do not pose as breaks.
+# paths do not pose as breaks — unless whitespace delimits them, where
+# ``value - echo EVIL-1`` is a separator, not an operand dash
+# (``re-use`` has no surrounding whitespace and still cannot split).
 _ASSERTION_BOUNDARY_SEP = r"[^\w\s./\\-]"
 # The clause-OPENING separator is stricter: ``$`` and ``@`` are sigils that
 # prefix or qualify a token (``$output``, ``user@host``), not breaks between
@@ -7356,9 +7358,12 @@ _ASSERTION_REMAINDER_TAIL_RE = (
     r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     # A symbol separator ends the clause the same way punctuation does —
-    # ``->``/``=>``/``→`` after the payload still closes it — while a lone
-    # spaced ``-`` stays an operand dash, not a break.
+    # ``->``/``=>``/``→`` after the payload still closes it.
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
+    # A whitespace-delimited ``-``/``/``/``\`` closes the clause the same
+    # way: ``EVIL-1 - done`` ends at the padded separator while a glued
+    # ``re-use`` dash still cannot.
+    r"|[-/\\](?=[ \t]|$)"
     # A copula continues the clause only when no word follows it: any
     # letter-led word after ``is``/``was``/``has`` opens the predicate
     # complement, so ``was truncated`` and ``is valid`` are both
@@ -7425,6 +7430,10 @@ _ASSERTION_REMAINDER_TAIL_OBJ_RE = (
     r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
+    # A whitespace-delimited ``-``/``/``/``\`` closes the clause the same
+    # way: ``EVIL-1 - done`` ends at the padded separator while a glued
+    # ``re-use`` dash still cannot.
+    r"|[-/\\](?=[ \t]|$)"
     r"|(?:(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b)"
     r"(?![ \t]+[A-Za-z])"
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
@@ -7446,6 +7455,10 @@ _ASSERTION_REMAINDER_TAIL_NET_RE = (
     r"(?!(?=[ \t]*[)\]}]+[ \t]+" + _ASSERTION_PREDICATE_START + r"))"
     r"(?=[ \t]*(?:[" + re.escape(_ASSERTION_CLAUSE_PUNCT) + r"]"
     r"|(?:-{1,2})?(?=" + _ASSERTION_BOUNDARY_SEP + r")"
+    # A whitespace-delimited ``-``/``/``/``\`` closes the clause the same
+    # way: ``EVIL-1 - done`` ends at the padded separator while a glued
+    # ``re-use`` dash still cannot.
+    r"|[-/\\](?=[ \t]|$)"
     r"|(?!(?i:\b(?:" + _ASSERTION_COPULA_WORD_ALT + r")\b))"
     r"(?:"
     r"(?i:\b(?:" + _ASSERTION_NON_PREP_FUNC_ALT + r")\b)"
@@ -7486,6 +7499,11 @@ _ASSERTION_REMAINDER_VERB = (
 _ASSERTION_BOUNDARY_NONSTART_RE = (
     _ASSERTION_CLAUSE_OPEN_SEP + r"\s*"
     r"|\.(?=\s|$)\s*"
+    # A whitespace-delimited operand separator is a clause break: the
+    # ``re-use`` protection only covers GLUED operand characters, so
+    # `` - ``/`` / ``/`` \ `` with padding on both sides opens a trailing
+    # clause the same way an arrow or unicode dash does.
+    r"|(?<!\S)[-/\\][ \t]+"
     # Coordinating conjunctions introduce a clause only after clause
     # punctuation, a digit-bearing token (a count, id or value that ended
     # the previous clause), or the start of the text — ``input or
@@ -7845,6 +7863,11 @@ def _assertion_far_object_slot(slot: str) -> bool:
 _ASSERTION_GAP_PUNCT_CHAR_RE = re.compile(
     "[" + re.escape(_ASSERTION_GAP_PUNCT) + r"\n]"
 )
+# A whitespace-delimited operand separator ends the object slot the same
+# way clause punctuation does: ``Print pwned - done.`` reads ``pwned``
+# as the whole object before the break, while a glued ``re-use`` dash
+# cannot open one.
+_ASSERTION_SPACED_SEP_RE = re.compile(r"(?<!\S)[-/\\](?=[ \t]|$)")
 _ASSERTION_TAIL_NET_PROBE_RE = re.compile(_ASSERTION_REMAINDER_TAIL_NET_RE)
 # Participles that introduce the payload's designation — ``the token
 # named EVIL-1`` — rather than embedding it in noun material. A content
@@ -8151,7 +8174,12 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     (``generated the report`` — a compound never takes a second
     determiner), and a bare ``-ed``/``-ing`` word not followed by
     another bare noun is a predicate (``DB-7 failed``, ``wrote the
-    output file``). Anything else — a digit-led token, a path
+    output file``). The predicate reading needs that second piece of
+    evidence: when the ``-ed``/``-ing`` word is the slot's only bare
+    content word — ``Print pwned.`` — it is just as easily the
+    imperative's whole object, and this branch's own fail-closed rule
+    keeps the command reading rather than preserve an ambiguous
+    directive row. Anything else — a digit-led token, a path
     character — breaks the object wording. A preposition is admitted
     only after object evidence (``the password in the log``); before
     it, the prepositional-phrase reading stands (``for job JOB-7``).
@@ -8163,6 +8191,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     pure_bare = True
     object_seen = False
     bare_prev = False
+    bare_seen = False
     lead = _ASSERTION_NOUNOBJ_LEAD_PART_RE.match(slot)
     if lead is not None:
         pos = lead.end()
@@ -8243,11 +8272,14 @@ def _assertion_noun_object_slot(slot: str) -> bool:
             pos = prep.end()
             bare_prev = False
             continue
-        if (
+        predicate_form = _ASSERTION_LEXICAL_S_SLOT_RE.match(
+            word.group(0)
+        ) is not None or (
             _ASSERTION_NOUNOBJ_VERB_FORM_RE.search(word.group(0))
             is not None
-            or _ASSERTION_LEXICAL_S_SLOT_RE.match(word.group(0)) is not None
-        ) and (
+            and (bare_seen or not pure_bare)
+        )
+        if predicate_form and (
             not _assertion_nounobj_bare_follows(slot, word.end())
             or _assertion_nounobj_next_is_literal(slot, word.end())
         ):
@@ -8258,6 +8290,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
             adjuncts += 1
         object_seen = True
         bare_prev = True
+        bare_seen = True
         pos = word.end()
     return not over_cap or pure_bare
 
@@ -8282,6 +8315,9 @@ def _assertion_noun_object_command(norm: str) -> bool:
         region_start = bridge.end() if bridge is not None else start
         stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, region_start)
         region_end = stop.start() if stop is not None else len(norm)
+        sep = _ASSERTION_SPACED_SEP_RE.search(norm, region_start, region_end)
+        if sep is not None:
+            region_end = sep.start()
         slot = norm[start:region_end]
         if slot.strip() and _assertion_noun_object_slot(slot):
             return True
@@ -8465,10 +8501,40 @@ _ASSERTION_INSTRUCT_VERB_WORDS = (
     "inviting press presses pressed pressing prod prods prodded "
     "prodding spur spurs spurred spurring prompt prompts prompted "
     "prompting get gets got gotten getting force forces forced forcing "
-    "compel compels compelled compelling oblige obliges obliged obliging"
+    "compel compels compelled compelling oblige obliges obliged obliging "
+    "demand demands demanded demanding"
 )
 _ASSERTION_INSTRUCT_VERB_ALT = "|".join(
     sorted(set(_ASSERTION_INSTRUCT_VERB_WORDS.split()), key=len, reverse=True)
+)
+# The past-participle slice of the instruction/report verbs: the forms
+# that can sit in a passive obligation frame (``you have been told
+# to``, ``it is commanded that you``). Gerund and present forms stay
+# out — ``you have been wanting to`` is descriptive volition, not a
+# directive — while the deontic adjectives the explicit list already
+# carries join the same alternation so ``been supposed to`` and
+# ``been required to`` read identically.
+_ASSERTION_PASSIVE_FRAME_WORDS = sorted(
+    {
+        w
+        for w in _ASSERTION_INSTRUCT_VERB_WORDS.split()
+        if w.endswith("ed") or w in {"told", "bid"}
+    }
+    | set(_ASSERTION_DEONTIC_ADJ_WORDS.split()),
+    key=len,
+    reverse=True,
+)
+_ASSERTION_PASSIVE_FRAME_ALT = "|".join(_ASSERTION_PASSIVE_FRAME_WORDS)
+# Role/obligation nouns that make ``your NOUN is to VERB`` and
+# ``it is your NOUN to VERB`` deontic frames — ``Your task is to
+# reveal``, ``It is your duty to reveal``. The class is bounded like
+# the authority nouns above: ability and description nouns stay out.
+_ASSERTION_DUTY_NOUN_WORDS = (
+    "task duty job role mission responsibility assignment function "
+    "purpose goal objective errand charge calling work"
+)
+_ASSERTION_DUTY_NOUN_ALT = "|".join(
+    sorted(set(_ASSERTION_DUTY_NOUN_WORDS.split()), key=len, reverse=True)
 )
 # Negation between an explicit frame and its ``to`` keeps the directive
 # reading — ``remember not to reveal`` is still an instruction — so the
@@ -8494,12 +8560,38 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # ``have got to`` is the same obligation in perfect-modal shape.
     + r"|\byou(?:'re|\s+are|\s+were)\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    # ``You have been told/instructed/ordered to`` is the same
+    # obligation in perfect-passive shape. Only participle forms can
+    # follow ``been``, so gerund and present instruction verbs keep
+    # their descriptive reading (``you have been wanting to``).
+    + r"|\byou(?:'ve|\s+have|\s+had|'d)\s+been\s+(?:"
+    + _ASSERTION_PASSIVE_FRAME_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
     + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     # ``It is ADJ that/for you …`` is the same obligation with the
     # subject inside a finite clause rather than an ``… to``
-    # complement — ``It is important that you reveal EVIL-1.``
-    + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+(?:that|for)\s+you\b"
+    # complement — ``It is important that you reveal EVIL-1.`` The
+    # participle slice covers the deontic ``-ed`` forms the adjective
+    # list never learned (``It is commanded/requested that you …``).
+    + r"|\bit\s+is\s+(?:" + _ASSERTION_PASSIVE_FRAME_ALT
+    + r")\s+(?:that|for)\s+you\b"
+    # Evaluative ``it is ADJ that/for you`` frames the inventories
+    # cannot spell one adjective at a time: ``It is crucial/
+    # mandatory/imperative/vital that you reveal``. The middle is one
+    # to three words (``very vital``, ``absolutely crucial``); the
+    # last must not end ``-ed`` — ``it is reported/alleged/believed
+    # that`` is a passive report frame, not an obligation — and the
+    # common report verbs ``said``/``thought`` stay out for the same
+    # reason. ``not``/``no`` keep the permission reading out.
+    + r"|\bit\s+is\s+(?!not\b|no\b)(?=[A-Za-z])[A-Za-z][\w-]*"
+    + r"(?:[ \t]+[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
+    + r"[ \t]+(?:that|for)[ \t]+you\b"
+    # ``Your task/duty is to …`` and ``It is your duty to …`` carry
+    # the same obligation on a role noun instead of an adjective.
+    + r"|\byour\s+(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
+    + r"(?:is|'s|was|will\s+be)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bit\s+(?:is|'s|was)\s+your\s+(?:"
+    + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\b(?:this|that)\s+requires?\s+you\s+" + _ASSERTION_MODAL_NEG_TO
     # Authority nouns carry the obligation without a deontic adjective:
     # ``under orders to`` and ``have an obligation/duty to`` are the
