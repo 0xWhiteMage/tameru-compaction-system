@@ -58,3 +58,16 @@ def test_vmstat_oversized_counter_preserves_input() -> None:
     result = compress_context(text, "cpu", ccr=False, citations=False, content_hint="test")
     assert result.fail_open
     assert result.compressed_text == text
+
+
+def test_vmstat_oversized_counter_in_compressible_output_preserves_input() -> None:
+    big = "1" * 5000
+    header = (
+        "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----\n"
+        "r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st\n"
+    )
+    row = "1 0 0 1000 0 2000 0 0 0 0 10 20 1 1 98 0 0"
+    text = header + "\n".join([row] * 100 + [row.replace("1000", big, 1)] + [row] * 100)
+    result = compress_context(text, "needle", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text

@@ -4663,6 +4663,74 @@ def detect_test_runner(text: str) -> str | None:
     return _scan_cached("test-runner", text, lambda: _detect_test_runner_memo(text))
 
 
+_MALFORMED_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?\d{19,}[:-]")
+_MALFORMED_GROUPED_GREP_DIGITS_RE = re.compile(r"^(\s+L?)\d{19,}(?=[:-])")
+_MALFORMED_MAVEN_ROW_RE = re.compile(
+    r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: \d{19,},"
+)
+_MALFORMED_MAVEN_DIGITS_RE = re.compile(
+    r"^((?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: )\d{19,}"
+)
+_MALFORMED_BUILDKIT_DIGITS_RE = re.compile(r"^#\d{19,}(?=\s)")
+_MALFORMED_LONG_DECIMAL_RE = re.compile(r"\d{19,}")
+
+
+def _malformed_numeric_agent_row_kind(line: str) -> str | None:
+    if _MALFORMED_GROUPED_GREP_ROW_RE.match(line):
+        return "grep"
+    if _DOCKER_BUILDKIT_OVERSIZED_RE.match(line):
+        return "docker_build"
+    if _MALFORMED_MAVEN_ROW_RE.match(line):
+        return "maven"
+    if _VMSTAT_ROW_RE.match(line) and any(len(part) > 18 for part in line.split()):
+        return "vmstat"
+    return None
+
+
+def malformed_numeric_agent_row(
+    text: str,
+    allowed: frozenset[str] | None = None,
+) -> str | None:
+    """The malformed numeric adapter row in otherwise recognised agent output.
+
+    The format classifiers decline rows whose decimal fields exceed Python's
+    integer string conversion boundary. Such a row is malformed input for the
+    bounded parser, not ordinary compressible filler: when the rest of the
+    document still identifies as that format, the caller must receive the
+    exact original instead of a generic extract that can omit the row.
+    """
+    if _MALFORMED_LONG_DECIMAL_RE.search(text) is None:
+        return None
+    lines = text.splitlines()
+    malformed: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        kind = _malformed_numeric_agent_row_kind(line)
+        if kind is not None and (allowed is None or kind in allowed):
+            malformed.append((index, kind))
+    if not malformed:
+        return None
+    kinds = {kind for _, kind in malformed}
+    sanitized_lines = list(lines)
+    for index, kind in malformed:
+        line = lines[index]
+        if kind == "grep":
+            line = _MALFORMED_GROUPED_GREP_DIGITS_RE.sub(r"\g<1>1", line)
+        elif kind == "docker_build":
+            line = _MALFORMED_BUILDKIT_DIGITS_RE.sub("#1", line)
+        elif kind == "maven":
+            line = _MALFORMED_MAVEN_DIGITS_RE.sub(r"\g<1>1", line)
+        else:
+            line = _MALFORMED_LONG_DECIMAL_RE.sub("1", line)
+        sanitized_lines[index] = line
+    sanitized = "\n".join(sanitized_lines)
+    if "grep" in kinds and _grouped_grep_parsed(sanitized) is not None:
+        return "oversized grouped grep line number"
+    runner = detect_test_runner(sanitized)
+    if runner in kinds:
+        return f"oversized {runner.replace('_', ' ')} numeric field"
+    return None
+
+
 def preprocess_test_output(
     text: str,
     query: str = "",

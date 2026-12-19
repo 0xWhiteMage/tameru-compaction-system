@@ -85,6 +85,25 @@ def test_maven_oversized_test_count_preserves_input():
     assert result.compressed_text == text
 
 
+def test_maven_oversized_test_count_in_compressible_output_preserves_input():
+    big = "1" * 5000
+    lines = [
+        "[INFO] Running com.example.AlphaTest",
+        "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+        "[INFO] Running com.example.BetaTest",
+        "Tests run: " + big + ", Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+    ]
+    for index in range(100):
+        lines.extend([
+            f"[INFO] Running com.example.Test{index}",
+            "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+        ])
+    text = "\n".join(lines)
+    result = compress_context(text, "needle", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_node_describe_repeated_warnings_collapse():
     head = (
         "Name:               ip-10-0-7-21\nRoles:              worker\n"

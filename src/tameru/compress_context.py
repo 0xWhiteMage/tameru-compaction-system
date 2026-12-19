@@ -40,6 +40,7 @@ from .agent_formats import (
     is_numbered_code,
     is_diagnostic_line,
     is_kubectl_status_line,
+    malformed_numeric_agent_row,
     preprocess_test_output,
     rejects_table,
     _env_is_sensitive,
@@ -15663,17 +15664,48 @@ def _compress_context_impl(
     no_table = content_hint in _NO_TABLE_HINTS
     recursion_markers = _marker_tuple(recursion_markers)  # a generator is read once
     artifact_markers = _marker_tuple(artifact_markers, "artifact_markers")
-    query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
-        ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
-        budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
-        citations=citations, content_hint=content_hint, degraded_view=degraded_view,
-        derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
-        limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
-        pin_recent=pin_recent, prose_brief=prose_brief, query=query,
-        recursion_markers=recursion_markers, artifact_markers=artifact_markers,
-        reorder_best=reorder_best, semantic_tier=semantic_tier,
-        strategy=strategy,
+    unwrapped_payload = unwrap_tool_payload(caller_text).inner
+    malformed_numeric_allowed = set()
+    if content_hint in (None, "grep"):
+        malformed_numeric_allowed.add("grep")
+    if content_hint in (None, "test"):
+        malformed_numeric_allowed.update(("docker_build", "maven", "vmstat"))
+    malformed_scan_chars = (limits or IndustrialLimits()).max_input_chars
+    malformed_numeric_reason = (
+        malformed_numeric_agent_row(caller_text, frozenset(malformed_numeric_allowed))
+        if malformed_numeric_allowed and len(caller_text) <= malformed_scan_chars
+        else None
     )
+    if (
+        malformed_numeric_reason is None
+        and unwrapped_payload != caller_text
+        and malformed_numeric_allowed
+        and len(caller_text) <= malformed_scan_chars
+        and len(unwrapped_payload) <= malformed_scan_chars
+    ):
+        malformed_numeric_reason = malformed_numeric_agent_row(
+            unwrapped_payload,
+            frozenset(malformed_numeric_allowed),
+        )
+    if malformed_numeric_reason is not None:
+        # Exact fail-open needs no objective, and must not pay for or reuse the
+        # recursive error-anchor probes ordinary resolution can run.
+        query_as_given = query
+        derived_terms = []
+        anchor_lines = []
+        chosen_probe = None
+    else:
+        query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
+            ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
+            budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
+            citations=citations, content_hint=content_hint, degraded_view=degraded_view,
+            derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
+            limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
+            pin_recent=pin_recent, prose_brief=prose_brief, query=query,
+            recursion_markers=recursion_markers, artifact_markers=artifact_markers,
+            reorder_best=reorder_best, semantic_tier=semantic_tier,
+            strategy=strategy,
+        )
     # 1.10.0: the caller's own words, as the confidence basis reads them (before anchors or derived terms), and the
     # query cut to the terms the text contains when it has many (a tool call plus a long user message).
     caller_query = "" if _is_filler_query(query_as_given) else (query_as_given or "")
@@ -15688,10 +15720,14 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    reused_result = _reuse_probe_or_none(
-        anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
-        ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
-        query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+    reused_result = (
+        None
+        if malformed_numeric_reason is not None
+        else _reuse_probe_or_none(
+            anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
+            ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
+            query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+        )
     )
     if reused_result is not None:
         return reused_result
@@ -15707,7 +15743,6 @@ def _compress_context_impl(
     # Recursion and secret screens also judge the unwrapped payload: inside a
     # JSON tool envelope a marker can hide behind a ``[`` escape and a
     # line-start credential behind a ``\n`` escape.
-    unwrapped_payload = unwrap_tool_payload(caller_text).inner
     _static_markers = tuple(m for m in _RECURSION_MARKERS_STRICT if not m.startswith("[CC-Retrieve"))
     now = time.time()
 
@@ -15934,7 +15969,13 @@ def _compress_context_impl(
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
         no_table=no_table, query=query,
     )
-    if industrial.hard_fail_open:
+    if industrial.hard_fail_open or malformed_numeric_reason is not None:
+        if malformed_numeric_reason is not None:
+            industrial = replace(
+                industrial,
+                hard_fail_open=True,
+                reason=malformed_numeric_reason,
+            )
         return _preflight_fail_open_result(
             budget_ratio=budget_ratio, caller_text=caller_text, citations=citations,
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,

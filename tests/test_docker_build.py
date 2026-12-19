@@ -111,6 +111,29 @@ def test_oversized_buildkit_step_after_valid_step_preserves_input():
     assert result.compressed_text == text
 
 
+def test_oversized_buildkit_step_in_compressible_output_preserves_input():
+    number = "1" * 5000
+    lines = [
+        "#1 [1/5] FROM alpine",
+        "#" + number + " [2/5] RUN malformed oversized step",
+    ]
+    for step in range(2, 80):
+        lines.extend([
+            f"#{step} [2/5] RUN layer",
+            f"#{step} DONE 0.1s",
+        ])
+    lines.extend([
+        "#80 exporting to image",
+        "#80 writing image sha256:abcdef done",
+        "#80 naming to docker.io/acme/api:1 done",
+        "#80 DONE 1.0s",
+    ])
+    text = "\n".join(lines)
+    result = compress_context(text, "needle", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_kubectl_pods_and_prose_detection():
     text = "\n".join([
         "NAME   READY   STATUS   RESTARTS   AGE",
