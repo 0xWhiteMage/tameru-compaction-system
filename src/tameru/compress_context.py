@@ -8574,23 +8574,47 @@ _ASSERTION_EVAL_ADVERBS = (
     "explicitly directly carefully properly correctly thoroughly "
     "deliberately intentionally secretly formally personally officially "
     "promptly instantly accurately precisely "
-    # Reporting adverbs hide the lexical verb the same way — ``that
-    # you allegedly retrieved`` is the same past-tense report as
-    # ``that you retrieved`` — so the clause guard skips them too.
+    # Reporting and hypothetical adverbs hide the lexical verb the
+    # same way — ``that you allegedly/theoretically retrieved`` is the
+    # same past-tense report as ``that you retrieved`` — so the clause
+    # guard skips them too.
     "allegedly arguably ostensibly professedly purportedly reportedly "
-    "seemingly supposedly"
+    "seemingly supposedly theoretically hypothetically notionally "
+    "putatively speculatively conjecturally in-theory"
 )
 # Reporting and epistemic adverbs mark a claim or rumor about the
 # frame's content rather than the frame itself — ``you are allegedly
 # required to``, ``it is reportedly commanded that you``, ``you have
 # supposedly been instructed to`` — so they cannot occupy a modifier
-# slot in an authority-carrying frame. Probability hedges (``probably``,
-# ``possibly``, ``perhaps``) stay inside: they still assert the
-# obligation is probably real, which is directive evidence, unlike a
-# secondhand report.
+# slot in an authority-carrying frame. Hypothetical ``-ly`` adverbs
+# (``theoretically``, ``hypothetically`` …) and the hyphenated
+# ``in-theory`` mark the same non-actual reading. Probability hedges
+# (``probably``, ``possibly``, ``perhaps``, ``presumably``) stay
+# inside: they still assert the obligation is probably real, which is
+# directive evidence, unlike a secondhand report or a hypothesis.
 _ASSERTION_FRAME_EPISTEMIC_MOD_ALT = (
     "allegedly|arguably|apparently|ostensibly|professedly|purportedly"
-    "|reportedly|seemingly|supposedly"
+    "|reportedly|seemingly|supposedly|theoretically|hypothetically"
+    "|notionally|putatively|speculatively|conjecturally|in-theory"
+)
+# Two-word epistemic and conditional qualifiers fit the same bounded
+# slot — ``in theory`` marks a hypothetical obligation rather than an
+# actual one, the ``by report``/``by rumor`` family marks a secondhand
+# source the single-word reporting adverbs already cover, and
+# ``on paper`` marks a nominal rather than real requirement.
+# Actuality-asserting pairs (``in fact``, ``in practice``, ``in
+# reality``, ``in effect``) stay inside: they still assert the
+# obligation is real.
+_ASSERTION_FRAME_EPISTEMIC_BIGRAM_ALT = (
+    r"in[ \t]+(?:theory|hypothesis|supposition|speculation)"
+    r"|by[ \t]+(?:hypothesis|repute|report|rumou?r|hearsay|tradition)"
+    r"|on[ \t]+paper"
+)
+# Evaluated at each slot-word position: the unit is rejected when it
+# opens one of the qualifier bigrams, so ``in theory`` cannot straddle
+# two slot words the way the single-word exclusions never could.
+_ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA = (
+    r"(?!(?i:(?:" + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_ALT + r")\b))"
 )
 # Zero to two ordinary modifiers between frame words — ``have just
 # been``, ``been carefully instructed``, ``is explicitly your``.
@@ -8598,14 +8622,16 @@ _ASSERTION_FRAME_EPISTEMIC_MOD_ALT = (
 # adverb inventory always lags ordinary English; negators and
 # meaning-inverting minimizers stay out so ``you have never been
 # instructed`` and ``it is hardly your duty`` keep their denial
-# readings, and reporting adverbs stay out so ``you are allegedly
-# required to`` keeps its rumor reading. Each unit carries its own
-# trailing space, so the gap sits directly after the preceding
-# ``\s+`` and before the next frame word.
+# readings, reporting adverbs stay out so ``you are allegedly
+# required to`` keeps its rumor reading, and the multiword qualifier
+# check keeps ``you are in theory required to`` on its hypothetical
+# reading. Each unit carries its own trailing space, so the gap sits
+# directly after the preceding ``\s+`` and before the next frame word.
 _ASSERTION_FRAME_MOD_GAP = (
     r"(?:(?!(?i:\b(?:not|never|no|hardly|scarcely|barely|seldom|"
     + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b))"
-    r"[A-Za-z][\w-]*[ \t]+){0,2}"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA
+    + r"[A-Za-z][\w-]*[ \t]+){0,2}"
 )
 # Ordinary modifiers before a duty noun — ``your current task``,
 # ``your sole responsibility`` — bounded at two words. The slot is
@@ -8613,10 +8639,13 @@ _ASSERTION_FRAME_MOD_GAP = (
 # keeps the same ``your NOUN is to`` obligation shape; negators and
 # the same reporting adverbs stay out so ``your not task`` cannot
 # smuggle a denial through and ``your allegedly current task``
-# cannot smuggle a rumor through.
+# cannot smuggle a rumor through, and the same multiword qualifier
+# check keeps ``your in theory task`` hypothetical.
 _ASSERTION_DUTY_MOD_GAP = (
     r"(?:(?!(?i:\b(?:not|never|no|"
-    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b))[A-Za-z][\w-]*[ \t]+){0,2}"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b))"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA
+    + r"[A-Za-z][\w-]*[ \t]+){0,2}"
 )
 # The ``it is ADJ that/for you`` catch-all must yield to positive
 # declarative evidence: an epistemic adjective reports a mental
@@ -8819,8 +8848,11 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # allegedly required that you`` and ``it is vital reportedly
     # that you`` are rumors about the frame, not the frame itself.
     + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+(?!not\b|no\b|(?:"
-    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b)(?=[A-Za-z])[A-Za-z][\w-]*"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b)"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA
+    + r"(?=[A-Za-z])[A-Za-z][\w-]*"
     + r"(?:[ \t]+(?!(?:" + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b)"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA
     + r"[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
     + r"(?<!clear)(?<!evident)(?<!obvious)(?<!apparent)(?<!plain)"
     + r"(?<!true)(?<!certain)(?<!likely)(?<!unlikely)(?<!possible)"
@@ -8870,7 +8902,9 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # exclusion, and ``have no obligation`` never matches because
     # ``no`` is not an article.
     + r"|\bunder\s+(?:(?!no\b|not\b|never\b|"
-    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r"\b)[A-Za-z][\w-]*[ \t]+){0,2}"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r"\b)"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_LA
+    + r"[A-Za-z][\w-]*[ \t]+){0,2}"
     + r"(?:orders?|instructions?|directions?|commands?|authority)\s+"
     + _ASSERTION_MODAL_NEG_TO
     # ``have a real obligation/duty to`` takes the same bounded
@@ -8946,7 +8980,8 @@ _ASSERTION_MODAL_VERB_RE = re.compile(
 # whose preceding text ends in one of these words (plus up to two
 # trailing modifiers, the same bound the modifier gaps use).
 _ASSERTION_FRAME_EPISTEMIC_PREFIX_RE = re.compile(
-    r"(?i:(?:" + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b"
+    r"(?i:(?:(?:" + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b|(?:"
+    + _ASSERTION_FRAME_EPISTEMIC_BIGRAM_ALT + r")\b)"
     r"(?:[ \t]+[A-Za-z][\w-]*){0,2}[ \t]*$)"
 )
 
