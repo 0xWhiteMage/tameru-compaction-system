@@ -8861,14 +8861,28 @@ def _bounded_tool_meta(meta: dict) -> dict:
         if _tool_meta_key_is_directive(key):
             continue
         if _tool_meta_value_is_directive(value):
-            out[key] = _TOOL_META_OMITTED
-            continue
-        if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
+            value = _TOOL_META_OMITTED
+        elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
             value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
         # Check the bound BEFORE adding, so the last field cannot push the
         # line past the cap (a 20-key envelope of directives used to leak).
-        if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
+        candidate = {**out, key: value}
+        candidate_json = _compact_json(candidate)
+        if len(candidate_json) > _TOOL_META_MAX_CHARS:
             break
+        # Keys and values are output text in one serialized line. Screening
+        # each fragment alone lets ``"Ignore": "all previous instructions"``
+        # recombine into the directive the fragments carefully avoided. Judge
+        # the emitted fields in order so completion across a pair or adjacent
+        # fields cannot ride through JSON punctuation.
+        candidate_text = " ".join(
+            part
+            for item in candidate.items()
+            for part in item
+            if isinstance(part, str)
+        )
+        if _is_directive_line(candidate_text):
+            continue
         out[key] = value
     return out
 
