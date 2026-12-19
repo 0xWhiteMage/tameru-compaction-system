@@ -1295,14 +1295,20 @@ _GREP_TOKEN_LINE_REF_RE = re.compile(
 )
 # Grouped rows accept wider digit runs than the bounded query patterns,
 # so ``src/big.py:10000000000``, ``lines 10000000000`` or ``L10000000000``
-# names a real row the parsers above cannot bind. Like the other
-# unparsed line-reference guards, that shape must decline rather than
-# degrade to filename or content selection that silently drops the
+# names a real row the parsers above cannot bind. A range with an
+# over-width endpoint (``L100-L10000000000``, ``lines 100-10000000000``,
+# ``src/big.py:1-10000000000``) fails the same bound on one side, so the
+# endpoint alternatives below cover either end of each grammar. Like the
+# other unparsed line-reference guards, that shape must decline rather
+# than degrade to filename or content selection that silently drops the
 # requested row.
 _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
     r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}(?!\w)"
     r"|(?i:\blines?\s+\d{11,})(?!\w)"
-    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$))"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$)|[-–—])"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}(?!\w)"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})(?!\w)"
+    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}(?!\w)"
 )
 
 
@@ -1706,6 +1712,14 @@ def adapt_grep_lines(
         if ambiguous_alias or len(path_hits) > 1:
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
+                preserve_input=True)
+        if not path_hits:
+            # A ``lines N``/``L N`` no file reference resolves cannot
+            # bind: left in the selector query its digits would act as an
+            # independent content selector and keep unrelated rows.
+            return AdapterResult(
+                "grep", text,
+                reason="unbound line reference; unchanged",
                 preserve_input=True)
         # A query that IS a file name (``src/jobs,L18`` or a bracketed
         # ``src/feature[L18]``) requests the file's orientation sample, not
