@@ -1555,14 +1555,22 @@ def _grep_line_ref_query_spellings(query: str) -> list[str]:
         spans.extend(match.span() for match in pattern.finditer(normalized))
     if not spans:
         return []
+    # Whitespace positions in the raw query, computed once: each matched
+    # span widens to the whitespace-token boundaries around its raw
+    # offsets. A compact comma-separated reference list has no whitespace
+    # between references, so walking those boundaries per span would
+    # rescan the whole list for every reference — quadratic in the
+    # reference count inside ``_prune_query``, before the too-many
+    # references fail-open can engage.
+    spaces = [i for i, char in enumerate(query) if char.isspace()]
     raw_spans: list[tuple[int, int]] = []
     for norm_start, norm_end in spans:
-        lo = bisect.bisect_left(raw_to_norm, norm_start)
-        hi = bisect.bisect_left(raw_to_norm, norm_end)
-        while lo > 0 and not query[lo - 1].isspace():
-            lo -= 1
-        while hi < len(query) and not query[hi].isspace():
-            hi += 1
+        lo_raw = bisect.bisect_left(raw_to_norm, norm_start)
+        hi_raw = bisect.bisect_left(raw_to_norm, norm_end)
+        left = bisect.bisect_left(spaces, lo_raw)
+        lo = spaces[left - 1] + 1 if left else 0
+        right = bisect.bisect_left(spaces, hi_raw)
+        hi = spaces[right] if right < len(spaces) else len(query)
         raw_spans.append((lo, hi))
     raw_spans.sort()
     merged: list[tuple[int, int]] = []
