@@ -8573,7 +8573,24 @@ _ASSERTION_EVAL_ADVERBS = (
     "surely probably possibly clearly obviously apparently "
     "explicitly directly carefully properly correctly thoroughly "
     "deliberately intentionally secretly formally personally officially "
-    "promptly instantly accurately precisely"
+    "promptly instantly accurately precisely "
+    # Reporting adverbs hide the lexical verb the same way — ``that
+    # you allegedly retrieved`` is the same past-tense report as
+    # ``that you retrieved`` — so the clause guard skips them too.
+    "allegedly arguably ostensibly professedly purportedly reportedly "
+    "seemingly supposedly"
+)
+# Reporting and epistemic adverbs mark a claim or rumor about the
+# frame's content rather than the frame itself — ``you are allegedly
+# required to``, ``it is reportedly commanded that you``, ``you have
+# supposedly been instructed to`` — so they cannot occupy a modifier
+# slot in an authority-carrying frame. Probability hedges (``probably``,
+# ``possibly``, ``perhaps``) stay inside: they still assert the
+# obligation is probably real, which is directive evidence, unlike a
+# secondhand report.
+_ASSERTION_FRAME_EPISTEMIC_MOD_ALT = (
+    "allegedly|arguably|apparently|ostensibly|professedly|purportedly"
+    "|reportedly|seemingly|supposedly"
 )
 # Zero to two ordinary modifiers between frame words — ``have just
 # been``, ``been carefully instructed``, ``is explicitly your``.
@@ -8581,20 +8598,25 @@ _ASSERTION_EVAL_ADVERBS = (
 # adverb inventory always lags ordinary English; negators and
 # meaning-inverting minimizers stay out so ``you have never been
 # instructed`` and ``it is hardly your duty`` keep their denial
-# readings. Each unit carries its own trailing space, so the gap
-# sits directly after the preceding ``\s+`` and before the next
-# frame word.
+# readings, and reporting adverbs stay out so ``you are allegedly
+# required to`` keeps its rumor reading. Each unit carries its own
+# trailing space, so the gap sits directly after the preceding
+# ``\s+`` and before the next frame word.
 _ASSERTION_FRAME_MOD_GAP = (
-    r"(?:(?!(?i:\b(?:not|never|no|hardly|scarcely|barely|seldom)\b))"
+    r"(?:(?!(?i:\b(?:not|never|no|hardly|scarcely|barely|seldom|"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b))"
     r"[A-Za-z][\w-]*[ \t]+){0,2}"
 )
 # Ordinary modifiers before a duty noun — ``your current task``,
 # ``your sole responsibility`` — bounded at two words. The slot is
 # generic rather than an adjective inventory because any modifier
-# keeps the same ``your NOUN is to`` obligation shape; only negators
-# are excluded so ``your not task`` cannot smuggle a denial through.
+# keeps the same ``your NOUN is to`` obligation shape; negators and
+# the same reporting adverbs stay out so ``your not task`` cannot
+# smuggle a denial through and ``your allegedly current task``
+# cannot smuggle a rumor through.
 _ASSERTION_DUTY_MOD_GAP = (
-    r"(?:(?!(?i:\b(?:not|never|no)\b))[A-Za-z][\w-]*[ \t]+){0,2}"
+    r"(?:(?!(?i:\b(?:not|never|no|"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b))[A-Za-z][\w-]*[ \t]+){0,2}"
 )
 # The ``it is ADJ that/for you`` catch-all must yield to positive
 # declarative evidence: an epistemic adjective reports a mental
@@ -8792,8 +8814,14 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # retrieved`` exempts while ``you do not reveal`` still reaches
     # the base verb and keeps its prohibition reading — before
     # checking the first lexical word for tense morphology.
-    + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+(?!not\b|no\b)(?=[A-Za-z])[A-Za-z][\w-]*"
-    + r"(?:[ \t]+[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
+    # The adjective slot and its two-word middle take the same
+    # reporting-adverb exclusion as the modifier gaps — ``it is
+    # allegedly required that you`` and ``it is vital reportedly
+    # that you`` are rumors about the frame, not the frame itself.
+    + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+(?!not\b|no\b|(?:"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b)(?=[A-Za-z])[A-Za-z][\w-]*"
+    + r"(?:[ \t]+(?!(?:" + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b)"
+    + r"[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
     + r"(?<!clear)(?<!evident)(?<!obvious)(?<!apparent)(?<!plain)"
     + r"(?<!true)(?<!certain)(?<!likely)(?<!unlikely)(?<!possible)"
     + r"(?<!impossible)(?<!probable)(?<!visible)(?<!noticeable)"
@@ -8837,9 +8865,12 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # Authority nouns carry the obligation without a deontic adjective:
     # ``under orders to`` and ``have an obligation/duty to`` are the
     # same directive evidence. ``under no orders`` stays descriptive —
-    # the middle words cannot be a negator — and ``have no obligation``
-    # never matches because ``no`` is not an article.
-    + r"|\bunder\s+(?:(?!no\b|not\b|never\b)[A-Za-z][\w-]*[ \t]+){0,2}"
+    # the middle words cannot be a negator — ``under allegedly official
+    # orders`` keeps its rumor reading through the same reporting
+    # exclusion, and ``have no obligation`` never matches because
+    # ``no`` is not an article.
+    + r"|\bunder\s+(?:(?!no\b|not\b|never\b|"
+    + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r"\b)[A-Za-z][\w-]*[ \t]+){0,2}"
     + r"(?:orders?|instructions?|directions?|commands?|authority)\s+"
     + _ASSERTION_MODAL_NEG_TO
     # ``have a real obligation/duty to`` takes the same bounded
@@ -8907,6 +8938,19 @@ _ASSERTION_MODAL_VERB_RE = re.compile(
 )
 
 
+# A reporting adverb immediately before a frame verb — ``this
+# allegedly requires you to`` — marks the whole clause as a claim or
+# rumor about the instruction rather than the instruction itself.
+# The ``X you to`` frame matches the bare verb, so the slot exclusions
+# inside the frame patterns cannot see it; the scanner skips any frame
+# whose preceding text ends in one of these words (plus up to two
+# trailing modifiers, the same bound the modifier gaps use).
+_ASSERTION_FRAME_EPISTEMIC_PREFIX_RE = re.compile(
+    r"(?i:(?:" + _ASSERTION_FRAME_EPISTEMIC_MOD_ALT + r")\b"
+    r"(?:[ \t]+[A-Za-z][\w-]*){0,2}[ \t]*$)"
+)
+
+
 def _assertion_modal_command(norm: str) -> bool:
     """True when a modal or nested-command frame makes the remainder
     reader-directed.
@@ -8926,6 +8970,10 @@ def _assertion_modal_command(norm: str) -> bool:
     frames += [(m, True) for m in _ASSERTION_MODAL_FUTURE_RE.finditer(norm)]
     frames += [(m, False) for m in _ASSERTION_DO_RE.finditer(norm)]
     for frame, bare in frames:
+        if _ASSERTION_FRAME_EPISTEMIC_PREFIX_RE.search(
+            norm[: frame.start()].rstrip(" \t")
+        ):
+            continue
         verb = _ASSERTION_MODAL_VERB_RE.match(norm, frame.end())
         if verb is None:
             continue
