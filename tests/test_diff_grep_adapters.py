@@ -1,5 +1,6 @@
 """E5: unified-diff and grep/rg adapters."""
 import re
+import sys
 import time
 
 from tameru.agent_formats import (
@@ -2556,3 +2557,140 @@ def test_bare_unbound_line_ref_preserves_input_end_to_end():
     for query in ("lines 999", "line 999", "L999"):
         res = compress_context(rows, query, ccr=False, citations=False)
         assert res.compressed_text == rows
+
+
+def test_malformed_path_line_refs_preserve_input_end_to_end():
+    # ``path:N`` shapes the parser can only half-bind must decline like
+    # the other unparsed guards: ``:101.5`` used to keep the ``:101``
+    # prefix and extract its row, ``:101x``/``:-1`` fell through to
+    # generic content selection, and malformed range endpoints (``:3-``,
+    # ``:3-XY``, ``:3-8abc``, ``:3-8.5``) degraded the same way.
+    rows = "\n".join(
+        ["src/auth.py:100:alpha needle", "src/auth.py:101:beta 0",
+         "src/auth.py:102:gamma needle"]
+        + [f"src/auth.py:{n}:filler {n}" for n in range(103, 130)]
+    )
+    for query in (
+        "src/auth.py:101.5",
+        "src/auth.py:-1",
+        "src/auth.py:101x",
+        "src/auth.py:103-8abc",
+        "src/auth.py:103-XY",
+        "src/auth.py:103-",
+        "src/auth.py:100-108.5",
+        "src/auth.py:101-105x",
+        "src/auth.py:101:x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Valid spellings still bind their rows.
+    for query in ("src/auth.py:101", "src/auth.py:100-105"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_malformed_token_line_refs_preserve_input_end_to_end():
+    # The ``L``/``lines`` grammars fail open on the same malformed shapes:
+    # ``L-1``/``lines -1`` carry a sign the digit patterns reject, and
+    # ``L101.5``/``L101x``/``lines 101.5``/``lines 101x`` leave a decimal
+    # or glued follower the boundary checks wave through.
+    rows = "\n".join(
+        ["src/auth.py:100:alpha needle", "src/auth.py:101:beta 0",
+         "src/auth.py:102:gamma needle"]
+        + [f"src/auth.py:{n}:filler {n}" for n in range(103, 130)]
+    )
+    for query in (
+        "src/auth.py L-1",
+        "src/auth.py L101x",
+        "src/auth.py L101.5",
+        "src/auth.py lines 101x",
+        "src/auth.py lines -1",
+        "src/auth.py lines 101.5",
+        "src/auth.py lines 100-108.5",
+        "src/auth.py lines 100-108-9",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``to`` remains a live range separator, so glued ``to`` phrasing is
+    # not mistaken for a malformed follower.
+    for query in ("src/auth.py L100to105", "src/auth.py lines 100to105"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_repeated_filename_spans_do_not_multiply_unbound_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events inside agent_formats while adapting queries with R vs
+    # 2R repeated references. The filename-span containment used to cost
+    # unbound_matches x filename_spans; covered positions make the scan
+    # linear in the query, so doubling the mentions must stay well under
+    # the ~4x a quadratic scan would produce.
+    rows = "\n".join(
+        ["src/big.py (20 matches)"]
+        + [f"  L{n}: needle alpha filler {n}" for n in range(1, 21)]
+        + ["src/other.py (4 matches)"]
+        + [f"  L{n}: needle beta decoy {n}" for n in range(1, 5)]
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = " ".join(["src/big.py:1"] * reps + ["lines 1"] * reps)
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith("src/tameru/agent_formats.py"):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(rows, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(120)
+    double = genexpr_events(240)
+    assert single > 0
+    assert double <= single * 3
+
+
+def test_repeated_comma_refs_do_not_multiply_coverage_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events in agent_formats while comma-joined repeated
+    # ``path:N`` references flow through the raw-first claim and the
+    # normalized coverage check. Before the position set every normalized
+    # match scanned the whole growing covered-span list — quadratic — so
+    # doubling the mentions must stay well under the ~4x a span-list scan
+    # produces.
+    text = "\n".join(
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 51)
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = ", ".join(f"src/big.py:{i % 50 + 1}" for i in range(reps))
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith("src/tameru/agent_formats.py"):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(text, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(180)
+    double = genexpr_events(360)
+    assert single > 0
+    assert double <= single * 3

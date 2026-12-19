@@ -1310,6 +1310,77 @@ _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
     r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})(?!\w)"
     r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}(?!\w)"
 )
+# A line reference that looks like a range but cannot parse (``L100-L``,
+# ``L100-XY``, ``lines 100-XY``) must not degrade to a filename-only
+# orientation sample that can drop the requested rows — the word form
+# ``lines N`` binds its lower endpoint before a dangling dash the same
+# way the ``L`` token does. ``to`` phrasing is a range separator in both
+# patterns, so a malformed ``to`` endpoint is guarded identically.
+_GREP_DANGLING_LINE_REF_RE = re.compile(
+    r"(?:^|[\s(\"'`\[])(?:L\d{1,10}|(?i:lines?\s+\d{1,10}))\s*(?:[-–—]|(?i:\bto\b))\s*(?!\s*L?\d)"
+)
+# A range-shaped reference whose endpoint starts with digits but fails the
+# token parser's boundary (``L100 - 102abc``) must not fall back to the
+# standalone lower endpoint either. The endpoint boundary here is the same
+# one ``_GREP_TOKEN_LINE_REF_RE`` parses against, so a range the parser
+# rejected is always caught by this guard. ``\d`` inside the negated class
+# keeps ``\d{1,10}`` from backtracking into a shorter match that would
+# leave a digit as the "bad" follower (``L100-L102`` at end-of-query used
+# to fire on the ``2`` of ``102``). The word form ``lines N`` parses
+# against ``(?!\w)`` instead, so its guard fires on a non-digit word
+# follower — ``[^\W\d]`` cannot be satisfied by backtracking into a
+# shorter digit run the way ``(?=\w)`` could, and it does not fire on
+# punctuation the word parser accepts as an endpoint boundary.
+_GREP_UNBOUND_RANGE_RE = re.compile(
+    r"(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10}"
+    r"(?![\s\d,;!?\)\]\"\'`]|$|\.(?=\s|$))"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10})(?=[^\W\d])"
+)
+# A path-bound reference whose line spec is malformed must decline like
+# the unparsed guards above: ``_GREP_PATH_LINE_REF_RE`` either binds a
+# valid numeric prefix (``src/auth.py:101.5`` keeps ``:101``) or fails and
+# leaves the digits to act as a generic content selector (``:101x``,
+# ``:-1``). Each alternative names one malformed shape — negative or
+# decimal start, a glued word follower, a range with a missing,
+# non-numeric, decimal or doubly-dashed endpoint, or a malformed second
+# ``:column`` tail — so the whole ``name:number`` spelling is refused
+# rather than partially bound.
+_GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:"
+    r"(?:"
+    r"-\d"
+    r"|\d+\.\d"
+    r"|\d+[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*(?!\d)"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\.\d"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\s*[-–—]"
+    r"|\d{1,10}:\d+[^\W\d]"
+    r"|\d{1,10}:\d+\.\d"
+    r"|\d{1,10}:(?!\d)"
+    r")"
+)
+# The ``L``/``lines`` grammars have the same partial-parse hazard on
+# shapes the range guards cannot see: ``L-1`` and ``lines -1`` carry a
+# negative sign the digit patterns reject outright, ``L101.5``/``L101x``
+# and ``lines 101.5``/``lines 101x`` leave a decimal or glued follower
+# after a prefix the parser could have bound, and ``lines 3-8.5`` /
+# ``lines 3-8-9`` extend a bound range with a tail the ``(?!\w)``
+# boundary accepts. ``to`` is a live range separator in both grammars,
+# so a ``to`` followed by digits is excluded from the glued-follower
+# alternatives the way the parsers read it.
+_GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s(\"'`\[])L\s*[-–—]\s*\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\.\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?!to\s*\d)[^\W\d]"
+    r"|\b(?i:lines?\s+[-–—]\s*\d)"
+    r"|\b(?i:lines?\s+\d{1,10}\.\d)"
+    r"|\b(?i:lines?\s+\d{1,10}(?!to\s*\d)[^\W\d])"
+    r"|\b(?i:lines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10}\.\d)"
+    r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
+    r")"
+)
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
@@ -1564,8 +1635,12 @@ def adapt_grep_lines(
             return aliased
         return None if aliased else []
 
-    filename_spans: list[tuple[int, int]] = []
-    covered_norm_spans: list[tuple[int, int]] = []
+    filename_spans: set[tuple[int, int]] = set()
+    # Normalized-coordinate positions a raw-spelled reference already
+    # claimed. The normalized scan asks only whether a candidate mention
+    # overlaps a claimed position, so a position set answers in
+    # O(mention width) where a growing span list cost O(mentions²).
+    covered_norm_positions: set[int] = set()
     if "," in query_text or ";" in query_text:
         # A comma or semicolon inside a real filename (``src/Makefile,
         # release``) is part of the reference, not a list separator:
@@ -1584,14 +1659,14 @@ def adapt_grep_lines(
                     preserve_input=True)
             if not matched_paths:
                 continue
-            filename_spans.append(
+            filename_spans.add(
                 (
                     raw_to_norm[match.start("ref")],
                     raw_to_norm[match.end("ref") - 1] + 1,
                 )
             )
-            covered_norm_spans.append(
-                (
+            covered_norm_positions.update(
+                range(
                     raw_to_norm[match.start()],
                     raw_to_norm[match.end() - 1] + 1,
                 )
@@ -1619,8 +1694,8 @@ def adapt_grep_lines(
             )
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         if any(
-            match.start() < covered_end and covered_start < match.end()
-            for covered_start, covered_end in covered_norm_spans
+            pos in covered_norm_positions
+            for pos in range(match.start(), match.end())
         ):
             continue
         reference = match.group("ref")
@@ -1642,7 +1717,7 @@ def adapt_grep_lines(
             return AdapterResult(
                 "grep", text, reason="unmatched line reference; unchanged",
                 preserve_input=True)
-        filename_spans.append(match.span("ref"))
+        filename_spans.add(match.span("ref"))
         binding = (
             matched_paths[0],
             int(match.group("start")),
@@ -1660,6 +1735,15 @@ def adapt_grep_lines(
         add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
         claimed_spans.append((match.start("start") - 1, match.end()))
 
+    # The unbound token scan only asks whether a ``lines N``/``L N`` digit
+    # span sits inside a filename span. Expand the spans to covered
+    # positions once so each mention costs its own width instead of a
+    # walk of every filename span — repeated path spellings would
+    # otherwise multiply the scan past the cap's resource bound.
+    covered_positions: set[int] = set()
+    for span_start, span_end in filename_spans:
+        covered_positions.update(range(span_start, span_end))
+
     unbound_refs: list[tuple[int, int]] = []
     unbound_spans: list[tuple[int, int]] = []
     unbound_seen: set[tuple[int, int]] = set()
@@ -1669,9 +1753,9 @@ def adapt_grep_lines(
         # inside a recognized ``name:line`` filename span (``src/jobs(L18).py:40``)
         # is part of the name, not a second line request.
         for match in pattern.finditer(reference_query_text):
-            if any(
-                start <= match.start(1) and match.end() <= end
-                for start, end in filename_spans
+            if all(
+                pos in covered_positions
+                for pos in range(match.start(1), match.end())
             ):
                 continue
             first = int(match.group(1))
@@ -1735,11 +1819,16 @@ def adapt_grep_lines(
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
             claimed_spans.extend(unbound_spans)
 
-    if _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text):
-        # The query carries a line reference wider than the bounded
-        # patterns: no scan above could bind it, so declining is safer
-        # than letting a filename hit keep only the orientation sample
-        # and silently drop the requested rows.
+    if (
+        _GREP_DANGLING_LINE_REF_RE.search(reference_query_text)
+        or _GREP_UNBOUND_RANGE_RE.search(reference_query_text)
+        or _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_PATH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_TOKEN_LINE_REF_RE.search(reference_query_text)
+    ):
+        # The query carries line-reference syntax that no pattern could
+        # bind: declining is safer than letting a filename hit keep only
+        # the orientation sample and silently drop the requested rows.
         return AdapterResult(
             "grep", text, reason="unparsed line reference; unchanged",
             preserve_input=True)
