@@ -423,7 +423,7 @@ _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
 # Line-number distance within which a same-group match evidences a grep
 # context window around it (rotation/context ambiguity resolution).
 _GREP_CTX_EVIDENCE_WINDOW = 10
-_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d{1,18})([:-])\s?(.*)$")
 _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 _GROUPED_GREP_MIN_ROWS = 5
 
@@ -3335,6 +3335,8 @@ def _classify_vmstat(lines: list[str]) -> tuple[list[bool], list[int], list[int]
         if i not in row_set:
             keep[i] = True
 
+    if any(len(part) > 18 for i in row_indices for part in lines[i].split()):
+        return [True] * n, [0] * n, [0] * n
     parsed_rows = [[int(part) for part in lines[i].split()] for i in row_indices]
     min_columns = min(len(row) for row in parsed_rows)
     medians = [
@@ -3959,6 +3961,8 @@ def _classify_maven(lines):
             continue
         m = _SUREFIRE_RUN_RE.match(ln)
         if m:
+            if len(m.group(1)) > 18:
+                return [True] * len(lines), [0] * len(lines), [0] * len(lines)
             failures = m.group(2)
             errors = m.group(3)
             if failures == "0" and errors == "0" and "Time elapsed" in ln:
@@ -4274,8 +4278,9 @@ def _status_table_median(values):
     return (values[mid - 1] + values[mid]) / 2.0
 
 _DOCKER_CLASSIC_STEP_RE = re.compile(r"^Step \d+/\d+ : ")
-_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d+) ")
-_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d+ \[")
+_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d{1,18}) ")
+_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d{1,18} \[")
+_DOCKER_BUILDKIT_OVERSIZED_RE = re.compile(r"^#\d{19,}\s")
 _DOCKER_FAIL_RE = re.compile(
     r"\bERROR\b|\berror:|returned a non-zero code|"
     r"did not complete successfully|exit code: [1-9]"
@@ -4297,6 +4302,8 @@ def _docker_line_fails(line):
 
 def _detect_docker_build(text):
     lines = [ln for ln in text.splitlines() if ln.strip()]
+    if any(_DOCKER_BUILDKIT_OVERSIZED_RE.match(ln) for ln in lines):
+        return False
     if len(lines) < 8:
         return False
     if sum(1 for ln in lines if _DOCKER_CLASSIC_STEP_RE.match(ln)) >= 3:
@@ -4654,6 +4661,74 @@ def _detect_test_runner_memo(text: str) -> str | None:
 
 def detect_test_runner(text: str) -> str | None:
     return _scan_cached("test-runner", text, lambda: _detect_test_runner_memo(text))
+
+
+_MALFORMED_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?\d{19,}[:-]")
+_MALFORMED_GROUPED_GREP_DIGITS_RE = re.compile(r"^(\s+L?)\d{19,}(?=[:-])")
+_MALFORMED_MAVEN_ROW_RE = re.compile(
+    r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: \d{19,},"
+)
+_MALFORMED_MAVEN_DIGITS_RE = re.compile(
+    r"^((?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: )\d{19,}"
+)
+_MALFORMED_BUILDKIT_DIGITS_RE = re.compile(r"^#\d{19,}(?=\s)")
+_MALFORMED_LONG_DECIMAL_RE = re.compile(r"\d{19,}")
+
+
+def _malformed_numeric_agent_row_kind(line: str) -> str | None:
+    if _MALFORMED_GROUPED_GREP_ROW_RE.match(line):
+        return "grep"
+    if _DOCKER_BUILDKIT_OVERSIZED_RE.match(line):
+        return "docker_build"
+    if _MALFORMED_MAVEN_ROW_RE.match(line):
+        return "maven"
+    if _VMSTAT_ROW_RE.match(line) and any(len(part) > 18 for part in line.split()):
+        return "vmstat"
+    return None
+
+
+def malformed_numeric_agent_row(
+    text: str,
+    allowed: frozenset[str] | None = None,
+) -> str | None:
+    """The malformed numeric adapter row in otherwise recognised agent output.
+
+    The format classifiers decline rows whose decimal fields exceed Python's
+    integer string conversion boundary. Such a row is malformed input for the
+    bounded parser, not ordinary compressible filler: when the rest of the
+    document still identifies as that format, the caller must receive the
+    exact original instead of a generic extract that can omit the row.
+    """
+    if _MALFORMED_LONG_DECIMAL_RE.search(text) is None:
+        return None
+    lines = text.splitlines()
+    malformed: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        kind = _malformed_numeric_agent_row_kind(line)
+        if kind is not None and (allowed is None or kind in allowed):
+            malformed.append((index, kind))
+    if not malformed:
+        return None
+    kinds = {kind for _, kind in malformed}
+    sanitized_lines = list(lines)
+    for index, kind in malformed:
+        line = lines[index]
+        if kind == "grep":
+            line = _MALFORMED_GROUPED_GREP_DIGITS_RE.sub(r"\g<1>1", line)
+        elif kind == "docker_build":
+            line = _MALFORMED_BUILDKIT_DIGITS_RE.sub("#1", line)
+        elif kind == "maven":
+            line = _MALFORMED_MAVEN_DIGITS_RE.sub(r"\g<1>1", line)
+        else:
+            line = _MALFORMED_LONG_DECIMAL_RE.sub("1", line)
+        sanitized_lines[index] = line
+    sanitized = "\n".join(sanitized_lines)
+    if "grep" in kinds and _grouped_grep_parsed(sanitized) is not None:
+        return "oversized grouped grep line number"
+    runner = detect_test_runner(sanitized)
+    if runner in kinds:
+        return f"oversized {runner.replace('_', ' ')} numeric field"
+    return None
 
 
 def preprocess_test_output(

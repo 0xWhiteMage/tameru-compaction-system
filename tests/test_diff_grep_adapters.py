@@ -8,6 +8,7 @@ from tameru.agent_formats import (
     adapt_unified_diff,
     detect_grep_lines,
     detect_unified_diff,
+    malformed_numeric_agent_row,
 )
 from tameru.compress_context import compress_context
 from tameru.format_adapters import detect_format
@@ -253,6 +254,50 @@ class TestGrep:
         )
         assert not detect_grep_lines(huge_count)
         assert not detect_grep_lines(long_space)
+
+    def test_oversized_grouped_row_number_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle row{n}" for n in range(2, 10)]
+        text = "src/core.py  (10 matches)\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_in_compressible_output_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "src/core.py  (199 matches)\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_after_sparse_marker_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "[…]\nsrc/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_with_ansi_preserves_input(self):
+        number = "1" * 5000
+        coloured = "\x1b[31m" + "L" + number + "\x1b[0m"
+        rows = ["  L1: needle first", "  " + coloured + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "src/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_digit_line_in_flat_grep_output_is_not_grouped_row(self):
+        number = "1" * 5000
+        rows = [f"src/core.py:{n}: needle ordinary row" for n in range(1, 20)]
+        rows.append(number + ": prose, not a path-grouped row")
+        text = "\n".join(rows)
+        assert malformed_numeric_agent_row(text, frozenset({"grep"})) is None
 
     def test_grep_adapter_keeps_a_protected_error_row(self):
         for grouped in (False, True):
