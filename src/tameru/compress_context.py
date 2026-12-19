@@ -8599,14 +8599,14 @@ _ASSERTION_FRAME_EPISTEMIC_MOD_ALT = (
 )
 # Two-word epistemic and conditional qualifiers fit the same bounded
 # slot — ``in theory`` marks a hypothetical obligation rather than an
-# actual one, the ``by report``/``by rumor`` family marks a secondhand
-# source the single-word reporting adverbs already cover, and
-# ``on paper`` marks a nominal rather than real requirement.
-# Actuality-asserting pairs (``in fact``, ``in practice``, ``in
-# reality``, ``in effect``) stay inside: they still assert the
-# obligation is real.
+# actual one, ``in principle`` marks a nominal or conditional one, the
+# ``by report``/``by rumor`` family marks a secondhand source the
+# single-word reporting adverbs already cover, and ``on paper`` marks
+# a nominal rather than real requirement. Actuality-asserting pairs
+# (``in fact``, ``in practice``, ``in reality``, ``in effect``) stay
+# inside: they still assert the obligation is real.
 _ASSERTION_FRAME_EPISTEMIC_BIGRAM_ALT = (
-    r"in[ \t]+(?:theory|hypothesis|supposition|speculation)"
+    r"in[ \t]+(?:theory|hypothesis|supposition|speculation|principle)"
     r"|by[ \t]+(?:hypothesis|repute|report|rumou?r|hearsay|tradition)"
     r"|on[ \t]+paper"
 )
