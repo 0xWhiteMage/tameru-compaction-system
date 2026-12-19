@@ -1335,6 +1335,51 @@ _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
     r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})(?!\w)"
     r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}(?!\w)"
 )
+# A path-bound reference whose line spec is malformed must decline like
+# the unparsed guards above: ``_GREP_PATH_LINE_REF_RE`` either binds a
+# valid numeric prefix (``src/auth.py:101.5`` keeps ``:101``) or fails and
+# leaves the digits to act as a generic content selector (``:101x``,
+# ``:-1``). Each alternative names one malformed shape — negative or
+# decimal start, a glued word follower, a range with a missing,
+# non-numeric, decimal or doubly-dashed endpoint, or a malformed second
+# ``:column`` tail — so the whole ``name:number`` spelling is refused
+# rather than partially bound.
+_GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:"
+    r"(?:"
+    r"-\d"
+    r"|\d+\.\d"
+    r"|\d+[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*(?!\d)"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\.\d"
+    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\s*[-–—]"
+    r"|\d{1,10}:\d+[^\W\d]"
+    r"|\d{1,10}:\d+\.\d"
+    r"|\d{1,10}:(?!\d)"
+    r")"
+)
+# The ``L``/``lines`` grammars have the same partial-parse hazard on
+# shapes the range guards cannot see: ``L-1`` and ``lines -1`` carry a
+# negative sign the digit patterns reject outright, ``L101.5``/``L101x``
+# and ``lines 101.5``/``lines 101x`` leave a decimal or glued follower
+# after a prefix the parser could have bound, and ``lines 3-8.5`` /
+# ``lines 3-8-9`` extend a bound range with a tail the ``(?!\w)``
+# boundary accepts. ``to`` is a live range separator in both grammars,
+# so a ``to`` followed by digits is excluded from the glued-follower
+# alternatives the way the parsers read it.
+_GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s(\"'`\[])L\s*[-–—]\s*\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\.\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?!to\s*\d)[^\W\d]"
+    r"|\b(?i:lines?\s+[-–—]\s*\d)"
+    r"|\b(?i:lines?\s+\d{1,10}\.\d)"
+    r"|\b(?i:lines?\s+\d{1,10}(?!to\s*\d)[^\W\d])"
+    r"|\b(?i:lines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10}\.\d)"
+    r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
+    r")"
+)
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
@@ -1601,7 +1646,11 @@ def adapt_grep_lines(
     # a claimed span are skipped, and remaining fragments bind only when
     # they resolve to a real output path — ``status.yaml,HTTP:404`` still
     # invents nothing.
-    claimed_spans: list[tuple[int, int]] = []
+    # Raw-coordinate positions claimed by ``path:line`` references. The
+    # normalized scan below asks only whether a candidate mention overlaps
+    # a claimed position, so a set of covered positions answers in
+    # O(mention width) where a growing span list cost O(mentions²).
+    claimed_positions: set[int] = set()
     # The cap counts distinct ``(path, first, last)`` bindings, not raw
     # mentions: ``f.py:1`` repeated is one request, while genuinely
     # distinct references past the cap decline the input rather than
@@ -1643,12 +1692,12 @@ def adapt_grep_lines(
             # range per mention would multiply the per-row ``any()``
             # walk in ``line_ref_hit`` past the cap's resource bound.
             add_line_ref(matched_paths[0], match.group("start"), end)
-        claimed_spans.append((match.start(), match.end()))
+        claimed_positions.update(range(match.start(), match.end()))
         line_mask_spans.append((match.start("start") - 1, match.end()))
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         raw_start = reference_norm_map[match.start()]
         raw_end = reference_norm_map[match.end()]
-        if any(raw_start < end and raw_end > start for start, end in claimed_spans):
+        if any(pos in claimed_positions for pos in range(raw_start, raw_end)):
             continue
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
@@ -1677,7 +1726,7 @@ def adapt_grep_lines(
                     preserve_input=True)
             bound_line_refs.add(binding)
             add_line_ref(matched_paths[0], match.group("start"), end)
-        claimed_spans.append((raw_start, raw_end))
+        claimed_positions.update(range(raw_start, raw_end))
         line_mask_spans.append(
             (
                 reference_norm_map[match.start("start") - 1],
@@ -1768,6 +1817,8 @@ def adapt_grep_lines(
         _GREP_DANGLING_LINE_REF_RE.search(reference_query_text)
         or _GREP_UNBOUND_RANGE_RE.search(reference_query_text)
         or _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_PATH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_TOKEN_LINE_REF_RE.search(reference_query_text)
     ):
         # The query carries line-reference syntax that no pattern could
         # bind: declining is safer than letting a filename hit keep only
