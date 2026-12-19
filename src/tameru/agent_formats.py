@@ -1341,9 +1341,13 @@ _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
 # leaves the digits to act as a generic content selector (``:101x``,
 # ``:-1``). Each alternative names one malformed shape — negative or
 # decimal start, a glued word follower, a range with a missing,
-# non-numeric, decimal or doubly-dashed endpoint, or a malformed second
-# ``:column`` tail — so the whole ``name:number`` spelling is refused
-# rather than partially bound.
+# non-numeric, decimal or doubly-dashed endpoint, a malformed second
+# ``:column`` tail, or a range-shaped spelling the grammar cannot bind
+# (``..``, ``~``, prose ``to``) — so the whole ``name:number`` spelling
+# is refused rather than partially bound. The optional range/column
+# groups before the unsupported separators let the same alternatives
+# fire after any spec position: ``:101:3-5`` and ``:105-108:3-7`` put
+# the stray tail after the column, ``:100-50..200`` after the range end.
 _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:"
     r"(?:"
@@ -1357,6 +1361,17 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"|\d{1,10}:\d+[^\W\d]"
     r"|\d{1,10}:\d+\.\d"
     r"|\d{1,10}:(?!\d)"
+    # ``:column`` must end the numeric spec: a range separator or
+    # second colon after it is malformed, not a column plus digits
+    # the selector could still claim (``:101:3-5``, ``:101:3:5``).
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}\s*[-–—]\s*\d"
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}:"
+    # ``..``/``~``/``to`` read as ranges the grammar cannot bind:
+    # without the guard the parser keeps one endpoint and the other
+    # stays behind as unrelated content digits.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*\.\."
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*~\s*\d"
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s+(?i:to)\s*\d"
     r")"
 )
 # The ``L``/``lines`` grammars have the same partial-parse hazard on
@@ -1378,6 +1393,14 @@ _GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
     r"|\b(?i:lines?\s+\d{1,10}(?!to\s*\d)[^\W\d])"
     r"|\b(?i:lines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10}\.\d)"
     r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
+    # ``..``/``~`` are range-shaped but not separators in these
+    # grammars: ``lines 100..102`` used to bind ``100`` while ``102``
+    # stayed behind as a content selector. The optional spec groups
+    # cover the same position after a bound range.
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*\.\.)"
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*~\s*\d)"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*\.\."
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*~\s*\d"
     r")"
 )
 
