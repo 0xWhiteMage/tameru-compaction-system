@@ -49,6 +49,7 @@ class AdapterResult:
     kept_records: int = 0
     reason: str = ""
     hit: bool = True  # False: a distinctive query selected nothing (orientation cut only)
+    preserve_input: bool = False  # True: input rows defy safe selection; keep everything
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -426,6 +427,57 @@ _GREP_CTX_EVIDENCE_WINDOW = 10
 _GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
 _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 _GROUPED_GREP_MIN_ROWS = 5
+# ``[… N matches omitted …]`` is the countable omission marker the grouped
+# renderer writes for dropped match runs (``gap_marker`` output in any other
+# shape is still a marker line, it just carries no verifiable count). The
+# brackets may arrive fullwidth — caller text is neutralized to ``［…］``
+# before adapters run, so a re-fed extract carries that form — the count is
+# singular when one match was omitted, and the documented ``gap_marker``
+# callback spells the dots ASCII (``[... N of M chars omitted ...]``).
+_GROUPED_GREP_DOTS = r"(?:…|\.\.\.)"
+_GROUPED_GREP_OMISSION_RE = re.compile(
+    r"[\[［]" + _GROUPED_GREP_DOTS + r"\s*(\d{1,12})\s+match(?:es)?\s+omitted\s*"
+    + _GROUPED_GREP_DOTS + r"[\]］]"
+)
+# A whole-line ``[…] … omitted …]`` summary shape: decides whether an
+# indented line unattributed to a group — or a top-level line with no rows
+# beneath it — is an omission claim worth carrying through re-rendering
+# rather than dropped noise. The marker must BE the line: diagnostic text
+# sharing the line fails the parse open instead of being consumed with
+# the marker, and any bracket content is allowed because a bracketed path
+# heading (``[... files/omitted ...]``) is told apart by the rows that
+# follow it, not by its text. An optional task-list checkbox may precede
+# the marker — the same ``[x]``/``[ ]`` lead the artifact-noise grammar
+# allows — so a re-fed ``[x] [… omitted …]`` still reads as group content.
+# The ``omitted`` check sits in a lookahead so the two interior scans never
+# retry it per occurrence: ``[^\]］\n]*\bomitted\b[^\]］\n*`` backtracks once
+# per ``omitted`` substring on a marker-shaped line that never closes,
+# which is quadratic on untrusted tool output. The lookahead asserts the
+# word exists in the bracket's interior in one left-to-right pass, and the
+# body then only has to find the closing dots — linear either way.
+_GROUPED_GREP_ANY_MARKER_RE = re.compile(
+    r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"(?=[^\]］\n]*\bomitted\b)"
+    + r"[^\]］\n]*" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
+)
+# The generic renderer's bare gap — ``[…]`` with nothing inside — carries no
+# count but still marks elided content. The sparse strip preserves it beside
+# group structure, so the parser must read it as an uncounted marker claim
+# rather than fail the whole grouped parse into generic scoring, which can
+# re-file the kept rows under the wrong file.
+_GROUPED_GREP_BARE_MARKER_RE = re.compile(
+    r"^\s*(?:\[[ xX]\][ \t]*)?[\[［]" + _GROUPED_GREP_DOTS + r"[\]］]\s*$"
+)
+# A nested mapping key (``section_b:``, ``note: value``, ``"phase one":``,
+# ``phase two:``, ``café:``) is the structural boundary inside a group;
+# wrapped match prose is not. Quoted, multi-word and non-ASCII keys count
+# alongside plain ones, and the colon must be followed by whitespace or
+# the line end so ``http://`` inside prose is not a key. The corroboration
+# lookahead resets a row run on this shape only at the row indentation or
+# shallower, so ``L<N>`` keys across YAML sections cannot pool while
+# deeper-indented continuations of a match stay transparent.
+_GROUPED_GREP_SECTION_KEY_RE = re.compile(
+    r"^\s+(?:\"[^\"\n]*\"|'[^'\n]*'|[^:\n]*?)\s*:(?=\s|$)"
+)
 
 
 def _pathish(path: str) -> bool:
@@ -449,7 +501,21 @@ def _grep_parse_line(line: str) -> tuple[str, str, int, str] | None:
     return None
 
 
-def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None]:
+class _AmbiguousGrepRow:
+    """Marker for a grep-shaped row whose source location stayed ambiguous
+    after the evidence pass — distinct from ``None`` (not grep-shaped at
+    all), so the adapter preserves such input verbatim while ordinary
+    diagnostics stay eligible for the generic fallback."""
+
+    __slots__ = ()
+
+
+_GREP_AMBIGUOUS = _AmbiguousGrepRow()
+
+
+def _grep_parse_lines(
+    lines: list[str],
+) -> list[tuple[str, str, int, str] | _AmbiguousGrepRow | None]:
     """Parse grep output line by line, then give each context line back to
     the file it belongs to.
 
@@ -503,13 +569,14 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                 # The two readings are genuinely ambiguous when the context
                 # body opens with a timestamp, so independent evidence decides:
                 # a match of the base file adjacent inside the same `--` group
-                # means a real context window; sibling rows of the rotated path
-                # inside that same group mean the file was really searched —
-                # rotated matches in a different `--` group are a separate
-                # search and cannot veto the local context reading. With
-                # neither, the row is left unparsed rather than given a source
-                # location it may not have — the adapter then preserves the
-                # input verbatim.
+                # supports the context reading; sibling rows of the rotated
+                # path support the rotated-file reading — same-group siblings
+                # for the ambiguity call, any-group siblings to keep the
+                # provisional match. Rotated matches in a different `--` group
+                # are a separate search and cannot veto the local context
+                # reading. With both readings supported, or neither, the row is
+                # marked ambiguous rather than given a source location it may
+                # not have — the adapter then preserves the input verbatim.
                 if len(m.group(1)) == 4 and _GREP_ROTATION_TAIL_RE.match(tail):
                     base = line[: m.start()]
                     ctx_lineno = int(m.group(1))
@@ -533,14 +600,15 @@ def _grep_parse_lines(lines: list[str]) -> list[tuple[str, str, int, str] | None
                         # Both readings carry independent evidence inside this
                         # `--` group — a base-file match near the year AND
                         # sibling rows of the rotated path — so the row is
-                        # genuinely ambiguous. Keep the rotated-file match
-                        # rather than refile it as base-file context at a
-                        # bogus line.
+                        # genuinely ambiguous. Mark it so the adapter
+                        # preserves the input verbatim rather than inventing
+                        # a source location.
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                     if not adjacent:
                         if supported:
                             break
-                        parsed[index] = None
+                        parsed[index] = _GREP_AMBIGUOUS
                         break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
@@ -561,7 +629,140 @@ def _grouped_grep_heading(line: str) -> tuple[str, int | None] | None:
     return path, int(counted.group(1)) if counted else None
 
 
-def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
+def _grouped_rows_follow(
+    lines: list[str],
+    start: int,
+    *,
+    bare_ok: bool = True,
+    declared_grep: bool = False,
+    min_rows: int = 1,
+) -> bool:
+    """Corroborating match/context rows appear in the input ahead.
+
+    ``min_rows == 1`` (default) keeps the original contract: an indented
+    row-shaped line before the next top-level line. Explicit ``L<N>`` rows
+    and ``N-`` context rows always corroborate — a YAML numeric key has the
+    ``N:`` shape, not those. Bare ``N:`` rows corroborate only when
+    ``bare_ok`` (the heading's ``(N matches)`` count) or ``declared_grep``
+    (the caller identified the payload as grep output) says they are match
+    rows rather than YAML keys.
+
+    ``min_rows > 1`` counts corroborating rows ahead instead of stopping
+    at the first row: under an uncounted heading a lone ``L1:`` YAML key
+    must not by itself prove numbered grep output, so the evidence bar
+    matches the grouped parser's own minimum-row requirement. Evidence is
+    extract-wide: a later top-level heading that directly introduces its
+    own numbered-row body keeps the count going, so several short but
+    valid file groups still corroborate — provided the diagnostic's own
+    group contributed a corroborating row first, and each later group's
+    bare-row eligibility follows its own heading's declared count. A
+    heading with no rows beneath it, a blank line, or unrelated top-level
+    content ends the run. Inside each group the same bound applies per
+    run: prose and diagnostic lines are tolerated before the first
+    numbered row, and once rows begin only a mapping-key line at the row
+    indentation or shallower (``section_b:``, ``"phase one":``,
+    ``phase two:``) ends that run — wrapped match prose and deeper
+    continuations are transparent. The run's indentation re-anchors at
+    each accepted file-group boundary, so section keys in a differently
+    indented later group bound their own runs instead of pooling across
+    it, while a match split over several lines still corroborates.
+    Omission markers are canonical group content — they neither count
+    nor break a run."""
+    # Index walk, not ``lines[start:]``: a slice copies a reference per
+    # remaining line, so marker-dense extracts paid quadratic lookahead.
+    corroborates_bare = bare_ok or declared_grep
+    seen = 0
+    rows_begun = False
+    row_indent = 0
+    own_group_corroborated = False
+    for index in range(start, len(lines)):
+        nxt = lines[index]
+        if not nxt.strip():
+            return False
+        indented = nxt[:1].isspace()
+        is_marker = (
+            _GROUPED_GREP_ANY_MARKER_RE.match(nxt) is not None
+            or _GROUPED_GREP_BARE_MARKER_RE.match(nxt) is not None
+        )
+        if not indented:
+            if min_rows == 1:
+                return False
+            if is_marker:
+                continue
+            # A later file group can still corroborate the extract, but
+            # only when its heading directly introduces numbered rows —
+            # unrelated top-level content still ends the evidence run,
+            # and the diagnostic's own group must have introduced a
+            # corroborating row before later groups may lend evidence.
+            heading = _grouped_grep_heading(nxt)
+            group_bare = declared_grep or (
+                heading is not None and heading[1] is not None
+            )
+            if heading is None or not _grouped_group_rows_ahead(
+                lines, index + 1, corroborates_bare=group_bare
+            ):
+                return False
+            if not own_group_corroborated:
+                return False
+            # Keep the extract-wide count but re-anchor the row run: the
+            # next group's first row sets its own indentation, so its
+            # section keys bound runs per group.
+            rows_begun = False
+            row_indent = 0
+            corroborates_bare = group_bare
+            continue
+        if is_marker:
+            continue
+        row = _GROUPED_GREP_ROW_RE.match(nxt)
+        if row is not None:
+            if not rows_begun:
+                rows_begun = True
+                row_indent = len(nxt) - len(nxt.lstrip())
+            explicit = row.group(0).lstrip().startswith("L")
+            if explicit or row.group(2) == "-" or corroborates_bare:
+                seen += 1
+                own_group_corroborated = True
+                if seen >= min_rows:
+                    return True
+            continue
+        if rows_begun:
+            key = _GROUPED_GREP_SECTION_KEY_RE.match(nxt)
+            if (
+                key is not None
+                and len(nxt) - len(nxt.lstrip()) <= row_indent
+            ):
+                seen = 0
+                rows_begun = False
+    return False
+
+
+def _grouped_group_rows_ahead(
+    lines: list[str], start: int, *, corroborates_bare: bool
+) -> bool:
+    """A top-level heading introduces extract evidence only when a
+    corroborating numbered row follows before the group's own boundary —
+    a blank line or another top-level line. Markers and pre-row prose
+    stay transparent, matching the main lookahead's tolerance."""
+    for index in range(start, len(lines)):
+        nxt = lines[index]
+        if not nxt.strip() or not nxt[:1].isspace():
+            return False
+        if (
+            _GROUPED_GREP_ANY_MARKER_RE.match(nxt) is not None
+            or _GROUPED_GREP_BARE_MARKER_RE.match(nxt) is not None
+        ):
+            continue
+        row = _GROUPED_GREP_ROW_RE.match(nxt)
+        if row is not None:
+            explicit = row.group(0).lstrip().startswith("L")
+            if explicit or row.group(2) == "-" or corroborates_bare:
+                return True
+    return False
+
+
+def _grouped_grep_parsed(
+    text: str, meta: dict | None = None, *, declared_grep: bool = False
+) -> list[tuple[str, str, tuple[str, str, int, str]]] | None:
     """Canonical ``path:N:text`` lines, original rows, and direct parses for path-grouped
     grep output. The heading already names each row's file, so the parse is exact — the
     flat-input heuristic in ``_grep_parse_lines`` must not re-read it: a ``-digits-``
@@ -569,44 +770,151 @@ def _grouped_grep_parsed(text: str) -> list[tuple[str, str, tuple[str, str, int,
     and the row would be filed under a different file.
 
     Hosts and marker-free adapter output may group matches as a path heading followed by
-    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Accept only the whole
-    shape: every line is a heading or row, every heading has rows, and there are enough
-    rows that ordinary indented prose is not mistaken for search output.
+    indented ``N: text`` (or canonical ``L<N>:``/``L<N>-``) rows. Adapter output can also
+    carry indented ``[…] N matches omitted …]`` markers for dropped runs, and a compact
+    cross-file marker for files that kept no rows at all. Accept the whole shape — every
+    line a heading, row or omission marker, every heading has rows, enough rows that
+    ordinary indented prose is not mistaken for search output — and keep marker
+    accounting apart from the rows: a marker reached while its group still owes matches
+    is that group's own omission (its ``N`` joins the heading's count check); once the
+    group is complete, or before the first heading, the marker summarizes files with no
+    heading and is kept out of every group's rows.
+
+    ``meta``, when given, receives the provenance a re-render needs to keep the
+    counts honest: ``groups`` lists ``(path, declared count, parsed omissions,
+    unparsed-marker flag, (rows-seen, raw marker line) pairs)`` per heading in
+    order, and ``cross`` the ``(groups-preceding, raw marker line)`` pairs that
+    belonged to no group. Without it the parse is unchanged for detection
+    callers.
     """
     lines = text.splitlines()
     if len(lines) < _GROUPED_GREP_MIN_ROWS + 1:
         return None
-    grouped: list[tuple[str, int | None, list[re.Match[str]]]] = []
+    # Each entry: [path, declared count, rows, kept match rows, parsed omissions,
+    # unparsed-marker flag, (rows-seen, raw marker line) pairs]. ``kept``/``omitted``
+    # track the group's accounted matches so a marker can be told apart as
+    # per-file (count still owed) or cross-file; ``markers`` preserves each raw
+    # line with its row position so re-rendering can carry prior omissions
+    # forward at their original gap instead of undercounting.
+    grouped: list[list] = []
+    cross_markers: list[tuple[int, str]] = []
     current_rows: list[re.Match[str]] | None = None
     row_style = None
-    for line in lines:
+    for index, line in enumerate(lines):
         if not line.strip():
             return None
         row = _GROUPED_GREP_ROW_RE.match(line)
-        if row is not None and current_rows is not None:
+        if row is not None:
+            if current_rows is None:
+                return None
             style = row.group(0).lstrip().startswith("L")
             if row_style is None:
                 row_style = style
             elif row_style != style:
                 return None
             current_rows.append(row)
+            if row.group(2) == ":":
+                grouped[-1][3] += 1
             continue
-        if line[:1].isspace() or line.endswith(":"):
+        if line[:1].isspace():
+            # Indented non-row: acceptable only as an omission marker.
+            # Diagnostics or continuation prose mean this is not canonical
+            # grouped output — the parse fails open rather than silently
+            # dropping caller text. With groups already open the flag lets
+            # the adapter preserve the extract verbatim: declining to
+            # generic scoring would drop the rows a file:line query named.
+            # The flag waits for a numbered row — already seen or still
+            # ahead: a path heading over indented source text
+            # (``rg --heading --no-line-number``, a filename introducing
+            # prose) has no grep rows at all, so generic scoring — not
+            # verbatim preservation — is the honest fallback there. A
+            # diagnostic ahead of a group's first row still flags: those
+            # rows exist, the parse just cannot reach them. Bare ``N:``
+            # rows ahead corroborate under a counted heading or when the
+            # caller declares grep output — under an uncounted path they
+            # are indistinguishable from YAML numeric keys, so unhinted
+            # input needs the parser's minimum-row evidence instead: a
+            # lone ``L1:`` key must not pin the whole document.
+            if not (
+                _GROUPED_GREP_ANY_MARKER_RE.search(line)
+                or _GROUPED_GREP_BARE_MARKER_RE.match(line)
+            ):
+                if meta is not None and grouped:
+                    bare_corroborates = (
+                        grouped[-1][1] is not None or declared_grep
+                    )
+                    if any(entry[2] for entry in grouped) or (
+                        _grouped_rows_follow(
+                            lines,
+                            index + 1,
+                            bare_ok=bare_corroborates,
+                            declared_grep=declared_grep,
+                            min_rows=(
+                                1
+                                if bare_corroborates
+                                else _GROUPED_GREP_MIN_ROWS
+                            ),
+                        )
+                    ):
+                        meta["diagnostic"] = True
+                return None
+            # Attribute its count to the current group only while the
+            # heading's ``(N matches)`` is still owed; a marker past that
+            # point — or ahead of the first heading — covers files with no
+            # heading of their own.
+            if grouped:
+                entry = grouped[-1]
+                if entry[1] is None or entry[3] + entry[4] < entry[1]:
+                    counted = _GROUPED_GREP_OMISSION_RE.search(line)
+                    if counted is None:
+                        entry[5] = True
+                    else:
+                        entry[4] += int(counted.group(1))
+                    entry[6].append((len(entry[2]), line))
+                    continue
+            cross_markers.append((len(grouped), line))
+            continue
+        if line.endswith(":"):
             return None
+        if (
+            (
+                _GROUPED_GREP_ANY_MARKER_RE.match(line) is not None
+                or _GROUPED_GREP_BARE_MARKER_RE.match(line) is not None
+            )
+            and not _grouped_rows_follow(lines, index + 1)
+        ):
+            # A whole-line ``[… … omitted …]`` summary with no rows beneath
+            # it is cross-file. Bracketed text that DOES head rows — a path
+            # like ``[... files/omitted ...]`` — falls through to the heading
+            # parse instead of being eaten as a marker and orphaning them.
+            cross_markers.append((len(grouped), line))
+            continue
         heading = _grouped_grep_heading(line)
         if heading is None or (current_rows is not None and not current_rows):
             return None
-        grouped.append((heading[0], heading[1], []))
+        grouped.append([heading[0], heading[1], [], 0, 0, False, []])
         current_rows = grouped[-1][2]
-    total_rows = sum(len(rows) for _, _, rows in grouped)
-    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not rows for _, _, rows in grouped):
+    total_rows = sum(len(entry[2]) for entry in grouped)
+    if total_rows < _GROUPED_GREP_MIN_ROWS or any(not entry[2] for entry in grouped):
         return None
 
+    if meta is not None:
+        meta["groups"] = [
+            (path, count, omitted, unparsed, markers)
+            for path, count, _rows, _kept, omitted, unparsed, markers in grouped
+        ]
+        meta["cross"] = cross_markers
+
     out: list[tuple[str, str, tuple[str, str, int, str]]] = []
-    for path, count, rows in grouped:
-        match_rows = sum(1 for row in rows if row.group(2) == ":")
-        if count is not None and count != match_rows:
-            return None
+    for path, count, rows, kept, omitted, unparsed, _markers in grouped:
+        if count is not None:
+            if unparsed:
+                # A marker without a verifiable ``N matches`` count still means
+                # omissions exist; the kept rows can never exceed the total.
+                if count < kept:
+                    return None
+            elif count != kept + omitted:
+                return None
         for row in rows:
             sep = ":" if row.group(2) == ":" else "-"
             kind = "m" if sep == ":" else "c"
@@ -632,6 +940,7 @@ def detect_grep_lines(text: str) -> bool:
     rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     total = len(rows)
     ok = real = 0
+    unresolved: list[str] = []
     if grouped_parsed is not None:
         parsed_input = [parse for _, _, parse in grouped_parsed]
     else:
@@ -639,10 +948,17 @@ def detect_grep_lines(text: str) -> bool:
     for raw, parsed in zip(rows, parsed_input):
         if raw == "--":
             ok += 1
-        elif parsed is not None:
+        elif parsed is None or parsed is _GREP_AMBIGUOUS:
+            unresolved.append(raw)
+        else:
             ok += 1
             if parsed[0] == "m":
                 real += 1
+    if unresolved and ok / total < 0.70:
+        # A row the ambiguity pass left unresolved still has grep shape —
+        # count it so dated-rotation output is not misrouted to a table
+        # adapter. It never counts as a match: its location is unknown.
+        ok += sum(1 for raw in unresolved if _grep_parse_line(raw) is not None)
     return total >= 2 and real >= 1 and ok / total >= 0.70
 
 
@@ -999,8 +1315,92 @@ _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|\s)L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
 )
+
+
+def _grep_path_alias_matches(reference: str, path: str) -> bool:
+    ref = reference.strip("'\"`(),;[]<>").casefold()
+    candidate = path.casefold()
+    # An exact match names the file even when the name itself contains
+    # spaces (``src/my jobs,L18``); the whitespace guard below rejects
+    # prose references, which can never equal a whole path.
+    if ref and ref == candidate:
+        return True
+    # A spaced reference is prose (``show line 90 in ./src/x.py``), not a
+    # bare file-name alias: its trailing ``/src/x.py`` must not swallow the
+    # line request the prose carries.
+    return (
+        bool(ref)
+        and not any(ch.isspace() for ch in ref)
+        and (
+            candidate.endswith("/" + ref)
+            or candidate.endswith("\\" + ref)
+            or ref.endswith("/" + candidate)
+            or ref.endswith("\\" + candidate)
+        )
+    )
+
+
+def _grep_separator_normalize(query_text: str) -> tuple[str, list[int]]:
+    """``query_text`` with a space after each ``,``/``;`` — the expansion
+    ``re.sub(r"([,;])", r"\\1 ", ...)`` performs — plus a map from each
+    normalized offset back to its raw offset, so a normalized reference
+    can be matched against the raw span a resolving reference claimed."""
+    normalized: list[str] = []
+    mapping: list[int] = []
+    for index, char in enumerate(query_text):
+        normalized.append(char)
+        mapping.append(index)
+        if char in ",;":
+            normalized.append(" ")
+            mapping.append(index + 1)
+    mapping.append(len(query_text))
+    return "".join(normalized), mapping
+
+
+def _grep_query_declares_output(
+    text: str, reference_query_text: str, query_text: str
+) -> bool:
+    """An extensionless ``NAME:line`` reference (``Makefile:73``) still
+    declares grep output when the name resolves to exactly one grouped
+    heading — ``src/Makefile`` heads the rows the query asks for. The
+    spelling alone is not path-shaped (``HTTP:404`` must not declare), so
+    the evidence is the output's own headings, matched with the same alias
+    rule the row selection uses; ambiguous or absent aliases declare
+    nothing.
+
+    ``query_text`` is the unnormalized spelling: its references keep real
+    separators, so ``src/Makefile,release:23`` names one comma-containing
+    filename instead of the ``release`` fragment normalization leaves.
+    Raw references declare through the same unique-heading resolution, so
+    ``status.yaml,HTTP:404`` still cannot invent a file reference."""
+    refs = [
+        match.group("ref")
+        for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+        if not _pathish(match.group("ref"))
+    ]
+    refs.extend(
+        match.group("ref")
+        for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
+    )
+    if not refs:
+        return False
+    headings: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line[:1].isspace() or line.endswith(":"):
+            continue
+        heading = _grouped_grep_heading(line)
+        if heading is not None:
+            headings.append(heading[0])
+    for ref in refs:
+        exact = [h for h in headings if h == ref]
+        candidates = exact or [
+            h for h in headings if _grep_path_alias_matches(ref, h)
+        ]
+        if len(candidates) == 1:
+            return True
+    return False
 
 
 def adapt_grep_lines(
@@ -1010,10 +1410,12 @@ def adapt_grep_lines(
     gap_marker: GapMarker | None = None,
     per_file_cap: int = 8,
     protected_lines: tuple[str, ...] = (),
+    declared_grep: bool = False,
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
-    ``  L<line>: <text>`` for the kept matches. Matches that mention the query
-    are kept; a file with none keeps its first ``per_file_cap`` in ordinary
+    ``  L<line>: <text>`` for the kept matches. Matches and context rows
+    that mention the query are kept; a file with none keeps its first
+    ``per_file_cap`` in ordinary
     grep rows. In input already grouped by path, a file with no hit is omitted
     once another file hits: its orientation sample cannot justify hiding the
     hit's source path. One marker per
@@ -1029,14 +1431,50 @@ def adapt_grep_lines(
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
+    # Explicit grep evidence for the diagnostic lookahead: a declared
+    # format hint, or a query that names a file:line / line range — the
+    # caller is asking for located rows, so bare ``N:`` rows behind a
+    # diagnostic corroborate instead of falling to generic scoring.
+    query_text = query or ""
+    reference_query_text, reference_norm_map = _grep_separator_normalize(query_text)
+    if not declared_grep:
+        # A ``WORD:123`` status reference (``HTTP:404``) is not a located
+        # row request: only a plausible file path — or an extensionless
+        # name that resolves to exactly one grouped heading — declares
+        # grep output. The scan reads the separator-normalized query so
+        # ``HTTP:404,src/core.py:20`` binds the same refs as the spaced
+        # form, plus the raw spelling so a comma inside a real filename
+        # (``src/Makefile,release:23``) still names its file.
+        declared_grep = (
+            any(
+                pattern.search(reference_query_text)
+                for pattern in (
+                    _GREP_WORD_LINE_REF_RE,
+                    _GREP_TOKEN_LINE_REF_RE,
+                )
+            )
+            or any(
+                _pathish(match.group("ref"))
+                for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
+            )
+            or _grep_query_declares_output(text, reference_query_text, query_text)
+        )
+    grouped_meta: dict = {}
+    grouped_parsed = _grouped_grep_parsed(
+        text, grouped_meta, declared_grep=declared_grep
+    )
+    if grouped_parsed is None and grouped_meta.get("diagnostic"):
+        return AdapterResult(
+            "grep", text, reason="grouped diagnostics; unchanged", preserve_input=True
+        )
     if not detect_grep_lines(text):
         return None
     if type(per_file_cap) is not int or per_file_cap < 1:
         return AdapterResult("grep", text, reason="invalid per-file cap; unchanged")
     per_file: dict[str, list[_GrepRec]] = {}
     other: list[str] = []
+    ambiguous: list[str] = []
     group = 0
-    grouped_parsed = _grouped_grep_parsed(text)
     grouped = [(line, raw) for line, raw, _ in grouped_parsed] if grouped_parsed is not None else None
     rows = [line for line, _, _ in grouped_parsed] if grouped_parsed is not None else [raw for raw in text.split("\n") if raw.strip()]
     original_rows = [raw for _, raw, _ in grouped_parsed] if grouped_parsed is not None else rows
@@ -1051,6 +1489,9 @@ def adapt_grep_lines(
         original_raw = original_rows[index]
         if raw == "--":
             group += 1
+            continue
+        if parsed is _GREP_AMBIGUOUS:
+            ambiguous.append(raw)
             continue
         if parsed is None:
             other.append(raw)
@@ -1067,10 +1508,39 @@ def adapt_grep_lines(
             grouped_lineno = lineno
             rec_group = group
         per_file.setdefault(path, []).append(_GrepRec(kind, lineno, body, original_raw, rec_group))
+    if ambiguous:
+        # Rows the evidence pass could not resolve to one source location
+        # defy safe selection: a generic keep-set could drop the exact row
+        # the query named, so preserve the input verbatim.
+        return AdapterResult("grep", text, reason="unparsed lines; unchanged", preserve_input=True)
     if not per_file:
         return None
-    if other:
-        return AdapterResult("grep", text, reason="unparsed lines; unchanged")
+    # Prior omissions a grouped input already claimed: per file the declared
+    # heading total, the parsed omission sum and the raw ``[…] … omitted …]``
+    # marker lines, plus the marker lines no group owned. Re-rendering carries
+    # them forward so a second compaction neither shrinks ``(N matches)`` below
+    # what grep reported nor drops the omission claims themselves.
+    prior_groups: dict[str, tuple] = {}
+    prior_cross: list[tuple[int, str]] = []
+    if grouped is not None:
+        _prior_meta = grouped_meta.get("groups", ())
+        _prior_paths = [entry[0] for entry in _prior_meta]
+        if len(_prior_paths) != len(set(_prior_paths)):
+            # Two headings for one path would merge their rows under the
+            # last heading's totals and markers, and separate searches can
+            # overlap so summing totals would lie. Fail open verbatim.
+            return AdapterResult(
+                "grep", text, reason="repeated file headings; unchanged", preserve_input=True
+            )
+        for _path, _declared, _omitted, _unparsed, _markers in _prior_meta:
+            prior_groups[_path] = (_declared, _omitted, _unparsed, _markers)
+        prior_cross = list(grouped_meta.get("cross", ()))
+    # Ordinary unparsed rows (diagnostics such as `grep: path: Permission
+    # denied`, noise) are not grep-shaped and carry no source-location
+    # ambiguity: they ride through the regrouped output verbatim via
+    # ``out.extend(other)`` while selection runs on the parsed rows, so an
+    # explicit `path:start-end` query keeps its requested rows instead of
+    # falling to generic scoring that cannot expand the range.
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
 
@@ -1079,17 +1549,6 @@ def adapt_grep_lines(
         last = int(end) if end is not None else first
         if first <= last:
             line_refs.setdefault(path, []).append((first, last))
-
-    def path_alias_matches(reference: str, path: str) -> bool:
-        ref = reference.strip("'\"`(),;[]<>").casefold()
-        candidate = path.casefold()
-        return bool(ref) and (
-            ref == candidate
-            or candidate.endswith("/" + ref)
-            or candidate.endswith("\\" + ref)
-            or ref.endswith("/" + candidate)
-            or ref.endswith("\\" + candidate)
-        )
 
     def line_ref_paths(reference: str) -> list[str]:
         # Exact path equality settles the reference before any alias guess:
@@ -1101,22 +1560,47 @@ def adapt_grep_lines(
         exact = [path for path in per_file if path == ref]
         if exact:
             return exact
-        aliased = [path for path in per_file if path_alias_matches(reference, path)]
+        aliased = [
+            path for path in per_file if _grep_path_alias_matches(reference, path)
+        ]
         return aliased if len(aliased) == 1 else []
 
-    query_text = query or ""
-    reference_query_text = re.sub(r"([,;])", r"\1 ", query_text)
-    for direct_count, match in enumerate(_GREP_PATH_LINE_REF_RE.finditer(reference_query_text)):
+    # Raw and separator-normalized references resolve together: the raw
+    # spelling keeps a comma/semicolon inside a real filename
+    # (``src/Makefile,release:23`` binds the whole name), while
+    # normalization exposes tight lists (``src/a.py:1,src/b.py:2``). A raw
+    # reference that resolves claims its span; normalized fragments inside
+    # a claimed span are skipped, and remaining fragments bind only when
+    # they resolve to a real output path — ``status.yaml,HTTP:404`` still
+    # invents nothing.
+    claimed_spans: list[tuple[int, int]] = []
+    direct_count = 0
+    for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
         if direct_count >= _GREP_LINE_REF_CAP:
             break
-        reference = match.group("ref")
-        matched_paths = line_ref_paths(reference)
+        direct_count += 1
+        matched_paths = line_ref_paths(match.group("ref"))
         if matched_paths:
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+            claimed_spans.append((match.start(), match.end()))
+    for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
+        if direct_count >= _GREP_LINE_REF_CAP:
+            break
+        direct_count += 1
+        raw_start = reference_norm_map[match.start()]
+        raw_end = reference_norm_map[match.end()]
+        if any(raw_start < end and raw_end > start for start, end in claimed_spans):
+            continue
+        matched_paths = line_ref_paths(match.group("ref"))
+        if matched_paths:
+            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+            claimed_spans.append((raw_start, raw_end))
 
     unbound_refs: list[tuple[int, int]] = []
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
-        for match in pattern.finditer(query_text):
+        # Same separator normalization as the path-bound scan: ``TARGET,L18``
+        # and ``TARGET, L18`` must bind the same requested row.
+        for match in pattern.finditer(reference_query_text):
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
             if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
@@ -1124,8 +1608,14 @@ def adapt_grep_lines(
     if unbound_refs:
         path_hits = [path for path in per_file if matcher.hit(path)]
         if len(path_hits) > 1:
-            return AdapterResult("grep", text, reason="ambiguous line reference; unchanged")
-        if len(path_hits) == 1:
+            return AdapterResult(
+                "grep", text, reason="ambiguous line reference; unchanged", preserve_input=True
+            )
+        # A query that IS a file name (``src/jobs,L18``) requests the
+        # file's orientation sample, not line 18 of it: separator
+        # normalization must not read the name's own ``L18`` suffix as a
+        # line request.
+        if len(path_hits) == 1 and not _grep_path_alias_matches(query_text, path_hits[0]):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
@@ -1175,6 +1665,12 @@ def adapt_grep_lines(
                     for i, r in enumerate(recs):
                         if r.kind == "m" and other_matcher.hit(r.text):
                             selected.add(i)
+                    # Same direct-hit rule as the unsaturated path: a
+                    # context row bearing a discriminating query word is
+                    # evidence the selection must not drop.
+                    for i, r in enumerate(recs):
+                        if r.kind == "c" and other_matcher.hit(r.text):
+                            selected.add(i)
                 distinct_kept = 0
                 for i, r in enumerate(recs):
                     if r.kind != "m":
@@ -1198,8 +1694,11 @@ def adapt_grep_lines(
                 saturated_keep[path] = selected
 
     any_hit = [False]
+    # Query-bearing rows count as hits whatever their kind: with `grep -C`
+    # output a context line in a separate `--` window can carry the
+    # requested term even when no match row does.
     query_hit_anywhere = not matcher.empty and any(
-        matcher.hit(path) or any(r.kind == "m" and matcher.hit(r.text) for r in recs)
+        matcher.hit(path) or any(matcher.hit(r.text) for r in recs)
         for path, recs in per_file.items()
     )
 
@@ -1211,28 +1710,114 @@ def adapt_grep_lines(
         # but share ONE marker per consecutive run of such files, instead of
         # one marker each. The default ``[… N matches omitted …]`` is unchanged.
         cross: list[_GrepRec] = []
-        cross_groups: list[tuple[str, int, list[str]]] = []
+        cross_groups: list[
+            tuple[str, int, list[tuple[int, str]], list[str], list[str]]
+        ] = []
         cross_show_marker = False
 
         def line_of(r: _GrepRec) -> str:
             return f"  L{r.lineno}{':' if r.kind == 'm' else '-'} {r.text}"
 
+        def heading(path: str, visible: int) -> str:
+            # ``visible`` counts the match rows this pass can show; a grouped
+            # input's declared total already includes matches earlier passes
+            # omitted, so it wins whenever the parse verified it.
+            entry = prior_groups.get(path)
+            declared = entry[0] if entry is not None else None
+            if declared is not None:
+                total = max(declared, visible)
+            else:
+                total = visible + (entry[1] if entry is not None else 0)
+            return f"{path}  ({_plural(total, 'match')})"
+
+        def prior_marker_seq(path: str) -> list[tuple[int, str]]:
+            # ``(rows seen, raw line)`` pairs in input order: a marker with
+            # ``pos`` rows before it belongs between kept rows ``pos-1``
+            # and ``pos``, never ahead of every kept row.
+            entry = prior_groups.get(path)
+            return list(entry[3]) if entry is not None else []
+
+        def prior_markers(path: str) -> list[str]:
+            # Whole-file-omitted paths show no rows, so every prior marker
+            # keeps its claim in order; positioned groups interleave theirs.
+            return [line for _pos, line in prior_marker_seq(path)]
+
+        def interleave_markers(
+            row_lines: list[str], markers: list[tuple[int, str]]
+        ) -> list[str]:
+            # ``(rows seen, raw line)`` pairs anchor a prior marker before
+            # the row at its recorded position; ``row_lines`` carries the
+            # file's full row list, so positions index it directly.
+            lines_: list[str] = []
+            mi = 0
+            for k, line in enumerate(row_lines):
+                while mi < len(markers) and markers[mi][0] <= k:
+                    lines_.append(markers[mi][1])
+                    mi += 1
+                lines_.append(line)
+            lines_.extend(line for _p, line in markers[mi:])
+            return lines_
+
         cross_emitted = False
         compact_matches = 0
         compact_chars = 0
+        # Prior cross-file markers record how many groups preceded them;
+        # drain them into ``out`` at that boundary among the groups this
+        # pass keeps instead of trailing the whole extract.
+        prior_cross_seq = sorted(prior_cross, key=lambda item: item[0])
+        prior_cross_i = 0
+
+        def drain_prior_cross(upto: int) -> list[str]:
+            nonlocal prior_cross_i
+            drained: list[str] = []
+            while (
+                prior_cross_i < len(prior_cross_seq)
+                and prior_cross_seq[prior_cross_i][0] <= upto
+            ):
+                # Cross-file claims must stay cross-file on refeed: an
+                # indented replay can be re-attributed to the preceding
+                # file while its declared count is still owed, so the
+                # marker goes out at top level where the parser always
+                # reads it as a summary.
+                drained.append(prior_cross_seq[prior_cross_i][1].strip())
+                prior_cross_i += 1
+            return drained
 
         def flush_cross() -> None:
             nonlocal cross, cross_groups, cross_show_marker, cross_emitted
             nonlocal compact_matches, compact_chars, kept_total
             n_match = sum(1 for r in cross if r.kind == "m")
-            if n_match:
+            # A deferred group whose visible rows are all context
+            # (``L<n>-``) contributes no match rows, but its carried prior
+            # markers — per-file ``pseq`` claims and ``pre`` cross-file
+            # summaries — are still owed. Skipping the body would reset the
+            # run and silently drop them, so the guard counts owed markers
+            # as work even when ``n_match`` is zero.
+            owed = any(pre or pseq for _p, _n, pseq, _g, pre in cross_groups)
+            if n_match or owed:
                 omitted = len("\n".join(r.raw for r in cross))
                 if compact_cross:
                     compact_matches += n_match
                     compact_chars += omitted
+                    # Prior markers keep their own run's boundary even in
+                    # compact mode: only the NEW omissions aggregate into
+                    # the shared summary. Buffering them for the first
+                    # run's insertion point would move a summary recorded
+                    # after a later retained file ahead of that file.
+                    for _p, _n, pseq, _g, pre in cross_groups:
+                        out.extend(pre)
+                        out.extend(
+                            line.strip()
+                            for _pos, line in pseq
+                        )
                 else:
                     default = f"[… {_plural(n_match, 'match')} omitted …]" if cross_show_marker else ""
-                    marker = "  " + _marker(gap_marker, omitted, len(text), default, "matches")
+                    # The shared run summary covers files with no heading of
+                    # their own, so it emits at top level like other
+                    # cross-file claims: indented, the sparse strip's group
+                    # classifier ends the preceding group at any replayed
+                    # top-level summary and drops the count on refeed.
+                    marker = _marker(gap_marker, omitted, len(text), default, "matches")
                     # The inlining decision belongs to the whole consecutive
                     # run: one shared marker vs every group's heading plus
                     # rows verbatim. Per-file checks would inline a tiny
@@ -1240,23 +1825,58 @@ def adapt_grep_lines(
                     # costlier than the single shared marker.
                     verbatim = "\n".join(
                         line
-                        for p, n_m, glines in cross_groups
-                        for line in (f"{p}  ({_plural(n_m, 'match')})", *glines)
+                        for p, n_m, pseq, glines, pre in cross_groups
+                        for line in (
+                            *pre,
+                            heading(p, n_m),
+                            *interleave_markers(glines, pseq),
+                        )
                     )
-                    if cross_groups and _inlines(gap_marker, marker, verbatim):
-                        for p, n_m, glines in cross_groups:
-                            out.append(f"{p}  ({_plural(n_m, 'match')})")
-                            out.extend(glines)
+                    # Both candidates pay for the prior markers they carry:
+                    # the shared marker plus every group's prior lines vs the
+                    # verbatim headings, rows and prior lines. Comparing the
+                    # bare marker would inline a run whose real replacement
+                    # costs more than what it drops.
+                    marker_run = "\n".join(
+                        [marker]
+                        + [
+                            line
+                            for _p, _n_m, pseq, _glines, pre in cross_groups
+                            for line in (
+                                *pre,
+                                *(pl.strip() for _pos, pl in pseq),
+                            )
+                        ]
+                    )
+                    # ``n_match == 0`` never takes the shared-marker branch:
+                    # its ``[… 0 matches omitted …]`` would be a false claim.
+                    # Owed prior markers force the verbatim emission instead,
+                    # which writes no new omission marker at all.
+                    if cross_groups and (not n_match or _inlines(gap_marker, marker_run, verbatim)):
+                        for p, n_m, pseq, glines, pre in cross_groups:
+                            out.extend(pre)
+                            out.append(heading(p, n_m))
+                            out.extend(interleave_markers(glines, pseq))
                             kept_total += n_m
-                    else:
+                    elif n_match:
+                        # The run's first group's prior markers precede the
+                        # whole deferred run, so they emit before the shared
+                        # marker; later groups' markers keep their boundary
+                        # among the carried lines.
+                        if cross_groups:
+                            out.extend(cross_groups[0][4])
                         out.append(marker)
+                        for gi, (_p, _n_m, pseq, _glines, pre) in enumerate(cross_groups):
+                            if gi:
+                                out.extend(pre)
+                            out.extend(line.strip() for _pos, line in pseq)
                         cross_emitted = True
             cross = []
             cross_groups = []
             cross_show_marker = False
 
         compact_insert_at: int | None = None
-        for path, recs in per_file.items():
+        for group_index, (path, recs) in enumerate(per_file.items()):
             matches = [i for i, r in enumerate(recs) if r.kind == "m"]
             keep = [True] * len(recs)
             if not keep_all:
@@ -1267,11 +1887,14 @@ def adapt_grep_lines(
                         keep[i] = True
                 else:
                     path_hit = not matcher.empty and matcher.hit(path)
+                    # Context rows are direct hits too: the compaction
+                    # query can differ from the original grep pattern, so
+                    # a `--` window's context line may be the only row
+                    # bearing the requested term.
                     hits = [
                         i
                         for i, r in enumerate(recs)
-                        if (r.kind == "m" and matcher.hit(r.text))
-                        or line_ref_hit(path, r.lineno)
+                        if matcher.hit(r.text) or line_ref_hit(path, r.lineno)
                     ] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
@@ -1305,27 +1928,60 @@ def adapt_grep_lines(
                     elif near:
                         keep[i] = True
             file_hit = not matcher.empty and any(
-                r.kind == "m" and matcher.hit(r.text) for r in recs
+                matcher.hit(r.text) for r in recs
             )
             if grouped is not None and query_hit_anywhere and not any(keep) and not file_hit:
+                # Prior cross-file markers due before this group travel with
+                # it into the deferred run: the run's shared marker or
+                # inlined rows carry no per-group position, so a summary
+                # that originally preceded this file must not land behind
+                # the whole run — position is the claim's only attribution.
+                pre_cross = drain_prior_cross(group_index)
                 if compact_cross and compact_insert_at is None:
                     compact_insert_at = len(out)
                 cross.extend(recs)
                 cross_groups.append(
-                    (path, len(matches), [line_of(r) for r in recs])
+                    (
+                        path,
+                        len(matches),
+                        prior_marker_seq(path),
+                        [line_of(r) for r in recs],
+                        pre_cross,
+                    )
                 )
                 cross_show_marker = True
                 continue
             if gap_marker is not None and not any(keep):
-                out.append(f"{path}  ({_plural(len(matches), 'match')})")
+                out.extend(drain_prior_cross(group_index))
+                out.append(heading(path, len(matches)))
+                out.extend(prior_markers(path))
                 cross.extend(recs)
                 continue
             flush_cross()
-            out.append(f"{path}  ({_plural(len(matches), 'match')})")
+            out.extend(drain_prior_cross(group_index))
+            out.append(heading(path, len(matches)))
+            pending_prior = prior_marker_seq(path)
+            prior_i = 0
             run: list[_GrepRec] = []
+            run_start = 0
+            run_markers: list[tuple[int, str]] = []
+
+            def drain_pending(upto: int) -> None:
+                # A prior marker sits before the first row at or after its
+                # recorded position. One anchored inside the buffered
+                # dropped span defers to ``flush`` so inlined rows cannot
+                # carry it across lines it originally followed.
+                nonlocal prior_i
+                while prior_i < len(pending_prior) and pending_prior[prior_i][0] <= upto:
+                    pos, line = pending_prior[prior_i]
+                    if run and pos > run_start:
+                        run_markers.append((pos, line))
+                    else:
+                        out.append(line)
+                    prior_i += 1
 
             def flush() -> None:
-                nonlocal run, kept_total
+                nonlocal run, run_markers, kept_total
                 n_match = sum(1 for r in run if r.kind == "m")
                 if n_match:
                     omitted = len("\n".join(r.raw for r in run))
@@ -1338,28 +1994,53 @@ def adapt_grep_lines(
                     )
                     lines_ = [line_of(r) for r in run]
                     if _inlines(gap_marker, marker, "\n".join(lines_)):
-                        out.extend(lines_)
+                        mi = 0
+                        for k, line in enumerate(lines_):
+                            while (
+                                mi < len(run_markers)
+                                and run_markers[mi][0] <= run_start + k
+                            ):
+                                out.append(run_markers[mi][1])
+                                mi += 1
+                            out.append(line)
+                        while mi < len(run_markers):
+                            out.append(run_markers[mi][1])
+                            mi += 1
                         kept_total += n_match
                     else:
                         out.append(marker)
+                        out.extend(line for _p, line in run_markers)
+                elif run_markers:
+                    # A context-only dropped span writes no new omission
+                    # marker, but prior markers anchored inside it are
+                    # still owed: emit them in order at the run's position
+                    # or the heading's declared total stops reconciling.
+                    out.extend(line for _p, line in run_markers)
                 run = []
+                run_markers = []
 
             for i, r in enumerate(recs):
+                drain_pending(i)
                 if keep[i]:
                     flush()
                     out.append(line_of(r))
                     kept_total += r.kind == "m"
                 else:
+                    if not run:
+                        run_start = i
                     run.append(r)
+            drain_pending(len(recs))
             flush()
         flush_cross()
+        out.extend(drain_prior_cross(len(per_file)))
         if compact_cross and compact_matches:
             default = f"[… {_plural(compact_matches, 'match')} omitted …]"
             marker = _marker(gap_marker, compact_chars, len(text), default, "matches")
+            tail = [marker]
             if compact_insert_at is None or compact_insert_at >= len(out):
-                out.append(marker)
+                out.extend(tail)
             else:
-                out.insert(compact_insert_at, marker)
+                out[compact_insert_at:compact_insert_at] = tail
         out.extend(other)
         rendered = "\n".join(out)
         if not compact_cross and cross_emitted and len(rendered) >= len(text):
@@ -4799,8 +5480,47 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+        result = adapt_grep_lines(
+            text,
+            query,
+            gap_marker=gap_marker,
+            protected_lines=protected_lines,
+            declared_grep=hint == "grep",
+        )
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (unparsed grep rows): a generic
+            # keep-set could drop a row the query named, so claim the input
+            # and keep every block instead of falling through to scoring.
+            # ``preserved`` marks this as verbatim preservation, not a
+            # completed reduction: no rows were removed, so envelope
+            # unwrapping must not count as savings downstream.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+                "preserved": True,
+            }
+        if (
+            result.format == "grep"
+            and result.text != text
+            and _grouped_grep_parsed(text, {}) is not None
+        ):
+            # A canonical grouped extract whose regrouped body cannot
+            # shrink (e.g. a recompacted context-only file that owes its
+            # prior omission marker) must not fall through to generic
+            # scoring either: kept context rows and omission counts would
+            # lose the file heading that names them. Preserve verbatim.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": "grouped extract cannot shrink; unchanged",
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty
