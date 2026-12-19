@@ -15558,6 +15558,36 @@ def _reuse_probe_or_none(
     return None
 
 
+def _reject_seq_constant(value: str) -> None:
+    raise ValueError("non-finite JSON constant")
+
+
+_SEQ_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_seq_constant)
+_SEQ_JSON_WS = " \t"
+
+
+def _seq_eof_payload_complete(record: str) -> bool:
+    """True when an unchanged RFC 7464 EOF record is independently known
+    complete: a self-delimiting JSON value, or a number already closed by
+    JSON whitespace. A bare number flush against EOF may be clipped and a
+    malformed or partial value is ambiguous, so both stay unterminated.
+    ``NaN``/``Infinity``/``-Infinity`` are not JSON texts — the NDJSON
+    parser rejects them, so the probe does too and they stay ambiguous."""
+    payload = record[1:] if record.startswith("\x1e") else record
+    payload = payload.lstrip(_SEQ_JSON_WS)
+    try:
+        value, end = _SEQ_JSON_DECODER.raw_decode(payload)
+    except (ValueError, RecursionError):
+        # a payload nested past the interpreter limit is ambiguous too —
+        # treat it like any other unparseable tail, never crash.
+        return False
+    if payload[end:].strip(_SEQ_JSON_WS):
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return True
+    return end < len(payload)
+
+
 def _compress_context_impl(
     context: str,
     query: str | Iterable[str],
@@ -16411,11 +16441,27 @@ def _compress_context_impl(
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
-    if not fail_open and result_text.rsplit("\n", 1)[-1].startswith("\x1e"):
+    last_line = result_text.rsplit("\n", 1)[-1]
+    if not fail_open and last_line.startswith("\x1e"):
         # RFC 7464 terminates every JSON text sequence record with LF,
         # including the last retained one; line rendering drops it, and
         # `jq --seq` would read a final top-level number as truncated.
-        result_text += "\n"
+        # Only synthesize a terminator the caller actually had: when the
+        # source stream itself ended mid-record, appending LF would turn a
+        # clipped value into an apparently complete one. That hazard covers
+        # every ambiguous EOF payload — a bare number flush against EOF, a
+        # decimal clipped after the point, or a partial object, string or
+        # literal — while a self-delimiting value or a whitespace-terminated
+        # number is provably complete and keeps its LF.
+        if caller_text.endswith(("\n", "\r")):
+            result_text += "\n"
+        else:
+            # rfind yields the same trailing record as a suffix regex in
+            # linear time; the regex rescanned long non-final lines
+            # quadratically.
+            caller_tail = caller_text[max(caller_text.rfind("\r"), caller_text.rfind("\n")) + 1 :]
+            if last_line != caller_tail or _seq_eof_payload_complete(caller_tail):
+                result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.
