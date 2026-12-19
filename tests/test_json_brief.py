@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
+import tameru.folding as folding_module
 from tameru.compress_context import brief_context
 from tameru.folding import json_brief
 
@@ -123,3 +125,18 @@ def test_brief_refuses_loss_prone_numbers_and_duplicate_fields():
     out = json_brief(text, budget_chars=600)
     assert out is not None and len(out) < len(text)
     assert json.loads(out)["_head"][0]["value"] == 7.5
+
+
+def test_brief_declines_when_parsed_json_cannot_be_reencoded(monkeypatch):
+    rows = json.dumps([{"id": i, "payload": {"a": i}} for i in range(30)])
+    real_loads = json.loads
+    real_dumps = json.dumps
+
+    def dumps(value, *args, **kwargs):
+        if isinstance(value, dict) and "payload" in value:
+            raise RecursionError("encoding depth exceeded")
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(folding_module, "json", SimpleNamespace(loads=real_loads, dumps=dumps))
+    assert json_brief(rows, budget_chars=500) is None
+    assert len(brief_context(rows, budget_chars=500)) <= 500
