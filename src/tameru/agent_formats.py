@@ -1319,6 +1319,16 @@ _GREP_UNBOUND_RANGE_RE = re.compile(
     r"(?![\s\d,;!?\)\]\"\'`]|$|\.(?=\s|$))"
     r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10})(?=[^\W\d])"
 )
+# Grouped rows accept wider digit runs than the bounded query patterns,
+# so ``src/big.py:10000000000``, ``lines 10000000000`` or ``L10000000000``
+# names a real row the parsers above cannot bind. Like the unparsed
+# guards, that shape must decline rather than degrade to filename or
+# content selection that silently drops the requested row.
+_GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}(?!\w)"
+    r"|(?i:\blines?\s+\d{11,})(?!\w)"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$))"
+)
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
@@ -1740,8 +1750,10 @@ def adapt_grep_lines(
                 )
                 for start, end in unbound_spans
             )
-    if _GREP_DANGLING_LINE_REF_RE.search(reference_query_text) or _GREP_UNBOUND_RANGE_RE.search(
-        reference_query_text
+    if (
+        _GREP_DANGLING_LINE_REF_RE.search(reference_query_text)
+        or _GREP_UNBOUND_RANGE_RE.search(reference_query_text)
+        or _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text)
     ):
         # The query carries line-reference syntax that no pattern could
         # bind: declining is safer than letting a filename hit keep only
