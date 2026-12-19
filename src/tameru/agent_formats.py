@@ -1362,6 +1362,12 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"|\d{1,10}:\d+[^\W\d]"
     r"|\d{1,10}:\d+\.\d"
     r"|\d{1,10}:(?!\d)"
+    # The same ``:column`` guard after a bound range: ``:3-8:``, ``:3-8::``,
+    # ``:3-8:to`` and ``:3-8:-`` leave a colon whose column never arrives or
+    # is not numeric, so the parser's optional column group skips it and the
+    # range binds while the tail stays behind as content. A digit after the
+    # colon is the only valid column start, so ``(?!\d)`` is the whole test.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:(?!\d)"
     # ``:column`` must end the numeric spec: ANY range separator or a
     # second colon after it is malformed — ``:101:3-``, ``:101:3--5``,
     # ``:101:3~`` and ``:101:3 to`` are the same incomplete-shape class
