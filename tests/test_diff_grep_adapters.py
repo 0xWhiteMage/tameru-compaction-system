@@ -2913,3 +2913,117 @@ def test_repeated_path_mentions_do_not_multiply_claimed_scan():
     double = genexpr_events(360)
     assert single > 0
     assert double <= single * 3
+
+
+def test_glued_over_width_line_refs_preserve_input_end_to_end():
+    # An over-width digit run followed by a glued word character used to
+    # slip every guard: the ``(?!\w)`` boundary rejected the over-width
+    # match while the bounded parsers backtracked onto the lower
+    # endpoint, so ``lines 100-10000000000x`` extracted only row 100.
+    # The over-width guard now fires on any follower — a digit run this
+    # wide can never bind, so the whole reference must decline.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py lines 100-10000000000x",
+        "src/auth.py lines 8-10000000000x",
+        "src/auth.py L8-10000000000x",
+        "src/auth.py:8-10000000000x",
+        "src/auth.py lines 10000000000x",
+        "src/auth.py L10000000000x",
+        "src/auth.py:10000000000x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Clean over-width spellings still decline, and a normal range binds.
+    for query in (
+        "src/auth.py lines 100-10000000000",
+        "src/auth.py:8-10000000000",
+        "src/auth.py L8-10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+    res = compress_context(rows, "src/auth.py:8-10", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+    assert "alpha beta row 10" in res.compressed_text
+
+
+def test_terminal_dot_line_refs_bind_or_decline_end_to_end():
+    # ``L110.`` is a line request followed by sentence punctuation: the
+    # token parser now accepts ``.`` before whitespace/end — the same
+    # boundary the range guards already treated as valid — so it binds
+    # row 110 instead of falling through to generic scoring. ``L110.x``
+    # keeps the dot glued to a word, which reads as a filename-shaped
+    # token (``L100.py``) rather than a line reference, so it neither
+    # binds nor declines; ``L8-L10.x`` is range-shaped with an invalid
+    # endpoint boundary and still declines through the range guard.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in ("src/auth.py L110.", "src/auth.py L8-L10."):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+    res = compress_context(rows, "src/auth.py L110.", ccr=False, citations=False)
+    assert "alpha beta row 110" in res.compressed_text
+    assert "alpha beta row 109" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py L8-L10.x", ccr=False, citations=False)
+    assert res.compressed_text == rows
+
+
+def test_path_range_l_endpoint_binds_or_declines_end_to_end():
+    # The path grammar accepts the same optional ``L`` range endpoint the
+    # ``lines``/``L`` token grammars already did: ``src/auth.py:8-L10``
+    # binds rows 8-10. A dangling ``-L``, a glued follower, or a decimal
+    # tail still declines through the malformed-range guard.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    res = compress_context(rows, "src/auth.py:8-L10", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in (8, 9, 10):
+        assert f"alpha beta row {n}" in res.compressed_text
+    assert "alpha beta row 7" not in res.compressed_text
+    assert "alpha beta row 11" not in res.compressed_text
+    for query in (
+        "src/auth.py:8-L",
+        "src/auth.py:8-L10x",
+        "src/auth.py:8-L10.5",
+        "src/auth.py:8-l10",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def test_descending_line_ranges_preserve_input_end_to_end():
+    # A descending range cannot bind any row: ``first > last`` used to be
+    # silently dropped by ``add_line_ref``/the unbound scan, degrading to
+    # a filename/content extract. Every spelling now declines preserve.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:8-3",
+        "src/auth.py:8-L3",
+        "src/auth.py lines 8-3",
+        "src/auth.py lines 8 to 3",
+        "src/auth.py L8-3",
+        "src/auth.py L8 - 3",
+        "src/auth.py L8-L3",
+        "lines 8-3",
+        "L8-3",
+        "lines 8 to 3",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Ascending and equal-endpoint ranges still bind.
+    for query in ("src/auth.py:8-10", "src/auth.py:8-8", "src/auth.py L8-L10"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows

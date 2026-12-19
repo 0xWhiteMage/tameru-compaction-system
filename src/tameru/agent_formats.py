@@ -1285,7 +1285,7 @@ _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 _GREP_LINE_REF_CAP = 128
 _GREP_PATH_LINE_REF_RE = re.compile(
     r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]+?):"
-    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
+    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*L?(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
@@ -1328,12 +1328,12 @@ _GREP_UNBOUND_RANGE_RE = re.compile(
 # unparsed guards, that shape must decline rather than degrade to
 # filename or content selection that silently drops the requested row.
 _GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
-    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}(?!\w)"
-    r"|(?i:\blines?\s+\d{11,})(?!\w)"
-    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\s|$|[,;!?\)\]\"\'`]|\.(?=\s|$)|[-–—])"
-    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}(?!\w)"
-    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})(?!\w)"
-    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}(?!\w)"
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}"
+    r"|(?i:\blines?\s+\d{11,})"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\D|$)"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})"
+    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}"
 )
 # A path-bound reference whose line spec is malformed must decline like
 # the unparsed guards above: ``_GREP_PATH_LINE_REF_RE`` either binds a
@@ -1350,10 +1350,10 @@ _GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
     r"-\d"
     r"|\d+\.\d"
     r"|\d+[^\W\d]"
-    r"|\d{1,10}\s*[-–—]\s*(?!\d)"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}[^\W\d]"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\.\d"
-    r"|\d{1,10}\s*[-–—]\s*\d{1,10}\s*[-–—]"
+    r"|\d{1,10}\s*[-–—]\s*(?!L?\d)"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\.\d"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—]"
     r"|\d{1,10}:\d+[^\W\d]"
     r"|\d{1,10}:\d+\.\d"
     r"|\d{1,10}:(?!\d)"
