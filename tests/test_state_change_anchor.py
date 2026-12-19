@@ -96,6 +96,17 @@ def test_state_change_anchor_rejects_repeated_healthy_degraded_states():
     assert not any("svc-" in line for line in _state_change_lines(text.split("\n"), 8))
 
 
+def test_state_change_anchor_oversized_summary_count_does_not_crash():
+    big = "1" * 5000
+    lines = _filler_lines(45)
+    lines.append(f"2026-10-18 09:00:45 INFO health: summary {big}/2 degraded")
+    lines.extend(_filler_lines(8, start=46))
+    result = _run_compress("\n".join(lines))
+    assert not result.fail_open
+    assert big in result.compressed_text
+    assert "degraded" in result.compressed_text
+
+
 def test_state_change_anchor_rejects_more_than_two_matches():
     lines = _filler_lines(45)
     lines.append("2026-10-18 09:00:45 INFO sync: shard s1 marked degraded")

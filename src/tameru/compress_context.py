@@ -40,6 +40,7 @@ from .agent_formats import (
     is_numbered_code,
     is_diagnostic_line,
     is_kubectl_status_line,
+    malformed_numeric_agent_row,
     preprocess_test_output,
     rejects_table,
     _env_is_sensitive,
@@ -6663,6 +6664,7 @@ def preprocess_flat_records(text: str, query: str) -> str:
     return "\n".join(kept)
 
 
+_OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x18\x1a]*(?:\x07|\x1b\\|[\x18\x1a])"
 )
@@ -13286,8 +13288,8 @@ def _state_summary_lines(lines: list[str], max_regions: int) -> list[str]:
 
         matched = False
         for m in _STATE_SUMMARY_RE.finditer(line):
-            numerator = int(re.match(r"\d+", line[m.start():]).group())
-            if numerator > 0:
+            numerator = re.match(r"\d+", line[m.start():]).group()
+            if numerator.lstrip("0"):
                 matched = True
                 break
         if matched:
@@ -15663,17 +15665,83 @@ def _compress_context_impl(
     no_table = content_hint in _NO_TABLE_HINTS
     recursion_markers = _marker_tuple(recursion_markers)  # a generator is read once
     artifact_markers = _marker_tuple(artifact_markers, "artifact_markers")
-    query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
-        ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
-        budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
-        citations=citations, content_hint=content_hint, degraded_view=degraded_view,
-        derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
-        limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
-        pin_recent=pin_recent, prose_brief=prose_brief, query=query,
-        recursion_markers=recursion_markers, artifact_markers=artifact_markers,
-        reorder_best=reorder_best, semantic_tier=semantic_tier,
-        strategy=strategy,
+    unwrapped_payload = unwrap_tool_payload(caller_text).inner
+    # Caller-declared artifact markers (a host's own compression banners) join
+    # the noise screen with the same sparse-strip / dominant-no-op treatment as
+    # the engine's spans. An internal sample screens every marker EXCEPT the
+    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
+    declared_markers = tuple(
+        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
+    )  # ANSI-stripped like the lines they must match: a colorized banner is
+    # still a banner.
+    declared_res = tuple(
+        re.compile(
+            _ARTIFACT_NOISE_LEAD + re.escape(m)
+            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
+        )
+        for m in declared_markers
     )
+    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
+    noise_tokens = (
+        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
+    ) + declared_markers
+    malformed_numeric_allowed = set()
+    if content_hint in (None, "grep"):
+        malformed_numeric_allowed.add("grep")
+    if content_hint in (None, "test"):
+        malformed_numeric_allowed.update(("docker_build", "maven", "vmstat"))
+    malformed_scan_chars = (limits or IndustrialLimits()).max_input_chars
+    malformed_numeric_reason = None
+    malformed_sources = [caller_text]
+    if unwrapped_payload != caller_text:
+        malformed_sources.append(unwrapped_payload)
+    allowed_numeric_kinds = frozenset(malformed_numeric_allowed)
+    for malformed_source in malformed_sources:
+        if not malformed_numeric_allowed or len(malformed_source) > malformed_scan_chars:
+            continue
+        ansi_source = (
+            strip_ansi(malformed_source)
+            if "\x1b" in malformed_source
+            else malformed_source
+        )
+        if _OVERLONG_DECIMAL_RE.search(ansi_source) is None:
+            continue
+        # A scan of only the raw input is not the scan format detection makes:
+        # adapters see ANSI-free text, with sparse artifact-marker lines
+        # removed. Check those same bounded views while the caller original
+        # remains the text any fail-open result returns.
+        numeric_views = [ansi_source]
+        cleaned_numeric_view = _strip_artifact_noise(ansi_source, noise_res)
+        if cleaned_numeric_view != ansi_source:
+            numeric_views.append(cleaned_numeric_view)
+        for numeric_view in numeric_views:
+            malformed_numeric_reason = malformed_numeric_agent_row(
+                numeric_view,
+                allowed_numeric_kinds,
+            )
+            if malformed_numeric_reason is not None:
+                break
+        if malformed_numeric_reason is not None:
+            break
+    if malformed_numeric_reason is not None:
+        # Exact fail-open needs no objective, and must not pay for or reuse the
+        # recursive error-anchor probes ordinary resolution can run.
+        query_as_given = query
+        derived_terms = []
+        anchor_lines = []
+        chosen_probe = None
+    else:
+        query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
+            ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
+            budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
+            citations=citations, content_hint=content_hint, degraded_view=degraded_view,
+            derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
+            limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
+            pin_recent=pin_recent, prose_brief=prose_brief, query=query,
+            recursion_markers=recursion_markers, artifact_markers=artifact_markers,
+            reorder_best=reorder_best, semantic_tier=semantic_tier,
+            strategy=strategy,
+        )
     # 1.10.0: the caller's own words, as the confidence basis reads them (before anchors or derived terms), and the
     # query cut to the terms the text contains when it has many (a tool call plus a long user message).
     caller_query = "" if _is_filler_query(query_as_given) else (query_as_given or "")
@@ -15688,10 +15756,14 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    reused_result = _reuse_probe_or_none(
-        anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
-        ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
-        query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+    reused_result = (
+        None
+        if malformed_numeric_reason is not None
+        else _reuse_probe_or_none(
+            anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
+            ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
+            query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+        )
     )
     if reused_result is not None:
         return reused_result
@@ -15707,7 +15779,6 @@ def _compress_context_impl(
     # Recursion and secret screens also judge the unwrapped payload: inside a
     # JSON tool envelope a marker can hide behind a ``[`` escape and a
     # line-start credential behind a ``\n`` escape.
-    unwrapped_payload = unwrap_tool_payload(caller_text).inner
     _static_markers = tuple(m for m in _RECURSION_MARKERS_STRICT if not m.startswith("[CC-Retrieve"))
     now = time.time()
 
@@ -15783,25 +15854,6 @@ def _compress_context_impl(
     # archive it — so the strip is applied to the working text below, not
     # rebound here.
     artifact_contaminated = False
-    # Caller-declared artifact markers (a host's own compression banners) join
-    # the noise screen with the same sparse-strip / dominant-no-op treatment as
-    # the engine's spans. An internal sample screens every marker EXCEPT the
-    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
-    declared_markers = tuple(
-        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
-    )  # ANSI-stripped like the lines they must match: a colorized banner is
-    # still a banner.
-    declared_res = tuple(
-        re.compile(
-            _ARTIFACT_NOISE_LEAD + re.escape(m)
-            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
-        )
-        for m in declared_markers
-    )
-    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
-    noise_tokens = (
-        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
-    ) + declared_markers
     # The token gate judges the ANSI-stripped text too when escapes are present:
     # a color change inside the marker would otherwise hide it from the scan
     # that itself strips ANSI per line.
@@ -15934,7 +15986,13 @@ def _compress_context_impl(
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
         no_table=no_table, query=query,
     )
-    if industrial.hard_fail_open:
+    if industrial.hard_fail_open or malformed_numeric_reason is not None:
+        if malformed_numeric_reason is not None:
+            industrial = replace(
+                industrial,
+                hard_fail_open=True,
+                reason=malformed_numeric_reason,
+            )
         return _preflight_fail_open_result(
             budget_ratio=budget_ratio, caller_text=caller_text, citations=citations,
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,
