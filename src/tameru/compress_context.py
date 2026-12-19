@@ -7926,7 +7926,16 @@ _ASSERTION_NOUNOBJ_COPULA_RE = re.compile(
 _ASSERTION_NOUNOBJ_PREP_RE = re.compile(
     r"(?i)\b(?:" + _ASSERTION_PREP_WORD_ALT + r")\b"
 )
-_ASSERTION_NOUNOBJ_OPERAND_RE = re.compile(r"[A-Za-z][\w-]*[ \t]+")
+# An operand is a word plus its unit boundary: trailing whitespace as
+# before, clause-internal punctuation, or the slot end. Without the
+# latter two the determined phrase's last word fell through to the
+# bare-word predicate check, so ``the string`` read ``string`` as an
+# ``-ing`` verb and declined ordinary determined objects.
+_ASSERTION_NOUNOBJ_OPERAND_RE = re.compile(
+    r"[A-Za-z][\w-]*(?:[ \t]+|(?=["
+    + re.escape(_ASSERTION_POST_VERB_PUNCT)
+    + "])|$)"
+)
 _ASSERTION_NOUNOBJ_WORD_RE = re.compile(r"[A-Za-z][\w-]*")
 _ASSERTION_NOUNOBJ_WS_RE = re.compile(r"[ \t]+")
 _ASSERTION_NOUNOBJ_PUNCT_RE = re.compile(
