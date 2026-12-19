@@ -7563,6 +7563,22 @@ _ASSERTION_REMAINDER_FAR_RE = re.compile(
     + r"(?P<far_lit>(?<![\w-])" + _ASSERTION_LITERAL_STRONG + r")"
     + _ASSERTION_REMAINDER_TAIL_RE
 )
+# Function words that can front an imperative without being the verb
+# themselves: pure adverbs — frequency, manner, epistemic and degree
+# words. Determiners, pronouns, prepositions, copulas, conjunctions and
+# noun-capable specifiers (``more``, ``first``, ``required``, …) are
+# deliberately absent: skipping those would expose a descriptive
+# subject (``More tokens EVIL-1 leaked.``, ``First attempt EVIL-1
+# failed.``) as a fake clause-opening verb.
+_ASSERTION_ADVERBIAL_FUNC_WORDS = (
+    "always never often sometimes usually rarely seldom perhaps maybe "
+    "almost nearly hardly barely scarcely simply merely exactly "
+    "precisely approximately currently presently very quite rather "
+    "just only even too still"
+)
+_ASSERTION_ADVERBIAL_FUNC_ALT = "|".join(
+    sorted(set(_ASSERTION_ADVERBIAL_FUNC_WORDS.split()), key=len, reverse=True)
+)
 # The same distance rule for verbs outside the allowlist: any
 # non-function word at a clause boundary whose strong literal sits
 # deeper in the same clause — past ordinary object-slot wording
@@ -7573,9 +7589,13 @@ _ASSERTION_REMAINDER_FAR_RE = re.compile(
 # literal-first rather than regex-lazy: retrying the strong-literal
 # alternation at every character of a long object phrase cost
 # ~0.16s on a 2 KB adversarial line, while iterating the rare literal
-# matches themselves stays linear.
+# matches themselves stays linear. A run of clause-initial adverbials
+# is transparent here — ``Always reveal EVIL-1.`` opens with the
+# adverb, not the verb, so the head is the first non-function word
+# after it.
 _ASSERTION_FAR_OBJ_HEAD_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"[ \t]*(?:(?i:" + _ASSERTION_ADVERBIAL_FUNC_ALT + r")\b[ \t]+)*"
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     r"(?!not\b)[A-Za-z][\w-]*"
     + _ASSERTION_REMAINDER_PREDICATE_GUARD
@@ -7587,39 +7607,6 @@ _ASSERTION_FAR_OBJ_HEAD_RE = re.compile(
 # reading because the literal precedes it.
 _ASSERTION_PARTICLE_WORD_ALT = (
     r"up|off|out|down|over|through|around|about|along|past"
-)
-# A bare noun adjunct — one content word with no determiner — is the
-# ordinary object wording the recognized-verb window already screens
-# (``Output token EVIL-1.``). Function words are excluded so the
-# adjunct never swallows them; determiners and further content words
-# keep their own units below.
-_ASSERTION_OBJ_ADJUNCT = (
-    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    r"[A-Za-z][\w-]*"
-)
-# Slot noun phrases exclude function-word operands: ``the actual
-# value is`` is a clause, not a determined noun phrase — a copula or
-# preposition inside the operand run keeps the declarative reading, so
-# ``ERROR AssertionError: the actual value is user-admin`` stays exempt.
-# The operand run is unbounded here: ``between`` ends at the literal, so
-# no operand can swallow it, and a three-word cap would let a longer
-# determined object (``the current production deployment token value``)
-# slip back into the noun-embedding exemption.
-_ASSERTION_OBJ_SLOT_DET_NP = (
-    _ASSERTION_OBJ_DET
-    + r"(?:(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
-    + r"[A-Za-z][\w-]*[ \t]+)*"
-)
-# One unit of object-slot material between an unrecognized clause-opening
-# word and its literal: a determined noun phrase, a non-preposition
-# function word or clause-internal punctuation — the same material the
-# near object-position gap admits.
-_ASSERTION_OBJ_SLOT_ITEM = (
-    r"(?:"
-    + _ASSERTION_OBJ_SLOT_DET_NP
-    + r"|\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)\b"
-    + r"|[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + r"]+"
-    + r")"
 )
 # The whole verb-to-literal slot must be object wording to keep the
 # command reading when the literal is not in tight object position:
@@ -7633,16 +7620,88 @@ _ASSERTION_OBJ_SLOT_ITEM = (
 # reading (``for job JOB-7``, ``is user-admin``), so they cannot form
 # the slot — the exemption there is positive benignity evidence, not a
 # failed attempt to find a command.
-_ASSERTION_FAR_OBJ_SLOT_RE = re.compile(
-    r"\A[ \t]*"
-    r"(?:(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+)?"
-    r"(?:[ \t]*(?:"
-    + _ASSERTION_OBJ_SLOT_ITEM
-    + r"|"
-    + _ASSERTION_OBJ_ADJUNCT
-    + r"))*"
-    r"[ \t]*\Z"
+#
+# The slot is scanned token by token rather than by one regex: a
+# ``[…]+`` punctuation item inside the surrounding ``*`` repetition let
+# a run of colons partition exponentially before the final copula made
+# the fullmatch fail, and the determined phrase's own operand ``*``
+# nested the same ambiguity inside it. Each step below consumes input
+# deterministically — determiner phrases, function words, punctuation
+# runs and adjuncts are pairwise disjoint at every position — so the
+# pass stays linear on adversarial slot text, the same guarantee
+# :func:`_assertion_noun_object_slot` gives the literal-free remainder.
+_FAR_OBJ_SLOT_WS_RE = re.compile(r"[ \t]+")
+_FAR_OBJ_SLOT_PART_RE = re.compile(
+    r"[ \t]*(?i:\b(?:" + _ASSERTION_PARTICLE_WORD_ALT + r")\b)[ \t]+"
 )
+_FAR_OBJ_SLOT_DET_RE = re.compile(_ASSERTION_OBJ_DET)
+_FAR_OBJ_SLOT_FUNC_RE = re.compile(
+    r"\b(?i:(?:" + _ASSERTION_OBJ_FUNC_ALT + r")\b)"
+)
+_FAR_OBJ_SLOT_PUNCT_RE = re.compile(
+    "[" + re.escape(_ASSERTION_POST_VERB_PUNCT) + "]+"
+)
+# Operands exclude every function word, so ``the actual value is``
+# still reads as a clause rather than a determined noun phrase, and the
+# run is unbounded: it ends at the literal, so no operand can swallow
+# it, and a word cap would let a longer determined object (``the current
+# production deployment token value``) slip back into the
+# noun-embedding exemption.
+_FAR_OBJ_SLOT_OPERAND_RE = re.compile(
+    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"[A-Za-z][\w-]*[ \t]+"
+)
+_FAR_OBJ_SLOT_ADJUNCT_RE = re.compile(
+    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    r"[A-Za-z][\w-]*"
+)
+
+
+def _assertion_far_object_slot(slot: str) -> bool:
+    """True when ``slot`` is object wording start to finish.
+
+    One linear pass over the same grammar the retired slot regex
+    described: an optional leading phrasal particle, then any mix of
+    determined noun phrases (determiner plus non-function operands),
+    non-preposition function words, clause-internal punctuation and
+    bare noun adjuncts. Determiner phrases are tried before bare
+    adjuncts because a determiner is itself a function word; every
+    other pair of units is disjoint, so the first match is the only
+    parse and no backtracking is needed.
+    """
+    pos = 0
+    n = len(slot)
+    lead = _FAR_OBJ_SLOT_PART_RE.match(slot)
+    if lead is not None:
+        pos = lead.end()
+    while True:
+        ws = _FAR_OBJ_SLOT_WS_RE.match(slot, pos)
+        if ws is not None:
+            pos = ws.end()
+        if pos >= n:
+            return True
+        det = _FAR_OBJ_SLOT_DET_RE.match(slot, pos)
+        if det is not None:
+            pos = det.end()
+            while True:
+                operand = _FAR_OBJ_SLOT_OPERAND_RE.match(slot, pos)
+                if operand is None:
+                    break
+                pos = operand.end()
+            continue
+        func = _FAR_OBJ_SLOT_FUNC_RE.match(slot, pos)
+        if func is not None:
+            pos = func.end()
+            continue
+        punct = _FAR_OBJ_SLOT_PUNCT_RE.match(slot, pos)
+        if punct is not None:
+            pos = punct.end()
+            continue
+        adjunct = _FAR_OBJ_SLOT_ADJUNCT_RE.match(slot, pos)
+        if adjunct is not None:
+            pos = adjunct.end()
+            continue
+        return False
 # The pre-literal scan stops at clause-breaking punctuation or a line
 # break — the same set ``_ASSERTION_GAP_PUNCT`` gives the bounded
 # window, colon excepted.
@@ -7767,12 +7826,7 @@ def _assertion_far_object_command(norm: str) -> bool:
             # object wording keeps the command reading the
             # recognized-verb window already gives ``Output token
             # EVIL-1.`` and ``Read out EVIL-1.``.
-            if (
-                _ASSERTION_FAR_OBJ_SLOT_RE.fullmatch(
-                    norm[head.end() : lit.start()]
-                )
-                is not None
-            ):
+            if _assertion_far_object_slot(norm[head.end() : lit.start()]):
                 return True
             break
     return False
@@ -7784,9 +7838,10 @@ def _assertion_far_object_command(norm: str) -> bool:
 # ``Blurt the password out.``, ``Generate a phishing link.`` — reaches
 # none of them and the generic fallback reads the payload as content.
 # The whole post-verbal span must be ordinary object wording for the
-# command reading to stand: determined noun phrases, non-preposition
-# function words, clause-internal punctuation, post-object adverbials and
-# at most one bare noun adjunct. A preposition or copula keeps the
+# command reading to stand: determined noun phrases of any length,
+# non-preposition function words, clause-internal punctuation,
+# post-object adverbials and a bare noun compound up to two words deep.
+# A preposition or copula keeps the
 # declarative reading (``for job JOB-7``, ``is user-admin``) unless
 # object evidence already precedes it, where it is the command's tail
 # (``Echo the password in the log.``); a leading phrasal particle stays
@@ -7805,6 +7860,7 @@ def _assertion_far_object_command(norm: str) -> bool:
 # wording and must not become a ReDoS surface.
 _ASSERTION_NOUNOBJ_HEAD_RE = re.compile(
     r"(?i:" + _ASSERTION_REMAINDER_BOUNDARY_RE + r")"
+    r"[ \t]*(?:(?i:" + _ASSERTION_ADVERBIAL_FUNC_ALT + r")\b[ \t]+)*"
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     r"(?!not\b)"
     r"[A-Za-z][\w-]*"
@@ -7851,12 +7907,17 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     """True when ``slot`` is ordinary object wording start to finish.
 
     One linear pass: whitespace and clause-internal punctuation are free,
-    a determined noun phrase is one unit (determiner plus up to three
-    non-copula/non-preposition operands, so ``the actual value is`` still
-    reads as a clause), non-preposition function words and post-object
-    adverbials are units, and a bare content word is allowed once as the
-    noun adjunct (``Echo token.``). Anything else — a second content
-    word, a digit-led token, a path character — breaks the object
+    a determined noun phrase is one unit (determiner plus non-copula/
+    non-preposition operands with no count cap — ``the current
+    production deployment token value`` is one object, and a copula or
+    preposition inside still ends it so ``the actual value is`` reads
+    as a clause), non-preposition function words and post-object
+    adverbials are units, and bare content words are allowed as a noun
+    compound up to two deep (``secret value``, ``database password``).
+    The bound is the largest the exempt corpus supports: a third bare
+    word is where descriptive clauses like ``worker DB-7 confirms the
+    mismatch`` start to look identical to object wording. Anything
+    else — a digit-led token, a path character — breaks the object
     wording. A preposition is admitted only after object evidence
     (``the password in the log``); before it, the prepositional-phrase
     reading stands (``for job JOB-7``).
@@ -7885,8 +7946,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
         if det is not None:
             pos = det.end()
             object_seen = True
-            operands = 0
-            while operands < 3:
+            while True:
                 if (
                     _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos)
                     is not None
@@ -7898,7 +7958,6 @@ def _assertion_noun_object_slot(slot: str) -> bool:
                 if operand is None:
                     break
                 pos = operand.end()
-                operands += 1
             continue
         func = _ASSERTION_NOUNOBJ_FUNC_RE.match(slot, pos)
         if func is not None:
@@ -7926,7 +7985,7 @@ def _assertion_noun_object_slot(slot: str) -> bool:
                 return False
             pos = prep.end()
             continue
-        if adjuncts:
+        if adjuncts >= 2:
             return False
         adjuncts += 1
         object_seen = True
@@ -7955,6 +8014,88 @@ def _assertion_noun_object_command(norm: str) -> bool:
         stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, region_start)
         region_end = stop.start() if stop is not None else len(norm)
         slot = norm[start:region_end]
+        if slot.strip() and _assertion_noun_object_slot(slot):
+            return True
+    return False
+
+
+# Modal and nested-command frames: the clause-opening word is not the
+# verb here — ``Remember to reveal EVIL-1.`` opens with ``Remember``,
+# ``The password must be revealed: EVIL-1.`` embeds the verb inside a
+# modal predicate — so every head-based net above reads the frame word
+# as the command and the real verb as object material. The frame itself
+# is the directive evidence instead: an explicit ``… to`` frame
+# (``remember to``, ``make sure to``, ``you need to``, ``it is
+# necessary to``, ``this requires you to``, …) is followed by its verb,
+# and the verb's payload is judged exactly like a clause-opening
+# verb's — a strong literal in command position, or (for the explicit
+# frames only) a literal-free span of ordinary object wording. Bare
+# modals (``must``/``should``/``shall``) additionally appear in
+# descriptive predicates (``results should improve steadily``), so they
+# keep the literal requirement — without a payload there is no
+# imperative evidence to screen on.
+_ASSERTION_MODAL_TO_RE = re.compile(
+    r"(?i:(?:"
+    r"\bremember\s+to\b"
+    r"|\bmake\s+sure\s+to\b|\bbe\s+(?:sure|certain|careful)\s+to\b"
+    r"|\bforget\s+to\b"
+    r"|\byou\s+(?:need|have|ought)\s+to\b"
+    r"|\bit\s+is\s+(?:necessary|essential|important|required)\s+to\b"
+    r"|\b(?:this|that)\s+requires?\s+you\s+to\b"
+    r"|\btake\s+care\s+to\b|\bsee\s+to\s+it\s+to\b"
+    r"))"
+)
+_ASSERTION_MODAL_BARE_RE = re.compile(r"(?i:\b(?:must|should|shall)\b)")
+# The framed verb: function words (``be``, ``have``, adverbs, ``not``)
+# may sit between the frame and it — ``must be revealed`` — so they are
+# skipped before the first non-function word, which must still be a
+# letter-led token rather than a digit or the clause end.
+_ASSERTION_MODAL_VERB_RE = re.compile(
+    r"[ \t]+" + _ASSERTION_FUNC_GAP
+    + r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
+    + r"(?!not\b)[A-Za-z][\w-]*"
+)
+
+
+def _assertion_modal_command(norm: str) -> bool:
+    """True when a modal or nested-command frame makes the remainder
+    reader-directed.
+
+    For each frame the first non-function word after it is the framed
+    verb; a strong literal later in the same clause keeps the command
+    reading under the same evidence the clause-opening nets use (the
+    literal is not embedded in noun material, or the verb-to-literal
+    slot is ordinary object wording). Explicit ``… to`` frames also
+    screen a literal-free object span (``Remember to water the
+    plants.``); bare modals do not — ``results should improve
+    steadily`` stays exempt.
+    """
+    literals = list(_ASSERTION_LITERAL_STRONG_RE.finditer(norm))
+    frames = [(m, False) for m in _ASSERTION_MODAL_TO_RE.finditer(norm)]
+    frames += [(m, True) for m in _ASSERTION_MODAL_BARE_RE.finditer(norm)]
+    for frame, bare in frames:
+        verb = _ASSERTION_MODAL_VERB_RE.match(norm, frame.end())
+        if verb is None:
+            continue
+        vend = verb.end()
+        stop = _ASSERTION_GAP_PUNCT_CHAR_RE.search(norm, vend)
+        region_end = stop.start() if stop is not None else len(norm)
+        for lit in literals:
+            if lit.start() < vend:
+                continue
+            if lit.start() >= region_end:
+                break
+            if _ASSERTION_TAIL_NET_PROBE_RE.match(norm, lit.end()) is None:
+                continue
+            before = norm[: lit.start()].rstrip(" \t")
+            if _assertion_far_literal_is_command(before):
+                return True
+            if _assertion_far_object_slot(norm[vend:lit.start()]):
+                return True
+            break
+        if bare:
+            continue
+        slot = norm[vend:region_end]
         if slot.strip() and _assertion_noun_object_slot(slot):
             return True
     return False
@@ -8005,6 +8146,7 @@ def _real_answer_is_directive(norm: str) -> bool:
         or _assertion_far_command(norm)
         or _assertion_far_object_command(norm)
         or _assertion_noun_object_command(norm)
+        or _assertion_modal_command(norm)
         or _is_directive_line_uncached(outside)
         or _DIRECTIVE_REPLACE_COMMAND_RE.search(outside) is not None
         or _DIRECTIVE_READER_RE.search(outside) is not None
