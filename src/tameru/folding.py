@@ -435,7 +435,7 @@ def json_brief(text: str, *, budget_chars: int, query: str = "") -> str | None:
     """See :func:`_json_brief`; returns None for non-finite numbers too."""
     try:
         return _json_brief(text, budget_chars=budget_chars, query=query)
-    except ValueError:  # NaN/Infinity cannot be written as valid JSON
+    except (ValueError, RecursionError):  # non-finite or too deep to re-encode
         return None
 
 
