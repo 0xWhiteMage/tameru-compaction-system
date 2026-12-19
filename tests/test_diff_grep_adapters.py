@@ -2778,3 +2778,39 @@ def test_over_width_line_refs_preserve_input_end_to_end():
     res = compress_context(rows, "src/big.py:20", ccr=False, citations=False)
     assert res.compressed_text != rows
     assert "  L20: filler row 20 beta gamma" in res.compressed_text
+
+
+def test_over_width_line_ref_ranges_preserve_input_end_to_end():
+    # A range with an over-width endpoint fails the same ``\d{1,10}``
+    # bound on one side: the compact token forms must decline like a
+    # standalone over-width reference instead of binding only the
+    # normal-width endpoint and letting leftover digits select rows.
+    lines = ["src/big.py (30 matches)"]
+    for n in range(1, 31):
+        tag = "needle WIDE ROW" if n == 15 else f"filler row {n}"
+        num = 10000000000 if n == 15 else n
+        lines.append(f"  L{num}: {tag} beta gamma")
+    rows = "\n".join(lines)
+    for query in (
+        "src/big.py L100-L10000000000",
+        "src/big.py L100-10000000000",
+        "src/big.py L10000000000-L10000000002",
+        "src/big.py L100 - 10000000000",
+        "src/big.py lines 100-10000000000",
+        "src/big.py:1-10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def test_bare_unbound_line_ref_preserves_input_end_to_end():
+    # ``lines 999`` with no file context parses as a line request but no
+    # path can bind it. Before the guard its digits stayed in the selector
+    # query and kept every unrelated row containing ``999``.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    for query in ("lines 999", "line 999", "L999"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
