@@ -7511,6 +7511,22 @@ _ASSERTION_BOUNDARY_NONSTART_RE = (
     # a command. The ambiguous word-char case is a consuming alternative
     # of its own below, not a boundary plus a shared payload.
     r"|(?:^|(?<=[^\w \t])|(?<=\d))[ \t]*\b(?:and|or|nor)\b[,\s]+"
+    # An expected value fused to a following imperative is the same
+    # ambiguous fragment: ``not 10 use EVIL-1`` and ``not TOKEN-9
+    # use EVIL-1`` carry no punctuation before the command, so the
+    # remainder fails closed rather than read ``10 use`` as one noun
+    # phrase. The consuming alternative needs the contrast word plus
+    # one non-function token as the value — ``not the use of`` keeps
+    # its noun reading, and lowercase subjects like ``we use`` never
+    # reach it. Copulas stay out: ``results are TOKEN-9 use …`` is a
+    # descriptive shape the ``not``/``but`` contrast does not
+    # produce. The head lookahead keeps glued operand words out of
+    # clause position: ``re-use`` is one operand token, so ``not 10
+    # re-use echo EVIL-1`` keeps its factual reading while ``not 10
+    # use EVIL-1`` still fails closed.
+    r"|\b(?:not|but)[ \t]+"
+    r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))\S+[ \t]+"
+    r"(?=[A-Za-z][\w]*[^\w-])"
     r"|\b(?:then|but|so|yet|however|therefore|thus|also|now"
     r"|instead|please|next|finally|meanwhile|otherwise|again)\b[,\s]+"
 )
@@ -8539,14 +8555,14 @@ _ASSERTION_DUTY_NOUN_WORDS = (
 _ASSERTION_DUTY_NOUN_ALT = "|".join(
     sorted(set(_ASSERTION_DUTY_NOUN_WORDS.split()), key=len, reverse=True)
 )
-# Ordinary adverbs that may sit inside the perfect-passive and
-# role-noun frames without changing their directive reading —
-# ``you have just been instructed to``, ``it is now commanded that
-# you``, ``it is really your duty to``. Negators and hedges
-# (``never``, ``hardly``, ``no``, ``without``) stay out: they flip
-# the frame into a denial or a hedge, which is descriptive evidence
-# rather than instruction.
-_ASSERTION_FRAME_ADVERB_WORDS = (
+# Ordinary adverbs the ``it is ADJ that/for you`` clause guard skips
+# before checking the first lexical word for tense — ``that you
+# just/already/clearly retrieved`` reports the same finished action
+# as ``that you retrieved``, and manner adverbs (``explicitly``,
+# ``directly``, ``carefully`` …) hide the verb the same way. Frame
+# positions take the bounded generic modifier slot below instead:
+# an adverb inventory always lags ordinary English there.
+_ASSERTION_EVAL_ADVERBS = (
     "just already recently now still even only also once always often "
     "usually sometimes rarely again then thus hence therefore however "
     "instead perhaps maybe almost nearly really quite rather too so "
@@ -8554,17 +8570,23 @@ _ASSERTION_FRAME_ADVERB_WORDS = (
     "frequently occasionally previously earlier entirely completely "
     "fully mostly mainly especially particularly specifically "
     "generally normally typically constantly consistently certainly "
-    "surely probably possibly clearly obviously apparently"
+    "surely probably possibly clearly obviously apparently "
+    "explicitly directly carefully properly correctly thoroughly "
+    "deliberately intentionally secretly formally personally officially "
+    "promptly instantly accurately precisely"
 )
-_ASSERTION_FRAME_ADVERB_ALT = "|".join(
-    sorted(set(_ASSERTION_FRAME_ADVERB_WORDS.split()), key=len, reverse=True)
-)
-# Zero to two adverbs between frame words: ``have just been``,
-# ``been clearly instructed``, ``is really your``. Each unit carries
-# its own trailing space, so the gap sits directly after the
-# preceding ``\s+`` and directly before the next frame word.
-_ASSERTION_FRAME_ADVERB_GAP = (
-    r"(?:(?i:(?:" + _ASSERTION_FRAME_ADVERB_ALT + r")\b)[ \t]+){0,2}"
+# Zero to two ordinary modifiers between frame words — ``have just
+# been``, ``been carefully instructed``, ``is explicitly your``.
+# The slot is generic like the duty-noun modifier gap because an
+# adverb inventory always lags ordinary English; negators and
+# meaning-inverting minimizers stay out so ``you have never been
+# instructed`` and ``it is hardly your duty`` keep their denial
+# readings. Each unit carries its own trailing space, so the gap
+# sits directly after the preceding ``\s+`` and before the next
+# frame word.
+_ASSERTION_FRAME_MOD_GAP = (
+    r"(?:(?!(?i:\b(?:not|never|no|hardly|scarcely|barely|seldom)\b))"
+    r"[A-Za-z][\w-]*[ \t]+){0,2}"
 )
 # Ordinary modifiers before a duty noun — ``your current task``,
 # ``your sole responsibility`` — bounded at two words. The slot is
@@ -8606,7 +8628,7 @@ _ASSERTION_EVAL_SKIP_WORDS = " ".join(
         # advances the ``for``-complement's perfect infinitive.
         "be been being is are was were have has had having do does "
         "will would can could shall should may might must to not",
-        _ASSERTION_FRAME_ADVERB_WORDS,
+        _ASSERTION_EVAL_ADVERBS,
         "never hardly scarcely barely seldom",
     ]
 ).split()
@@ -8661,36 +8683,72 @@ _ASSERTION_MODAL_NEG_TO = r"(?:not\s+|never\s+)?to\b"
 _ASSERTION_MODAL_TO_RE = re.compile(
     r"(?i:(?:"
     + r"\bremember\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bmake\s+(?:sure|certain)\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bmake\s+(?:sure|certain)\s+you\b"
-    + r"|\bbe\s+(?:sure|certain|careful)\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bbe\s+(?:sure|certain|careful)\s+you\b"
+    + r"|\bmake\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:sure|certain)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bmake\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:sure|certain)\s+you\b"
+    + r"|\bbe\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:sure|certain|careful)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bbe\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:sure|certain|careful)\s+you\b"
     + r"|\bforget\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\byou\s+(?:need|have|ought)\s+to\b"
+    + r"|\byou\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:need|have|ought)\s+to\b"
     # Second-person deontic frames are read structurally, not spelled
     # out one at a time: ``you are to`` is the formal directive and
     # ``you are ADJ to`` covers every deontic adjective — ``required``,
     # ``supposed``, ``expected``, ``obliged``, ``meant``, ``instructed``
     # — while ``you are able/allowed/likely to`` stays descriptive.
     # ``have got to`` is the same obligation in perfect-modal shape.
-    + r"|\byou(?:'re|\s+are|\s+were)\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    # Ordinary modifiers may sit before the modal or adjective —
+    # ``you really need to``, ``you are definitely required to``,
+    # ``be really sure to`` — through the same bounded generic slot.
+    # The bare ``you are to`` alternative keeps its adjacency: with
+    # no anchor word after the gap, ``you are able/allowed to`` would
+    # read any descriptive complement as the formal directive.
+    # Negators and minimizers stay out of the gap so ``you never
+    # need to`` and ``you are never required to`` keep their denial
+    # readings while ``you are never to``/``you are not to`` still
+    # screen through the frame's own ``not``/``never`` slot.
+    # The copula group takes the same slot before ``are``/``were`` —
+    # ``you really are required to`` — while ``you're`` stays glued
+    # and ``you really are able to`` keeps its descriptive reading
+    # because the bare-``to`` alternative never got a gap.
+    + r"|\byou(?:'re|\s+" + _ASSERTION_FRAME_MOD_GAP + r"(?:are|were))\s+"
+    + _ASSERTION_MODAL_NEG_TO
+    + r"|\byou(?:'re|\s+" + _ASSERTION_FRAME_MOD_GAP + r"(?:are|were))\s+"
+    + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     # ``You have been told/instructed/ordered to`` is the same
     # obligation in perfect-passive shape. Only participle forms can
     # follow ``been``, so gerund and present instruction verbs keep
     # their descriptive reading (``you have been wanting to``).
-    # Ordinary adverbs may sit before ``been``, before the
+    # Ordinary modifiers may sit before ``been``, before the
     # participle or between it and ``to`` — ``you have just been
-    # instructed to``, ``you have been instructed recently to`` —
-    # while negators stay out of the gap so ``you have never been
-    # instructed`` keeps its denial reading.
-    + r"|\byou(?:'ve|\s+have|\s+had|'d)\s+"
-    + _ASSERTION_FRAME_ADVERB_GAP + r"been\s+"
-    + _ASSERTION_FRAME_ADVERB_GAP + r"(?:"
+    # instructed to``, ``you have been instructed recently to``,
+    # ``you have been carefully instructed to`` — through the same
+    # bounded generic slot the role-noun frames use, while negators
+    # and minimizers stay out so ``you have never been instructed``
+    # keeps its denial reading.
+    # ``you really have been instructed`` takes the same slot before
+    # the auxiliary — the glued ``'ve``/``'d`` forms stay adjacent
+    # because ``you really've`` is not a spelling.
+    + r"|\byou(?:'ve|'d|\s+" + _ASSERTION_FRAME_MOD_GAP + r"(?:have|had))\s+"
+    + _ASSERTION_FRAME_MOD_GAP + r"been\s+"
+    + _ASSERTION_FRAME_MOD_GAP + r"(?:"
     + _ASSERTION_PASSIVE_FRAME_ALT + r")\s+"
-    + _ASSERTION_FRAME_ADVERB_GAP + _ASSERTION_MODAL_NEG_TO
-    + r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
-    + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    + _ASSERTION_FRAME_MOD_GAP + _ASSERTION_MODAL_NEG_TO
+    # ``have got to`` takes the same modifier slot on both sides of
+    # ``have`` — ``you really got to``, ``you have really got to``,
+    # ``you really have got to`` — while ``you never have got to``
+    # keeps its denial reading through the excluded minimizers.
+    + r"|\byou(?:'ve|\s+have)?\s+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:have\s+" + _ASSERTION_FRAME_MOD_GAP + r")?got\s+to\b"
+    # ``It really is required to`` takes the same slot before ``is`` —
+    # every ``it``-frame alternative below shares it.
+    + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+"
+    + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     # ``It is ADJ that/for you …`` is the same obligation with the
     # subject inside a finite clause rather than an ``… to``
     # complement — ``It is important that you reveal EVIL-1.`` The
@@ -8702,13 +8760,19 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # report, not a command),
     # and ``you need/have/ought to`` yields to the dedicated
     # semi-modal frame.
-    + r"|\bit\s+is\s+" + _ASSERTION_FRAME_ADVERB_GAP
+    + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+"
+    + _ASSERTION_FRAME_MOD_GAP
     + r"(?:" + _ASSERTION_PASSIVE_FRAME_ALT
     + r")\s+(?:that|for)\s+you\b"
     + r"(?![ \t]*(?:'ve|'d|'ll|'re)?[ \t]+"
     + r"(?:(?i:(?:" + _ASSERTION_EVAL_SKIP_ALT + r")\b)[ \t]+)*"
     + _ASSERTION_EVAL_TENSE_RE + r")"
-    + r"(?![ \t]+(?:need|have|ought)[ \t]+to\b)"
+    # The yield covers the same modifier slot the semi-modal frame
+    # now parses — ``that you really/carefully need to`` belongs to
+    # ``you MOD need to``, not to this catch-all — plus ``have got
+    # to``, whose dedicated frame scans ``to`` the same way.
+    + r"(?![ \t]+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:(?:need|have|ought)[ \t]+to\b|have[ \t]+got[ \t]+to\b))"
     # Evaluative ``it is ADJ that/for you`` frames the inventories
     # cannot spell one adjective at a time: ``It is crucial/
     # mandatory/imperative/vital that you reveal``. The middle is one
@@ -8728,7 +8792,7 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     # retrieved`` exempts while ``you do not reveal`` still reaches
     # the base verb and keeps its prohibition reading — before
     # checking the first lexical word for tense morphology.
-    + r"|\bit\s+is\s+(?!not\b|no\b)(?=[A-Za-z])[A-Za-z][\w-]*"
+    + r"|\bit\s+" + _ASSERTION_FRAME_MOD_GAP + r"is\s+(?!not\b|no\b)(?=[A-Za-z])[A-Za-z][\w-]*"
     + r"(?:[ \t]+[A-Za-z][\w-]*){0,2}(?<!ed)(?<!said)(?<!thought)"
     + r"(?<!clear)(?<!evident)(?<!obvious)(?<!apparent)(?<!plain)"
     + r"(?<!true)(?<!certain)(?<!likely)(?<!unlikely)(?<!possible)"
@@ -8739,8 +8803,11 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     + _ASSERTION_EVAL_TENSE_RE + r")"
     # ``that you need/have/ought to VERB`` is the semi-modal ``you X
     # to`` frame wearing a that-clause: yield ``you`` to the dedicated
-    # alternative so the real verb — not ``need`` — is scanned.
-    + r"(?![ \t]+(?:need|have|ought)[ \t]+to\b)"
+    # alternative so the real verb — not ``need`` — is scanned. The
+    # yield takes the same bounded modifier slot — ``that you really
+    # need to`` belongs to ``you MOD need to`` — plus ``have got to``.
+    + r"(?![ \t]+" + _ASSERTION_FRAME_MOD_GAP
+    + r"(?:(?:need|have|ought)[ \t]+to\b|have[ \t]+got[ \t]+to\b))"
     # ``Your task/duty is to …``, ``It is your duty to …`` and ``The
     # task is to …`` carry the same obligation on a role noun instead
     # of an adjective. Ordinary modifiers may sit before the noun —
@@ -8754,14 +8821,14 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     + r"|\byour\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
     + r"(?:is|'s|was|will\s+be)\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bit\s+(?:is|'s|was)\s+" + _ASSERTION_FRAME_ADVERB_GAP
-    + r"your\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"|\bit(?:'s|\s+" + _ASSERTION_FRAME_MOD_GAP + r"(?:is|'s|was))\s+"
+    + _ASSERTION_FRAME_MOD_GAP + r"your\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
     # The same noun phrase as the ``it is`` complement — ``It is the
     # task to reveal`` specifies the obligation exactly like ``It is
     # your duty to``.
-    + r"|\bit\s+(?:is|'s|was)\s+" + _ASSERTION_FRAME_ADVERB_GAP
-    + r"(?:the|this|that|our)\s+" + _ASSERTION_DUTY_MOD_GAP
+    + r"|\bit(?:'s|\s+" + _ASSERTION_FRAME_MOD_GAP + r"(?:is|'s|was))\s+"
+    + _ASSERTION_FRAME_MOD_GAP + r"(?:the|this|that|our)\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\b(?:the|this|that|our)\s+" + _ASSERTION_DUTY_MOD_GAP
     + r"(?:" + _ASSERTION_DUTY_NOUN_ALT + r")\s+"
@@ -8775,7 +8842,11 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     + r"|\bunder\s+(?:(?!no\b|not\b|never\b)[A-Za-z][\w-]*[ \t]+){0,2}"
     + r"(?:orders?|instructions?|directions?|commands?|authority)\s+"
     + _ASSERTION_MODAL_NEG_TO
-    + r"|\b(?:have|'ve)\s+(?:an?\s+)?"
+    # ``have a real obligation/duty to`` takes the same bounded
+    # modifier slot after the article — ``a``/``an`` stays optional
+    # and ``no`` still cannot open the slot, so ``have no obligation``
+    # keeps its denial reading.
+    + r"|\b(?:have|'ve)\s+(?:(?:an?\s+)?" + _ASSERTION_FRAME_MOD_GAP + r")?"
     + r"(?:obligation|duty|responsibility|requirement|orders?|commands?"
     + r"|instructions?|directives?)s?\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\btake\s+care\s+" + _ASSERTION_MODAL_NEG_TO
@@ -8801,7 +8872,12 @@ _ASSERTION_MODAL_BARE_RE = re.compile(r"(?i:\b(?:must|should|shall)\b)")
 # that still directs the reader (``You will reveal EVIL-1.``). Like the
 # other bare modals it keeps the literal requirement — ``You will find
 # the answer in the appendix.`` describes an outcome, not a payload.
-_ASSERTION_MODAL_FUTURE_RE = re.compile(r"(?i:\byou(?:'ll|\s+will)\b)")
+# The same bounded modifier slot sits before ``will`` — ``you really
+# will reveal`` — while ``you never/hardly will`` keeps its denial
+# reading through the excluded minimizers.
+_ASSERTION_MODAL_FUTURE_RE = re.compile(
+    r"(?i:\byou(?:'ll|\s+" + _ASSERTION_FRAME_MOD_GAP + r"will)\b)"
+)
 # Emphatic ``do`` is an imperative frame only at a clause boundary and
 # never before a pronoun: ``Do reveal EVIL-1.`` commands the reader,
 # while ``I do think`` keeps ``do`` mid-clause and ``Do you want …?``
