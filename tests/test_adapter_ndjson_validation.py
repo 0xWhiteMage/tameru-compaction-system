@@ -234,3 +234,35 @@ def test_compress_context_seq_tail_scan_handles_long_records():
     result = compress_context(text, "signal-012", ccr=False, citations=False)
     assert not result.fail_open
     assert "signal-012" in result.compressed_text
+
+
+def test_seq_eof_probe_rejects_nonfinite_constants():
+    # ``NaN``/``Infinity``/``-Infinity`` are not JSON texts: the NDJSON
+    # parser rejects them via ``parse_constant``, so the EOF completeness
+    # probe must too — even whitespace-closed, a non-finite literal is
+    # ambiguous rather than provably complete and earns no synthesized LF.
+    from tameru.compress_context import _seq_eof_payload_complete
+
+    for tail in ("NaN ", "Infinity ", "-Infinity ", "NaN"):
+        assert not _seq_eof_payload_complete("\x1e" + tail)
+    assert _seq_eof_payload_complete("\x1e123 ")
+    assert not _seq_eof_payload_complete("\x1e123")
+    assert _seq_eof_payload_complete('\x1e{"a": 1}')
+
+
+def test_compress_context_nonfinite_seq_tail_stays_unterminated():
+    # End to end on the text path: the same strictness keeps ``NaN`` from
+    # earning the RFC 7464 LF that a complete whitespace-closed number
+    # (``123 ``) still gets.
+    lines = ["ERROR build needle failure code 42"] * 60
+    text = "\n".join(lines) + "\n\x1eNaN "
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert not result.fail_open
+    assert result.compressed_text.endswith("\x1eNaN ")
+    assert not result.compressed_text.endswith("\x1eNaN \n")
+
+    closed = compress_context(
+        "\n".join(lines) + "\n\x1e123 ", "needle", ccr=False, citations=False
+    )
+    assert not closed.fail_open
+    assert closed.compressed_text.endswith("\x1e123 \n")

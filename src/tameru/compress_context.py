@@ -15558,7 +15558,11 @@ def _reuse_probe_or_none(
     return None
 
 
-_SEQ_JSON_DECODER = json.JSONDecoder()
+def _reject_seq_constant(value: str) -> None:
+    raise ValueError("non-finite JSON constant")
+
+
+_SEQ_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_seq_constant)
 _SEQ_JSON_WS = " \t"
 
 
@@ -15566,7 +15570,9 @@ def _seq_eof_payload_complete(record: str) -> bool:
     """True when an unchanged RFC 7464 EOF record is independently known
     complete: a self-delimiting JSON value, or a number already closed by
     JSON whitespace. A bare number flush against EOF may be clipped and a
-    malformed or partial value is ambiguous, so both stay unterminated."""
+    malformed or partial value is ambiguous, so both stay unterminated.
+    ``NaN``/``Infinity``/``-Infinity`` are not JSON texts — the NDJSON
+    parser rejects them, so the probe does too and they stay ambiguous."""
     payload = record[1:] if record.startswith("\x1e") else record
     payload = payload.lstrip(_SEQ_JSON_WS)
     try:
