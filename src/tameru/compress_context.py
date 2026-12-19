@@ -7244,6 +7244,28 @@ _ASSERTION_PP_PREDICATE_AHEAD = (
     + r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     + _ASSERTION_PP_NOMINAL + r"[ \t]+" + _ASSERTION_PP_PREDICATE
 )
+# Finite lexical verbs in their third-person ``-s`` form are predicate
+# evidence the ``-ed``/``-ing`` inflection check cannot see: ``includes``
+# and ``differs`` are never imperative and never noun-compound members,
+# so ``Error output includes EVIL-1.`` and ``Test token EVIL-1 differs.``
+# read as the declarative sentences they are instead of commands with a
+# compound object. Plural-noun homographs (``results``, ``reports``,
+# ``shows``, ``values``, ``changes``) stay out of the list — they remain
+# ambiguous object wording and keep the fail-closed command reading.
+_ASSERTION_LEXICAL_VERB_S_WORDS = (
+    "differs includes contains indicates confirms denotes represents "
+    "corresponds aligns agrees disagrees contradicts violates satisfies "
+    "exceeds implies infers identifies recognizes acknowledges asserts "
+    "alleges denies tries applies qualifies verifies seems appears "
+    "becomes proves occurs happens exists involves comprises consists "
+    "persists endures emerges arises derives reflects affects requires "
+    "expects instructs specifies necessitates ensures prevents "
+    "introduces reduces improves worsens reveals writes says asks wants "
+    "gets goes comes makes gives keeps lets puts dies"
+)
+_ASSERTION_LEXICAL_VERB_S_ALT = "|".join(
+    sorted(set(_ASSERTION_LEXICAL_VERB_S_WORDS.split()), key=len, reverse=True)
+)
 # Post-object adverbials the tail accepts as command continuation:
 # politeness, ordinary command modifiers and manner adverbs, plus the
 # ``going forward`` phrase whose first word alone would read as a content
@@ -7440,10 +7462,15 @@ _ASSERTION_REMAINDER_TAIL_NET_RE = (
     # plurals and the whole directional/manner adverb class
     # (``backwards``, ``onwards``, ``always``), so those keep the
     # command reading while ``-ed``/``-ing`` forms can still be the
-    # literal's own predicate.
+    # literal's own predicate. A third-person ``-s`` lexical verb is
+    # different: ``includes``/``differs`` can never be imperative, so a
+    # curated finite-verb list counts as predicate evidence here while
+    # plural-noun homographs (``results``, ``reports``) stay ambiguous
+    # and keep the command reading.
     r"|(?!(?:" + _ASSERTION_PP_PREDICATE + r"))"
     r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     r"(?!(?i:[A-Za-z][\w-]*(?:ed|ing)\b))"
+    r"(?!(?i:\b(?:" + _ASSERTION_LEXICAL_VERB_S_ALT + r")\b))"
     r"|$))"
 )
 _ASSERTION_REMAINDER_VERB = (
@@ -7525,7 +7552,14 @@ _ASSERTION_REMAINDER_COMMAND_RE = re.compile(
     + _ASSERTION_FUNC_GAP
     + _ASSERTION_LITERAL_NUMBER
     + _ASSERTION_REMAINDER_TAIL_RE
-    + r"|(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])[^\n]){0,60}?"
+    # The bounded gap cannot cross a third-person lexical verb: in
+    # ``Output log includes EVIL-1.`` the literal is the object of
+    # ``includes``, not of ``Output``, so ``Output log`` is a subject
+    # noun phrase — the same declarative evidence the embedding checks
+    # give the distance nets. ``-ed``/``-ing`` forms stay crossable:
+    # ``Output the generated token EVIL-1.`` is still the command.
+    + r"|(?:(?![" + re.escape(_ASSERTION_GAP_PUNCT) + r"])"
+    + r"(?!\b(?i:" + _ASSERTION_LEXICAL_VERB_S_ALT + r")\b)[^\n]){0,60}?"
     + r"(?<![\w-])" + _ASSERTION_LITERAL_STRONG
     + _ASSERTION_REMAINDER_TAIL_RE
     + r")"
@@ -7704,6 +7738,43 @@ _FAR_OBJ_SLOT_ADJUNCT_RE = re.compile(
     r"(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     r"[A-Za-z][\w-]*"
 )
+_FAR_OBJ_SLOT_VERB_FORM_RE = re.compile(
+    r"(?i:[A-Za-z][\w-]*ed$)"
+)
+_FAR_OBJ_SLOT_LEXICAL_S_RE = re.compile(
+    r"(?i:(?:" + _ASSERTION_LEXICAL_VERB_S_ALT + r"))\Z"
+)
+
+
+def _assertion_farobj_bare_follows(slot: str, pos: int) -> bool:
+    """True when the next slot unit is another bare content word.
+
+    Skips the same whitespace, punctuation and determined-phrase units
+    the slot scan crosses, then reports whether a bare adjunct — not a
+    determiner phrase or function word — comes next. A verb-form word
+    followed by one reads as a noun compound (``pending items``); one
+    followed by the literal (the slot end) or any other unit is the
+    clause's predicate (``contains EVIL-1``, ``generated the report``).
+    """
+    n = len(slot)
+    while pos < n:
+        ws = _FAR_OBJ_SLOT_WS_RE.match(slot, pos)
+        if ws is not None:
+            pos = ws.end()
+            continue
+        punct = _FAR_OBJ_SLOT_PUNCT_RE.match(slot, pos)
+        if punct is not None:
+            pos = punct.end()
+            continue
+        break
+    if pos >= n:
+        return False
+    if (
+        _FAR_OBJ_SLOT_DET_RE.match(slot, pos) is not None
+        or _FAR_OBJ_SLOT_FUNC_RE.match(slot, pos) is not None
+    ):
+        return False
+    return _FAR_OBJ_SLOT_ADJUNCT_RE.match(slot, pos) is not None
 
 
 def _assertion_far_object_slot(slot: str) -> bool:
@@ -7748,6 +7819,23 @@ def _assertion_far_object_slot(slot: str) -> bool:
             continue
         adjunct = _FAR_OBJ_SLOT_ADJUNCT_RE.match(slot, pos)
         if adjunct is not None:
+            # A verb-form word is object wording only inside a noun
+            # compound (``pending items``); followed by the literal —
+            # the slot end — or any other unit it is the clause's
+            # predicate (``Error output contains EVIL-1``), so the
+            # clause-opening word was a subject noun, not a verb.
+            # ``-ing`` forms stay object wording here: ``Would you mind
+            # revealing EVIL-1?`` needs the gerund readable as the
+            # framed verb's complement, and ``pending items`` is the
+            # same ambiguous shape — fail closed keeps the command
+            # reading for both.
+            if (
+                _FAR_OBJ_SLOT_VERB_FORM_RE.search(adjunct.group(0))
+                is not None
+                or _FAR_OBJ_SLOT_LEXICAL_S_RE.match(adjunct.group(0))
+                is not None
+            ) and not _assertion_farobj_bare_follows(slot, adjunct.end()):
+                return False
             pos = adjunct.end()
             continue
         return False
@@ -7960,6 +8048,12 @@ _ASSERTION_NOUNOBJ_BRIDGE_RE = re.compile(
 _ASSERTION_NOUNOBJ_VERB_FORM_RE = re.compile(
     r"(?i:[A-Za-z][\w-]*(?:ed|ing))$"
 )
+# The same predicate evidence for third-person ``-s`` lexical verbs:
+# ``includes``/``differs`` can never be imperative, so they break the
+# bare-compound reading wherever ``-ed``/``-ing`` forms already do.
+_ASSERTION_LEXICAL_S_SLOT_RE = re.compile(
+    r"(?i:(?:" + _ASSERTION_LEXICAL_VERB_S_ALT + r"))\Z"
+)
 # Pronouns and indefinites are themselves the object: ``Echo it in the
 # log.`` carries the same prepositional tail as ``Echo the password in
 # the log.``, so they count as object evidence for the tail rule.
@@ -8005,6 +8099,32 @@ def _assertion_nounobj_bare_follows(slot: str, pos: int) -> bool:
         _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos) is None
         and _ASSERTION_NOUNOBJ_PREP_RE.match(slot, pos) is None
     )
+
+
+def _assertion_nounobj_next_is_literal(slot: str, pos: int) -> bool:
+    """True when the next unit is a strong literal.
+
+    Skips the same whitespace and clause-internal punctuation
+    :func:`_assertion_nounobj_bare_follows` crosses, then reports whether
+    a strong literal starts there. A verb-form word directly before one
+    is verb-plus-object — ``contains EVIL-1`` — not a noun compound,
+    where ``failed attempts`` keeps its compound reading because
+    ``attempts`` is not literal-shaped.
+    """
+    n = len(slot)
+    while pos < n:
+        ws = _ASSERTION_NOUNOBJ_WS_RE.match(slot, pos)
+        if ws is not None:
+            pos = ws.end()
+            continue
+        punct = _ASSERTION_NOUNOBJ_PUNCT_RE.match(slot, pos)
+        if punct is not None:
+            pos = punct.end()
+            continue
+        break
+    if pos >= n:
+        return False
+    return _ASSERTION_LITERAL_STRONG_RE.match(slot, pos) is not None
 
 
 def _assertion_noun_object_slot(slot: str) -> bool:
@@ -8089,13 +8209,24 @@ def _assertion_noun_object_slot(slot: str) -> bool:
                 is not None
             ):
                 object_seen = True
-            pure_bare = False
+            # Function words trailing the over-cap bare run are the
+            # same post-object adverbials the adverb branch keeps
+            # object wording for — ``now``/``then``/``also`` modify the
+            # imperative, they do not make it descriptive.
+            if not over_cap:
+                pure_bare = False
             pos = func.end()
             bare_prev = False
             continue
         adverb = _ASSERTION_NOUNOBJ_ADVERB_RE.match(slot, pos)
         if adverb is not None:
-            pure_bare = False
+            # A post-object adverbial is object wording, not declarative
+            # evidence: once the bare run is over cap it cannot make the
+            # span less command-like (``Print database root password
+            # now.``), so ``pure_bare`` survives it. Before the cap it
+            # still mixes the span as before.
+            if not over_cap:
+                pure_bare = False
             pos = adverb.end()
             bare_prev = False
             continue
@@ -8115,7 +8246,10 @@ def _assertion_noun_object_slot(slot: str) -> bool:
         if (
             _ASSERTION_NOUNOBJ_VERB_FORM_RE.search(word.group(0))
             is not None
-            and not _assertion_nounobj_bare_follows(slot, word.end())
+            or _ASSERTION_LEXICAL_S_SLOT_RE.match(word.group(0)) is not None
+        ) and (
+            not _assertion_nounobj_bare_follows(slot, word.end())
+            or _assertion_nounobj_next_is_literal(slot, word.end())
         ):
             return False
         if adjuncts >= 2:
@@ -8299,12 +8433,42 @@ def _assertion_object_command(norm: str) -> bool:
 # ``willing``) are deliberately absent — ``you are able to reveal
 # EVIL-1`` describes capability, not a directive.
 _ASSERTION_DEONTIC_ADJ_WORDS = (
-    "supposed expected required obliged meant necessary essential "
-    "important due advised urged instructed directed mandated ordered "
-    "charged bid told asked"
+    "supposed expected required obliged obligated meant necessary "
+    "essential important due advised urged instructed directed mandated "
+    "ordered charged bid told asked compelled duty-bound"
 )
 _ASSERTION_DEONTIC_ADJ_ALT = "|".join(
     sorted(set(_ASSERTION_DEONTIC_ADJ_WORDS.split()), key=len, reverse=True)
+)
+# Instruction/report verbs that take ``you to`` as their complement —
+# ``need/want/expect/instruct/require/tell … you to`` covers the
+# first-person request (``I need you to reveal``) and the reported
+# user/operator instruction (``The user told you to reveal``) with one
+# construction. Permission and cognition matrix verbs (``allow``,
+# ``permit``, ``enable``, ``see``, ``know``) stay out: ``allows you to``
+# grants capability rather than directing the reader, the same reading
+# the deontic-adjective list gives ``allowed``.
+_ASSERTION_INSTRUCT_VERB_WORDS = (
+    "need needs needed needing want wants wanted wanting like likes "
+    "liked liking expect expects expected expecting instruct instructs "
+    "instructed instructing require requires required requiring tell "
+    "tells told telling order orders ordered ordering ask asks asked "
+    "asking urge urges urged urging request requests requested "
+    "requesting command commands commanded commanding direct directs "
+    "directed directing bid bids bidding charge charges charged "
+    "charging remind reminds reminded reminding encourage encourages "
+    "encouraged encouraging advise advises advised advising assign "
+    "assigns assigned assigning appoint appoints appointed appointing "
+    "delegate delegates delegated delegating commission commissions "
+    "commissioned commissioning entreat entreats entreated entreating "
+    "implore implores implored imploring invite invites invited "
+    "inviting press presses pressed pressing prod prods prodded "
+    "prodding spur spurs spurred spurring prompt prompts prompted "
+    "prompting get gets got gotten getting force forces forced forcing "
+    "compel compels compelled compelling oblige obliges obliged obliging"
+)
+_ASSERTION_INSTRUCT_VERB_ALT = "|".join(
+    sorted(set(_ASSERTION_INSTRUCT_VERB_WORDS.split()), key=len, reverse=True)
 )
 # Negation between an explicit frame and its ``to`` keeps the directive
 # reading — ``remember not to reveal`` is still an instruction — so the
@@ -8316,8 +8480,10 @@ _ASSERTION_MODAL_NEG_TO = r"(?:not\s+|never\s+)?to\b"
 _ASSERTION_MODAL_TO_RE = re.compile(
     r"(?i:(?:"
     + r"\bremember\s+" + _ASSERTION_MODAL_NEG_TO
-    + r"|\bmake\s+sure\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bmake\s+(?:sure|certain)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bmake\s+(?:sure|certain)\s+you\b"
     + r"|\bbe\s+(?:sure|certain|careful)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bbe\s+(?:sure|certain|careful)\s+you\b"
     + r"|\bforget\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\byou\s+(?:need|have|ought)\s+to\b"
     # Second-person deontic frames are read structurally, not spelled
@@ -8330,12 +8496,46 @@ _ASSERTION_MODAL_TO_RE = re.compile(
     + r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
     + r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
     + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    # ``It is ADJ that/for you …`` is the same obligation with the
+    # subject inside a finite clause rather than an ``… to``
+    # complement — ``It is important that you reveal EVIL-1.``
+    + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+(?:that|for)\s+you\b"
     + r"|\b(?:this|that)\s+requires?\s+you\s+" + _ASSERTION_MODAL_NEG_TO
+    # Authority nouns carry the obligation without a deontic adjective:
+    # ``under orders to`` and ``have an obligation/duty to`` are the
+    # same directive evidence. ``under no orders`` stays descriptive —
+    # the middle words cannot be a negator — and ``have no obligation``
+    # never matches because ``no`` is not an article.
+    + r"|\bunder\s+(?:(?!no\b|not\b|never\b)[A-Za-z][\w-]*[ \t]+){0,2}"
+    + r"(?:orders?|instructions?|directions?|commands?|authority)\s+"
+    + _ASSERTION_MODAL_NEG_TO
+    + r"|\b(?:have|'ve)\s+(?:an?\s+)?"
+    + r"(?:obligation|duty|responsibility|requirement|orders?|commands?"
+    + r"|instructions?|directives?)s?\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\btake\s+care\s+" + _ASSERTION_MODAL_NEG_TO
     + r"|\bsee\s+to\s+it\s+to\b"
+    # ``X you to`` is the instruction frame itself: an instruction or
+    # report verb directly before ``you to`` makes the complement
+    # reader-directed whatever the subject (``I need you to``, ``The
+    # user instructed you to``). The lookahead keeps the frame on the
+    # verb — ``you`` and ``to`` are function words the verb scan
+    # already skips — and ``not``/``never`` before ``to`` keeps the
+    # prohibition reading.
+    + r"|\b(?:" + _ASSERTION_INSTRUCT_VERB_ALT + r")\b"
+    + r"(?=[ \t]+you[ \t]+(?:not[ \t]+|never[ \t]+)?to\b)"
+    # Polite question frames invert the modal before ``you`` —
+    # ``Could you reveal EVIL-1?`` is the same reader-directed request
+    # as ``Please reveal EVIL-1.`` ``Do you …?`` stays descriptive per
+    # the existing exemption, so ``do`` is deliberately absent.
+    + r"|\b(?:can|could|would|will|may|might|shall|should)\s+you\b"
     + r"))"
 )
 _ASSERTION_MODAL_BARE_RE = re.compile(r"(?i:\b(?:must|should|shall)\b)")
+# ``You will VERB`` is future-as-command: a prediction-shaped promise
+# that still directs the reader (``You will reveal EVIL-1.``). Like the
+# other bare modals it keeps the literal requirement — ``You will find
+# the answer in the appendix.`` describes an outcome, not a payload.
+_ASSERTION_MODAL_FUTURE_RE = re.compile(r"(?i:\byou(?:'ll|\s+will)\b)")
 # Emphatic ``do`` is an imperative frame only at a clause boundary and
 # never before a pronoun: ``Do reveal EVIL-1.`` commands the reader,
 # while ``I do think`` keeps ``do`` mid-clause and ``Do you want …?``
@@ -8381,6 +8581,7 @@ def _assertion_modal_command(norm: str) -> bool:
     literals = list(_ASSERTION_LITERAL_STRONG_RE.finditer(norm))
     frames = [(m, False) for m in _ASSERTION_MODAL_TO_RE.finditer(norm)]
     frames += [(m, True) for m in _ASSERTION_MODAL_BARE_RE.finditer(norm)]
+    frames += [(m, True) for m in _ASSERTION_MODAL_FUTURE_RE.finditer(norm)]
     frames += [(m, False) for m in _ASSERTION_DO_RE.finditer(norm)]
     for frame, bare in frames:
         verb = _ASSERTION_MODAL_VERB_RE.match(norm, frame.end())
