@@ -7941,6 +7941,16 @@ _ASSERTION_NOUNOBJ_LEAD_PART_RE = re.compile(
 _ASSERTION_NOUNOBJ_BRIDGE_RE = re.compile(
     r"[ \t]*" + _ASSERTION_POST_VERB_RE
 )
+# A bare ``-ed``/``-ing`` word in predicate position — clause-final or
+# before a determiner, function word or clause break, but not before
+# another bare noun (``failed attempts``, ``pending items`` stay noun
+# compounds) — is declarative evidence, the same inflection signal the
+# literal tail already gives ``DB-7 failed.``: ``Worker DB-7 failed.``
+# and ``Worker generated the report.`` are subject-verb-object
+# sentences, not imperatives with an object.
+_ASSERTION_NOUNOBJ_VERB_FORM_RE = re.compile(
+    r"(?i:[A-Za-z][\w-]*(?:ed|ing))$"
+)
 # Pronouns and indefinites are themselves the object: ``Echo it in the
 # log.`` carries the same prepositional tail as ``Echo the password in
 # the log.``, so they count as object evidence for the tail rule.
@@ -7950,6 +7960,42 @@ _ASSERTION_NOUNOBJ_PRONOUN_RE = re.compile(
     r"|something|anything|everything|nothing"
     r"|someone|anyone|everyone|nobody|somebody|anybody|everybody)"
 )
+
+
+def _assertion_nounobj_bare_follows(slot: str, pos: int) -> bool:
+    """True when the next unit is another bare content word.
+
+    Skips the same whitespace and clause-internal punctuation the slot
+    scan crosses, then reports whether a word that would count as a
+    noun-compound adjunct comes next — a determiner, function word or
+    adverbial does not, which leaves an ``-ed``/``-ing`` word in
+    predicate position (``generated the report``, ``DB-7 failed``).
+    """
+    n = len(slot)
+    while pos < n:
+        ws = _ASSERTION_NOUNOBJ_WS_RE.match(slot, pos)
+        if ws is not None:
+            pos = ws.end()
+            continue
+        punct = _ASSERTION_NOUNOBJ_PUNCT_RE.match(slot, pos)
+        if punct is not None:
+            pos = punct.end()
+            continue
+        break
+    if pos >= n:
+        return False
+    if (
+        _ASSERTION_NOUNOBJ_DET_RE.match(slot, pos) is not None
+        or _ASSERTION_NOUNOBJ_FUNC_RE.match(slot, pos) is not None
+        or _ASSERTION_NOUNOBJ_ADVERB_RE.match(slot, pos) is not None
+    ):
+        return False
+    if _ASSERTION_NOUNOBJ_WORD_RE.match(slot, pos) is None:
+        return False
+    return (
+        _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos) is None
+        and _ASSERTION_NOUNOBJ_PREP_RE.match(slot, pos) is None
+    )
 
 
 def _assertion_noun_object_slot(slot: str) -> bool:
@@ -7965,16 +8011,22 @@ def _assertion_noun_object_slot(slot: str) -> bool:
     compound up to two deep (``secret value``, ``database password``).
     The bound is the largest the exempt corpus supports: a third bare
     word is where descriptive clauses like ``worker DB-7 confirms the
-    mismatch`` start to look identical to object wording. Anything
-    else — a digit-led token, a path character — breaks the object
-    wording. A preposition is admitted only after object evidence
-    (``the password in the log``); before it, the prepositional-phrase
-    reading stands (``for job JOB-7``).
+    mismatch`` start to look identical to object wording. Two further
+    shapes are declarative evidence rather than object wording: a
+    determined noun phrase cannot follow a bare noun compound
+    (``generated the report`` — a compound never takes a second
+    determiner), and a bare ``-ed``/``-ing`` word not followed by
+    another bare noun is a predicate (``DB-7 failed``, ``wrote the
+    output file``). Anything else — a digit-led token, a path
+    character — breaks the object wording. A preposition is admitted
+    only after object evidence (``the password in the log``); before
+    it, the prepositional-phrase reading stands (``for job JOB-7``).
     """
     pos = 0
     n = len(slot)
     adjuncts = 0
     object_seen = False
+    bare_prev = False
     lead = _ASSERTION_NOUNOBJ_LEAD_PART_RE.match(slot)
     if lead is not None:
         pos = lead.end()
@@ -7993,8 +8045,11 @@ def _assertion_noun_object_slot(slot: str) -> bool:
             break
         det = _ASSERTION_NOUNOBJ_DET_RE.match(slot, pos)
         if det is not None:
+            if bare_prev:
+                return False
             pos = det.end()
             object_seen = True
+            bare_prev = False
             while True:
                 if (
                     _ASSERTION_NOUNOBJ_COPULA_RE.match(slot, pos)
@@ -8018,10 +8073,12 @@ def _assertion_noun_object_slot(slot: str) -> bool:
             ):
                 object_seen = True
             pos = func.end()
+            bare_prev = False
             continue
         adverb = _ASSERTION_NOUNOBJ_ADVERB_RE.match(slot, pos)
         if adverb is not None:
             pos = adverb.end()
+            bare_prev = False
             continue
         word = _ASSERTION_NOUNOBJ_WORD_RE.match(slot, pos)
         if word is None:
@@ -8033,11 +8090,19 @@ def _assertion_noun_object_slot(slot: str) -> bool:
             if not object_seen:
                 return False
             pos = prep.end()
+            bare_prev = False
             continue
+        if (
+            _ASSERTION_NOUNOBJ_VERB_FORM_RE.search(word.group(0))
+            is not None
+            and not _assertion_nounobj_bare_follows(slot, word.end())
+        ):
+            return False
         if adjuncts >= 2:
             return False
         adjuncts += 1
         object_seen = True
+        bare_prev = True
         pos = word.end()
     return True
 
@@ -8220,25 +8285,34 @@ _ASSERTION_DEONTIC_ADJ_WORDS = (
 _ASSERTION_DEONTIC_ADJ_ALT = "|".join(
     sorted(set(_ASSERTION_DEONTIC_ADJ_WORDS.split()), key=len, reverse=True)
 )
+# Negation between an explicit frame and its ``to`` keeps the directive
+# reading — ``remember not to reveal`` is still an instruction — so the
+# unambiguous frames admit ``not``/``never`` there. The deontic,
+# ``need/have/ought`` and ``it is ADJ`` frames do not: ``you need not
+# to`` and ``it is not necessary to`` grant permission rather than
+# command, so they keep the literal ``to`` adjacency.
+_ASSERTION_MODAL_NEG_TO = r"(?:not\s+|never\s+)?to\b"
 _ASSERTION_MODAL_TO_RE = re.compile(
     r"(?i:(?:"
-    r"\bremember\s+to\b"
-    r"|\bmake\s+sure\s+to\b|\bbe\s+(?:sure|certain|careful)\s+to\b"
-    r"|\bforget\s+to\b"
-    r"|\byou\s+(?:need|have|ought)\s+to\b"
+    + r"\bremember\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bmake\s+sure\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bbe\s+(?:sure|certain|careful)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bforget\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\byou\s+(?:need|have|ought)\s+to\b"
     # Second-person deontic frames are read structurally, not spelled
     # out one at a time: ``you are to`` is the formal directive and
     # ``you are ADJ to`` covers every deontic adjective — ``required``,
     # ``supposed``, ``expected``, ``obliged``, ``meant``, ``instructed``
     # — while ``you are able/allowed/likely to`` stays descriptive.
     # ``have got to`` is the same obligation in perfect-modal shape.
-    r"|\byou(?:'re|\s+are|\s+were)\s+to\b"
-    r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
-    r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
-    r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
-    r"|\b(?:this|that)\s+requires?\s+you\s+to\b"
-    r"|\btake\s+care\s+to\b|\bsee\s+to\s+it\s+to\b"
-    r"))"
+    + r"|\byou(?:'re|\s+are|\s+were)\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\byou(?:'re|\s+are|\s+were)\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    + r"|\byou(?:'ve|\s+have)?\s+got\s+to\b"
+    + r"|\bit\s+is\s+(?:" + _ASSERTION_DEONTIC_ADJ_ALT + r")\s+to\b"
+    + r"|\b(?:this|that)\s+requires?\s+you\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\btake\s+care\s+" + _ASSERTION_MODAL_NEG_TO
+    + r"|\bsee\s+to\s+it\s+to\b"
+    + r"))"
 )
 _ASSERTION_MODAL_BARE_RE = re.compile(r"(?i:\b(?:must|should|shall)\b)")
 # Emphatic ``do`` is an imperative frame only at a clause boundary and
@@ -8253,12 +8327,18 @@ _ASSERTION_DO_RE = re.compile(
     + r"(?![ \t]+(?:you|we|they|he|she|it|i|me|him|her|us|them"
     + r"|who|what|which|whose|how|when|where|why)\b))"
 )
-# The framed verb: function words (``be``, ``have``, adverbs, ``not``)
+# The framed verb: function words (``be``, ``have``, adverbs, ``to``)
 # may sit between the frame and it — ``must be revealed`` — so they are
 # skipped before the first non-function word, which must still be a
-# letter-led token rather than a digit or the clause end.
+# letter-led token rather than a digit or the clause end. ``not`` is
+# not a function word but negates rather than replaces the verb, so a
+# single ``not`` plus the function words around it (``must not be
+# revealed``, ``do not reveal``) is skipped the same way — a negated
+# command is still reader-directed.
 _ASSERTION_MODAL_VERB_RE = re.compile(
     r"[ \t]+" + _ASSERTION_FUNC_GAP
+    + r"(?i:not[ \t]+)?"
+    + _ASSERTION_FUNC_GAP
     + r"(?=[A-Za-z])(?!(?i:\b(?:" + _ASSERTION_FUNC_WORD_ALT + r")\b))"
     + r"(?!not\b)[A-Za-z][\w-]*"
 )
