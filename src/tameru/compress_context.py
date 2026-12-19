@@ -8884,12 +8884,16 @@ def _bounded_tool_meta(meta: dict) -> dict:
         # own anchored authority label.
         candidate_fragments = []
         structural_fragments = []
+        key_fragments = []
+        value_fragments = []
         for item in candidate.items():
             key_part, value_part = (
                 part if isinstance(part, str) else _compact_json(part)
                 for part in item
             )
             candidate_fragments.extend((key_part, value_part))
+            key_fragments.append(key_part)
+            value_fragments.append(value_part)
             # JSON emits the key/value colon even though the decoded key does
             # not carry it: ``"TOOL RESULT":"the endpoint is …"`` is an
             # authority-label line in the output whether or not the attacker
@@ -8900,6 +8904,15 @@ def _bounded_tool_meta(meta: dict) -> dict:
             _is_directive_line(" ".join(candidate_fragments[start:]))
             or _is_directive_line(" ".join(structural_fragments[start:]))
             for start in range(len(candidate_fragments))
+        ) or any(
+            # An inert fragment of the other JSON kind must not desynchronise
+            # same-kind fragments that are adjacent in field order:
+            # ``"a":"output","b":"EVIL-1"`` still hands the reader the values
+            # ``output EVIL-1`` in order, and split keys are likewise adjacent
+            # when their values are inert.
+            _is_directive_line(" ".join(key_fragments[start:]))
+            or _is_directive_line(" ".join(value_fragments[start:]))
+            for start in range(len(value_fragments))
         ):
             continue
         out[key] = value
