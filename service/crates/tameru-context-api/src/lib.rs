@@ -158,6 +158,16 @@ fn err(code: StatusCode, err_code: &str) -> Response {
 }
 
 fn authenticate(st: &ApiState, headers: &HeaderMap) -> Result<Principal, Response> {
+    // Exactly one Authorization header — duplicates are ambiguous and
+    // could smuggle a second credential past downstream checks.
+    if headers
+        .get_all(axum::http::header::AUTHORIZATION)
+        .iter()
+        .count()
+        > 1
+    {
+        return Err(err(StatusCode::UNAUTHORIZED, "bad_credentials"));
+    }
     let header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
@@ -202,7 +212,7 @@ async fn session_op(
         Some((_, v)) => *v,
         None => return err(StatusCode::NOT_FOUND, "unknown_op"),
     };
-    if session.is_empty() || session.len() > 256 {
+    if session.trim().is_empty() || session.len() > 256 || session.chars().any(|c| c.is_control()) {
         return err(StatusCode::BAD_REQUEST, "bad_session");
     }
     // Bounded admission BEFORE the body is buffered or the session lock
@@ -302,17 +312,23 @@ async fn session_op(
     if exceeds_json_depth(&frame_bytes, MAX_V4_JSON_DEPTH) {
         return err(StatusCode::BAD_REQUEST, "bad_request");
     }
-    let tenant = principal
-        .tenant
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
+    // Distinct tenant identities: `None` and `Some("default")` are
+    // different principals — the canonical key keeps them apart for
+    // worker isolation, session locks, and handle derivation.
+    let tenant = canonical_tenant_key(principal.tenant.as_deref());
     let branch = principal.branch.clone();
     let config = session_config(&st, &principal, &session);
     let identity = SessionIdentity::new(&tenant, &branch, &session, &config);
     // Serialize every op on this session: worker call + durable commit.
+    // `tenant` is already the canonical key — `None` and `Some("default")`
+    // principals get distinct locks.
     let lock_key = format!("{tenant}\u{0}{branch}\u{0}{session}");
     let session_lock = {
-        let mut locks = st.session_locks.lock().unwrap();
+        let mut locks = st.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        // Evict idle entries: strong_count == 1 means only this map
+        // holds the Arc — no request is using or waiting on that
+        // mutex, so dropping it cannot split a live critical section.
+        locks.retain(|_, arc| Arc::strong_count(arc) > 1);
         locks
             .entry(lock_key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -389,8 +405,13 @@ fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
     // Per-session handle-signing key: SHA-256 over the persisted master
     // key and the canonical (tenant, branch, session) identity — stable
     // across restarts, distinct per session, never leaves the service.
-    let tenant = p.tenant.clone().unwrap_or_else(|| "default".to_string());
-    let handle_key_hex = derive_handle_key_hex(&st.signing_key, &tenant, &p.branch, session);
+    // canonical_tenant_key keeps `None` and `Some("default")` apart.
+    let handle_key_hex = derive_handle_key_hex(
+        &st.signing_key,
+        &canonical_tenant_key(p.tenant.as_deref()),
+        &p.branch,
+        session,
+    );
     json!({
         "tenant": p.tenant,
         "branch": p.branch,
@@ -411,15 +432,37 @@ fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
 
 // ------------------------------------------------------------- responses
 
+/// Tenant identity for keys that must distinguish `None` from
+/// `Some("default")`: tagged so the two can never collide.
+fn canonical_tenant_key(tenant: Option<&str>) -> String {
+    match tenant {
+        None => "\u{1}none".to_string(),
+        Some(t) => format!("\u{2}{t}"),
+    }
+}
+
 fn engine_error_response(code: &str) -> Response {
-    let status = match code {
+    // Engine-supplied codes are echoed to clients — sanitize to the
+    // fixed `[a-z0-9_-]` vocabulary so a hostile/buggy worker cannot
+    // inject arbitrary text into the error field.
+    let safe = if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        "engine_error"
+    } else {
+        code
+    };
+    let status = match safe {
         "unauthorised" | "forbidden" | "missing_right" => StatusCode::FORBIDDEN,
         "quota_exceeded" => StatusCode::TOO_MANY_REQUESTS,
         "internal_error" => StatusCode::BAD_GATEWAY,
         "stale_parent" | "stale_lease_epoch" | "stale_policy" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     };
-    err(status, code)
+    err(status, safe)
 }
 
 fn pool_error_response(e: &PoolError) -> Response {
@@ -848,7 +891,10 @@ fn persist_session_op(
             }
             Err(StoreError::Rejected(r)) if r.reason == "stale_lease_epoch" && attempt == 0 => {
                 let scope_id = scope.scope_id();
-                st.mirror_leases.lock().unwrap().remove(&scope_id);
+                st.mirror_leases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&scope_id);
                 continue;
             }
             Err(e) => return Err(store_persist_error(&e)),
@@ -863,9 +909,11 @@ fn ensure_mirror_lease(st: &ApiState, auth: &AuthContext, scope: &ScopeKey) -> O
     let scope_id = scope.scope_id();
     let now = unix_now();
     {
-        let leases = st.mirror_leases.lock().unwrap();
+        let leases = st.mirror_leases.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((epoch, expires)) = leases.get(&scope_id) {
-            if *expires > now {
+            // 5s safety margin: a lease that expires mid-commit would
+            // surface as stale_lease_epoch anyway — don't hand it out.
+            if *expires > now + 5.0 {
                 return Some(*epoch);
             }
         }
@@ -875,10 +923,10 @@ fn ensure_mirror_lease(st: &ApiState, auth: &AuthContext, scope: &ScopeKey) -> O
         .acquire_lease(auth, scope, st.mirror_lease_ttl_seconds)
     {
         Ok(lease) => {
-            st.mirror_leases
-                .lock()
-                .unwrap()
-                .insert(scope_id, (lease.epoch, now + st.mirror_lease_ttl_seconds));
+            let mut leases = st.mirror_leases.lock().unwrap_or_else(|e| e.into_inner());
+            // Prune expired entries on insert so the map stays bounded.
+            leases.retain(|_, (_, exp)| *exp > now);
+            leases.insert(scope_id, (lease.epoch, now + st.mirror_lease_ttl_seconds));
             Some(lease.epoch)
         }
         Err(_) => None,
@@ -948,34 +996,39 @@ fn derive_handle_key_hex(master: &[u8; 32], tenant: &str, branch: &str, session:
     hex_encode(&h.finalize())
 }
 
+/// Read the persisted 32-byte handle-signing master key, if present and
+/// well-formed. `None` on any store/parse failure — callers decide
+/// whether to create or fall back.
+fn read_signing_key(store: &Arc<SqliteStore>) -> Option<[u8; 32]> {
+    let scope = signing_scope();
+    let auth = signing_auth_context();
+    // Load path: head checkpoint "signkey:<ref>:s<n>" → 64-hex blob.
+    let heads = store.heads(&auth, &scope).ok()?;
+    let cp = heads.values().next()?;
+    let rest = cp.checkpoint_id.strip_prefix("signkey:")?;
+    let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
+    if !is_hex64(ref_id) {
+        return None;
+    }
+    let blob = store.read_range(&auth, ref_id, 0, None, None).ok()?;
+    let text = String::from_utf8(blob).ok()?;
+    let raw = hex_decode(text.trim())?;
+    <[u8; 32]>::try_from(raw.as_slice()).ok()
+}
+
 /// Load the persisted 32-byte handle-signing master key, generating and
 /// pinning one on first boot. On store failure falls back to an
 /// ephemeral key — handles then verify only within this process and
 /// restore fails closed after a restart, never silently under a
-/// different key.
+/// different key. A concurrent first boot that wins the commit race is
+/// detected by re-reading the persisted key before falling back.
 fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
     use rand::RngCore;
+    if let Some(key) = read_signing_key(store) {
+        return key;
+    }
     let scope = signing_scope();
     let auth = signing_auth_context();
-    // Load path: head checkpoint "signkey:<ref>:s<n>" → 64-hex blob.
-    if let Ok(heads) = store.heads(&auth, &scope) {
-        if let Some(cp) = heads.values().next() {
-            if let Some(rest) = cp.checkpoint_id.strip_prefix("signkey:") {
-                let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
-                if is_hex64(ref_id) {
-                    if let Ok(blob) = store.read_range(&auth, ref_id, 0, None, None) {
-                        if let Ok(text) = String::from_utf8(blob) {
-                            if let Some(raw) = hex_decode(text.trim()) {
-                                if let Ok(key) = <[u8; 32]>::try_from(raw.as_slice()) {
-                                    return key;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     // Create path: random key → 64-hex blob → checkpoint pin.
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
@@ -993,7 +1046,9 @@ fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "signing_key_persist_failed");
-            return key;
+            // A racing boot may have committed between our read and
+            // this write — prefer the persisted key over ephemeral.
+            return read_signing_key(store).unwrap_or(key);
         }
     };
     // CAS parent tuple when the scope already has a head (defensive —
@@ -1022,7 +1077,7 @@ fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, "signing_key_lease_failed");
-            return key;
+            return read_signing_key(store).unwrap_or(key);
         }
     };
     let req = StoreCommitRequest {
@@ -1045,7 +1100,9 @@ fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
         Ok(_) => key,
         Err(e) => {
             tracing::warn!(error = %e, "signing_key_commit_failed");
-            key
+            // Concurrent first boot: the winner's key is now persisted —
+            // adopt it instead of minting divergent ephemeral handles.
+            read_signing_key(store).unwrap_or(key)
         }
     }
 }
@@ -1067,5 +1124,144 @@ fn sanitize_branch(session: &str) -> String {
         "session".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use tameru_store::types::{AuthContext, ScopeKey};
+
+    fn test_state() -> Arc<ApiState> {
+        // Any readable dir works — the bundle digest just hashes .py/.json.
+        let dir = std::env::temp_dir().join(format!("tameru-ctx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("engine.py"), "x = 1\n").unwrap();
+        let cfg = tameru_workers::WorkerConfig {
+            python: PathBuf::from("python"),
+            run_worker: PathBuf::from("run_worker.py"),
+            engine_src: dir.clone(),
+            temp_root: dir,
+            ..tameru_workers::WorkerConfig::default()
+        };
+        let pool = Pool::new(cfg).expect("pool");
+        let store = SqliteStore::open_memory().expect("store");
+        let auth = Arc::new(TokenRegistry::single_token("tok").unwrap());
+        Arc::new(ApiState::new(
+            pool,
+            Arc::new(store),
+            auth,
+            SessionDefaults::default(),
+        ))
+    }
+
+    #[test]
+    fn canonical_tenant_key_separates_none_from_default() {
+        // `None` and `Some("default")` are DIFFERENT principals — the
+        // tagged key must never let them collide.
+        assert_ne!(
+            canonical_tenant_key(None),
+            canonical_tenant_key(Some("default"))
+        );
+        assert_eq!(canonical_tenant_key(None), canonical_tenant_key(None));
+        assert_eq!(
+            canonical_tenant_key(Some("t1")),
+            canonical_tenant_key(Some("t1"))
+        );
+        assert_ne!(
+            canonical_tenant_key(Some("t1")),
+            canonical_tenant_key(Some("t2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_error_response_sanitizes_code() {
+        // Hostile/oversized/uppercase codes collapse to engine_error.
+        let long = "x".repeat(65);
+        for bad in ["", "HAS SPACE", "bad;code", "UPPER", "a/b", long.as_str()] {
+            let r = engine_error_response(bad);
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("engine_error"), "{text}");
+            if !bad.is_empty() {
+                assert!(!text.contains(bad), "{text}");
+            }
+        }
+        // Known codes keep their status mapping.
+        assert_eq!(
+            engine_error_response("internal_error").status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            engine_error_response("quota_exceeded").status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            engine_error_response("unauthorised").status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn authenticate_rejects_duplicate_authorization() {
+        let st = test_state();
+        let mut h = HeaderMap::new();
+        h.append(
+            axum::http::header::AUTHORIZATION,
+            "Bearer tok".parse().unwrap(),
+        );
+        h.append(
+            axum::http::header::AUTHORIZATION,
+            "Bearer tok".parse().unwrap(),
+        );
+        let r = authenticate(&st, &h).unwrap_err();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // A single Authorization header still authenticates.
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer tok".parse().unwrap(),
+        );
+        assert!(authenticate(&st, &h2).is_ok());
+    }
+
+    #[test]
+    fn read_signing_key_is_none_on_fresh_store() {
+        let store = SqliteStore::open_memory().unwrap();
+        assert!(read_signing_key(&Arc::new(store)).is_none());
+    }
+
+    #[test]
+    fn mirror_lease_inside_margin_is_not_reused() {
+        let st = test_state();
+        let scope = ScopeKey {
+            tenant: None,
+            branch: "main".into(),
+            session: "s1".into(),
+        };
+        let auth = AuthContext {
+            principal: "p".into(),
+            rights: BTreeSet::from(["lease".to_string()]),
+            branch: "main".into(),
+            epoch: 1,
+            tenant: None,
+        };
+        // Seed a cached lease expiring inside the 5s safety margin —
+        // ensure_mirror_lease must NOT hand it out.
+        let scope_id = scope.scope_id();
+        let now = unix_now();
+        st.mirror_leases
+            .lock()
+            .unwrap()
+            .insert(scope_id.clone(), (99, now + 3.0));
+        let epoch = ensure_mirror_lease(&st, &auth, &scope).expect("fresh lease");
+        assert_ne!(epoch, 99, "near-expiry lease must not be reused");
+        let leases = st.mirror_leases.lock().unwrap();
+        let (_, exp) = leases.get(&scope_id).expect("lease cached");
+        assert!(*exp > now + 5.0, "fresh lease expiry {exp} vs now {now}");
     }
 }

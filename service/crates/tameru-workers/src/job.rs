@@ -19,8 +19,8 @@ mod imp {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
 
     /// Owning handle to a Windows Job Object.
@@ -45,13 +45,17 @@ mod imp {
             }
         }
 
-        /// `JOBOBJECT_LIMIT_PROCESS_MEMORY` + `KILL_ON_JOB_CLOSE`, then read
-        /// the limits back and confirm they stuck (fail closed on mismatch).
+        /// `JOB_OBJECT_LIMIT_PROCESS_MEMORY` + `JOB_OBJECT_LIMIT_JOB_MEMORY`
+        /// + `KILL_ON_JOB_CLOSE`, then read the limits back and confirm
+        ///   they stuck (fail closed on mismatch). The JOB limit bounds the
+        ///   worker's TOTAL commit — per-process alone misses grandchildren.
         pub fn set_memory_limit(&self, bytes: usize) -> io::Result<()> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                | JOB_OBJECT_LIMIT_JOB_MEMORY
+                | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             info.ProcessMemoryLimit = bytes;
+            info.JobMemoryLimit = bytes;
             let ok = unsafe {
                 SetInformationJobObject(
                     self.handle,
@@ -63,18 +67,20 @@ mod imp {
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let (flags, limit) = self.limit_info()?;
+            let (flags, proc_limit, job_limit) = self.limit_info()?;
             if flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY == 0
+                || flags & JOB_OBJECT_LIMIT_JOB_MEMORY == 0
                 || flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0
-                || limit != bytes
+                || proc_limit != bytes
+                || job_limit != bytes
             {
                 return Err(io::Error::other("job object limit readback mismatch"));
             }
             Ok(())
         }
 
-        /// Read back `(LimitFlags, ProcessMemoryLimit)` for verification.
-        pub fn limit_info(&self) -> io::Result<(u32, usize)> {
+        /// Read back `(LimitFlags, ProcessMemoryLimit, JobMemoryLimit)`.
+        pub fn limit_info(&self) -> io::Result<(u32, usize, usize)> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             let mut ret = 0u32;
             let ok = unsafe {
@@ -92,6 +98,7 @@ mod imp {
             Ok((
                 info.BasicLimitInformation.LimitFlags,
                 info.ProcessMemoryLimit,
+                info.JobMemoryLimit,
             ))
         }
 
@@ -148,31 +155,43 @@ mod imp {
         /// Record the requested bound. The real `RLIMIT_AS` is applied by
         /// the pool's `pre_exec` hook at spawn time.
         pub fn set_memory_limit(&self, bytes: usize) -> io::Result<()> {
-            *self.limit.lock().unwrap() = bytes;
+            *self.limit.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
             Ok(())
         }
 
         /// `(flags, limit)` readback — flags are unused on unix.
         pub fn limit_info(&self) -> io::Result<(u32, usize)> {
-            Ok((0, *self.limit.lock().unwrap()))
+            Ok((0, *self.limit.lock().unwrap_or_else(|e| e.into_inner())))
         }
 
         /// Bind the spawned child's pid so `terminate` can killpg.
         pub fn assign_pid(&self, pid: u32) {
-            *self.pid.lock().unwrap() = Some(pid);
+            *self.pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
         }
 
         /// SIGKILL the child's process group (worker + grandchildren).
         /// Falls back to a plain kill if the group is already gone.
+        /// Idempotent: the pid is taken out, so `Drop`'s terminate after
+        /// an explicit one cannot signal a recycled pid.
         pub fn terminate(&self, _exit_code: u32) {
-            let pid = *self.pid.lock().unwrap();
-            if let Some(pid) = pid {
+            let pid = self.pid.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // pid must be a real process id: 0/-1 would signal our own
+            // group/session, and values above i32::MAX wrap negative.
+            if let Some(pid) = pid.filter(|&p| p > 1 && p <= i32::MAX as u32) {
                 unsafe {
                     // Negative pid = process group; setsid made pgid == pid.
                     libc::kill(-(pid as i32), libc::SIGKILL);
                     libc::kill(pid as i32, libc::SIGKILL);
                 }
             }
+        }
+    }
+
+    impl Drop for JobObject {
+        /// A leaked JobObject must never leave a live worker behind —
+        /// KILL_ON_JOB_CLOSE is a Windows-only guarantee.
+        fn drop(&mut self) {
+            self.terminate(1);
         }
     }
 }
@@ -195,4 +214,24 @@ pub fn cgroup_memory_max() -> Option<u64> {
 #[cfg(not(unix))]
 pub fn cgroup_memory_max() -> Option<u64> {
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::JobObject;
+
+    #[test]
+    fn terminate_never_signals_invalid_pids() {
+        // pid <= 1 or > i32::MAX must never reach kill(-pid): a wrapped
+        // negative pid would signal this test's own process group.
+        let j = JobObject::new().unwrap();
+        // No pid bound yet — terminate is a no-op.
+        j.terminate(1);
+        for bad in [0u32, 1, u32::MAX] {
+            j.assign_pid(bad);
+            j.terminate(1); // must not kill(-bad) — we survive to assert
+        }
+        // Drop after explicit terminate stays idempotent (pid consumed).
+        drop(j);
+    }
 }

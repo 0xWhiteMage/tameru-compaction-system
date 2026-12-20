@@ -12,6 +12,7 @@ pub mod upstream;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::net::SocketAddr;
 use tameru_store::types::{AuthContext, STORAGE_RIGHTS};
 use thiserror::Error;
@@ -28,7 +29,8 @@ pub struct Principal {
 
 /// Declarative principal spec (token file / CLI). `token` is consumed at
 /// registry build and never retained.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrincipalSpec {
     pub token: String,
     #[serde(default = "default_name")]
@@ -42,6 +44,20 @@ pub struct PrincipalSpec {
     pub rights: Vec<String>,
     #[serde(default = "default_epoch")]
     pub epoch: i64,
+}
+
+// `token` is a credential: Debug must never print it.
+impl std::fmt::Debug for PrincipalSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrincipalSpec")
+            .field("token", &"[REDACTED]")
+            .field("principal", &self.principal)
+            .field("tenant", &self.tenant)
+            .field("branch", &self.branch)
+            .field("rights", &self.rights)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
 }
 
 fn default_name() -> String {
@@ -89,14 +105,31 @@ impl TokenRegistry {
         }
         let mut entries = HashMap::new();
         for spec in specs {
-            if spec.token.is_empty() || spec.token.len() > 512 {
+            if spec.token.is_empty()
+                || spec.token.len() > 512
+                || spec
+                    .token
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
                 return Err(AuthError::PrincipalMalformed("token".into()));
             }
-            if spec.principal.trim().is_empty() || spec.principal.len() > 128 {
+            if spec.principal.trim().is_empty()
+                || spec.principal.len() > 128
+                || spec.principal.chars().any(|c| c.is_control())
+            {
                 return Err(AuthError::PrincipalMalformed("principal".into()));
             }
-            if spec.branch.trim().is_empty() || spec.branch.len() > 256 {
+            if spec.branch.trim().is_empty()
+                || spec.branch.len() > 256
+                || spec.branch.chars().any(|c| c.is_control())
+            {
                 return Err(AuthError::PrincipalMalformed("branch".into()));
+            }
+            if let Some(t) = &spec.tenant {
+                if t.trim().is_empty() || t.len() > 128 || t.chars().any(|c| c.is_control()) {
+                    return Err(AuthError::PrincipalMalformed("tenant".into()));
+                }
             }
             if spec.epoch < 1 {
                 return Err(AuthError::PrincipalMalformed("epoch".into()));
@@ -141,10 +174,18 @@ impl TokenRegistry {
     }
 
     /// Load a `[{token, principal, tenant, branch, rights, epoch}]` JSON
-    /// array from disk.
+    /// array from disk. Reads are capped at 1 MiB — a token file is a
+    /// small config artifact, never a bulk input.
     pub fn from_file(path: &std::path::Path) -> Result<Self, AuthError> {
-        let text = std::fs::read_to_string(path)
+        let file = std::fs::File::open(path)
             .map_err(|_| AuthError::PrincipalMalformed("token_file".into()))?;
+        let mut text = String::new();
+        file.take(1_048_577)
+            .read_to_string(&mut text)
+            .map_err(|_| AuthError::PrincipalMalformed("token_file".into()))?;
+        if text.len() > 1_048_576 {
+            return Err(AuthError::PrincipalMalformed("token_file".into()));
+        }
         let specs: Vec<PrincipalSpec> = serde_json::from_str(&text)
             .map_err(|_| AuthError::PrincipalMalformed("token_file".into()))?;
         Self::from_specs(&specs)
@@ -155,10 +196,13 @@ impl TokenRegistry {
     /// surface as the same two codes (no oracle on which failed).
     pub fn authenticate(&self, authorization: Option<&str>) -> Result<Principal, AuthError> {
         let header = authorization.ok_or(AuthError::MissingCredentials)?;
-        let token = header
-            .strip_prefix("Bearer ")
-            .or_else(|| header.strip_prefix("bearer "))
-            .ok_or(AuthError::BadCredentials)?;
+        // Case-insensitive scheme, exactly one space separator — split on
+        // the first space so "Bearer  tok" (double space) fails on the
+        // whitespace check below rather than being silently trimmed.
+        let (scheme, token) = header.split_once(' ').ok_or(AuthError::BadCredentials)?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(AuthError::BadCredentials);
+        }
         if token.is_empty() || token.len() > 512 || token.contains(char::is_whitespace) {
             return Err(AuthError::BadCredentials);
         }
@@ -229,5 +273,105 @@ mod tests {
         assert!(ensure_bind_allowed(loopback, false).is_ok());
         assert!(ensure_bind_allowed(wild, false).is_err());
         assert!(ensure_bind_allowed(wild, true).is_ok());
+    }
+
+    fn spec_with(token: &str) -> PrincipalSpec {
+        PrincipalSpec {
+            token: token.into(),
+            principal: "p".into(),
+            tenant: None,
+            branch: "b".into(),
+            rights: vec!["read".into()],
+            epoch: 1,
+        }
+    }
+
+    #[test]
+    fn specs_reject_whitespace_control_and_bad_tenant() {
+        // Tokens/principals/branches/tenants are durable identifiers —
+        // whitespace and control bytes must fail closed.
+        for bad_tok in ["has space", "tab\there", "ctl\u{7}char", "del\u{7f}"] {
+            assert!(matches!(
+                TokenRegistry::from_specs(&[spec_with(bad_tok)]),
+                Err(AuthError::PrincipalMalformed(_))
+            ));
+        }
+        let mut s = spec_with("ok");
+        s.principal = "bad\nname".into();
+        assert!(matches!(
+            TokenRegistry::from_specs(&[s.clone()]),
+            Err(AuthError::PrincipalMalformed(_))
+        ));
+        s.principal = "ok".into();
+        s.branch = "bad\tbranch".into();
+        assert!(matches!(
+            TokenRegistry::from_specs(&[s.clone()]),
+            Err(AuthError::PrincipalMalformed(_))
+        ));
+        for bad_tenant in ["  ", &"x".repeat(129), "ten\nant"] {
+            s.branch = "b".into();
+            s.tenant = Some(bad_tenant.to_string());
+            assert!(matches!(
+                TokenRegistry::from_specs(&[s.clone()]),
+                Err(AuthError::PrincipalMalformed(_))
+            ));
+        }
+        // Debug never prints the token.
+        let dbg = format!("{:?}", spec_with("sekrit-token-123"));
+        assert!(!dbg.contains("sekrit-token-123"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+
+    #[test]
+    fn from_file_caps_size_and_rejects_unknown_fields() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tameru-auth-test-{}-big.json", std::process::id()));
+        // > 1 MiB must be refused before parsing.
+        std::fs::write(&path, format!("[{}]", " ".repeat(1_100_000))).unwrap();
+        assert!(TokenRegistry::from_file(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+
+        // A typo'd field ("right" instead of "rights") must fail closed —
+        // deny_unknown_fields keeps it from silently granting ALL rights.
+        let path2 = dir.join(format!("tameru-auth-test-{}-typo.json", std::process::id()));
+        std::fs::write(
+            &path2,
+            r#"[{"token":"t1","principal":"p","branch":"b","right":["read"],"epoch":1}]"#,
+        )
+        .unwrap();
+        assert!(TokenRegistry::from_file(&path2).is_err());
+        let _ = std::fs::remove_file(&path2);
+
+        // Unknown fields on an otherwise valid spec are also refused.
+        let path3 = dir.join(format!("tameru-auth-test-{}-ok.json", std::process::id()));
+        std::fs::write(
+            &path3,
+            r#"[{"token":"t1","principal":"p","branch":"b","rights":["read"],"epoch":1}]"#,
+        )
+        .unwrap();
+        assert!(TokenRegistry::from_file(&path3).is_ok());
+        let _ = std::fs::remove_file(&path3);
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_but_strict() {
+        let reg = TokenRegistry::single_token("tok-1").unwrap();
+        for ok in [
+            "Bearer tok-1",
+            "bearer tok-1",
+            "BEARER tok-1",
+            "bEaReR tok-1",
+        ] {
+            assert!(reg.authenticate(Some(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "Bearer  tok-1", // double space -> whitespace inside token
+            "Bearer\ttok-1", // tab is not the separator
+            "Bearer",        // no token at all
+            "Token tok-1",   // wrong scheme
+            "Bearer tok-1 ", // trailing space inside token
+        ] {
+            assert!(reg.authenticate(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

@@ -83,35 +83,76 @@ fn write_number(n: &serde_json::Number, out: &mut String) {
         out.push_str(&u.to_string());
         return;
     }
-    // f64: Python repr is shortest round-trip and always carries a '.' or
-    // exponent; serde_json's ryu output is also shortest round-trip but
-    // prints "1" for 1.0 — restore the Python spelling.
+    // f64: Python repr/json.dumps spelling — shortest round-trip digits
+    // (the same digits Rust's `{:e}` emits), fixed decimal notation with
+    // a mandatory '.' unless the decimal exponent leaves [-4, 16), where
+    // signed scientific notation with a zero-padded ≥2-digit exponent is
+    // used (`1e-05`, `1.5e+16`).
     let f = n.as_f64().unwrap_or(f64::NAN);
     if !f.is_finite() {
         // allow_nan=False in the Python contract: refuse rather than emit.
         out.push_str("null");
         return;
     }
-    let s = serde_json::to_string(&f).unwrap_or_else(|_| "0.0".to_string());
-    if !s.contains(['.', 'e', 'E']) && !s.contains("inf") && !s.contains("NaN") {
-        out.push_str(&s);
+    write_f64_python(f, out);
+}
+
+/// Python `repr(float)` spelling for a finite f64.
+fn write_f64_python(f: f64, out: &mut String) {
+    if f.is_sign_negative() {
+        out.push('-');
+    }
+    let a = f.abs();
+    if a == 0.0 {
+        out.push_str("0.0");
+        return;
+    }
+    // LowerExp always yields `d[.ddd]e<exp>` with shortest digits.
+    let sci = format!("{a:e}");
+    let (mant, exp_s) = sci.split_once('e').expect("LowerExp emits 'e'");
+    let exp: i32 = exp_s.parse().expect("exponent is an integer");
+    let digits: Vec<u8> = mant.bytes().filter(|b| *b != b'.').collect();
+    // CPython decimal-point position: value = 0.digits * 10^decpt.
+    let decpt = exp + 1;
+    if decpt <= -4 || decpt > 16 {
+        // Scientific: d[.ddd]e±XX — exponent always signed, ≥2 digits.
+        out.push(digits[0] as char);
+        if digits.len() > 1 {
+            out.push('.');
+            for &d in &digits[1..] {
+                out.push(d as char);
+            }
+        }
+        out.push('e');
+        out.push(if exp < 0 { '-' } else { '+' });
+        out.push_str(&format!("{:02}", exp.abs()));
+    } else if decpt <= 0 {
+        // 0.000ddd — point left of the first digit.
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        for &d in &digits {
+            out.push(d as char);
+        }
+    } else if decpt as usize >= digits.len() {
+        // Integral value — Python still appends ".0".
+        for &d in &digits {
+            out.push(d as char);
+        }
+        for _ in 0..(decpt as usize - digits.len()) {
+            out.push('0');
+        }
         out.push_str(".0");
     } else {
-        // ryu prints e.g. "1e22"; Python prints "1e+22". Normalise the
-        // exponent marker so both spell exponents with a sign.
-        if let Some(pos) = s.find('e') {
-            let (mant, exp) = s.split_at(pos);
-            let exp = &exp[1..];
-            if !exp.starts_with('-') && !exp.starts_with('+') {
-                out.push_str(mant);
-                out.push('e');
-                out.push('+');
-                out.push_str(exp);
-            } else {
-                out.push_str(&s);
-            }
-        } else {
-            out.push_str(&s);
+        // Point inside the digit run.
+        let split = decpt as usize;
+        for &d in &digits[..split] {
+            out.push(d as char);
+        }
+        out.push('.');
+        for &d in &digits[split..] {
+            out.push(d as char);
         }
     }
 }
@@ -178,6 +219,39 @@ mod tests {
         let out = canonical_dumps(&v);
         assert!(out.contains("\"a\":1.0"), "{out}");
         assert!(out.contains("\"b\":0.5"), "{out}");
+    }
+
+    #[test]
+    fn f64_spelling_matches_python_repr() {
+        // Expected strings are Python `json.dumps(float)` output verbatim.
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (-1.0, "-1.0"),
+            (0.5, "0.5"),
+            (0.0001, "0.0001"),
+            (1e-5, "1e-05"),
+            (1.5e-5, "1.5e-05"),
+            (1e-10, "1e-10"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (1.5e16, "1.5e+16"),
+            (1e20, "1e+20"),
+            (1e21, "1e+21"),
+            (1e100, "1e+100"),
+            (1e-100, "1e-100"),
+            (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (123.456, "123.456"),
+            (9.999e15, "9999000000000000.0"),
+            (1.0000000000000002, "1.0000000000000002"),
+        ];
+        for (f, want) in cases {
+            let v = serde_json::Number::from_f64(*f).unwrap();
+            let got = canonical_dumps(&Value::Number(v));
+            assert_eq!(&got, want, "f64 {f:e}");
+        }
     }
 
     #[test]

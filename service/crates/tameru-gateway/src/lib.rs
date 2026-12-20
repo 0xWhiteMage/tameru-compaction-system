@@ -33,9 +33,11 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tameru_auth::upstream::Upstream;
 use tameru_auth::TokenRegistry;
 
@@ -97,6 +99,10 @@ pub struct GatewayConfig {
     pub auth: Arc<TokenRegistry>,
     /// Pass-through body cap both directions.
     pub max_body_bytes: usize,
+    /// Deadline for reading the inbound request body.
+    pub body_read_timeout: Duration,
+    /// Deadline for the upstream round-trip (headers + body start).
+    pub upstream_timeout: Duration,
 }
 
 pub struct Gateway {
@@ -147,20 +153,42 @@ fn err_response(code: StatusCode, code_str: &str) -> Response<BoxBody> {
 }
 
 /// Read a request body with a hard byte cap — oversize is refused before
-/// a single upstream byte is sent.
-async fn read_body_capped(body: Incoming, cap: usize) -> Result<Bytes, StatusCode> {
-    let mut body = body;
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
-        if let Ok(d) = frame.into_data() {
-            out.extend_from_slice(&d);
-            if out.len() > cap {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
+/// a single upstream byte is sent. The declared `Content-Length` is
+/// checked up-front, the running total is checked BEFORE appending each
+/// frame, and the whole read is bounded by `timeout`.
+async fn read_body_capped(
+    body: Incoming,
+    cap: usize,
+    headers: &HeaderMap,
+    timeout: Duration,
+) -> Result<Bytes, (StatusCode, &'static str)> {
+    if let Some(cl) = headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if cl > cap as u64 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"));
         }
     }
-    Ok(Bytes::from(out))
+    let read = async {
+        let mut body = body;
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "bad_request"))?;
+            if let Ok(d) = frame.into_data() {
+                if out.len().saturating_add(d.len()) > cap {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"));
+                }
+                out.extend_from_slice(&d);
+            }
+        }
+        Ok::<Bytes, (StatusCode, &'static str)>(Bytes::from(out))
+    };
+    match tokio::time::timeout(timeout, read).await {
+        Ok(r) => r,
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "request_timeout")),
+    }
 }
 
 /// Hop-by-hop headers (RFC 9110 §7.6.1) plus caller credentials — the
@@ -181,15 +209,35 @@ const STRIP_HEADERS: &[&str] = &[
     "content-length",
 ];
 
+/// Header names a `Connection` header value declares as hop-by-hop —
+/// they must be stripped wherever the message is forwarded.
+fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for v in headers.get_all("connection") {
+        if let Ok(s) = v.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    set
+}
+
 fn forwardable_headers(src: &HeaderMap) -> HeaderMap {
+    let conn = connection_tokens(src);
     let mut out = HeaderMap::new();
     for (name, value) in src.iter() {
         let n = name.as_str();
-        if STRIP_HEADERS.contains(&n) {
+        if STRIP_HEADERS.contains(&n) || conn.contains(n) {
             continue;
         }
         if let Ok(hn) = HeaderName::from_bytes(n.as_bytes()) {
-            out.insert(hn, value.clone());
+            // append (not insert): multi-value headers must survive
+            // forwarding losslessly.
+            out.append(hn, value.clone());
         }
     }
     out
@@ -217,7 +265,12 @@ pub async fn handle(
         ));
     }
     // Caller auth BEFORE any body byte is read — a rejected token means
-    // zero payload bytes flow toward the provider.
+    // zero payload bytes flow toward the provider. More than one
+    // Authorization header is ambiguous: refuse rather than guess which
+    // credential the caller meant.
+    if req.headers().get_all(AUTHORIZATION).iter().count() > 1 {
+        return Ok(err_response(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
     let auth_header = req
         .headers()
         .get(AUTHORIZATION)
@@ -238,9 +291,16 @@ pub async fn handle(
     };
 
     let (parts, incoming) = req.into_parts();
-    let body = match read_body_capped(incoming, st.cfg.max_body_bytes).await {
+    let body = match read_body_capped(
+        incoming,
+        st.cfg.max_body_bytes,
+        &parts.headers,
+        st.cfg.body_read_timeout,
+    )
+    .await
+    {
         Ok(b) => b,
-        Err(c) => return Ok(err_response(c, "body_too_large")),
+        Err((status, code)) => return Ok(err_response(status, code)),
     };
 
     // Upstream URI: configured base (SSRF-validated at startup) + fixed
@@ -256,17 +316,23 @@ pub async fn handle(
     };
 
     let mut headers = forwardable_headers(&parts.headers);
-    // Inject the provider credential for THIS upstream only.
+    // Inject the provider credential for THIS upstream only. A key that
+    // cannot form a valid header value must fail loudly — silently
+    // forwarding without it would leak the request unauthenticated.
     if let Some(key) = &upstream.api_key {
         let value = if route.cred_header == "authorization" {
             format!("Bearer {key}")
         } else {
             key.clone()
         };
-        if let Ok(hv) = HeaderValue::from_str(&value) {
-            if let Ok(hn) = HeaderName::from_bytes(route.cred_header.as_bytes()) {
-                headers.insert(hn, hv);
-            }
+        let Ok(hv) = HeaderValue::from_str(&value) else {
+            return Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ));
+        };
+        if let Ok(hn) = HeaderName::from_bytes(route.cred_header.as_bytes()) {
+            headers.insert(hn, hv);
         }
     }
     if let Some(auth) = authority_of(&uri) {
@@ -285,10 +351,12 @@ pub async fn handle(
         .expect("upstream request build");
     *up_req.headers_mut() = headers;
 
-    let up_resp = match st.client.request(up_req).await {
-        Ok(r) => r,
-        Err(_) => return Ok(err_response(StatusCode::BAD_GATEWAY, "upstream_error")),
-    };
+    let up_resp =
+        match tokio::time::timeout(st.cfg.upstream_timeout, st.client.request(up_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => return Ok(err_response(StatusCode::BAD_GATEWAY, "upstream_error")),
+            Err(_) => return Ok(err_response(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout")),
+        };
     Ok(stream_response(up_resp, st.cfg.max_body_bytes))
 }
 
@@ -297,12 +365,13 @@ pub async fn handle(
 /// through a hard byte counter.
 fn stream_response(up_resp: Response<Incoming>, max_body: usize) -> Response<BoxBody> {
     let (parts, up_body) = up_resp.into_parts();
+    let conn = connection_tokens(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in parts.headers.iter() {
         let n = name.as_str();
-        if !STRIP_HEADERS.contains(&n) && n != "content-length" {
+        if !STRIP_HEADERS.contains(&n) && !conn.contains(n) && n != "content-length" {
             if let Ok(hn) = HeaderName::from_bytes(n.as_bytes()) {
-                headers.insert(hn, value.clone());
+                headers.append(hn, value.clone());
             }
         }
     }

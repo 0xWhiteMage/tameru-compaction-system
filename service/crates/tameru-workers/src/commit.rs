@@ -181,6 +181,27 @@ impl CommitRequestWire {
         let parent_revision = req_opt_i64(&raw, "parent_revision")?;
         let lease_epoch = req_i64(&raw, "lease_epoch")?;
         let policy_epoch = req_i64(&raw, "policy_epoch")?;
+        // Epoch/revision bounds: lease epochs start at 1, policy epochs
+        // and parent revisions are non-negative — negatives would alias
+        // store-side comparisons.
+        if lease_epoch < 1 {
+            return Err(CommitReject::Malformed("bad lease_epoch".into()));
+        }
+        if policy_epoch < 0 {
+            return Err(CommitReject::Malformed("bad policy_epoch".into()));
+        }
+        if parent_revision.is_some_and(|r| r < 0) {
+            return Err(CommitReject::Malformed("bad parent_revision".into()));
+        }
+        // referenced_blobs is a bounded list of hex digests — an
+        // unbounded or malformed list would fan out into store lookups.
+        if referenced_blobs.len() > 4096 || referenced_blobs.iter().any(|s| !is_hex64(s)) {
+            return Err(CommitReject::Malformed("bad referenced_blobs".into()));
+        }
+        // The request's own branch must match the scope branch it claims.
+        if branch != scope_branch {
+            return Err(CommitReject::Malformed("branch != scope.branch".into()));
+        }
         Ok(Self {
             raw,
             commit_id,
@@ -217,13 +238,16 @@ pub async fn commit_request(
     if computed != req.payload_digest {
         return Err(CommitReject::MutatedDigest);
     }
-    // 2. Correlation must name a live verify_prepare (single-use).
-    if !pool.consume_prepare(&req.correlation_id) {
-        return Err(CommitReject::Uncorrelated);
-    }
-    // 3. Tenant binding: the request scope must name THIS tenant.
+    // 2. Tenant binding: the request scope must name THIS tenant —
+    //    checked BEFORE consuming the prepare so a cross-tenant probe
+    //    cannot burn another tenant's single-use correlation.
     if req.scope_tenant.as_deref() != Some(tenant) {
         return Err(CommitReject::WrongScope);
+    }
+    // 3. Correlation must name a live verify_prepare (single-use,
+    //    tenant-scoped).
+    if !pool.consume_prepare(tenant, &req.correlation_id) {
+        return Err(CommitReject::Uncorrelated);
     }
     // 4. Checkpoint shape (tameru.checkpoint/1).
     let checkpoint = Checkpoint::from_dict(&req.checkpoint).map_err(CommitReject::BadCheckpoint)?;
@@ -275,5 +299,127 @@ pub async fn commit_request(
         Ok(c) => Ok(c),
         Err(StoreError::Rejected(r)) => Err(CommitReject::StoreRejected(r.reason.to_string())),
         Err(e) => Err(CommitReject::Store(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid_request() -> Value {
+        json!({
+            "commit_id": "c1",
+            "idempotency_key": "k1",
+            "correlation_id": "corr-1",
+            "scope": {"tenant": "t1", "branch": "main", "session": "s1"},
+            "branch": "main",
+            "checkpoint": {"checkpoint_id": "cp1"},
+            "payload_digest": "ab".repeat(32),
+            "lease_epoch": 3,
+            "policy_epoch": 1,
+            "referenced_blobs": ["cd".repeat(32)],
+        })
+    }
+
+    fn parse_with(
+        patch: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) -> Result<CommitRequestWire, CommitReject> {
+        let mut v = valid_request();
+        patch(v.as_object_mut().unwrap());
+        CommitRequestWire::parse(v)
+    }
+
+    #[test]
+    fn parse_accepts_valid_request() {
+        let w = CommitRequestWire::parse(valid_request()).unwrap();
+        assert_eq!(w.scope_tenant.as_deref(), Some("t1"));
+        assert_eq!(w.scope_branch, "main");
+        assert_eq!(w.lease_epoch, 3);
+        assert_eq!(w.referenced_blobs.len(), 1);
+    }
+
+    #[test]
+    fn parse_rejects_bad_epochs_and_revision() {
+        // lease_epoch starts at 1; policy_epoch/parent_revision >= 0.
+        for bad in [0i64, -1, -99] {
+            let r = parse_with(|o| {
+                o.insert("lease_epoch".into(), json!(bad));
+            });
+            assert!(
+                matches!(r, Err(CommitReject::Malformed(_))),
+                "lease_epoch {bad}"
+            );
+        }
+        for bad in [-1i64, -7] {
+            let r = parse_with(|o| {
+                o.insert("policy_epoch".into(), json!(bad));
+            });
+            assert!(
+                matches!(r, Err(CommitReject::Malformed(_))),
+                "policy_epoch {bad}"
+            );
+        }
+        for bad in [-1i64, -42] {
+            let r = parse_with(|o| {
+                o.insert("parent_revision".into(), json!(bad));
+            });
+            assert!(
+                matches!(r, Err(CommitReject::Malformed(_))),
+                "parent_revision {bad}"
+            );
+        }
+        // Boundary values still parse.
+        assert!(parse_with(|o| {
+            o.insert("lease_epoch".into(), json!(1));
+            o.insert("policy_epoch".into(), json!(0));
+            o.insert("parent_revision".into(), json!(0));
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn parse_rejects_bad_referenced_blobs() {
+        // Non-hex64 entries.
+        for bad in [
+            "zz".repeat(32),
+            "AB".repeat(32),
+            "short".to_string(),
+            "cd".repeat(31),
+        ] {
+            let r = parse_with(|o| {
+                o.insert("referenced_blobs".into(), json!([bad]));
+            });
+            assert!(matches!(r, Err(CommitReject::Malformed(_))), "ref {bad}");
+        }
+        // Over the 4096-entry cap.
+        let huge = vec!["cd".repeat(32); 4097];
+        let r = parse_with(|o| {
+            o.insert("referenced_blobs".into(), json!(huge));
+        });
+        assert!(matches!(r, Err(CommitReject::Malformed(_))));
+        // Exactly at the cap parses.
+        let at_cap = vec!["cd".repeat(32); 4096];
+        assert!(parse_with(|o| {
+            o.insert("referenced_blobs".into(), json!(at_cap));
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn parse_rejects_branch_scope_mismatch() {
+        let r = parse_with(|o| {
+            o.insert("branch".into(), json!("dev"));
+        });
+        assert!(matches!(r, Err(CommitReject::Malformed(_))));
+        // scope.branch itself is still required.
+        let r = parse_with(|o| {
+            o.get_mut("scope")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("branch");
+        });
+        assert!(matches!(r, Err(CommitReject::Malformed(_))));
     }
 }

@@ -20,7 +20,7 @@ use tameru_wire::{
     correlation_id_raw, member, sha256_bytes, sha256_canonical, validate_frame, JsonKind,
     MAX_RESPONSE_BYTES, MAX_V4_FRAME_BYTES,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -176,7 +176,9 @@ struct PoolState {
     /// tenant → pid of its most recently spawned worker (isolation checks).
     tenant_pids: HashMap<String, u32>,
     poison: HashMap<String, PoisonEntry>,
-    pending_prepares: HashMap<String, Instant>,
+    /// (tenant, correlation_id) → expiry. Tenant-scoped so one tenant's
+    /// prepare can never satisfy another tenant's commit.
+    pending_prepares: HashMap<(String, String), Instant>,
     /// spawn→hello-handshake durations (cold-start evidence).
     spawn_times: Vec<Duration>,
     /// `cleared` count from the most recent session-switch reset.
@@ -556,7 +558,7 @@ impl Pool {
             }
             None => None,
         };
-        let id_span = member(&validated.members, "id").map(|m| m.value_span);
+        let id_span = validated.member("id").map(|m| m.value_span);
         // Legacy tag: session name + whole-config digest — a config change
         // (including principal) still forces a reset on this path.
         let want_binding = session.map(|s| SessionBinding {
@@ -682,10 +684,7 @@ impl Pool {
         let validated = validate_frame(frame).map_err(|e| PoolError::InvalidRequest(e.code()))?;
         // A `step` frame may persist without committing — its ok reply
         // still advances the durable op count (evidence pinning).
-        let frame_is_step = member(&validated.members, "op")
-            .filter(|m| m.kind == JsonKind::String)
-            .map(|m| &frame[m.value_span.0 + 1..m.value_span.1 - 1] == b"step")
-            .unwrap_or(false);
+        let frame_is_step = validated.op == "step";
         let corr = match correlation_id_raw(&validated, frame) {
             Some(raw) => {
                 let s = decode_json_string_member(raw)
@@ -697,7 +696,7 @@ impl Pool {
             }
             None => None,
         };
-        let id_span = member(&validated.members, "id").map(|m| m.value_span);
+        let id_span = validated.member("id").map(|m| m.value_span);
         let want_hydrated = committed.last().map(|o| o.state_digest.clone());
         let want_revision = committed.last().map(|o| o.revision);
         let want_count = committed.len();
@@ -975,19 +974,25 @@ impl Pool {
         let reply = self.call(tenant, &bytes, None).await?;
         let outcome = parse_prepare_reply(&reply)?;
         if outcome.valid && record_pending {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = (self.now)();
+            // Sweep expired entries on insert so the map stays bounded.
+            st.pending_prepares.retain(|_, exp| *exp > now);
             st.pending_prepares.insert(
-                correlation_id.to_string(),
-                (self.now)() + self.cfg.prepare_ttl,
+                (tenant.to_string(), correlation_id.to_string()),
+                now + self.cfg.prepare_ttl,
             );
         }
         Ok(outcome)
     }
 
-    /// Consume a pending prepare correlation (single-use).
-    pub fn consume_prepare(&self, correlation_id: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
-        match st.pending_prepares.remove(correlation_id) {
+    /// Consume a pending prepare correlation (single-use, tenant-scoped).
+    pub fn consume_prepare(&self, tenant: &str, correlation_id: &str) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st
+            .pending_prepares
+            .remove(&(tenant.to_string(), correlation_id.to_string()))
+        {
             Some(expiry) => expiry > (self.now)(),
             None => false,
         }
@@ -1013,6 +1018,7 @@ impl Pool {
             slot.job.terminate(0);
             let _ = slot.child.kill().await;
             let _ = slot.child.wait().await;
+            let _ = std::fs::remove_dir_all(&slot.temp_dir);
         }
     }
 
@@ -1258,10 +1264,15 @@ impl Pool {
                     match r.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let mut t = tail.lock().unwrap();
+                            let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
                             t.push_str(&String::from_utf8_lossy(&buf[..n]));
                             if t.len() > 64 * 1024 {
-                                let cut = t.len() - 64 * 1024;
+                                let mut cut = t.len() - 64 * 1024;
+                                // Never split a UTF-8 char — drain would
+                                // panic on a non-boundary index.
+                                while cut < t.len() && !t.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
                                 t.drain(..cut);
                             }
                         }
@@ -1301,7 +1312,8 @@ impl Pool {
             temp_dir: temp,
         };
 
-        // Identity handshake.
+        // Identity handshake. Any failure kills the worker and reaps its
+        // temp dir — a half-spawned slot must never leak a process.
         let hello = serde_json::json!({
             "id": "__hello__",
             "op": "hello",
@@ -1309,26 +1321,54 @@ impl Pool {
         });
         let hello_bytes = serde_json::to_vec(&hello)
             .map_err(|e| PoolError::Config(format!("hello frame: {e}")))?;
-        let reply = tokio::time::timeout(
+        let reply = match tokio::time::timeout(
             self.cfg.handshake_timeout,
             self.roundtrip_internal(&mut slot, &hello_bytes, None, None),
         )
         .await
-        .map_err(|_| PoolError::Handshake("timeout".into()))?
-        .map_err(|e| PoolError::Handshake(format!("{e}; stderr: {}", tail_of(&slot))))?;
-        verify_identity(
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                slot.job.terminate(1);
+                let _ = slot.child.kill().await;
+                let _ = std::fs::remove_dir_all(&slot.temp_dir);
+                return Err(PoolError::Handshake(format!(
+                    "{e}; stderr: {}",
+                    tail_of(&slot)
+                )));
+            }
+            Err(_) => {
+                slot.job.terminate(1);
+                let _ = slot.child.kill().await;
+                let _ = std::fs::remove_dir_all(&slot.temp_dir);
+                return Err(PoolError::Handshake(format!(
+                    "timeout; stderr: {}",
+                    tail_of(&slot)
+                )));
+            }
+        };
+        if let Err(e) = verify_identity(
             &reply,
             &self.cfg.expected_identity,
             &self.cfg.expected_bundle_digest,
-        )
-        .map_err(|e| {
-            let _ = slot.child.start_kill();
-            PoolError::Handshake(format!("{e}; stderr: {}", tail_of(&slot)))
-        })?;
+        ) {
+            slot.job.terminate(1);
+            let _ = slot.child.kill().await;
+            let _ = std::fs::remove_dir_all(&slot.temp_dir);
+            return Err(PoolError::Handshake(format!(
+                "{e}; stderr: {}",
+                tail_of(&slot)
+            )));
+        }
 
         {
             let mut st = self.state.lock().unwrap();
             st.spawn_times.push(spawn_started.elapsed());
+            // Bound the diagnostic ring — spawn churn must not grow it.
+            if st.spawn_times.len() > 1024 {
+                let excess = st.spawn_times.len() - 1024;
+                st.spawn_times.drain(..excess);
+            }
             if let Some(pid) = slot.child.id() {
                 st.tenant_pids.insert(tenant.to_string(), pid);
             }
@@ -1493,7 +1533,7 @@ fn auth_triple(config: &Value) -> Option<AuthTriple> {
 }
 
 fn tail_of(slot: &WorkerSlot) -> String {
-    let t = slot.stderr_tail.lock().unwrap();
+    let t = slot.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
     t.chars()
         .rev()
         .take(400)
@@ -1507,29 +1547,43 @@ async fn timeout_quiet<F: std::future::Future>(d: Duration, f: F) -> Option<F::O
     tokio::time::timeout(d, f).await.ok()
 }
 
-/// Read one `\n`-terminated frame with a hard byte cap.
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, cap: usize) -> Result<Vec<u8>, PoolError> {
-    let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 65536];
+/// Read one `\n`-terminated frame with a hard byte cap. Uses
+/// `fill_buf`/`consume` so bytes past the newline stay buffered for the
+/// next frame (a pipelined reply is never dropped), and the cap is
+/// enforced BEFORE the line is returned.
+async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R, cap: usize) -> Result<Vec<u8>, PoolError> {
+    let mut line: Vec<u8> = Vec::with_capacity(8192);
     loop {
-        let n = r
-            .read(&mut chunk)
+        let buf = r
+            .fill_buf()
             .await
             .map_err(|e| PoolError::WorkerDied(format!("stdout: {e}")))?;
-        if n == 0 {
+        if buf.is_empty() {
             return Err(PoolError::WorkerDied("eof".into()));
         }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-            let mut line = buf[..pos].to_vec();
+            if line.len() + pos > cap {
+                return Err(PoolError::OversizeResponse {
+                    size: line.len() + pos,
+                });
+            }
+            line.extend_from_slice(&buf[..pos]);
+            r.consume(pos + 1);
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
             return Ok(line);
         }
-        if buf.len() > cap {
-            return Err(PoolError::OversizeResponse { size: buf.len() });
+        // No newline in this chunk: take it all unless it would push the
+        // pending line over the cap.
+        if line.len() + buf.len() > cap {
+            return Err(PoolError::OversizeResponse {
+                size: line.len() + buf.len(),
+            });
         }
+        line.extend_from_slice(buf);
+        let n = buf.len();
+        r.consume(n);
     }
 }
 
@@ -1660,4 +1714,81 @@ fn parse_prepare_reply(reply: &[u8]) -> Result<PrepareOutcome, PoolError> {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn test_pool() -> Arc<Pool> {
+        // Any readable dir works — the bundle digest just hashes .py/.json.
+        let dir = std::env::temp_dir().join(format!("tameru-pool-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("engine.py"), "x = 1\n").unwrap();
+        let cfg = WorkerConfig {
+            python: PathBuf::from("python"),
+            run_worker: PathBuf::from("run_worker.py"),
+            engine_src: dir.clone(),
+            temp_root: dir,
+            ..WorkerConfig::default()
+        };
+        Pool::new_with_clock(cfg, Arc::new(Instant::now)).unwrap()
+    }
+
+    #[test]
+    fn consume_prepare_is_tenant_scoped_single_use_and_expiring() {
+        let pool = test_pool();
+        {
+            let mut st = pool.state.lock().unwrap();
+            let future = Instant::now() + Duration::from_secs(60);
+            let past = Instant::now() - Duration::from_secs(1);
+            st.pending_prepares
+                .insert(("t1".to_string(), "c1".to_string()), future);
+            st.pending_prepares
+                .insert(("t2".to_string(), "c1".to_string()), future);
+            st.pending_prepares
+                .insert(("t1".to_string(), "old".to_string()), past);
+        }
+        // The same correlation id under another tenant is a DIFFERENT
+        // prepare — consuming t1's must not burn t2's.
+        assert!(pool.consume_prepare("t1", "c1"));
+        assert!(pool.consume_prepare("t2", "c1"));
+        // Single-use: the entry is gone after consume.
+        assert!(!pool.consume_prepare("t1", "c1"));
+        assert!(!pool.consume_prepare("t2", "c1"));
+        // Expired entries are refused.
+        assert!(!pool.consume_prepare("t1", "old"));
+        assert!(!pool.consume_prepare("nobody", "c1"));
+    }
+
+    #[tokio::test]
+    async fn read_frame_preserves_post_newline_bytes() {
+        // Bytes after '\n' belong to the NEXT frame — never dropped.
+        // Tiny buffer forces the multi-chunk accumulation path.
+        let mut rd = BufReader::with_capacity(4, Cursor::new(b"a\nb\nc".to_vec()));
+        assert_eq!(read_frame(&mut rd, 64).await.unwrap(), b"a".to_vec());
+        assert_eq!(read_frame(&mut rd, 64).await.unwrap(), b"b".to_vec());
+        // Trailing 'c' has no newline → EOF mid-line is an error, not a frame.
+        assert!(read_frame(&mut rd, 64).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_frame_enforces_cap_and_strips_cr() {
+        // Content over cap errors even with the newline present.
+        let mut rd = BufReader::new(Cursor::new(b"0123456789\n".to_vec()));
+        assert!(matches!(
+            read_frame(&mut rd, 5).await,
+            Err(PoolError::OversizeResponse { .. })
+        ));
+        // Cap enforced while accumulating across chunks too.
+        let mut rd = BufReader::with_capacity(4, Cursor::new(b"0123456789\n".to_vec()));
+        assert!(matches!(
+            read_frame(&mut rd, 5).await,
+            Err(PoolError::OversizeResponse { .. })
+        ));
+        // \r\n terminator strips the \r.
+        let mut rd = BufReader::new(Cursor::new(b"abc\r\n".to_vec()));
+        assert_eq!(read_frame(&mut rd, 64).await.unwrap(), b"abc".to_vec());
+    }
 }

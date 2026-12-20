@@ -422,6 +422,38 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Same gates as `check_auth` but keyed off the request's `ScopeKey`
+    /// — runs BEFORE `ensure_scope` so an unauthorized caller can never
+    /// allocate a `scopes` row. The post-`ensure_scope` `check_auth`
+    /// still runs afterwards (defense in depth).
+    fn check_auth_key(
+        &self,
+        auth: &AuthContext,
+        scope_key: &ScopeKey,
+        right: Option<&'static str>,
+    ) -> Result<(), Rejected> {
+        self.check_caller(auth)?;
+        let min_epoch = self
+            .min_auth_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_key.scope_id())
+            .copied()
+            .unwrap_or(0);
+        if auth.epoch < min_epoch {
+            return Err(Rejected::new("unauthorised"));
+        }
+        if auth.tenant != scope_key.tenant || auth.branch != scope_key.branch {
+            return Err(Rejected::new("unauthorised"));
+        }
+        if let Some(r) = right {
+            if !auth.permits(r) {
+                return Err(Rejected::missing("unauthorised", r));
+            }
+        }
+        Ok(())
+    }
+
     // ----------------------------------------------------------- blobs
 
     fn blob_row(conn: &Connection, ref_id: &str) -> Result<Option<BlobRow>, StoreError> {
@@ -737,6 +769,8 @@ impl SqliteStore {
 
     fn commit_at(&self, auth: &AuthContext, req: &StoreCommitRequest) -> OpResult<Committed> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, &req.scope, Some("commit"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, &req.scope)?;
         self.check_auth(auth, &scope, Some("commit"))
             .map_err(StoreError::Rejected)?;
@@ -938,8 +972,10 @@ impl SqliteStore {
         pin_parent_digest: Option<&str>,
     ) -> OpResult<Checkpoint> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("read"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, None)
+        self.check_auth(auth, &scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         let head = Self::head_of(&conn, &scope.scope_id, &scope.branch)?;
         let checkpoint = match rev {
@@ -990,12 +1026,14 @@ impl SqliteStore {
         policy: Option<&BlobPolicy>,
     ) -> OpResult<BlobRef> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("blob_write"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("blob_write"))
             .map_err(StoreError::Rejected)?;
         let pol = policy.cloned().unwrap_or_default().effective();
         if let Some(t) = pol.ttl_seconds {
-            if t < 0.0 {
+            if t < 0.0 || !t.is_finite() {
                 return rej(Rejected::detail("malformed", "bad_ttl"));
             }
         }
@@ -1171,10 +1209,16 @@ impl SqliteStore {
         };
         let real_scope = Self::scope_row(&conn, &rec.scope_id)?
             .ok_or_else(|| StoreError::Io("scope vanished".into()))?;
-        self.check_auth(auth, &real_scope, None)
+        self.check_auth(auth, &real_scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         if rec.tombstoned {
             return rej(Rejected::detail("malformed", "tombstoned"));
+        }
+        // Corruption guard: the stored bytes must match the recorded
+        // size before any range math or slicing — a tampered row
+        // reports corrupted_blob, never panics.
+        if rec.data.len() != rec.size_bytes as usize {
+            return rej(Rejected::detail("malformed", "corrupted_blob"));
         }
         if start < 0 || start > rec.size_bytes {
             return rej(Rejected::detail("malformed", "bad_range"));
@@ -1195,6 +1239,9 @@ impl SqliteStore {
         if stop > start {
             let first = (start as usize) / BLOCK;
             let last = ((stop - 1) as usize) / BLOCK;
+            if last >= rec.block_digests.len() {
+                return rej(Rejected::detail("malformed", "corrupted_blob"));
+            }
             for i in first..=last {
                 let lo = i * BLOCK;
                 let hi = (lo + BLOCK).min(rec.data.len());
@@ -1245,6 +1292,8 @@ impl SqliteStore {
         page_limit: i64,
     ) -> OpResult<JournalPage> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("journal"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("journal"))
             .map_err(StoreError::Rejected)?;
@@ -1291,6 +1340,8 @@ impl SqliteStore {
         through_revision: i64,
     ) -> OpResult<i64> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("journal_compact"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("journal_compact"))
             .map_err(StoreError::Rejected)?;
@@ -1361,10 +1412,12 @@ impl SqliteStore {
         ttl_seconds: f64,
     ) -> OpResult<Lease> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("lease"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("lease"))
             .map_err(StoreError::Rejected)?;
-        if ttl_seconds <= 0.0 {
+        if ttl_seconds <= 0.0 || !ttl_seconds.is_finite() {
             return rej(Rejected::detail("malformed", "bad_ttl"));
         }
         let now = self.now();
@@ -1392,10 +1445,12 @@ impl SqliteStore {
         ttl_seconds: f64,
     ) -> OpResult<Lease> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("lease"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("lease"))
             .map_err(StoreError::Rejected)?;
-        if ttl_seconds <= 0.0 {
+        if ttl_seconds <= 0.0 || !ttl_seconds.is_finite() {
             return rej(Rejected::detail("malformed", "bad_ttl"));
         }
         let now = self.now();
@@ -1446,6 +1501,8 @@ impl SqliteStore {
         epoch: i64,
     ) -> OpResult<bool> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("lease"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("lease"))
             .map_err(StoreError::Rejected)?;
@@ -1497,8 +1554,10 @@ impl SqliteStore {
 
     pub fn snapshot(&self, auth: &AuthContext, scope_key: &ScopeKey) -> OpResult<SnapshotHandle> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("read"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, None)
+        self.check_auth(auth, &scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         if Self::open_count(&conn, "snapshot", &scope.scope_id)? >= self.max_open_snapshots {
             return rej(Rejected::new("quota_exceeded"));
@@ -1561,7 +1620,8 @@ impl SqliteStore {
             lease_expires: None,
             lease_counter: 0,
         };
-        self.check_auth(auth, &scope, None)
+        // Closing unpins evidence — a mutation gated on `write`, not `read`.
+        self.check_auth(auth, &scope, Some("write"))
             .map_err(StoreError::Rejected)?;
         if closed != 0 {
             return Ok(false);
@@ -1598,8 +1658,10 @@ impl SqliteStore {
         scope_key: &ScopeKey,
     ) -> OpResult<BTreeMap<String, Checkpoint>> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("read"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, None)
+        self.check_auth(auth, &scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         let mut stmt = conn.prepare(
             "SELECT h.branch, c.checkpoint FROM branch_heads h
@@ -1629,8 +1691,10 @@ impl SqliteStore {
         scope_key: &ScopeKey,
     ) -> OpResult<BTreeMap<String, (i64, String)>> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("read"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, None)
+        self.check_auth(auth, &scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         let mut stmt = conn.prepare(
             "SELECT h.branch, h.revision, c.checkpoint FROM branch_heads h
@@ -1660,8 +1724,10 @@ impl SqliteStore {
 
     pub fn usage(&self, auth: &AuthContext, scope_key: &ScopeKey) -> OpResult<Usage> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("read"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, None)
+        self.check_auth(auth, &scope, Some("read"))
             .map_err(StoreError::Rejected)?;
         let blobs = Self::scope_blobs(&conn, &scope.scope_id)?;
         let bytes_used: i64 = blobs.iter().map(|b| b.size_bytes).sum();
@@ -1688,6 +1754,8 @@ impl SqliteStore {
 
     pub fn begin_export(&self, auth: &AuthContext, scope_key: &ScopeKey) -> OpResult<String> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("export"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("export"))
             .map_err(StoreError::Rejected)?;
@@ -1963,17 +2031,21 @@ impl SqliteStore {
         policy: &RetentionPolicy,
     ) -> OpResult<RetentionPolicy> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("retention_apply"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("retention_apply"))
             .map_err(StoreError::Rejected)?;
         if let Some(t) = policy.default_ttl_seconds {
-            if t < 0.0 {
+            if t < 0.0 || !t.is_finite() {
                 return rej(Rejected::detail("malformed", "bad_ttl"));
             }
         }
         if policy.dedup_window_seconds < 0.0
+            || !policy.dedup_window_seconds.is_finite()
             || policy.dedup_window_revisions < 0
             || policy.grace_window_seconds < 0.0
+            || !policy.grace_window_seconds.is_finite()
             || policy.policy_epoch < 1
         {
             return rej(Rejected::detail("malformed", "bad_policy"));
@@ -2025,6 +2097,8 @@ impl SqliteStore {
         live_refs: &BTreeSet<String>,
     ) -> OpResult<GCReport> {
         let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("gc"))
+            .map_err(StoreError::Rejected)?;
         let scope = Self::ensure_scope(&conn, scope_key)?;
         self.check_auth(auth, &scope, Some("gc"))
             .map_err(StoreError::Rejected)?;
@@ -2100,5 +2174,205 @@ impl serde::Serialize for Committed {
         S: serde::Serializer,
     {
         committed_for_dedup(self).serialize(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth(rights: &[&str]) -> AuthContext {
+        AuthContext {
+            principal: "p1".to_string(),
+            rights: rights.iter().map(|s| s.to_string()).collect(),
+            branch: "main".to_string(),
+            epoch: 1,
+            tenant: Some("t1".to_string()),
+        }
+    }
+
+    fn full_auth() -> AuthContext {
+        auth(&[
+            "read",
+            "commit",
+            "blob_write",
+            "lease",
+            "journal",
+            "journal_compact",
+            "export",
+            "retention_apply",
+            "gc",
+            "delete",
+        ])
+    }
+
+    fn scope() -> ScopeKey {
+        ScopeKey {
+            tenant: Some("t1".to_string()),
+            branch: "main".to_string(),
+            session: "s1".to_string(),
+        }
+    }
+
+    fn is_rejected_missing_read(e: StoreError) -> bool {
+        matches!(e, StoreError::Rejected(ref r) if r.missing_right == Some("read"))
+    }
+
+    /// BUG-033: read paths now require the `read` right — an auth holding
+    /// every OTHER right still cannot read.
+    #[test]
+    fn read_paths_require_read_right() {
+        let store = SqliteStore::open_memory().unwrap();
+        let no_read = auth(&["commit", "blob_write", "lease"]);
+        assert!(is_rejected_missing_read(
+            store.heads(&no_read, &scope()).unwrap_err()
+        ));
+        assert!(is_rejected_missing_read(
+            store.head_revisions(&no_read, &scope()).unwrap_err()
+        ));
+        assert!(is_rejected_missing_read(
+            store.usage(&no_read, &scope()).unwrap_err()
+        ));
+        assert!(is_rejected_missing_read(
+            store.snapshot(&no_read, &scope()).unwrap_err()
+        ));
+        assert!(is_rejected_missing_read(
+            store
+                .get_checkpoint(&no_read, &scope(), None, None)
+                .unwrap_err()
+        ));
+        // A real blob makes read_range reach the auth gate too.
+        let a = full_auth();
+        let blob = store
+            .put_blob(&a, &scope(), b"payload", None)
+            .expect("put_blob");
+        assert!(is_rejected_missing_read(
+            store
+                .read_range(&no_read, &blob.ref_id, 0, None, None)
+                .unwrap_err()
+        ));
+        // Sanity: the same calls succeed WITH the read right.
+        assert!(store.heads(&a, &scope()).is_ok());
+        assert!(store.usage(&a, &scope()).is_ok());
+        assert!(store.read_range(&a, &blob.ref_id, 0, None, None).is_ok());
+    }
+
+    /// BUG-035: auth is checked BEFORE ensure_scope — a rejected caller
+    /// must not leave a `scopes` row behind.
+    #[test]
+    fn unauthorized_scope_never_allocates() {
+        let store = SqliteStore::open_memory().unwrap();
+        let mut foreign = full_auth();
+        foreign.tenant = Some("other-tenant".to_string());
+        for res in [
+            store.heads(&foreign, &scope()).map(|_| ()),
+            store.usage(&foreign, &scope()).map(|_| ()),
+            store.snapshot(&foreign, &scope()).map(|_| ()),
+            store.acquire_lease(&foreign, &scope(), 60.0).map(|_| ()),
+            store.put_blob(&foreign, &scope(), b"x", None).map(|_| ()),
+        ] {
+            assert!(matches!(res, Err(StoreError::Rejected(_))));
+        }
+        assert!(!store.scope_exists(&scope()).unwrap());
+    }
+
+    /// BUG-034: NaN/infinite TTLs and policy windows are malformed, not
+    /// silently accepted (NaN slipped past `<= 0.0` comparisons).
+    #[test]
+    fn non_finite_values_rejected() {
+        let store = SqliteStore::open_memory().unwrap();
+        let a = full_auth();
+        let s = scope();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                store.acquire_lease(&a, &s, bad),
+                Err(StoreError::Rejected(ref r)) if r.detail == "bad_ttl"
+            ));
+            assert!(matches!(
+                store.renew_lease(&a, &s, 1, bad),
+                Err(StoreError::Rejected(ref r)) if r.detail == "bad_ttl"
+            ));
+            assert!(matches!(
+                store.put_blob(
+                    &a,
+                    &s,
+                    b"x",
+                    Some(&BlobPolicy {
+                        ttl_seconds: Some(bad),
+                        ..BlobPolicy::default()
+                    })
+                ),
+                Err(StoreError::Rejected(ref r)) if r.detail == "bad_ttl"
+            ));
+        }
+        // Retention policy windows: NaN must fail bad_policy/bad_ttl.
+        let p = RetentionPolicy {
+            dedup_window_seconds: f64::NAN,
+            ..RetentionPolicy::default()
+        };
+        assert!(matches!(
+            store.apply_retention(&a, &s, &p),
+            Err(StoreError::Rejected(ref r)) if r.detail == "bad_policy"
+        ));
+        let p = RetentionPolicy {
+            default_ttl_seconds: Some(f64::INFINITY),
+            ..RetentionPolicy::default()
+        };
+        assert!(matches!(
+            store.apply_retention(&a, &s, &p),
+            Err(StoreError::Rejected(ref r)) if r.detail == "bad_ttl"
+        ));
+        let p = RetentionPolicy {
+            grace_window_seconds: f64::NAN,
+            policy_epoch: 2,
+            ..RetentionPolicy::default()
+        };
+        assert!(matches!(
+            store.apply_retention(&a, &s, &p),
+            Err(StoreError::Rejected(ref r)) if r.detail == "bad_policy"
+        ));
+    }
+
+    /// BUG-034: structural corruption (size/digest-count mismatch)
+    /// reports `corrupted_blob` — never panics on slice/index.
+    #[test]
+    fn corrupted_blob_reports_not_panics() {
+        let store = SqliteStore::open_memory().unwrap();
+        let a = full_auth();
+        let s = scope();
+        let blob = store.put_blob(&a, &s, b"hello world", None).unwrap();
+        // Byte flip → digest mismatch (pre-existing corrupted_blob path).
+        store.corrupt_blob_for_test(&blob.ref_id).unwrap();
+        match store.read_range(&a, &blob.ref_id, 0, None, None) {
+            Err(StoreError::Rejected(r)) => assert_eq!(r.detail, "corrupted_blob"),
+            other => panic!("expected corrupted_blob, got {other:?}"),
+        }
+        // size_bytes larger than the stored payload → guard trips
+        // BEFORE the final slice would panic.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE blobs SET size_bytes=999, data=?2 WHERE ref_id=?1",
+                params![blob.ref_id, b"hello world".to_vec()],
+            )
+            .unwrap();
+        }
+        match store.read_range(&a, &blob.ref_id, 0, None, None) {
+            Err(StoreError::Rejected(r)) => assert_eq!(r.detail, "corrupted_blob"),
+            other => panic!("expected corrupted_blob, got {other:?}"),
+        }
+        // Truncated block_digests list → index guard trips.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE blobs SET size_bytes=11, block_digests='[]' WHERE ref_id=?1",
+                params![blob.ref_id],
+            )
+            .unwrap();
+        }
+        match store.read_range(&a, &blob.ref_id, 0, None, None) {
+            Err(StoreError::Rejected(r)) => assert_eq!(r.detail, "corrupted_blob"),
+            other => panic!("expected corrupted_blob, got {other:?}"),
+        }
     }
 }

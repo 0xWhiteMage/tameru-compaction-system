@@ -12,7 +12,8 @@
 //! resolved by the OS at connect time; rebinding is out of scope for a
 //! configured-upstream model (documented in SECURITY.md).
 
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
 use url::Url;
 
@@ -33,11 +34,22 @@ pub enum UpstreamError {
 /// A validated upstream base URL (no trailing slash) plus optional
 /// provider credential injected as `Authorization: Bearer` — the key is
 /// only ever sent to THIS upstream and is never logged.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Upstream {
     pub name: String,
     pub base: String,
     pub api_key: Option<String>,
+}
+
+// The api_key is a credential: Debug must never print it.
+impl fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upstream")
+            .field("name", &self.name)
+            .field("base", &self.base)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Upstream {
@@ -45,6 +57,13 @@ impl Upstream {
     /// optional provider API key.
     pub fn new(name: &str, raw: &str, api_key: Option<String>) -> Result<Self, UpstreamError> {
         let base = validate_upstream_url(raw)?;
+        if let Some(k) = &api_key {
+            // The key lands verbatim in an Authorization header — refuse
+            // anything that could smuggle header bytes or whitespace.
+            if k.is_empty() || k.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+                return Err(UpstreamError::BadUrl);
+            }
+        }
         Ok(Self {
             name: name.to_string(),
             base,
@@ -60,6 +79,11 @@ pub fn validate_upstream_url(raw: &str) -> Result<String, UpstreamError> {
     match url.scheme() {
         "http" | "https" => {}
         _ => return Err(UpstreamError::SchemeNotAllowed),
+    }
+    // Query/fragment would be silently dropped by the normalized base —
+    // refuse them so a configured upstream can't hide request shaping.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(UpstreamError::BadUrl);
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(UpstreamError::CredentialsInUrl);
@@ -101,8 +125,36 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
+            // ::1 is loopback (allowed) — and its to_ipv4() form 0.0.0.1
+            // sits in the blocked 0.0.0.0/8 range, so allow it BEFORE
+            // any IPv4-embedding translation below.
+            if v6.is_loopback() {
+                return false;
+            }
+            // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible
+            // (::a.b.c.d) literals inherit the IPv4 block rules —
+            // ::ffff:169.254.169.254 and ::169.254.169.254 must not
+            // smuggle the metadata address past the v4 checks.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(&IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_blocked_ip(&IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 in the
+            // low 32 bits — judge the EMBEDDED address, not the v6 form.
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                let v4 = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_blocked_ip(&IpAddr::V4(v4));
+            }
             // fe80::/10 link-local
-            (v6.segments()[0] & 0xffc0) == 0xfe80
+            (seg[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -165,5 +217,63 @@ mod tests {
             validate_upstream_url("http://h:1/api/v1/").unwrap(),
             "http://h:1/api/v1"
         );
+    }
+
+    #[test]
+    fn blocks_ipv6_encoded_ipv4_and_nat64() {
+        // IPv4-mapped and IPv4-compatible literals inherit v4 rules.
+        assert_eq!(
+            validate_upstream_url("http://[::ffff:169.254.169.254]/"),
+            Err(UpstreamError::BlockedAddress)
+        );
+        assert_eq!(
+            validate_upstream_url("http://[::169.254.169.254]/"),
+            Err(UpstreamError::BlockedAddress)
+        );
+        assert_eq!(
+            validate_upstream_url("http://[::ffff:100.64.1.1]/"),
+            Err(UpstreamError::BlockedAddress)
+        );
+        // NAT64 well-known prefix embeds the target IPv4 in the low bits.
+        assert_eq!(
+            validate_upstream_url("http://[64:ff9b::169.254.169.254]/"),
+            Err(UpstreamError::BlockedAddress)
+        );
+        assert_eq!(
+            validate_upstream_url("http://[64:ff9b::100.64.1.1]/"),
+            Err(UpstreamError::BlockedAddress)
+        );
+        // Allowed forms stay allowed: ::1 loopback, mapped loopback,
+        // NAT64 to a public address, plain private v6.
+        assert!(validate_upstream_url("http://[::1]:8080/").is_ok());
+        assert!(validate_upstream_url("http://[::ffff:127.0.0.1]/").is_ok());
+        assert!(validate_upstream_url("http://[64:ff9b::8.8.8.8]/").is_ok());
+        assert!(validate_upstream_url("http://[fd00::1]/").is_ok());
+    }
+
+    #[test]
+    fn rejects_query_fragment_and_bad_keys() {
+        assert_eq!(
+            validate_upstream_url("http://example.com/?next=/admin"),
+            Err(UpstreamError::BadUrl)
+        );
+        assert_eq!(
+            validate_upstream_url("http://example.com/#frag"),
+            Err(UpstreamError::BadUrl)
+        );
+        // API keys land verbatim in an Authorization header.
+        for bad in ["", "has space", "a\nb", "a\rb", "a\0b", "café"] {
+            assert_eq!(
+                Upstream::new("x", "http://127.0.0.1:1", Some(bad.to_string())).unwrap_err(),
+                UpstreamError::BadUrl,
+                "key {bad:?} must be rejected"
+            );
+        }
+        assert!(Upstream::new("x", "http://127.0.0.1:1", Some("k-123_ABC".into())).is_ok());
+        // Debug must never print the credential.
+        let u = Upstream::new("n", "http://127.0.0.1:1", Some("sekrit-123".into())).unwrap();
+        let dbg = format!("{u:?}");
+        assert!(!dbg.contains("sekrit-123"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
     }
 }

@@ -41,6 +41,7 @@ pub fn strict_loads(text: &str) -> Result<Value, CanonicalError> {
         return err("input_too_large");
     }
     let mut p = Parser {
+        text,
         bytes: text.as_bytes(),
         pos: 0,
     };
@@ -54,6 +55,9 @@ pub fn strict_loads(text: &str) -> Result<Value, CanonicalError> {
 }
 
 struct Parser<'a> {
+    /// The input as `&str` — kept so literal chars decode ONE char at a
+    /// time (O(1) each) instead of re-validating the whole tail per char.
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -298,13 +302,12 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1f => return err("malformed_json"),
                 _ => {
-                    // Literal char: decode one UTF-8 sequence from bytes.
-                    let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                        CanonicalError {
-                            rule: "malformed_encoding",
-                        }
-                    })?;
-                    let ch = s.chars().next().ok_or(CanonicalError {
+                    // Literal char: decode exactly ONE UTF-8 char. `pos`
+                    // is always on a char boundary (we only advance by
+                    // whole chars), so this slice + chars().next() is
+                    // O(1) — decoding the whole tail per char made
+                    // 1 MiB inputs quadratic.
+                    let ch = self.text[self.pos..].chars().next().ok_or(CanonicalError {
                         rule: "malformed_json",
                     })?;
                     units.push(ch as u32);
@@ -316,7 +319,13 @@ impl<'a> Parser<'a> {
     }
 
     fn hex4(&mut self) -> Result<u32, CanonicalError> {
-        if self.pos + 4 > self.bytes.len() {
+        // All four bytes must be ASCII hex digits BEFORE radix parsing —
+        // "\u+041" style inputs must not reach from_str_radix.
+        if self.pos + 4 > self.bytes.len()
+            || !self.bytes[self.pos..self.pos + 4]
+                .iter()
+                .all(|b| b.is_ascii_hexdigit())
+        {
             return err("malformed_json");
         }
         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| {
@@ -359,4 +368,49 @@ fn fold_units(units: &[u32]) -> Result<String, CanonicalError> {
         i += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_parse_is_linear_on_1mib() {
+        // ~1 MiB of multibyte literal chars inside one string — the old
+        // per-char from_utf8(tail) decode was quadratic and took seconds.
+        // Assert SCALING, not an absolute budget: debug test builds are
+        // an order of magnitude slower than release, so a fixed-ms
+        // threshold is meaningless under `cargo test`.
+        fn timed(bytes: usize) -> std::time::Duration {
+            let mut s = String::with_capacity(bytes + 2);
+            s.push('"');
+            while s.len() < bytes {
+                s.push('é'); // 2-byte char — exercises the literal-char path
+            }
+            s.push('"');
+            let t0 = std::time::Instant::now();
+            let v = strict_loads(&s).expect("valid string parses");
+            assert!(matches!(v, Value::String(_)), "{v:?}");
+            t0.elapsed()
+        }
+        let small = timed(256 * 1024);
+        let big = timed(MAX_INPUT_BYTES - 2);
+        // 4x input: linear ⇒ ~4x, quadratic ⇒ ~16x. Bound at 8x.
+        let ratio = big.as_secs_f64() / small.as_secs_f64().max(1e-6);
+        assert!(
+            ratio < 8.0,
+            "strict_loads scaling {ratio:.1}x — must stay linear ({small:?} vs {big:?})"
+        );
+    }
+
+    #[test]
+    fn hex4_rejects_non_hexdigits() {
+        // '+'/'-' and non-hex bytes inside \uXXXX are malformed_json,
+        // never reach from_str_radix.
+        for bad in [r#""\u+041""#, r#""\uzzzz""#, r#""\u12""#, r#""\u004g""#] {
+            assert!(strict_loads(bad).is_err(), "{bad} must reject");
+        }
+        assert!(strict_loads(r#""\u0041""#).is_ok());
+        assert!(strict_loads(r#""\u00e9""#).is_ok());
+    }
 }
