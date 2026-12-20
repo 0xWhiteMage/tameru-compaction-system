@@ -29,6 +29,21 @@ class CostProfile:
     resident_byte_per_block: int = 0  # memory-pressure price per resident byte-block
     byte_block: int = 1 << 20  # the byte granularity memory is priced at
 
+    def __post_init__(self) -> None:
+        # Integer-exact contract: prices are ints, never bools (``True`` is
+        # an int) and never negative; ``byte_block`` additionally must be
+        # positive — ``memory_cost`` divides by it.
+        for name in ("uncached_token", "cached_read_token",
+                     "suffix_rebuild_token", "resident_byte_per_block"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                raise ValueError(f"{name} must be a nonnegative int")
+        if isinstance(self.byte_block, bool) \
+                or not isinstance(self.byte_block, int) \
+                or self.byte_block < 1:
+            raise ValueError("byte_block must be a positive int")
+
     def uncached_cost(self, tokens: int) -> int:
         return tokens * self.uncached_token
 

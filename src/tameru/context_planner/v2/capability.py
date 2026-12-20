@@ -47,6 +47,26 @@ class ArchitectureProfile:
     def __post_init__(self) -> None:
         if self.attention_class not in ATTENTION_CLASSES:
             raise ValueError(f"attention_class must be one of {ATTENTION_CLASSES}")
+        # Geometry is integer-exact: counts are nonnegative ints (``bool``
+        # is an int in Python but never a layer count), ``cache_block_size``
+        # must be positive, and the full-attention portion cannot exceed
+        # the total — a profile violating either produces nonsense or a
+        # ZeroDivisionError downstream.
+        for name in ("layers_total", "layers_full_attention",
+                     "sliding_window_tokens", "kv_heads", "head_dim",
+                     "bits_key", "bits_value", "max_positions",
+                     "recurrent_state_bytes"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                raise ValueError(f"{name} must be a nonnegative int")
+        if isinstance(self.cache_block_size, bool) \
+                or not isinstance(self.cache_block_size, int) \
+                or self.cache_block_size < 1:
+            raise ValueError("cache_block_size must be a positive int")
+        if self.layers_full_attention > self.layers_total:
+            raise ValueError(
+                "layers_full_attention cannot exceed layers_total")
 
 
 def full_attention_bytes_per_position(profile: ArchitectureProfile) -> int:

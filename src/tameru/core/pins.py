@@ -31,8 +31,12 @@ _CONTRA_TS_RE = re.compile(
     r"|\d{2}:\d{2}:\d{2}"
     r")"
 )
+# ``[ \t]*(?:(?:#|;|//|--)\s*)?`` merges what were two adjacent ``[ \t]*``
+# runs around the optional comment marker: ``A*B?A*`` backtracks
+# quadratically on space-padded lines, the grouped form does not. Same
+# language — marker-absent still allows leading whitespace before the key.
 _CONTRA_LONG_ASSIGN_RE = re.compile(
-    rf"^[ \t]*(?:#|;|//|--)?[ \t]*(?P<key>{_FACT_KEY})[ \t]*(?:=>|->|=|:)[ \t]*(?P<value>\S[^\n]*)[ \t]*$"
+    rf"^[ \t]*(?:(?:#|;|//|--)[ \t]*)?(?P<key>{_FACT_KEY})[ \t]*(?:=>|->|=|:)[ \t]*(?P<value>\S[^\n]*)[ \t]*$"
 )
 _CONTRA_DATE_RE = re.compile(r"^\s*[\[(]?\d{4}-\d{2}-\d{2}(?![T ]\d)")
 _CONTRA_LEVEL_KEYS = frozenset({

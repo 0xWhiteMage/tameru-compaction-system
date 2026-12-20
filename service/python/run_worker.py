@@ -245,6 +245,19 @@ class Worker:
 
     # ------------------------------------------------------- session build
 
+    def _has_secret(self, s: str) -> bool:
+        """Credential screen plus an NFKC-normalised probe.
+
+        ``contains_secret`` already covers real secrets and sensitive
+        ``.env`` assignments; the second probe catches fullwidth /
+        confusable lookalikes that only normalise to a known key shape.
+        The env-sensitivity layer is deliberately absent: its value-
+        entropy clause flags innocent identifiers like
+        ``build=01234567890123456789`` and breaks replay of persisted
+        sessions."""
+        return (self._contains_secret(s)
+                or self._contains_secret(unicodedata.normalize("NFKC", s)))
+
     def _redact_value(self, val):
         """Deep-redact credential-shaped strings for durable replay.
 
@@ -252,7 +265,7 @@ class Worker:
         own screening, so every string that trips ``contains_secret`` is
         masked before it can reach the op log."""
         if isinstance(val, str):
-            if self._contains_secret(val):
+            if self._has_secret(val):
                 return self._redact_secrets_in(val)
             return val
         if isinstance(val, dict):
@@ -277,15 +290,22 @@ class Worker:
                 and self._auth_can_write)
 
     def _contains_secret_deep(self, val, depth: int) -> bool:
-        """Recursive credential screen over a request subtree."""
+        """Recursive credential screen over a request subtree.
+
+        Fails CLOSED past ``_SECRET_SCAN_MAX_DEPTH`` — a payload nested
+        too deep to screen must never slip credentials past the gate.
+        Dict keys are screened too: ``import_manifest`` has no
+        redactable fields, so a credential stuffed into a JSON key
+        would otherwise commit verbatim."""
         if depth > _SECRET_SCAN_MAX_DEPTH:
-            return False
+            return True
         if isinstance(val, str):
-            return self._contains_secret(val)
+            return self._has_secret(val)
         if isinstance(val, dict):
             return any(
-                self._contains_secret_deep(v, depth + 1)
-                for v in val.values())
+                self._contains_secret_deep(k, depth + 1)
+                or self._contains_secret_deep(v, depth + 1)
+                for k, v in val.items())
         if isinstance(val, list):
             return any(
                 self._contains_secret_deep(v, depth + 1) for v in val)
@@ -452,7 +472,8 @@ class Worker:
     def _compress(self, req: dict, req_id) -> dict:
         # v4-marked requests (protocol:4 or v4 extra fields) go through the
         # engine's v4 validator; everything else is a v3 compress.
-        v4_marked = req.get("protocol") == PROTOCOL_V4 or any(
+        v4_marked = (type(req.get("protocol")) is int
+                     and req.get("protocol") == PROTOCOL_V4) or any(
             k in req for k in (
                 "pinned_lines", "protected_errors", "auth_context",
                 "delta_id", "correlation_id"))
@@ -502,10 +523,20 @@ class Worker:
         if not isinstance(cp, dict):
             return {"id": req_id, "ok": True, "valid": False,
                     "reason": "bad_checkpoint"}
-        canonical = json.dumps(
-            cp, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-            allow_nan=False).encode("utf-8")
+        try:
+            canonical = json.dumps(
+                cp, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            # NaN/Infinity or non-serialisable checkpoint content can
+            # never bind a payload digest — fail closed, not crash.
+            return {"id": req_id, "ok": True, "valid": False,
+                    "reason": "bad_checkpoint"}
         digest = hashlib.sha256(canonical).hexdigest()
+        scope = cr.get("scope")
+        lease_epoch = cr.get("lease_epoch")
+        policy_epoch = cr.get("policy_epoch")
+        parent_revision = cr.get("parent_revision")
         declared = cr.get("payload_digest")
         valid = (
             isinstance(declared, str) and declared == digest
@@ -513,11 +544,18 @@ class Worker:
             and isinstance(cr.get("idempotency_key"), str)
             and cr["idempotency_key"]
             and isinstance(cr.get("branch"), str) and cr["branch"]
-            and isinstance(cr.get("scope"), dict)
-            and isinstance(cr.get("lease_epoch"), int)
-            and not isinstance(cr.get("lease_epoch"), bool)
-            and isinstance(cr.get("policy_epoch"), int)
-            and not isinstance(cr.get("policy_epoch"), bool)
+            and isinstance(scope, dict)
+            and scope.get("branch") == cr["branch"]
+            and isinstance(lease_epoch, int)
+            and not isinstance(lease_epoch, bool)
+            and lease_epoch >= 1
+            and isinstance(policy_epoch, int)
+            and not isinstance(policy_epoch, bool)
+            and policy_epoch >= 0
+            and (parent_revision is None
+                 or (isinstance(parent_revision, int)
+                     and not isinstance(parent_revision, bool)
+                     and parent_revision >= 0))
         )
         return {"id": req_id, "ok": True, "valid": valid,
                 "payload_digest_match": valid,
@@ -528,6 +566,7 @@ class Worker:
         cfg = req.get("session_config")
         if cfg is None:
             self._v4 = None
+            self._auth_can_write = False
             return {"id": req_id, "ok": True, "cleared": cleared}
         parsed = _parse_session_config(cfg)
         if parsed is None:
@@ -686,6 +725,13 @@ class Worker:
             if not line:
                 break
             if len(line) > MAX_FRAME:
+                # Drain the rest of the oversized line in bounded chunks
+                # BEFORE replying — otherwise its tail is parsed as the
+                # next request frame (stream desync / frame smuggling).
+                while not line.endswith(b"\n"):
+                    line = inp.readline(MAX_FRAME + 2)
+                    if not line:
+                        break
                 out.write(encode(_error(None, "request_too_large")))
                 out.flush()
                 continue

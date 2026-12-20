@@ -42,6 +42,7 @@ class PairingReport:
     abandoned_calls: tuple[ToolCallRef, ...]
     results_without_call: tuple[ToolCallRef, ...]
     duplicate_call_ids: tuple[str, ...]
+    malformed_parts: tuple[ToolCallRef, ...] = ()
 
     @property
     def well_formed(self) -> bool:
@@ -54,12 +55,14 @@ class PairingReport:
         abandoned, not pending, and the structure is corruption. A result
         is legitimate only inside the tool-turn run after its call: one
         that arrives later, or before the call, is an orphan. A result
-        with no call, or a duplicated call id, is never legitimate.
+        with no call, a duplicated call id, or a tool part carrying no
+        call id at all is never legitimate.
         """
         return (
             not self.results_without_call
             and not self.duplicate_call_ids
             and not self.abandoned_calls
+            and not self.malformed_parts
         )
 
 
@@ -69,10 +72,13 @@ def _collect(envelope: Envelope, kind: str) -> list[ToolCallRef]:
         for pi, part in enumerate(message.parts):
             if part.kind != kind:
                 continue
-            if part.call_id:
-                refs.append(
-                    ToolCallRef(call_id=part.call_id, message_index=mi, part_index=pi)
-                )
+            # ``Part`` validation already requires a call id on tool parts;
+            # collecting with ``or ""`` keeps ``pair`` total even if a
+            # malformed part ever reaches it — the empty id is routed to
+            # ``malformed_parts`` below instead of being silently dropped.
+            refs.append(
+                ToolCallRef(call_id=part.call_id or "", message_index=mi, part_index=pi)
+            )
     return refs
 
 
@@ -98,6 +104,12 @@ def pair(envelope: Envelope) -> PairingReport:
     """Pair every tool call with its result by id — order-independent."""
     calls = _collect(envelope, "tool_call")
     results = _collect(envelope, "tool_result")
+
+    # A tool part with no call id cannot pair by definition; report it as
+    # malformed rather than dropping it silently.
+    malformed = tuple(ref for ref in (*calls, *results) if not ref.call_id)
+    calls = [ref for ref in calls if ref.call_id]
+    results = [ref for ref in results if ref.call_id]
 
     seen: set[str] = set()
     duplicates: list[str] = []
@@ -151,4 +163,5 @@ def pair(envelope: Envelope) -> PairingReport:
         abandoned_calls=tuple(abandoned),
         results_without_call=tuple(orphan_results),
         duplicate_call_ids=tuple(duplicates),
+        malformed_parts=malformed,
     )

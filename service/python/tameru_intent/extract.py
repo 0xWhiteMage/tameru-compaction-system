@@ -55,7 +55,10 @@ def enabled() -> bool:
 def _target_for(kind: str, text: str) -> str:
     """Deterministic target id — same (kind, text) always maps to the same
     target so replayed extraction is idempotent at the reducer."""
-    digest = hashlib.sha256(f"{kind}\x00{text}".encode("utf-8")).hexdigest()
+    # errors="replace": lone surrogates in caller text must not raise —
+    # one bad line would otherwise void the whole extraction.
+    digest = hashlib.sha256(
+        f"{kind}\x00{text}".encode("utf-8", errors="replace")).hexdigest()
     return f"intent-{digest[:24]}"
 
 
@@ -97,6 +100,9 @@ def extract_candidates(
             return []
 
         ops: list[dict[str, Any]] = []
+        # Repeated identical marker lines resolve to the same target —
+        # emit each target at most once per delta.
+        seen_targets: set[str] = set()
         for line in text.splitlines():
             if len(ops) >= min(MAX_CANDIDATES, MAX_OPS_PER_DELTA):
                 break
@@ -110,15 +116,16 @@ def extract_candidates(
                 if not body:
                     break
                 target = _target_for(kind, body)
-                if len(target) > MAX_TARGET_CHARS:
+                if len(target) > MAX_TARGET_CHARS or target in seen_targets:
                     break
+                seen_targets.add(target)
                 ops.append({
                     "op": "add",
                     "target": target,
                     "kind": kind,
                     # Bind the proposal to the exact matched text.
                     "payload_digest": hashlib.sha256(
-                        body.encode("utf-8")).hexdigest(),
+                        body.encode("utf-8", errors="replace")).hexdigest(),
                 })
                 break
         if not ops:

@@ -1748,3 +1748,134 @@ async fn stalled_upload_times_out_and_releases_admission() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], true, "{v}");
 }
+
+#[tokio::test]
+async fn duplicate_authorization_headers_rejected() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Two Authorization headers are ambiguous — fail closed with 401
+    // before any session work happens.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{}/v1/context/sessions/s-dup/state",
+            api.addr
+        ))
+        .header(CONTENT_TYPE, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp = client().request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_id_with_control_chars_rejected() {
+    let Some(api) = build_api().await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // Percent-encoded control byte in the session path segment must be
+    // refused as bad_session, not silently accepted.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s%01x/state",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_session", "{v}");
+}
+
+#[tokio::test]
+async fn none_and_default_tenant_sessions_are_isolated() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    if engine_src().is_none() {
+        eprintln!("skip: no engine src");
+        return;
+    }
+    // Two principals differing ONLY in tenant: None vs Some("default").
+    // They must never share a worker session, lock, or handle key.
+    let specs = vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-none".into(),
+            principal: "pa".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-default".into(),
+            principal: "pb".into(),
+            tenant: Some("default".into()),
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+        },
+    ];
+    let auth = Arc::new(TokenRegistry::from_specs(&specs).unwrap());
+    let pool = Pool::new(worker_config()).expect("pool");
+    let store = SqliteStore::open_memory().expect("store");
+    let Some(api) = build_api_with(pool, Arc::new(store), auth).await else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+
+    // Principal A (tenant None) ingests into session "s-shared".
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-shared/ingest",
+        Some("tok-none"),
+        Some(json!({
+            "event_id": "ev-a",
+            "text": "tenant-none-only record",
+            "kind": "fact",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, va) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-shared/state",
+        Some("tok-none"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{va}");
+    let a_records = va["state"]["records"]
+        .as_array()
+        .map(|r| r.len())
+        .unwrap_or(0);
+    assert!(a_records >= 1, "principal A should see its record: {va}");
+
+    // Principal B (tenant Some("default")), same session name: must see
+    // a DIFFERENT, empty session.
+    let (s, vb) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-shared/state",
+        Some("tok-default"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{vb}");
+    let b_records = vb["state"]["records"]
+        .as_array()
+        .map(|r| r.len())
+        .unwrap_or(0);
+    assert_eq!(
+        b_records, 0,
+        "tenant-default session must be isolated: {vb}"
+    );
+}

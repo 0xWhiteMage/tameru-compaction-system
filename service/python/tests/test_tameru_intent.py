@@ -93,6 +93,27 @@ class TestExtraction(unittest.TestCase):
         self.assertIn('"authority": "assistant"', blob)
         self.assertIn('"schema": "tameru.state-delta/1"', blob)
 
+    def test_lone_surrogate_does_not_void_extraction(self):
+        # A lone surrogate in caller text must not raise inside
+        # .encode("utf-8") — errors="replace" keeps the extraction alive.
+        out = extract_candidates("TODO: fix \ud800 crash", enable=True)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]["operations"]), 1)
+        # Same marker on a clean line still extracts alongside it.
+        out = extract_candidates(
+            "TODO: fix \ud800 crash\nGOAL: ship it", enable=True)
+        self.assertEqual(len(out[0]["operations"]), 2)
+
+    def test_duplicate_marker_lines_emit_target_once(self):
+        # Repeated identical marker lines resolve to the same target —
+        # the delta must not carry duplicate targets.
+        out = extract_candidates(
+            "TODO: same thing\nTODO: same thing\nTODO: other", enable=True)
+        ops = out[0]["operations"]
+        targets = [op["target"] for op in ops]
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertEqual(len(ops), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

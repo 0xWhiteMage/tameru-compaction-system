@@ -12,6 +12,7 @@ Supersession commits only when the successor covers the item's facts.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any as Any, Callable, cast
@@ -26,6 +27,19 @@ ACTIONS = ("keep", "extract", "stub", "brief", "header", "superseded")
 STOCK_ACTIONS = ("keep", "cut", "demote")
 GATES = ("acted", "not_trigger_step", "no_forecast", "hysteresis", "no_runway")
 _RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+def _bad_size(value: object) -> bool:
+    """True when ``value`` is not a finite nonnegative real.
+
+    ``bool`` is an int in Python but never a size; ``nan >= 0`` is False so
+    NaN already fails a plain ``>= 0`` check, while ``inf`` sails through —
+    and a bool ``True`` counts as 1 everywhere downstream.
+    """
+    return (isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0)
 
 
 @dataclass(frozen=True)
@@ -45,8 +59,15 @@ class Candidate:
     def __post_init__(self) -> None:
         # ``nan >= 0`` is False, so a NaN fails ``not (v >= 0)`` the same as a
         # negative — NaN sizes corrupt totals the same way negatives do.
-        if not (self.compressed_chars >= 0) or not (self.fact_lines_dropped >= 0):
-            raise ValueError("compressed_chars and fact_lines_dropped must be nonnegative")
+        for name in ("compressed_chars", "tokens_saved", "fact_lines_dropped"):
+            if _bad_size(getattr(self, name)):
+                raise ValueError(f"{name} must be a nonnegative finite number")
+        if self.confidence is not None and (
+                isinstance(self.confidence, bool)
+                or not isinstance(self.confidence, (int, float))
+                or not math.isfinite(self.confidence)
+                or not 0.0 <= self.confidence <= 1.0):
+            raise ValueError("confidence must be a finite number in [0, 1]")
 
 
 @dataclass(frozen=True)
@@ -74,8 +95,8 @@ class PlanItem:
         # negative, the remnant reads as more saved than exists, and compact
         # budgets grow. Reject it at construction instead of corrupting totals.
         for name in ("tokens", "chars", "age_steps", "stock_kept_chars", "fact_lines"):
-            if not (getattr(self, name) >= 0):
-                raise ValueError(f"{name} must be nonnegative")
+            if _bad_size(getattr(self, name)):
+                raise ValueError(f"{name} must be a nonnegative finite number")
         if self.candidate is not None and not isinstance(self.candidate, Candidate):
             raise ValueError("candidate must be a Candidate or None")
 
@@ -86,8 +107,8 @@ class CacheState:
     n_eff: float                          # later requests the cache is expected to serve
 
     def __post_init__(self) -> None:
-        if not (self.n_eff >= 0):
-            raise ValueError("n_eff must be nonnegative")
+        if _bad_size(self.n_eff):
+            raise ValueError("n_eff must be a nonnegative finite number")
 
 
 @dataclass(frozen=True)
@@ -113,12 +134,12 @@ class PlanInput:
     def __post_init__(self) -> None:
         for name in ("prompt_tokens", "trigger_tokens", "K", "H", "retained_budget_chars",
                      "growth_tokens_per_step", "margin_steps"):
-            if not (getattr(self, name) >= 0):
-                raise ValueError(f"{name} must be nonnegative")
+            if _bad_size(getattr(self, name)):
+                raise ValueError(f"{name} must be a nonnegative finite number")
         for name in ("steps_since_last_act", "steps_to_trigger"):
             value = getattr(self, name)
-            if value is not None and not (value >= 0):
-                raise ValueError(f"{name} must be nonnegative or None")
+            if value is not None and _bad_size(value):
+                raise ValueError(f"{name} must be a nonnegative finite number or None")
         if len({item.id for item in self.items}) != len(self.items):
             raise ValueError("plan item IDs must be unique")
 

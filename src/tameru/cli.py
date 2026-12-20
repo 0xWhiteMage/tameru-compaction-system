@@ -177,13 +177,30 @@ def _run_cli(args) -> int:
         max_blocks=args.max_blocks,
         max_receipt_ids=args.max_receipt_ids,
     )
-    # Load decision cache if provided
+    # Load decision cache if provided. A symlinked path is refused
+    # outright — the cache is never read through or replaced over a
+    # link pointing somewhere else. Reads are capped at 16 MiB so a
+    # giant file cannot OOM the CLI; oversized or unreadable input
+    # degrades to an empty cache.
     decision_cache = None
-    if args.decision_cache:
-        dc_path = Path(args.decision_cache)
-        if dc_path.is_file():
+    dc_path = Path(args.decision_cache) if args.decision_cache else None
+    dc_refused = dc_path is not None and dc_path.is_symlink()
+    max_dcache = 16 * 1024 * 1024
+    if dc_path is not None:
+        if dc_refused:
+            print(f"tameru-compress: warning: ignoring symlinked decision "
+                  f"cache '{args.decision_cache}'", file=_sys.stderr)
+            decision_cache = {}
+        elif dc_path.is_file():
             try:
-                decision_cache = json.loads(dc_path.read_text(encoding="utf-8-sig"))
+                if dc_path.lstat().st_size > max_dcache:
+                    decision_cache = {}
+                else:
+                    with dc_path.open("rb") as fh:
+                        raw = fh.read(max_dcache + 1)
+                    decision_cache = (
+                        {} if len(raw) > max_dcache
+                        else json.loads(raw.decode("utf-8-sig")))
             except (OSError, ValueError, RecursionError):
                 decision_cache = {}
             if not isinstance(decision_cache, dict):
@@ -298,13 +315,19 @@ def _run_cli(args) -> int:
         # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
         # the unencodable characters instead of crashing with no output.
         print(_cli_stdout_safe(out.compressed_text))
-    # Persist decision cache if provided
-    if args.decision_cache and decision_cache is not None:
-        dc_path = Path(args.decision_cache)
-        _write_private_atomic(
-            dc_path,
-            json.dumps(decision_cache, ensure_ascii=False),
-        )
+    # Persist decision cache if provided — ensure_ascii keeps lone
+    # surrogates encodable, and a failed write is a clean error, not a
+    # traceback after the result was already printed.
+    if dc_path is not None and decision_cache is not None and not dc_refused:
+        try:
+            _write_private_atomic(
+                dc_path,
+                json.dumps(decision_cache, ensure_ascii=True),
+            )
+        except OSError as exc:
+            print(f"tameru-compress: error: cannot write decision cache "
+                  f"'{args.decision_cache}': {exc}", file=_sys.stderr)
+            return 2
     return 0
 
 

@@ -66,7 +66,11 @@ def test_a_clean_text_still_persists(tmp_path) -> None:
 def test_a_removed_ccr_secret_screen_is_detected(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Seeded mutation: with the screen weakened to always-pass, the
     # screen-before-persist check above must fail (a write is attempted).
+    # The screen is two-layered — whole-text ``_contains_secret`` plus the
+    # per-line ``_ccr_line_hit`` parity pass — so both must be weakened for
+    # the mutation to model a fully removed screen.
     monkeypatch.setattr(ccr, "_contains_secret", lambda text: False)  # owner module: internal callers resolve here
+    monkeypatch.setattr(ccr, "_ccr_line_hit", lambda line: False)
     result, writes, files = fv.ccr_persist_attempt(tmp_path / "ccr", SECRET_TEXT)
     assert not (result is None and not writes and not files)
 

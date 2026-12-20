@@ -133,7 +133,7 @@ impl ScopeKey {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlobPolicy {
     pub ttl_seconds: Option<f64>,
     pub pinned: bool,

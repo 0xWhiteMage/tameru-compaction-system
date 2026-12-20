@@ -31,8 +31,12 @@ _GREP_DEFINITION_RE = re.compile(
 _GREP_ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w.]*\s*(?::[^=]+)?=\s*")
 _GREP_LINE_REF_CAP = 128
 _GREP_PATH_LINE_REF_RE = re.compile(
-    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]+?):"
-    r"(?P<start>\d{1,10})(?:\s*(?:-|–|—)\s*(?P<end>\d{1,10}))?(?::\d{1,10})?(?!\w)"
+    # ``{1,512}`` bounds the lazy ref scan: refs longer than that are not
+    # meaningful file:line citations, and the bound keeps the scan linear on
+    # delimiter runs (each ``(`` is also a valid lookbehind position).
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]{1,512}?):"
+    r"(?P<start>\d{1,10})(?:\s{0,8}(?:-|–|—)\s{0,8}(?P<end>\d{1,10}))?"
+    r"(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
     r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"

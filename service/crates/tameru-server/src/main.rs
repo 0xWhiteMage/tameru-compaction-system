@@ -94,7 +94,9 @@ fn json_err(code: StatusCode, err_code: &str) -> Response<BoxBody> {
 
 // ------------------------------------------------------------------ args
 
-#[derive(Debug, Default)]
+/// CLI args. Manual `Debug` — secret-bearing fields (tokens, provider
+/// keys) must never appear in a `{:?}` dump (logs, panic reports).
+#[derive(Default)]
 struct Args {
     bind: Option<String>,
     db: Option<String>,
@@ -116,9 +118,50 @@ struct Args {
     memory_limit_mb: Option<usize>,
 }
 
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("bind", &self.bind)
+            .field("db", &self.db)
+            .field("worker_script", &self.worker_script)
+            .field("engine_src", &self.engine_src)
+            .field("python", &self.python)
+            .field("upstream_openai", &self.upstream_openai)
+            .field("upstream_anthropic", &self.upstream_anthropic)
+            .field(
+                "upstream_openai_key",
+                &self.upstream_openai_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "upstream_anthropic_key",
+                &self.upstream_anthropic_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("upstream_openai_key_file", &self.upstream_openai_key_file)
+            .field(
+                "upstream_anthropic_key_file",
+                &self.upstream_anthropic_key_file,
+            )
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auth_token_file", &self.auth_token_file)
+            .field("auth_tokens_file", &self.auth_tokens_file)
+            .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("tls_terminated_externally", &self.tls_terminated_externally)
+            .field("expected_bundle_digest", &self.expected_bundle_digest)
+            .field("memory_limit_mb", &self.memory_limit_mb)
+            .finish()
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut a = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = args;
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
@@ -158,10 +201,26 @@ fn parse_args() -> Result<Args, String> {
             }
             "--memory-limit-mb" => {
                 let v = take("--memory-limit-mb")?.ok_or("missing value for --memory-limit-mb")?;
-                a.memory_limit_mb = Some(v.parse::<usize>().map_err(|_| "bad --memory-limit-mb")?);
+                let mb = v.parse::<usize>().map_err(|_| "bad --memory-limit-mb")?;
+                if !(32..=65536).contains(&mb) {
+                    return Err("--memory-limit-mb must be in 32..=65536".to_string());
+                }
+                a.memory_limit_mb = Some(mb);
             }
-            "--allow-non-loopback" => a.allow_non_loopback = true,
-            "--tls-terminated-externally" => a.tls_terminated_externally = true,
+            // Boolean flags take no value: `--flag=false` must fail
+            // loudly instead of silently enabling the flag.
+            "--allow-non-loopback" => {
+                if inline.is_some() {
+                    return Err("--allow-non-loopback takes no value".to_string());
+                }
+                a.allow_non_loopback = true;
+            }
+            "--tls-terminated-externally" => {
+                if inline.is_some() {
+                    return Err("--tls-terminated-externally takes no value".to_string());
+                }
+                a.tls_terminated_externally = true;
+            }
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -208,11 +267,20 @@ fn opt_env(flag: Option<String>, env: &str) -> Option<String> {
 }
 
 /// Read a single-secret file: contents trimmed of surrounding
-/// whitespace; missing/unreadable/empty files are errors.
+/// whitespace; missing/unreadable/empty files are errors. Capped at
+/// 64 KiB — a "secret" larger than that is a mistake, not a credential.
 fn read_secret_file(path: &str) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path)
+    use std::io::Read;
+    let mut buf = String::new();
+    std::fs::File::open(path)
+        .map_err(|e| format!("cannot read secret file {path}: {e}"))?
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut buf)
         .map_err(|e| format!("cannot read secret file {path}: {e}"))?;
-    let trimmed = raw.trim();
+    if buf.len() > 64 * 1024 {
+        return Err(format!("secret file {path} exceeds 64 KiB"));
+    }
+    let trimmed = buf.trim();
     if trimmed.is_empty() {
         return Err(format!("secret file {path} is empty"));
     }
@@ -358,6 +426,19 @@ async fn main() -> std::process::ExitCode {
         );
     }
 
+    // MiB → bytes once, with an overflow check (parse bounds the value
+    // to 32..=65536, but keep the multiply honest on narrow usize).
+    let worker_mem_bytes = match args.memory_limit_mb {
+        Some(mb) => match mb.checked_mul(1024 * 1024) {
+            Some(b) => Some(b),
+            None => {
+                eprintln!("tameru-server: --memory-limit-mb overflows usize");
+                return std::process::ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     // ---- auth registry (mandatory) ----
     let auth = if let Some(file) = opt_env(args.auth_tokens_file.clone(), "TAMERU_AUTH_TOKENS_FILE")
     {
@@ -495,20 +576,13 @@ async fn main() -> std::process::ExitCode {
             python_version: None,
             unidata_version: None,
         },
-        memory_limit_bytes: args
-            .memory_limit_mb
-            .map(|mb| mb * 1024 * 1024)
-            .unwrap_or(512 * 1024 * 1024),
+        memory_limit_bytes: worker_mem_bytes.unwrap_or(512 * 1024 * 1024),
         ..WorkerConfig::default()
     };
     #[cfg(unix)]
     let wcfg = {
         let mut c = wcfg_base;
-        c.rlimit_as_bytes = Some(
-            args.memory_limit_mb
-                .map(|mb| mb * 1024 * 1024)
-                .unwrap_or(1024 * 1024 * 1024),
-        );
+        c.rlimit_as_bytes = Some(worker_mem_bytes.unwrap_or(1024 * 1024 * 1024));
         c
     };
     #[cfg(not(unix))]
@@ -571,6 +645,8 @@ async fn main() -> std::process::ExitCode {
         anthropic,
         auth: auth.clone(),
         max_body_bytes: tameru_gateway::MAX_BODY_BYTES,
+        body_read_timeout: Duration::from_secs(30),
+        upstream_timeout: Duration::from_secs(120),
     });
     let gw_state = gateway.state();
 
@@ -593,6 +669,11 @@ async fn main() -> std::process::ExitCode {
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
+    // Bound concurrent connections: each holds task + buffer memory, so
+    // an unbounded accept loop is a memory-exhaustion vector. Saturated
+    // connections are shed immediately (kernel backlog still applies).
+    let conn_permits = Arc::new(tokio::sync::Semaphore::new(1024));
+
     loop {
         let (stream, _peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -604,12 +685,20 @@ async fn main() -> std::process::ExitCode {
             },
             _ = &mut shutdown => break,
         };
+        let permit = match conn_permits.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
         let gw = gw_state.clone();
         let app = context_app.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let mut builder = http1::Builder::new();
-            builder.max_buf_size(MAX_HEADER_BYTES + 4096);
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .max_buf_size(MAX_HEADER_BYTES + 4096)
+                .header_read_timeout(Duration::from_secs(10));
             let svc = service_fn(move |req: Request<Incoming>| {
                 let gw = gw.clone();
                 let mut app = app.clone();
@@ -872,5 +961,82 @@ mod tests {
             "tameru/protocol/v4.py",
         )
         .is_none());
+    }
+
+    fn args_of(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn bool_flags_reject_inline_values() {
+        // `--flag=false` must fail loudly — silently setting `true`
+        // would defeat the operator's intent.
+        for flag in ["--allow-non-loopback", "--tls-terminated-externally"] {
+            assert!(
+                args_of(&[&format!("{flag}=false")]).is_err(),
+                "{flag}=false"
+            );
+            assert!(args_of(&[&format!("{flag}=true")]).is_err(), "{flag}=true");
+            assert!(args_of(&[&format!("{flag}=1")]).is_err(), "{flag}=1");
+            // Bare flag still works.
+            let a = args_of(&[flag]).unwrap();
+            match flag {
+                "--allow-non-loopback" => assert!(a.allow_non_loopback),
+                _ => assert!(a.tls_terminated_externally),
+            }
+        }
+    }
+
+    #[test]
+    fn memory_limit_mb_bounds_and_inline_values() {
+        for bad in ["16", "31", "65537", "0"] {
+            assert!(args_of(&["--memory-limit-mb", bad]).is_err(), "{bad}");
+            assert!(
+                args_of(&[&format!("--memory-limit-mb={bad}")]).is_err(),
+                "={bad}"
+            );
+        }
+        assert!(args_of(&["--memory-limit-mb", "32"]).is_ok());
+        assert!(args_of(&["--memory-limit-mb=65536"]).is_ok());
+        assert!(args_of(&["--memory-limit-mb", "abc"]).is_err());
+        // Value flags still accept = form.
+        let a = args_of(&["--bind=127.0.0.1:9", "--db=/tmp/x.db"]).unwrap();
+        assert_eq!(a.bind.as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(a.db.as_deref(), Some("/tmp/x.db"));
+    }
+
+    #[test]
+    fn args_debug_never_prints_secrets() {
+        let a = Args {
+            upstream_openai_key: Some("sk-live-OPENAI".into()),
+            upstream_anthropic_key: Some("sk-ant-SECRET".into()),
+            auth_token: Some("tok-SECRET".into()),
+            ..Args::default()
+        };
+        let dbg = format!("{a:?}");
+        for secret in ["sk-live-OPENAI", "sk-ant-SECRET", "tok-SECRET"] {
+            assert!(!dbg.contains(secret), "{dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        // Non-secret fields still show for operability.
+        assert!(dbg.contains("memory_limit_mb"), "{dbg}");
+    }
+
+    #[test]
+    fn secret_file_capped_at_64kib() {
+        let tmp = TempDir::new("bigsecret");
+        let file = tmp.0.join("big.txt");
+        // 64 KiB + 1 byte of non-ws content must be refused.
+        let mut data = vec![b'x'; 64 * 1024 + 1];
+        data.push(b'\n');
+        fs::write(&file, &data).unwrap();
+        assert!(read_secret_file(file.to_str().unwrap()).is_err());
+        // Exactly 64 KiB (trimmed) is fine.
+        let ok = tmp.0.join("ok.txt");
+        fs::write(&ok, "s".repeat(64 * 1024)).unwrap();
+        assert_eq!(
+            read_secret_file(ok.to_str().unwrap()).unwrap().len(),
+            64 * 1024
+        );
     }
 }

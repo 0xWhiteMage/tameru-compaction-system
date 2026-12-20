@@ -108,7 +108,10 @@ from .grep import (
     adapt_grep_lines,
 )
 
-_PYTEST_HDR_RE = re.compile(r"^={3,} (.+?) ={3,}$")
+# ``.{1,512}?}`` bounds the captured section name: pytest headers are short,
+# and an unbounded ``.+?`` let a giant ``=== ... ===`` line feed quadratic
+# backtracking into ``_PYTEST_KNOWN_HDR_RE``/``_PYTEST_SUMMARY_RE``.
+_PYTEST_HDR_RE = re.compile(r"^={3,} (.{1,512}?) ={3,}$")
 
 _PYTEST_SUMMARY_RE = re.compile(
     r"\b\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b.*\bin [\d.]+s"
@@ -120,7 +123,10 @@ _PYTEST_Q_SUMMARY_RE = re.compile(
 
 _PYTEST_PROGRESS_RE = re.compile(r"^\S+\s+([.FEsxX]+)(?:\s+\[\s*\d+%\])?$")
 
-_PYTEST_VERBOSE_RE = re.compile(r"^\S+::\S.*\s(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
+# Bounds sit far above any real ``path::testid STATUS`` line; unbounded
+# ``\S+``/``.*`` rescanned long non-space runs quadratically.
+_PYTEST_VERBOSE_RE = re.compile(
+    r"^\S{1,1024}::\S.{0,2048}\s(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
 
 _JEST_BLOCK_RE = re.compile(r"^\s*● (?!Console\b)")
 

@@ -1526,10 +1526,11 @@ class ContextSession:
                         f"{len(conflicts)}"),
                     record_id=orig_rid, reason="import-conflict",
                     lineages=()))
+        # Conflicts are never truncated (reducer contract): reaching
+        # MAX_CONFLICTS raises the host-visible flag, every entry stays.
         needs_clarification = (
             self._state.needs_clarification
             or len(conflicts) >= MAX_CONFLICTS)
-        conflicts = conflicts[:MAX_CONFLICTS]
         next_state = IntentState(
             branch=self._state.branch, revision=new_rev,
             records=self._state.records + tuple(imported),

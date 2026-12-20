@@ -6,7 +6,10 @@
 //! Validation is a *gate*, not a transform: callers keep the raw frame
 //! bytes for forwarding so pass-through stays byte-identical.
 
-use crate::ndjson::{member, scan_object, JsonKind, Member, WireError};
+use crate::ndjson::{
+    exceeds_json_depth, scan_object, JsonKind, Member, WireError, MAX_V4_FRAME_BYTES,
+    MAX_V4_JSON_DEPTH,
+};
 use std::collections::HashSet;
 use thiserror::Error;
 
@@ -151,6 +154,19 @@ pub struct Validated<'a> {
     pub members: Vec<Member<'a>>,
     /// Frame index of the `op` member's value span (raw `"..."` bytes).
     pub op_value: (usize, usize),
+    /// Decoded member keys, parallel to `members` — escapes normalized,
+    /// duplicates already refused. `Member::key` stays raw for span work.
+    pub keys: Vec<String>,
+}
+
+impl<'a> Validated<'a> {
+    /// Member whose DECODED key equals `key` (escaped spellings match).
+    pub fn member(&self, key: &str) -> Option<&Member<'a>> {
+        self.keys
+            .iter()
+            .position(|k| k == key)
+            .map(|i| &self.members[i])
+    }
 }
 
 /// Error codes mirror the engine's closed `ProtocolError` vocabulary.
@@ -190,7 +206,9 @@ fn op_fields(op: &str) -> Option<HashSet<&'static str>> {
         "step" => field_set(&[STEP_FIELDS]),
         "restore" => field_set(&[RESTORE_FIELDS]),
         "import_manifest" => field_set(&[IMPORT_FIELDS]),
-        "export_manifest" | "session_state" | "receipts" => field_set(&[BARE_SESSION_FIELDS]),
+        "export_manifest" | "session_state" | "receipts" | "projection" => {
+            field_set(&[BARE_SESSION_FIELDS])
+        }
         "hello" => field_set(&[HELLO_FIELDS]),
         "reset" => field_set(&[RESET_FIELDS]),
         "verify_prepare" => field_set(&[VERIFY_PREPARE_FIELDS]),
@@ -214,8 +232,38 @@ fn requires_v4(op: &str) -> bool {
 /// Validate one NDJSON frame (no trailing newline) per the v4 closed
 /// schema plus the spike's service ops. Returns the op and member view.
 pub fn validate_frame(frame: &[u8]) -> Result<Validated<'_>, ValidateError> {
+    // v4 frame caps mirror v4.py: the frame INCLUDING its trailing '\n'
+    // must fit MAX_V4_FRAME_BYTES, and nesting stays within
+    // MAX_V4_JSON_DEPTH — both checked before any recursive descent.
+    if frame.len() + 1 > MAX_V4_FRAME_BYTES {
+        return Err(WireError::Oversize {
+            limit: MAX_V4_FRAME_BYTES,
+            size: frame.len() + 1,
+        }
+        .into());
+    }
+    if exceeds_json_depth(frame, MAX_V4_JSON_DEPTH) {
+        return Err(ValidateError::InvalidRequest);
+    }
     let members = scan_object(frame)?;
-    let op_member = member(&members, "op").ok_or(ValidateError::InvalidRequest)?;
+    // Decode every member key: escaped spellings ("o\u0070") normalize to
+    // the same key the engine's strict_loads would see, and a duplicate
+    // DECODED key fails closed — last-wins dedup is not an option here.
+    let mut seen = HashSet::with_capacity(members.len());
+    let mut decoded_keys: Vec<String> = Vec::with_capacity(members.len());
+    for m in &members {
+        let raw = format!("\"{}\"", m.key);
+        let key: String = serde_json::from_str(&raw).map_err(|_| ValidateError::InvalidRequest)?;
+        if !seen.insert(key.clone()) {
+            return Err(ValidateError::InvalidRequest);
+        }
+        decoded_keys.push(key);
+    }
+    let op_idx = decoded_keys
+        .iter()
+        .position(|k| k == "op")
+        .ok_or(ValidateError::InvalidRequest)?;
+    let op_member = &members[op_idx];
     if op_member.kind != JsonKind::String {
         return Err(ValidateError::InvalidRequest);
     }
@@ -233,29 +281,34 @@ pub fn validate_frame(frame: &[u8]) -> Result<Validated<'_>, ValidateError> {
         return Err(ValidateError::InvalidRequest);
     }
     let allowed = op_fields(op).ok_or(ValidateError::UnknownKind)?;
-    for m in &members {
-        if !allowed.contains(m.key) {
+    for dk in &decoded_keys {
+        if !allowed.contains(dk.as_str()) {
             return Err(ValidateError::UnknownField);
         }
     }
     if requires_v4(op) {
-        match member(&members, "protocol") {
-            Some(pm) if pm.kind == JsonKind::Number => {
-                // Protocol must be the integer 4. The raw span is the
-                // number literal; anything but "4" is unsupported.
-                let lit = std::str::from_utf8(&frame[pm.value_span.0..pm.value_span.1])
-                    .map_err(|_| ValidateError::InvalidRequest)?;
-                if lit != "4" {
-                    return Err(ValidateError::UnsupportedProtocol);
-                }
+        let proto_idx = decoded_keys
+            .iter()
+            .position(|k| k == "protocol")
+            .ok_or(ValidateError::UnsupportedProtocol)?;
+        let pm = &members[proto_idx];
+        if pm.kind == JsonKind::Number {
+            // Protocol must be the integer 4. The raw span is the
+            // number literal; anything but "4" is unsupported.
+            let lit = std::str::from_utf8(&frame[pm.value_span.0..pm.value_span.1])
+                .map_err(|_| ValidateError::InvalidRequest)?;
+            if lit != "4" {
+                return Err(ValidateError::UnsupportedProtocol);
             }
-            _ => return Err(ValidateError::UnsupportedProtocol),
+        } else {
+            return Err(ValidateError::UnsupportedProtocol);
         }
     }
     Ok(Validated {
         op,
         members,
         op_value,
+        keys: decoded_keys,
     })
 }
 
@@ -263,7 +316,7 @@ pub fn validate_frame(frame: &[u8]) -> Result<Validated<'_>, ValidateError> {
 /// what is its raw (still-escaped) string content? Used by the pool for
 /// correlation checks without decoding the payload.
 pub fn correlation_id_raw<'a>(v: &Validated<'a>, frame: &'a [u8]) -> Option<&'a [u8]> {
-    let m = member(&v.members, "correlation_id")?;
+    let m = v.member("correlation_id")?;
     if m.kind != JsonKind::String {
         return None;
     }
@@ -336,6 +389,64 @@ mod tests {
         assert!(matches!(
             validate_frame(br#"{"op":"reset","protocol":4,"session":"s","extra":1}"#),
             Err(ValidateError::UnknownField)
+        ));
+    }
+
+    #[test]
+    fn projection_op_uses_bare_session_fields() {
+        // "projection" is a real v4 op sharing the bare session field
+        // set — it must validate, not UnknownKind.
+        let v =
+            validate_frame(br#"{"op":"projection","protocol":4,"correlation_id":"c1"}"#).unwrap();
+        assert_eq!(v.op, "projection");
+        assert!(matches!(
+            validate_frame(br#"{"op":"projection","protocol":4,"bogus":1}"#),
+            Err(ValidateError::UnknownField)
+        ));
+    }
+
+    #[test]
+    fn frame_size_and_depth_caps_enforced() {
+        // The frame INCLUDING its '\n' must fit MAX_V4_FRAME_BYTES.
+        let oversized = vec![b'0'; MAX_V4_FRAME_BYTES];
+        assert!(matches!(
+            validate_frame(&oversized),
+            Err(ValidateError::Wire(WireError::Oversize { .. }))
+        ));
+        // One byte under the cap passes the size gate (then fails JSON
+        // parsing — the point is it is NOT an Oversize).
+        let mut at_cap = vec![b'0'; MAX_V4_FRAME_BYTES - 1];
+        at_cap[0] = b'{';
+        assert!(!matches!(
+            validate_frame(&at_cap),
+            Err(ValidateError::Wire(WireError::Oversize { .. }))
+        ));
+        // Nesting beyond MAX_V4_JSON_DEPTH is refused before descent.
+        let mut deep = b"{\"x\":".to_vec();
+        deep.extend(std::iter::repeat_n(b'[', MAX_V4_JSON_DEPTH + 8));
+        deep.extend(std::iter::repeat_n(b']', MAX_V4_JSON_DEPTH + 8));
+        deep.push(b'}');
+        assert!(matches!(
+            validate_frame(&deep),
+            Err(ValidateError::InvalidRequest)
+        ));
+    }
+
+    #[test]
+    fn decoded_member_keys_normalize_and_duplicates_refused() {
+        // An escaped op key still resolves to "op".
+        let v = validate_frame(br#"{"o\u0070":"compress","protocol":4,"text":"hi"}"#).unwrap();
+        assert_eq!(v.op, "compress");
+        assert!(v.member("op").is_some());
+        // Two spellings of the same decoded key fail closed.
+        assert!(matches!(
+            validate_frame(br#"{"op":"compress","protocol":4,"tex\u0074":"a","text":"b"}"#),
+            Err(ValidateError::InvalidRequest)
+        ));
+        // Same for the op key itself.
+        assert!(matches!(
+            validate_frame(br#"{"op":"ping","o\u0070":"compress","protocol":4}"#),
+            Err(ValidateError::InvalidRequest)
         ));
     }
 }

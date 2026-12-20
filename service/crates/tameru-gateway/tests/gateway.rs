@@ -168,6 +168,8 @@ fn gw_config(openai: Option<Upstream>, anthropic: Option<Upstream>) -> GatewayCo
         anthropic,
         auth: Arc::new(TokenRegistry::single_token("caller-token").unwrap()),
         max_body_bytes: tameru_gateway::MAX_BODY_BYTES,
+        body_read_timeout: std::time::Duration::from_secs(30),
+        upstream_timeout: std::time::Duration::from_secs(120),
     }
 }
 
@@ -426,4 +428,156 @@ async fn non_post_and_unknown_path_refused() {
         .unwrap();
     let resp = client().request(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn connection_named_headers_stripped_and_multi_value_preserved() {
+    // `Connection: x-hop` must strip x-hop in BOTH directions, and a
+    // repeated header must arrive upstream with every value intact.
+    let (up_addr, seen) = mock_upstream(|_p, _h, _b| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .header("connection", "x-resp-hop")
+            .header("x-resp-hop", "leak")
+            .header("x-resp-multi", "r1")
+            .header("x-resp-multi", "r2")
+            .body(full(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+    let gw = serve_gateway(gw_config(Some(upstream_for(up_addr, None)), None)).await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/chat/completions", gw.addr))
+        .header(AUTHORIZATION, "Bearer caller-token")
+        .header("connection", "x-hop, keep-alive")
+        .header("x-hop", "leak")
+        .header("x-multi", "a")
+        .header("x-multi", "b")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp = client().request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Upstream saw neither hop-by-hop nor connection-named headers, and
+    // BOTH values of the repeated header.
+    let seen_req = seen.requests.lock().unwrap();
+    assert_eq!(seen_req.len(), 1);
+    let up_headers = &seen_req[0].1;
+    assert!(!up_headers.contains_key("x-hop"), "{up_headers:?}");
+    let multi: Vec<_> = up_headers
+        .get_all("x-multi")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(multi, vec!["a", "b"], "{up_headers:?}");
+    drop(seen_req);
+
+    // Downstream: the upstream's connection-named header is stripped,
+    // its repeated header keeps both values.
+    let resp_multi: Vec<_> = resp
+        .headers()
+        .get_all("x-resp-multi")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(resp_multi, vec!["r1", "r2"], "{:?}", resp.headers());
+    assert!(
+        !resp.headers().contains_key("x-resp-hop"),
+        "{:?}",
+        resp.headers()
+    );
+}
+
+#[tokio::test]
+async fn duplicate_authorization_rejected() {
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({})) }).await;
+    let gw = serve_gateway(gw_config(Some(upstream_for(up_addr, None)), None)).await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/chat/completions", gw.addr))
+        .header(AUTHORIZATION, "Bearer caller-token")
+        .header(AUTHORIZATION, "Bearer caller-token")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp = client().request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(seen.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upstream_timeout_returns_504() {
+    // Upstream accepts but never answers within the configured deadline.
+    let (up_addr, _seen) = mock_upstream(|_p, _h, _b| async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        json_resp(StatusCode::OK, &json!({}))
+    })
+    .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, None)), None);
+    cfg.upstream_timeout = Duration::from_millis(100);
+    let gw = serve_gateway(cfg).await;
+    let (s, _, b) = post(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{b:?}");
+}
+
+#[tokio::test]
+async fn stalled_body_times_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (up_addr, _seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({})) }).await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, None)), None);
+    cfg.body_read_timeout = Duration::from_millis(150);
+    let gw = serve_gateway(cfg).await;
+
+    // Valid headers declaring a body that never arrives.
+    let mut s = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    let head = "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Authorization: Bearer caller-token\r\n\
+         Content-Length: 4096\r\n\
+         Connection: close\r\n\r\n"
+        .to_string();
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .expect("server must answer the stalled upload")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
+}
+
+#[tokio::test]
+async fn invalid_upstream_key_fails_closed_500() {
+    // A key that cannot form a valid header value must 500 rather than
+    // silently forward the request without credentials. Constructed
+    // literally to bypass Upstream::new's startup validation.
+    let (up_addr, _seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({})) }).await;
+    let bad = Upstream {
+        name: "bad".into(),
+        base: format!("http://{up_addr}"),
+        api_key: Some("bad\nkey".into()),
+    };
+    let gw = serve_gateway(gw_config(Some(bad), None)).await;
+    let (s, _, b) = post(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{b:?}");
 }

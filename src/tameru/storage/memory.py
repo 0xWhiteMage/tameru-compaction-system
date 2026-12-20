@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -50,6 +51,20 @@ def _scope_id(key: ScopeKey) -> str:
 
 def _is_hex64(value: str | None) -> bool:
     return value is not None and len(value) == 64 and set(value) <= _HEX64
+
+
+def _bad_finite(value: object) -> bool:
+    """True when ``value`` is not a finite real number. ``bool`` counts as
+    bad — ``True`` is an int in Python but never a duration or a size."""
+    return (isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value))
+
+
+def _bad_int(value: object) -> bool:
+    """True when ``value`` is not a plain ``int`` — ``bool`` and ``float``
+    must not slip through ``<``/``==`` comparisons as integers."""
+    return isinstance(value, bool) or not isinstance(value, int)
 
 
 def _retention_pinned(policy: BlobPolicy) -> bool:
@@ -342,6 +357,15 @@ class MemoryStore:
         """Durability hook — ``MemoryStore`` is volatile (no-op). The durable
         test double overrides this to append framed WAL records."""
 
+    def _clock_now(self) -> float | Rejected:
+        """Clock read behind the same finite-number fence as every other
+        numeric input — an injected clock returning NaN/Inf/bool must not
+        poison expiry arithmetic."""
+        now = self._clock()
+        if _bad_finite(now):
+            return Rejected("malformed", detail="bad_clock")
+        return now
+
     # ------------------------------------------------------------- commit
 
     @staticmethod
@@ -355,13 +379,15 @@ class MemoryStore:
             return Rejected("malformed", detail="bad_branch")
         if not req.scope.branch or not req.scope.session:
             return Rejected("malformed", detail="bad_scope")
-        if req.parent_revision is not None and req.parent_revision < 0:
+        if req.parent_revision is not None and (
+                _bad_int(req.parent_revision) or req.parent_revision < 0):
             return Rejected("malformed", detail="bad_parent_revision")
         if req.parent_digest is not None and not _is_hex64(req.parent_digest):
             return Rejected("malformed", detail="bad_parent_digest")
         if not _is_hex64(req.payload_digest):
             return Rejected("malformed", detail="bad_payload_digest")
-        if req.lease_epoch < 0 or req.policy_epoch < 0:
+        if (_bad_int(req.lease_epoch) or _bad_int(req.policy_epoch)
+                or req.lease_epoch < 0 or req.policy_epoch < 0):
             return Rejected("malformed", detail="bad_epoch")
         if req.is_fork:
             if not req.fork_parent_branch:
@@ -421,7 +447,9 @@ class MemoryStore:
         bad = self._validate_commit(req)
         if bad is not None:
             return bad
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         fingerprint = sha256_bytes(canonical_bytes([
             req.commit_id, req.parent_revision, req.parent_digest,
             req.payload_digest, list(req.referenced_blobs),
@@ -520,13 +548,16 @@ class MemoryStore:
             return Rejected("malformed", detail="bad_blob_data")
         raw = bytes(data)
         pol = policy if policy is not None else BlobPolicy()
-        if pol.ttl_seconds is not None and pol.ttl_seconds < 0:
+        if pol.ttl_seconds is not None and (
+                _bad_finite(pol.ttl_seconds) or pol.ttl_seconds < 0):
             return Rejected("malformed", detail="bad_ttl")
         if not pol.retention_class:
             return Rejected("malformed", detail="bad_retention_class")
         if pol.source_key is not None and not pol.source_key:
             return Rejected("malformed", detail="bad_source_key")
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         digest = sha256_bytes(raw)
         ref_id = sha256_bytes(
             b"tameru-blob-v1:" + canonical_bytes(
@@ -659,9 +690,10 @@ class MemoryStore:
             return err
         if rec.tombstoned:
             return Rejected("malformed", detail="tombstoned")
-        if start < 0 or start > rec.size_bytes:
+        if (_bad_int(start) or start < 0 or start > rec.size_bytes):
             return Rejected("malformed", detail="bad_range")
-        if end is not None and (end <= start or end > rec.size_bytes):
+        if end is not None and (
+                _bad_int(end) or end <= start or end > rec.size_bytes):
             return Rejected("malformed", detail="bad_range")
         if pin_parent_digest is not None:
             st = self._scopes.get(rec.scope_id)
@@ -695,7 +727,9 @@ class MemoryStore:
             return err
         if rec.tombstoned:
             return True
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         pinned = (
             rec.policy.pinned or rec.policy.legal_hold
             or _retention_pinned(rec.policy)
@@ -723,7 +757,8 @@ class MemoryStore:
             "journal")
         if err is not None:
             return err
-        if since < 0 or page_limit <= 0:
+        if (_bad_int(since) or since < 0
+                or _bad_int(page_limit) or page_limit <= 0):
             return Rejected("malformed", detail="bad_page")
         limit = min(page_limit, _PAGE_CAP)
         candidates = [e for e in scope.journal if e.seq > since]
@@ -744,8 +779,11 @@ class MemoryStore:
             "journal_compact")
         if err is not None:
             return err
-        if through_revision < 0:
+        if _bad_int(through_revision) or through_revision < 0:
             return Rejected("malformed", detail="bad_revision")
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         before = len(scope.journal)
         scope.journal = [
             e for e in scope.journal
@@ -753,12 +791,11 @@ class MemoryStore:
                     and e.revision <= through_revision)
         ]
         removed = before - len(scope.journal)
-        self._purge_expired_dedup(scope)
+        self._purge_expired_dedup(scope, now)
         self._durable_write("compact", _compact_frame(scope.scope_id, through_revision))
         return removed
 
-    def _purge_expired_dedup(self, scope: _ScopeState) -> None:
-        now = self._clock()
+    def _purge_expired_dedup(self, scope: _ScopeState, now: float) -> None:
         for key in [
             k for k, rec in scope.dedup.items()
             if self._dedup_expired(rec, scope, now)
@@ -779,9 +816,11 @@ class MemoryStore:
             "lease")
         if err is not None:
             return err
-        if ttl_seconds <= 0:
+        if _bad_finite(ttl_seconds) or ttl_seconds <= 0:
             return Rejected("malformed", detail="bad_ttl")
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         epoch = scope.lease_epoch_counter + 1
         scope.lease_epoch_counter = epoch
         expires = now + ttl_seconds
@@ -804,10 +843,14 @@ class MemoryStore:
             "lease")
         if err is not None:
             return err
-        if ttl_seconds <= 0:
+        if _bad_int(epoch):
+            return Rejected("malformed", detail="bad_epoch")
+        if _bad_finite(ttl_seconds) or ttl_seconds <= 0:
             return Rejected("malformed", detail="bad_ttl")
         lease = scope.lease
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         if lease is None or lease.epoch != epoch:
             return Rejected("stale_lease_epoch")
         if now >= lease.expires_at:
@@ -839,6 +882,8 @@ class MemoryStore:
             "lease")
         if err is not None:
             return err
+        if _bad_int(epoch):
+            return Rejected("malformed", detail="bad_epoch")
         lease = scope.lease
         if lease is None or lease.epoch != epoch:
             return Rejected("stale_lease_epoch")
@@ -872,7 +917,9 @@ class MemoryStore:
             return err
         if self._open_count("snapshot", scope) >= self._max_open_snapshots:
             return Rejected("quota_exceeded")
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         pinned = self._live_blob_refs(scope, now)
         self._handle_seq += 1
         snap_id = f"snap:{scope.scope_id}:{self._handle_seq}"
@@ -939,7 +986,7 @@ class MemoryStore:
                 return Rejected("malformed", detail="unknown_branch")
             checkpoint = head.checkpoint
         else:
-            if rev < 1:
+            if _bad_int(rev) or rev < 1:
                 return Rejected("malformed", detail="bad_revision")
             rec = st.commits.get((st.branch, rev))
             if rec is None:
@@ -987,7 +1034,9 @@ class MemoryStore:
             return err
         if self._open_count("export", scope) >= self._max_open_exports:
             return Rejected("quota_exceeded")
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         # Snapshot-consistent at the last committed revision: collect every
         # commit reachable from a branch tip within retention, in journal
         # order, with the blob refs each commit references.
@@ -1048,7 +1097,8 @@ class MemoryStore:
             return err
         if rec.closed:
             return Rejected("malformed", detail="export_closed")
-        if cursor < 0 or page_limit <= 0:
+        if (_bad_int(cursor) or cursor < 0
+                or _bad_int(page_limit) or page_limit <= 0):
             return Rejected("malformed", detail="bad_page")
         limit = min(page_limit, _PAGE_CAP)
         page = rec.entries[cursor:cursor + limit]
@@ -1118,11 +1168,16 @@ class MemoryStore:
         if err is not None:
             return err
         if (policy.default_ttl_seconds is not None
-                and policy.default_ttl_seconds < 0):
+                and (_bad_finite(policy.default_ttl_seconds)
+                     or policy.default_ttl_seconds < 0)):
             return Rejected("malformed", detail="bad_ttl")
-        if (policy.dedup_window_seconds < 0
-                or policy.dedup_window_revisions < 0
+        if (_bad_finite(policy.dedup_window_seconds)
+                or _bad_finite(policy.grace_window_seconds)
+                or policy.dedup_window_seconds < 0
                 or policy.grace_window_seconds < 0
+                or _bad_int(policy.dedup_window_revisions)
+                or policy.dedup_window_revisions < 0
+                or _bad_int(policy.policy_epoch)
                 or policy.policy_epoch < 1):
             return Rejected("malformed", detail="bad_policy")
         if policy.policy_epoch <= scope.policy.policy_epoch:
@@ -1142,7 +1197,9 @@ class MemoryStore:
             auth_context, scope.scope_id, scope.tenant, scope.branch, "gc")
         if err is not None:
             return err
-        now = self._clock()
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         reclaimed: list[_BlobRec] = []
         retained = 0
         for rec in self._scope_blobs(scope):

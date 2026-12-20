@@ -68,8 +68,12 @@ def _top_level_trigger_lines(lines: list[str]) -> list[str]:
     out: list[str] = []
     in_on = False
     for line in lines:
+        # Strip comments first: ``on: # comment`` still opens the block,
+        # a quoted ``"on":``/``'on':`` key counts, and a column-0 comment
+        # must not end the block early and hide the triggers below it.
+        line = strip_yaml_comment(line)
         if not in_on:
-            m = re.match(r"^on:\s*(.*)$", line)
+            m = re.match(r"^(?:\"on\"|'on'|on):\s*(.*)$", line)
             if m:
                 inline = m.group(1).strip()
                 if inline:

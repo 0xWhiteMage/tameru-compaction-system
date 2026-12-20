@@ -113,9 +113,14 @@ impl FrameReader {
         }
         if self.buf.len() > self.cap {
             self.oversize_pending = true;
+            // Drop the buffered partial line: the connection is already
+            // doomed (Err is fatal), and keeping it would grow memory
+            // without bound while waiting for the frame's '\n'.
+            let size = self.buf.len();
+            self.buf.clear();
             return Err(WireError::Oversize {
                 limit: self.cap,
-                size: self.buf.len(),
+                size,
             });
         }
         Ok(frames)
@@ -123,13 +128,25 @@ impl FrameReader {
 
     /// Flush any trailing unterminated frame at EOF.
     pub fn finish(mut self) -> Result<Vec<Bytes>, WireError> {
+        if self.oversize_pending {
+            return Err(WireError::Oversize {
+                limit: self.cap,
+                size: self.cap + 1,
+            });
+        }
         if !self.buf.is_empty() {
-            let body = std::mem::take(&mut self.buf);
+            let mut body = std::mem::take(&mut self.buf);
+            if body.last() == Some(&b'\r') {
+                body.truncate(body.len() - 1);
+            }
             if body.len() > self.cap {
                 return Err(WireError::Oversize {
                     limit: self.cap,
                     size: body.len(),
                 });
+            }
+            if body.is_empty() {
+                return Ok(Vec::new());
             }
             return Ok(vec![Bytes::from(body.to_vec())]);
         }
@@ -137,12 +154,17 @@ impl FrameReader {
     }
 }
 
-/// Write one frame: payload bytes + `\n`. Refuses payloads over `cap`.
+/// Write one frame: payload bytes + `\n`. Refuses payloads whose frame
+/// (payload + newline) would exceed `cap`, and payloads containing raw
+/// `\n`/`\r` which would break frame alignment.
 pub fn encode_frame(payload: &[u8], cap: usize) -> Result<BytesMut, WireError> {
-    if payload.len() > cap {
+    if payload.iter().any(|&b| b == b'\n' || b == b'\r') {
+        return Err(WireError::Malformed("embedded_newline"));
+    }
+    if payload.len() + 1 > cap {
         return Err(WireError::Oversize {
             limit: cap,
-            size: payload.len(),
+            size: payload.len() + 1,
         });
     }
     let mut out = BytesMut::with_capacity(payload.len() + 1);
@@ -211,7 +233,9 @@ pub fn scan_object(frame: &[u8]) -> Result<Vec<Member<'_>>, WireError> {
         p.i += 1;
         p.ws();
         let start = p.i;
-        p.skip_value()?;
+        // depth counts enclosing containers: the top-level object itself
+        // is depth 1, matching exceeds_json_depth's bracket counting.
+        p.skip_value(1)?;
         let kind = p.kind_of(start);
         members.push(Member {
             key,
@@ -304,8 +328,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_value(&mut self) -> Result<(), WireError> {
+    /// `depth` = number of containers already enclosing this value.
+    /// Recursive descent is depth-capped so a nesting bomb cannot
+    /// overflow the stack even when scan_object is reached directly.
+    fn skip_value(&mut self, depth: usize) -> Result<(), WireError> {
         self.ws();
+        if matches!(self.peek(), Some(b'{' | b'[')) && depth + 1 > MAX_V4_JSON_DEPTH {
+            return Err(WireError::Malformed("nesting_too_deep"));
+        }
         match self.peek() {
             Some(b'"') => {
                 self.string()?;
@@ -326,7 +356,7 @@ impl<'a> Parser<'a> {
                         return Err(WireError::Malformed("expected ':'"));
                     }
                     self.i += 1;
-                    self.skip_value()?;
+                    self.skip_value(depth + 1)?;
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.i += 1,
@@ -346,7 +376,7 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
                 loop {
-                    self.skip_value()?;
+                    self.skip_value(depth + 1)?;
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.i += 1,
@@ -468,5 +498,62 @@ mod tests {
             encode_frame(b"123", 8).unwrap(),
             BytesMut::from(&b"123\n"[..])
         );
+    }
+
+    #[test]
+    fn encode_frame_rejects_embedded_newlines_and_exact_cap() {
+        // Raw \n/\r inside a payload would break frame alignment.
+        for bad in [b"a\nb".as_slice(), b"a\rb".as_slice(), b"\n".as_slice()] {
+            assert!(matches!(
+                encode_frame(bad, 16),
+                Err(WireError::Malformed("embedded_newline"))
+            ));
+        }
+        // The '\n' counts against the cap: payload.len() + 1 == cap is
+        // legal, one more byte is Oversize.
+        assert_eq!(encode_frame(&[b'x'; 7], 8).unwrap().len(), 8);
+        assert!(matches!(
+            encode_frame(&[b'x'; 8], 8),
+            Err(WireError::Oversize { .. })
+        ));
+    }
+
+    #[test]
+    fn scanner_depth_cap_blocks_nesting_bomb() {
+        // skip_value is depth-capped even when scan_object runs without
+        // a prior exceeds_json_depth pre-check.
+        let mut frame = b"{\"pad\":".to_vec();
+        frame.extend(std::iter::repeat_n(b'[', 200));
+        frame.extend(std::iter::repeat_n(b']', 200));
+        frame.push(b'}');
+        assert!(matches!(
+            scan_object(&frame),
+            Err(WireError::Malformed("nesting_too_deep"))
+        ));
+    }
+
+    #[test]
+    fn frame_reader_oversize_buffer_bounded_and_finish_reports() {
+        // An over-cap partial line is dropped from the buffer so memory
+        // stays bounded while the connection waits for its '\n'.
+        let mut r = FrameReader::new(8);
+        assert!(matches!(
+            r.feed(&[b'x'; 20]),
+            Err(WireError::Oversize { .. })
+        ));
+        // The pending oversize still resolves when the newline lands.
+        assert!(matches!(r.feed(b"\n"), Err(WireError::Oversize { .. })));
+        // finish() reports a still-pending oversize instead of Ok.
+        let mut r2 = FrameReader::new(8);
+        let _ = r2.feed(&[b'y'; 20]);
+        assert!(matches!(r2.finish(), Err(WireError::Oversize { .. })));
+        // Trailing '\r' is stripped and an empty remainder yields no
+        // phantom frame.
+        let mut r3 = FrameReader::new(8);
+        assert!(r3.feed(b"abc\r").unwrap().is_empty());
+        assert_eq!(r3.finish().unwrap(), vec![Bytes::from_static(b"abc")]);
+        let mut r4 = FrameReader::new(8);
+        assert!(r4.feed(b"\r").unwrap().is_empty());
+        assert!(r4.finish().unwrap().is_empty());
     }
 }

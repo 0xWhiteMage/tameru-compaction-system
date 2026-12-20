@@ -243,11 +243,12 @@ def _validated_history(
     only validated. Orphan results or duplicate call ids are corruption:
     rendering them would teach a history that never happened."""
     report = _pairing.pair(recent_turns)
-    if report.results_without_call or report.duplicate_call_ids:
+    if report.results_without_call or report.duplicate_call_ids or report.malformed_parts:
         raise ValueError(
             "tool_call/tool_result pairing violated: "
             f"{len(report.results_without_call)} orphan result(s), "
-            f"{len(report.duplicate_call_ids)} duplicate call id(s)")
+            f"{len(report.duplicate_call_ids)} duplicate call id(s), "
+            f"{len(report.malformed_parts)} malformed part(s)")
     for message in recent_turns.messages:
         for part in message.parts:
             if part.kind == "reasoning_opaque" and part.opaque is not None:

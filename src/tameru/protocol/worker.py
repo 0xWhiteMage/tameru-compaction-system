@@ -264,6 +264,11 @@ class WorkerV4:
             branch=session.state().branch,
         )
         self._trust_wire_auth = trust_wire_auth
+        if handle_key is not None and (
+            not isinstance(handle_key, (bytes, bytearray, memoryview))
+            or not handle_key
+        ):
+            raise ValueError("handle_key must be non-empty bytes")
         self._handle_key = (
             handle_key if handle_key is not None else secrets.token_bytes(32)
         )
