@@ -163,6 +163,7 @@ class _SnapshotRec:
     scope_id: str
     tenant: str | None
     branch: str
+    opener: str
     revision: int
     pinned_refs: frozenset[str]
     closed: bool = False
@@ -926,6 +927,7 @@ class MemoryStore:
         rec = _SnapshotRec(
             snapshot_id=snap_id, scope_id=scope.scope_id,
             tenant=scope.tenant, branch=scope.branch,
+            opener=auth_context.principal,
             revision=scope.journal_seq, pinned_refs=pinned)
         self._snapshots[snap_id] = rec
         return SnapshotHandle(
@@ -941,10 +943,18 @@ class MemoryStore:
         rec = self._snapshots.get(snapshot_id)
         if rec is None:
             return Rejected("malformed", detail="unknown_snapshot")
-        # Closing unpins evidence — a mutation, so it needs ``write``
-        # rather than the ``read`` right that opens a snapshot.
+        # Closing unpins evidence — a mutation. ``write`` closes any
+        # handle; the opener's ``read`` right closes only its own
+        # snapshot, so an abandoned read snapshot cannot pin scope
+        # quota and blob refs forever.
+        can_write = "write" in auth_context.rights
+        owner_read = ("read" in auth_context.rights
+                      and auth_context.principal == rec.opener)
+        if not can_write and not owner_read:
+            return Rejected("unauthorised", missing_right="write")
         err = self._check_auth(
-            auth_context, rec.scope_id, rec.tenant, rec.branch, "write")
+            auth_context, rec.scope_id, rec.tenant, rec.branch,
+            "write" if can_write else "read")
         if err is not None:
             return err
         if rec.closed:
