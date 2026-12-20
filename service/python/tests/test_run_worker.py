@@ -19,17 +19,13 @@ ENGINE_SRC = os.path.abspath(
 sys.path.insert(0, ENGINE_SRC)
 
 import run_worker  # noqa: E402
-from tameru.trust.secrets import (  # noqa: E402
-    _secret_line_hit,
-    redact_secrets_in,
-)
+from tameru.trust.secrets import redact_secrets_in  # noqa: E402
 from tameru.trust.trust_lines import contains_secret  # noqa: E402
 
 
 def make_worker(**attrs):
     w = run_worker.Worker.__new__(run_worker.Worker)
     w._contains_secret = contains_secret
-    w._secret_line_hit = _secret_line_hit
     w._redact_secrets_in = redact_secrets_in
     w._decode_raw_json_frame = lambda line: json.loads(line)
     w._encode_raw_json_frame = lambda obj: (
@@ -121,24 +117,34 @@ class TestSecretScanHardening(unittest.TestCase):
     def test_nfkc_obfuscated_secret_parity(self):
         worker = make_worker()
         # Fullwidth AKIA... — contains_secret sees raw fullwidth (miss),
-        # _secret_line_hit NFKC-normalises and hits (parity requirement).
+        # the NFKC probe normalises and hits (parity requirement).
         fullwidth = "ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ"
         self.assertFalse(contains_secret(fullwidth))
-        self.assertTrue(_secret_line_hit(fullwidth))
+        self.assertTrue(worker._has_secret(fullwidth))
         self.assertTrue(worker._contains_secret_deep(fullwidth, 0))
         # _redact_value must also reach the parity redactor.
         redacted = worker._redact_value(fullwidth)
         self.assertNotEqual(redacted, fullwidth)
         self.assertIn("redacted", redacted)
 
-    def test_env_sensitive_assignment_parity(self):
+    def test_innocent_build_id_is_not_a_secret(self):
         worker = make_worker()
-        # FOO=<20-char-no-space> trips _env_is_sensitive via the value
-        # entropy clause even though no credential keyword appears.
-        line = "FOO=" + "a" * 24
-        if not (contains_secret(line) or _secret_line_hit(line)):
-            self.skipTest("engine screen does not flag this fixture")
+        # Regression: the dropped env-entropy clause flagged
+        # ``build=<20 digits>`` and broke replay of persisted sessions.
+        line = 'event_id: "build=01234567890123456789"'
+        self.assertFalse(worker._has_secret(line))
+        self.assertFalse(worker._contains_secret_deep(line, 0))
+        self.assertEqual(worker._redact_value(line), line)
+
+    def test_sensitive_env_assignment_still_caught(self):
+        worker = make_worker()
+        line = "API_KEY=01234567890123456789"
+        self.assertTrue(worker._has_secret(line))
         self.assertTrue(worker._contains_secret_deep(line, 0))
+        redacted = worker._redact_value(line)
+        self.assertNotEqual(redacted, line)
+        self.assertIn("redacted", redacted)
+        self.assertNotIn("01234567890123456789", redacted)
 
 
 class TestVerifyPrepareHardening(unittest.TestCase):

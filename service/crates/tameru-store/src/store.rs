@@ -261,9 +261,10 @@ impl SqliteStore {
     /// Idempotent schema migrations for DBs written by older builds:
     /// `dedup.fingerprint` (idempotency request fingerprint) and the
     /// legacy `blob_refs(ref_id, state_digest)` back index, folded into
-    /// `commit_refs` keyed by commit identity. Over-approximates on
-    /// digest collisions — retention may hold a blob slightly longer,
-    /// never shorter.
+    /// `commit_refs` keyed by commit identity. The backfill reads each
+    /// commit's own `referenced_blobs` — joining on `state_digest`
+    /// multiplied rows whenever sessions shared a digest (e.g. genesis
+    /// state) — and drops `blob_refs` so later opens skip it entirely.
     fn migrate(conn: &Connection) -> Result<(), StoreError> {
         let has_fingerprint = conn
             .prepare("PRAGMA table_info(dedup)")?
@@ -281,12 +282,39 @@ impl SqliteStore {
             |r| r.get::<_, i64>(0),
         )? > 0;
         if has_legacy {
-            conn.execute(
-                "INSERT OR IGNORE INTO commit_refs(scope_id, ref_id, branch, revision)
-                 SELECT DISTINCT c.scope_id, b.ref_id, c.branch, c.revision
-                 FROM blob_refs b JOIN commits c ON c.state_digest = b.state_digest",
-                [],
-            )?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let backfill = (|| -> Result<(), StoreError> {
+                let mut stmt = conn
+                    .prepare("SELECT scope_id, branch, revision, referenced_blobs FROM commits")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                let mut ins = conn.prepare(
+                    "INSERT OR IGNORE INTO commit_refs(scope_id, ref_id, branch, revision)
+                     VALUES(?1, ?2, ?3, ?4)",
+                )?;
+                for row in rows {
+                    let (scope_id, branch, revision, blobs_json) = row?;
+                    let blobs: Vec<String> = serde_json::from_str(&blobs_json)?;
+                    for ref_id in blobs {
+                        ins.execute(params![scope_id, ref_id, branch, revision])?;
+                    }
+                }
+                conn.execute("DROP TABLE blob_refs", [])?;
+                Ok(())
+            })();
+            match backfill {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -2541,5 +2569,101 @@ mod tests {
             Err(StoreError::Rejected(r)) => assert_eq!(r.detail, "corrupted_blob"),
             other => panic!("expected corrupted_blob, got {other:?}"),
         }
+    }
+
+    /// Legacy `blob_refs` migration must backfill `commit_refs` from each
+    /// commit's OWN `referenced_blobs` — not join on `state_digest`, which
+    /// multiplies rows whenever scopes share a digest (e.g. two empty
+    /// sessions at genesis) — and must drop `blob_refs` so the migration
+    /// never runs twice.
+    #[test]
+    fn migrate_backfills_commit_refs_from_referenced_blobs() {
+        let path = std::env::temp_dir().join(format!(
+            "tameru-store-migrate-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE blob_refs(
+                   ref_id TEXT NOT NULL, state_digest TEXT NOT NULL,
+                   PRIMARY KEY(ref_id, state_digest))",
+            )
+            .unwrap();
+            // Two scopes sharing one state_digest (genesis): each commit
+            // references only its own blob.
+            for (scope_id, branch, commit_id, blobs) in [
+                ("scope-a", "main", "c-a", "[\"blob-a\"]"),
+                ("scope-b", "dev", "c-b", "[\"blob-b\"]"),
+            ] {
+                conn.execute(
+                    "INSERT INTO commits(scope_id, branch, revision, commit_id,
+                                         checkpoint, state_digest, referenced_blobs,
+                                         merged_branches, is_fork, journal_seq,
+                                         timestamp)
+                     VALUES(?1, ?2, 1, ?3, '{}', 'genesis-digest', ?4, '[]', 0, 1, 1.0)",
+                    params![scope_id, branch, commit_id, blobs],
+                )
+                .unwrap();
+            }
+            for blob in ["blob-a", "blob-b"] {
+                conn.execute(
+                    "INSERT INTO blob_refs(ref_id, state_digest)
+                     VALUES(?1, 'genesis-digest')",
+                    params![blob],
+                )
+                .unwrap();
+            }
+        }
+
+        let store = SqliteStore::open(&path).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            let refs: Vec<(String, String, String, i64)> = conn
+                .prepare(
+                    "SELECT scope_id, ref_id, branch, revision FROM commit_refs
+                     ORDER BY scope_id, ref_id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            // Exactly the two per-commit rows — NOT the four cross-scope
+            // rows a state_digest join would produce.
+            assert_eq!(
+                refs,
+                vec![
+                    (
+                        "scope-a".to_string(),
+                        "blob-a".to_string(),
+                        "main".to_string(),
+                        1
+                    ),
+                    (
+                        "scope-b".to_string(),
+                        "blob-b".to_string(),
+                        "dev".to_string(),
+                        1
+                    ),
+                ]
+            );
+            let legacy: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type='table' AND name='blob_refs'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy, 0, "legacy blob_refs must be dropped");
+        }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

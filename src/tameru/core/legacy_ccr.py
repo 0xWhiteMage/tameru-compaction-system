@@ -314,7 +314,10 @@ def _read_ccr_record(fp: Path) -> Any:
     if hasattr(os, "O_NOFOLLOW"):
         # O_NOFOLLOW + fstat closes the lstat-then-open symlink race: a record
         # swapped for a symlink (or a non-regular file) fails the open itself.
-        fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK keeps a FIFO record from hanging the open before fstat
+        # can reject it — regular files ignore the flag.
+        fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW
+                     | getattr(os, "O_NONBLOCK", 0))
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):

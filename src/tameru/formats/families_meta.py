@@ -126,7 +126,7 @@ _PYTEST_PROGRESS_RE = re.compile(r"^\S+\s+([.FEsxX]+)(?:\s+\[\s*\d+%\])?$")
 # Bounds sit far above any real ``path::testid STATUS`` line; unbounded
 # ``\S+``/``.*`` rescanned long non-space runs quadratically.
 _PYTEST_VERBOSE_RE = re.compile(
-    r"^\S{1,1024}::\S.{0,2048}?\s(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
+    r"^\S{1,1024}::\S.{0,2048}\s(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
 
 _JEST_BLOCK_RE = re.compile(r"^\s*● (?!Console\b)")
 

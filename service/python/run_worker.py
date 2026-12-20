@@ -202,7 +202,7 @@ class Worker:
             validate_v4_request,
         )
         from tameru.protocol.worker import WorkerV4
-        from tameru.trust.secrets import _secret_line_hit, redact_secrets_in
+        from tameru.trust.secrets import redact_secrets_in
         from tameru.trust.trust_lines import contains_secret
 
         self._protocol_error = ProtocolError
@@ -218,7 +218,6 @@ class Worker:
         self._validate_v4_request = validate_v4_request
         self._WorkerV4 = WorkerV4
         self._contains_secret = contains_secret
-        self._secret_line_hit = _secret_line_hit
         self._redact_secrets_in = redact_secrets_in
         self._AuthContext = AuthContext
         self._ContextSession = ContextSession
@@ -246,6 +245,19 @@ class Worker:
 
     # ------------------------------------------------------- session build
 
+    def _has_secret(self, s: str) -> bool:
+        """Credential screen plus an NFKC-normalised probe.
+
+        ``contains_secret`` already covers real secrets and sensitive
+        ``.env`` assignments; the second probe catches fullwidth /
+        confusable lookalikes that only normalise to a known key shape.
+        The env-sensitivity layer is deliberately absent: its value-
+        entropy clause flags innocent identifiers like
+        ``build=01234567890123456789`` and breaks replay of persisted
+        sessions."""
+        return (self._contains_secret(s)
+                or self._contains_secret(unicodedata.normalize("NFKC", s)))
+
     def _redact_value(self, val):
         """Deep-redact credential-shaped strings for durable replay.
 
@@ -253,9 +265,7 @@ class Worker:
         own screening, so every string that trips ``contains_secret`` is
         masked before it can reach the op log."""
         if isinstance(val, str):
-            if (self._contains_secret(val)
-                    or any(self._secret_line_hit(ln)
-                           for ln in val.split("\n"))):
+            if self._has_secret(val):
                 return self._redact_secrets_in(val)
             return val
         if isinstance(val, dict):
@@ -290,9 +300,7 @@ class Worker:
         if depth > _SECRET_SCAN_MAX_DEPTH:
             return True
         if isinstance(val, str):
-            return (self._contains_secret(val)
-                    or any(self._secret_line_hit(ln)
-                           for ln in val.split("\n")))
+            return self._has_secret(val)
         if isinstance(val, dict):
             return any(
                 self._contains_secret_deep(k, depth + 1)

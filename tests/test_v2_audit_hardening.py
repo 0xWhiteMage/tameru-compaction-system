@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 
 import pytest
@@ -26,13 +27,15 @@ from tameru.context_planner.v1.plan import (
 from tameru.context_planner.v2.capability import ArchitectureProfile
 from tameru.context_planner.v2.cost import CostProfile
 from tameru.context_planner.v2.reconcile import HysteresisGate
-from tameru.core.legacy_ccr import cache_wrap
+from tameru.core.legacy_ccr import cache_wrap, list_ccr
 from tameru.evidence.reactivation import (
     CheckpointView,
     ReactivationEvent,
     evaluate,
 )
+from tameru.formats.families_meta import _classify_pytest
 from tameru.formats.structured_reports import _decoded_match, _members
+from tameru.foundation.digest import sha256_canonical
 from tameru.model.authority import Authority
 from tameru.model.canonical import (
     MAX_DEPTH,
@@ -40,10 +43,14 @@ from tameru.model.canonical import (
     _check_raw_depth,
     strict_loads,
 )
-from tameru.model.records import AuthContext
+from tameru.model.records import AuthContext, Checkpoint
 from tameru.projection.diff import diff
 from tameru.storage import MemoryStore, Rejected, ScopeKey
-from tameru.storage.port import BlobPolicy, STORAGE_RIGHTS
+from tameru.storage.port import (
+    BlobPolicy,
+    STORAGE_RIGHTS,
+    StoreCommitRequest,
+)
 from tameru.trust.secrets import redact_secrets_in
 
 from support.auth import mint_auth
@@ -531,3 +538,100 @@ def test_decision_cache_write_failure_is_clean_error(tmp_path, capsys) -> None:
     rc = cli.main([str(ctx), "query", "--decision-cache", str(blocker)])
     assert rc == 2
     assert "cannot write decision cache" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------- batch 5 review
+
+
+def test_journal_compact_bad_clock_rejects_before_mutating() -> None:
+    """A NaN clock must reject BEFORE the journal is rewritten — reading
+    the clock after the filter deleted entries and only then reported
+    ``bad_clock``."""
+    now = [1000.0]
+    store = MemoryStore(clock=lambda: now[0])
+    auth, scope = _store_auth(), _scope()
+    lease = store.acquire_lease(auth, scope, ttl_seconds=60.0)
+    assert not isinstance(lease, Rejected)
+    cp = Checkpoint(
+        checkpoint_id="cp1", branch="main", state_digest="ab" * 32,
+        created_seq=1, record_count=0,
+    )
+    req = StoreCommitRequest(
+        commit_id="c1", idempotency_key="i1", scope=scope, branch="main",
+        parent_revision=None, parent_digest=None, checkpoint=cp,
+        payload_digest=sha256_canonical(cp.to_dict()),
+        lease_epoch=lease.epoch, policy_epoch=1,
+    )
+    committed = store.commit(auth, req)
+    assert not isinstance(committed, Rejected)
+    page = store.journal(auth, scope)
+    assert not isinstance(page, Rejected) and len(page.entries) == 1
+    now[0] = math.nan
+    res = store.journal_compact(auth, scope, 1)
+    assert isinstance(res, Rejected)
+    assert res.reason == "malformed" and res.detail == "bad_clock"
+    page = store.journal(auth, scope)
+    assert not isinstance(page, Rejected) and len(page.entries) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo required")
+def test_ccr_list_skips_fifo_record_without_hanging(tmp_path) -> None:
+    """A FIFO named like a CCR record must be skipped, not opened
+    blocking — O_NONBLOCK lets the open return so fstat rejects the
+    non-regular file."""
+    fifo = tmp_path / (("a" * 24) + ".json")
+    os.mkfifo(fifo)
+    assert list_ccr(tmp_path) == []
+
+
+def test_pem_truncated_header_preserves_following_diagnostics() -> None:
+    """A BEGIN header with no END footer redacts only real armor lines —
+    diagnostic text after the block is never pulled into the match."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            "ERROR: disk quota exceeded\n"
+            "Request ID: 42")
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" not in out
+    assert "ERROR: disk quota exceeded" in out
+    assert "Request ID: 42" in out
+    # Same shape inside JSON-escaped text (literal backslash-n separators).
+    escaped = text.replace("\n", "\\n")
+    out2 = redact_secrets_in(escaped)
+    assert "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" not in out2
+    assert "ERROR: disk quota exceeded" in out2
+    assert "Request ID: 42" in out2
+
+
+def test_pem_complete_block_with_armor_headers_redacts_fully() -> None:
+    """Armor metadata headers, base64 body, blank separator and footer all
+    stay inside the match; a trailing diagnostic survives."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "Proc-Type: 4,ENCRYPTED\n"
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF\n"
+            "MIIEowIBAAKCAQEA7fakebase64body==\n"
+            "\n"
+            "secondlineOfthekey==\n"
+            "-----END RSA PRIVATE KEY-----\n"
+            "ERROR: disk quota exceeded")
+    out = redact_secrets_in(text)
+    for gone in ("Proc-Type", "DEK-Info", "fakebase64body",
+                 "secondlineOfthekey", "END RSA PRIVATE KEY"):
+        assert gone not in out
+    assert "ERROR: disk quota exceeded" in out
+
+
+def test_pytest_verbose_failed_wins_over_status_word_in_param_id() -> None:
+    """``[case PASSED]`` inside a pytest param id must not be read as the
+    outcome — the greedy tail binds the LAST status word on the line."""
+    lines = [
+        "============================= test session starts ==============================",
+        "tests/test_mod.py::test_fn[case PASSED] FAILED",
+        "tests/test_mod.py::test_ok[case PASSED] PASSED",
+    ]
+    keep, tests, _suites, _captured = _classify_pytest(lines)
+    assert keep[1] is True
+    assert tests[1] == 0
+    assert keep[2] is False
+    assert tests[2] == 1

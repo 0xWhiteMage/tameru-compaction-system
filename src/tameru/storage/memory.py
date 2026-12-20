@@ -781,6 +781,9 @@ class MemoryStore:
             return err
         if _bad_int(through_revision) or through_revision < 0:
             return Rejected("malformed", detail="bad_revision")
+        now = self._clock_now()
+        if isinstance(now, Rejected):
+            return now
         before = len(scope.journal)
         scope.journal = [
             e for e in scope.journal
@@ -788,9 +791,6 @@ class MemoryStore:
                     and e.revision <= through_revision)
         ]
         removed = before - len(scope.journal)
-        now = self._clock_now()
-        if isinstance(now, Rejected):
-            return now
         self._purge_expired_dedup(scope, now)
         self._durable_write("compact", _compact_frame(scope.scope_id, through_revision))
         return removed

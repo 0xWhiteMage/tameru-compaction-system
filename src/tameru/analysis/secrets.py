@@ -20,13 +20,34 @@ from .directives import (
 )
 
 # A PEM separator is a real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
-# found inside JSON-encoded text. Body lines exclude ``\r``, ``\n`` and ``\``
-# so the separator and body classes are disjoint: every block position parses
-# deterministically and the bounded scan stays linear (no ReDoS).
+# found inside JSON-encoded text. Body lines are restricted to real
+# PEM/PGP armor content so the separator and body classes stay disjoint:
+# every block position parses deterministically and the bounded scan
+# stays linear (no ReDoS). Each body line must run to the next separator
+# or end-of-text (the trailing lookahead), so a truncated header can
+# never half-eat — or swallow whole lines of — diagnostic text that
+# follows it.
 _PEM_SEP = r"(?:\r\n|\n|\\r\\n|\\n)"
+_PEM_ARMOR_HEAD = (
+    r"[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash"
+    r"|MessageID):"
+)
+_PEM_BODY_LINE = (
+    # base64 / PGP checksum payload — never a leading "-" line, which
+    # keeps ``-----END``/markdown rules outside the body classes.
+    r"(?![ \t]*-)[ \t]*[A-Za-z0-9+/=_-]{1,128}[ \t]*"
+    # PEM/PGP armor metadata header — free text to end-of-line.
+    r"|" + _PEM_ARMOR_HEAD + r"[^\r\n\\]{0,200}"
+    # whitespace-only armor separator — only when another armor line
+    # (or the footer's leading dashes) follows, so trailing blank lines
+    # before diagnostics are never pulled into the match.
+    r"|[ \t]*(?=" + _PEM_SEP + r"(?:[ \t]*[A-Za-z0-9+/=_-]"
+    r"|" + _PEM_ARMOR_HEAD + r"|-))"
+)
 _PEM_BLOCK = (
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-    r"(?:" + _PEM_SEP + r"(?!-)[^\r\n\\]*){0,200}"
+    r"(?:" + _PEM_SEP + r"(?:" + _PEM_BODY_LINE + r")"
+    r"(?=" + _PEM_SEP + r"|$)){0,200}"
     r"(?:" + _PEM_SEP
     + r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?"
 )
