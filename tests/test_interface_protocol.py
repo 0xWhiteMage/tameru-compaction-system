@@ -96,6 +96,11 @@ def test_pin_patterns_literals_and_regexes():
     assert code({"text": "t", "pin_patterns": [5]}) == "bad_pin_patterns"
     assert code({"text": "t", "pin_patterns": [{"literal": "x", "re": "y"}]}) == "bad_pin_patterns"
     assert code({"text": "t", "pin_patterns": "ERROR"}) == "bad_pin_patterns"
+    # a literal within the raw cap can still escape past the engine's
+    # 200-char compiled-pattern bound — reject it like any bad pattern
+    assert code({"text": "t", "pin_patterns": [{"literal": "." * 195}]}) == "bad_pin_patterns"
+    # boundary: 100 escaped pairs land exactly on the bound and pass
+    assert validate_request({"text": "t", "pin_patterns": [{"literal": "." * 100}]})["pin_patterns"] == [re.escape("." * 100)]
 
 
 HOSTILE = ["(a+)+", "(a*)*", "(a+)*b", "(.*)+x", "(a|aa)+", "(a|a)*", "((a+)b)+", "(x+x+)+y", "(a{2,})+",
