@@ -50,25 +50,30 @@ def weight_of(value: Any, _seen: set[int] | None = None) -> int:
     eviction order, vary between runs on identical input: the same call could
     hit or miss depending on what had been interned earlier, and the golden
     corpus caught that as a run-to-run drift.
+
+    Iterative: a deeply nested record must not hit ``RecursionError``.
     """
     if _seen is None:
         _seen = set()
-    identity = id(value)
-    if identity in _seen:
-        return 0
-    _seen.add(identity)
-    w = sys.getsizeof(value)
-    if value is None or isinstance(value, (int, float, bool, str, bytes)):
-        return w
-    if isinstance(value, dict):
-        for k, v in value.items():
-            w += weight_of(k, _seen) + weight_of(v, _seen)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            w += weight_of(item, _seen)
-    elif hasattr(value, "__dict__"):
-        w += weight_of(vars(value), _seen)
-    return w
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        identity = id(item)
+        if identity in _seen:
+            continue
+        _seen.add(identity)
+        total += sys.getsizeof(item)
+        if item is None or isinstance(item, (int, float, bool, str, bytes)):
+            continue
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            stack.extend(item)
+        elif hasattr(item, "__dict__"):
+            stack.append(vars(item))
+    return total
 
 
 def _weight_is_interning_free(value: Any) -> bool:
@@ -117,25 +122,31 @@ def stable_weight_of(value: Any, _seen: set[int] | None = None) -> int:
     this as run-to-run drift). This version deduplicates only CONTAINERS by
     identity — the correct reading for cycles and shared lists — and counts
     every string, so the same record weighs the same in every process.
+
+    Iterative: a deeply nested record must not hit ``RecursionError``.
     """
     if _seen is None:
         _seen = set()
-    if value is None or isinstance(value, (str, bytes, int, float, bool)):
-        return sys.getsizeof(value)
-    identity = id(value)
-    if identity in _seen:
-        return 0
-    _seen.add(identity)
-    w = sys.getsizeof(value)
-    if isinstance(value, dict):
-        for k, v in value.items():
-            w += stable_weight_of(k, _seen) + stable_weight_of(v, _seen)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            w += stable_weight_of(item, _seen)
-    elif hasattr(value, "__dict__"):
-        w += stable_weight_of(vars(value), _seen)
-    return w
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, (str, bytes, int, float, bool)):
+            total += sys.getsizeof(item)
+            continue
+        identity = id(item)
+        if identity in _seen:
+            continue
+        _seen.add(identity)
+        total += sys.getsizeof(item)
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            stack.extend(item)
+        elif hasattr(item, "__dict__"):
+            stack.append(vars(item))
+    return total
 
 
 class ContentCache:

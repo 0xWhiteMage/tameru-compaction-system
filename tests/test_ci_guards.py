@@ -332,3 +332,30 @@ def test_ruff_baseline_rejects_growth_accepts_shrink():
 def test_scripts_are_strict_mypy_targets(script):
     listed = (ROOT / "scripts" / "mypy_strict_paths.txt").read_text(encoding="utf-8")
     assert f"scripts/{script}" in listed
+
+
+def test_workflow_lint_rejects_trigger_after_on_line_comment():
+    # ``on: # comment`` must still open the trigger block — the comment
+    # used to swallow the ``on:`` match and hide every trigger below.
+    text = ("on: # comment\n  pull_request_target:\n\npermissions:\n"
+            "  contents: read\njobs:\n  x:\n    runs-on: ubuntu-latest\n")
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("pull_request_target" in f for f in findings)
+
+
+def test_workflow_lint_rejects_quoted_on_key_workflow_run():
+    # Quoted YAML keys are still the ``on:`` mapping.
+    text = ('"on":\n  workflow_run:\n    workflows: [CI]\n\npermissions:\n'
+            "  contents: read\njobs:\n  x:\n    runs-on: ubuntu-latest\n")
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("workflow_run" in f for f in findings)
+
+
+def test_workflow_lint_column0_comment_does_not_end_trigger_block():
+    # A column-0 comment inside the ``on:`` mapping is still a comment —
+    # the triggers below it belong to the block.
+    text = ("on:\n  push:\n# a column-0 comment\n  pull_request_target:\n\n"
+            "permissions:\n  contents: read\njobs:\n  x:\n"
+            "    runs-on: ubuntu-latest\n")
+    findings = check_workflows.lint_workflow(text, {}, "bad.yml")
+    assert any("pull_request_target" in f for f in findings)

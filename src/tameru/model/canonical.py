@@ -138,9 +138,11 @@ def _check_depth(obj: Any) -> None:
                 stack.append((child, depth + 1))
 
 
-#: Only the structural characters the depth pre-scan cares about; the regex
-#: skips everything else in C, so the scan stays O(N) on hostile input.
-_DEPTH_CHARS_RE = re.compile(r'["\\{}\[\]]')
+#: Only the structural characters the depth pre-scan cares about; ``\\.``
+#: consumes an escape pair atomically so the character after a backslash
+#: can never be mistaken for a string delimiter. The regex skips
+#: everything else in C, so the scan stays O(N) on hostile input.
+_DEPTH_CHARS_RE = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
 
 
 def _check_raw_depth(data: str) -> None:
@@ -153,15 +155,10 @@ def _check_raw_depth(data: str) -> None:
     """
     depth = 0
     in_string = False
-    escaped = False
     for match in _DEPTH_CHARS_RE.finditer(data):
         ch = match.group(0)
         if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
+            if ch == '"':
                 in_string = False
         elif ch == '"':
             in_string = True
@@ -169,7 +166,7 @@ def _check_raw_depth(data: str) -> None:
             depth += 1
             if depth > MAX_DEPTH:
                 raise CanonicalJSONError("nesting_too_deep")
-        else:
+        elif ch == "]" or ch == "}":
             depth -= 1
 
 

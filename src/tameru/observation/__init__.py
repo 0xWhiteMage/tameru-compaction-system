@@ -134,6 +134,25 @@ class ObservationWindow:
                 or isinstance(self.ttl_s, bool)
                 or self.ttl_s < 0):
             raise ObservationError("ttl_s must be a non-negative integer")
+        if (not isinstance(self.config_digest, str)
+                or not self.config_digest
+                or len(self.config_digest) > 128
+                or not self.config_digest.isprintable()
+                or any(c.isspace() for c in self.config_digest)):
+            raise ObservationError(
+                "config_digest must be a non-empty bounded identifier")
+        if (not isinstance(self.last_clock, (int, float))
+                or isinstance(self.last_clock, bool)
+                or not isfinite(self.last_clock)):
+            raise ObservationError("last_clock must be a finite number")
+        if not isinstance(self.last_values, dict):
+            raise ObservationError("last_values must be a dict")
+        for value in self.last_values.values():
+            if (not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or value < 0):
+                raise ObservationError(
+                    "last_values values must be non-negative integers")
 
     @staticmethod
     def fresh(config_digest: str, ttl_s: int) -> "ObservationWindow":

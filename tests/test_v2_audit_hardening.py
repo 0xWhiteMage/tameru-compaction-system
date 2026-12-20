@@ -9,7 +9,9 @@ except where the API contract is ``raise``.
 """
 from __future__ import annotations
 
+import json
 import math
+import sys
 
 import pytest
 
@@ -32,7 +34,12 @@ from tameru.evidence.reactivation import (
 )
 from tameru.formats.structured_reports import _decoded_match, _members
 from tameru.model.authority import Authority
-from tameru.model.canonical import CanonicalJSONError, strict_loads
+from tameru.model.canonical import (
+    MAX_DEPTH,
+    CanonicalJSONError,
+    _check_raw_depth,
+    strict_loads,
+)
 from tameru.model.records import AuthContext
 from tameru.projection.diff import diff
 from tameru.storage import MemoryStore, Rejected, ScopeKey
@@ -401,3 +408,126 @@ def test_pairing_malformed_empty_call_id_is_never_well_formed() -> None:
         provider="openai-chat",
     )
     assert pair(ok).well_formed
+
+
+# ------------------------------------------------- batch 4 blue-team polish
+
+
+def test_depth_precheck_escapes_cannot_desync_string_state() -> None:
+    r"""Backslash escapes inside a string must not leave the scanner
+    thinking the string is still open — otherwise every bracket after
+    it is invisible to the depth pre-scan."""
+    deep = "[" * (MAX_DEPTH + 50) + "]" * (MAX_DEPTH + 50)
+    # JSON texts carrying single/double backslash escapes and a string
+    # packing quote+bracket escapes — each tried as the first member.
+    for inner in ('"hi\\n"', '"hi\\\\n"', '"hi\\n\\"[{"'):
+        text = '{"a": ' + inner + ', "b": ' + deep + "}"
+        with pytest.raises(CanonicalJSONError, match="nesting_too_deep"):
+            _check_raw_depth(text)
+    # The same payloads through the public parser agree.
+    with pytest.raises(CanonicalJSONError, match="nesting_too_deep"):
+        strict_loads('{"a": "hi\\n", "b": ' + deep + "}")
+    # Valid escaped strings still scan and parse cleanly.
+    benign = '{"a": "hi\\n\\"[{", "b": [1]}'
+    _check_raw_depth(benign)
+    assert strict_loads(benign) == {"a": 'hi\n"[{', "b": [1]}
+
+
+def test_observation_window_validates_digest_clock_and_values() -> None:
+    from tameru.observation import ObservationError, ObservationWindow
+
+    base = {"config_digest": "cfg", "ttl_s": 60,
+            "last_values": {}, "last_clock": 0.0}
+    ObservationWindow(**base)  # type: ignore[arg-type]
+    for bad in ("", "x" * 129, "has space", "tab\there", 123, None):
+        with pytest.raises(ObservationError):
+            ObservationWindow(**{**base, "config_digest": bad})
+    # NaN last_clock would make every staleness comparison False forever.
+    for bad in (float("nan"), float("inf"), -float("inf"), True, "1.0", None):
+        with pytest.raises(ObservationError):
+            ObservationWindow(**{**base, "last_clock": bad})
+    for bad in ({"k": -1}, {"k": True}, {"k": 1.5}, {"k": "x"},
+                [("k", 1)], None):
+        with pytest.raises(ObservationError):
+            ObservationWindow(**{**base, "last_values": bad})
+    # Legitimate state still constructs.
+    ObservationWindow(config_digest="cfg", ttl_s=0,
+                      last_values={("cache_read_tokens", "host_counter"): 5},
+                      last_clock=1.5)
+
+
+def test_weight_of_deep_nesting_is_iterative_and_semantics_hold() -> None:
+    from tameru.content_cache import stable_weight_of, weight_of
+
+    deep: list = []
+    cur = deep
+    for _ in range(1500):
+        nxt: list = []
+        cur.append(nxt)
+        cur = nxt
+    cur.append("leaf")
+    assert weight_of(deep) > 0
+    assert stable_weight_of(deep) > 0
+    # Dedup contracts: weight_of counts a shared object once;
+    # stable_weight_of counts every scalar occurrence.
+    shared = "x" * 100
+    pair = [shared, shared]
+    assert weight_of(pair) == sys.getsizeof(pair) + sys.getsizeof(shared)
+    assert (stable_weight_of(pair)
+            == sys.getsizeof(pair) + 2 * sys.getsizeof(shared))
+
+
+def test_decision_cache_symlink_is_never_read_or_written(
+        tmp_path, monkeypatch, capsys) -> None:
+    """Deterministic on every platform: ``is_symlink`` is patched to
+    report the cache path as a link, so the refusal branch runs even
+    where creating real symlinks needs privileges."""
+    from pathlib import Path
+
+    from tameru import cli
+
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text("alpha\nbeta\n", encoding="utf-8")
+    cache = tmp_path / "cache.json"
+    cache.write_text('{"sentinel": 1}', encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink",
+        lambda self: self == cache or real_is_symlink(self))
+    rc = cli.main([str(ctx), "query", "--decision-cache", str(cache)])
+    assert rc == 0
+    # Never read (sentinel would have been replaced by engine decisions)
+    # and never written (content byte-identical).
+    assert cache.read_text(encoding="utf-8") == '{"sentinel": 1}'
+    assert "symlinked" in capsys.readouterr().err
+
+
+def test_decision_cache_oversize_and_garbage_degrade_to_empty(tmp_path) -> None:
+    from tameru import cli
+
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text("alpha\nbeta\n", encoding="utf-8")
+    cache = tmp_path / "cache.json"
+    # Sparse file: st_size reports 16 MiB + 1 without allocating it.
+    with cache.open("wb") as fh:
+        fh.truncate(16 * 1024 * 1024 + 1)
+    rc = cli.main([str(ctx), "query", "--decision-cache", str(cache)])
+    assert rc == 0
+    # The run still writes a fresh (small) dict back.
+    assert isinstance(json.loads(cache.read_text(encoding="utf-8")), dict)
+    cache.write_text("not json{{{", encoding="utf-8")
+    rc = cli.main([str(ctx), "query", "--decision-cache", str(cache)])
+    assert rc == 0
+    assert isinstance(json.loads(cache.read_text(encoding="utf-8")), dict)
+
+
+def test_decision_cache_write_failure_is_clean_error(tmp_path, capsys) -> None:
+    from tameru import cli
+
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text("alpha\nbeta\n", encoding="utf-8")
+    blocker = tmp_path / "cachedir"
+    blocker.mkdir()
+    rc = cli.main([str(ctx), "query", "--decision-cache", str(blocker)])
+    assert rc == 2
+    assert "cannot write decision cache" in capsys.readouterr().err
