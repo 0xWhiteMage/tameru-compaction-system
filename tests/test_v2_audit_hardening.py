@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+import time
 
 import pytest
 
@@ -635,3 +636,35 @@ def test_pytest_verbose_failed_wins_over_status_word_in_param_id() -> None:
     assert tests[1] == 0
     assert keep[2] is False
     assert tests[2] == 1
+
+
+def test_pem_unwrapped_single_line_key_redacts_fully() -> None:
+    """Unwrapped PEM bodies (CI env vars, k8s secrets) put the whole
+    base64 key on ONE line — far past the old 128-char cap. Header,
+    body and footer must all redact while a trailing diagnostic
+    survives, in both real and JSON-escaped separator forms."""
+    body = "QUJD" * 500  # 2000 base64 chars on a single line
+    text = (f"-----BEGIN PRIVATE KEY-----\n{body}\n"
+            "-----END PRIVATE KEY-----\nERROR: keep me")
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "END PRIVATE KEY" not in out
+    assert body not in out
+    assert "ERROR: keep me" in out
+    escaped = text.replace("\n", "\\n")
+    out2 = redact_secrets_in(escaped)
+    assert body not in out2
+    assert "BEGIN PRIVATE KEY" not in out2
+    assert "ERROR: keep me" in out2
+
+
+def test_pem_unwrapped_body_scan_stays_linear() -> None:
+    """A 32 KB all-base64 line after BEGIN with no footer must not send
+    the bounded body scan quadratic — the charset is disjoint from the
+    separators, so backtracking is capped by the line bound."""
+    from tameru.analysis.secrets import _SECRETS_RE
+
+    hostile = "-----BEGIN PRIVATE KEY-----\n" + "A" * 32768
+    start = time.perf_counter()
+    _SECRETS_RE.sub("[tameru:redacted]", hostile)
+    assert time.perf_counter() - start < 0.1

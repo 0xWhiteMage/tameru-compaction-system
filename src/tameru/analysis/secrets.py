@@ -34,8 +34,11 @@ _PEM_ARMOR_HEAD = (
 )
 _PEM_BODY_LINE = (
     # base64 / PGP checksum payload — never a leading "-" line, which
-    # keeps ``-----END``/markdown rules outside the body classes.
-    r"(?![ \t]*-)[ \t]*[A-Za-z0-9+/=_-]{1,128}[ \t]*"
+    # keeps ``-----END``/markdown rules outside the body classes. The cap
+    # covers unwrapped single-line keys (CI env vars, k8s secrets): real
+    # armor wraps at 64 chars, but an unwrapped 4096-bit RSA key runs to
+    # ~3.2 KB of base64 on one line.
+    r"(?![ \t]*-)[ \t]*[A-Za-z0-9+/=_-]{1,16384}[ \t]*"
     # PEM/PGP armor metadata header — free text to end-of-line.
     r"|" + _PEM_ARMOR_HEAD + r"[^\r\n\\]{0,200}"
     # whitespace-only armor separator — only when another armor line
