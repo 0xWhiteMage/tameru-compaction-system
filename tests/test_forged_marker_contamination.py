@@ -1308,6 +1308,21 @@ def test_multiline_osc_titles_do_not_disable_raw_ansi_pins():
         assert cc._source_pin_texts(protected, [re.escape(pin)], 0, match_text=raw)
 
 
+def test_canceled_multiline_osc_does_not_desync_raw_ansi_pins():
+    """CAN/SUB abort an OSC title mid-string: the newline after the cancel is
+    a caller-visible row again, so a raw ANSI pin's line spans must realign
+    instead of treating that row as control payload."""
+    import re
+    from tameru import compress_context as cc
+
+    pin = "\x1b[31mERROR pinned\x1b[0m"
+    for cancel in ("\x18", "\x1a"):
+        raw = "\x1b]0;multi\nline" + cancel + "\n" + pin
+        protected = cc._neutralize_forged_markers(cc.strip_ansi(cc._norm_newlines(raw)))
+        pinned = cc._source_pin_texts(protected, [re.escape(pin)], 0, match_text=raw)
+        assert any("ERROR pinned" in part for part in pinned), (cancel, pinned)
+
+
 def test_pin_patterns_match_hyperlink_and_truecolor_visible_spelling():
     """OSC hyperlinks and colon-separated truecolor are terminal control
     bytes too: stripping them exposes the same visible phrase the pin names."""
