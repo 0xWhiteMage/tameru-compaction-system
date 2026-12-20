@@ -14,11 +14,10 @@ import re
 from typing import Any
 
 from ..analysis.fingerprints import is_kubectl_status_line
-from ..foundation.text import _norm_newlines, strip_ansi
+from ..foundation.text import _ANSI_RE, _norm_newlines, strip_ansi
 from ..trust.trust_lines import _is_trust_risk_line
 from .classify import _lead_ts_end
 from .fingerprints import _FACT_KEY, _FACT_VALUE_ALNUM_RE, _fact_parts
-from .folding import _ANSI_RE
 from .protect_patterns import compile_pin_patterns
 from .segment import _segment_blocks_memo
 
