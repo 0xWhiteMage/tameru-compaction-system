@@ -762,12 +762,25 @@ class ContextSession:
                 reason="missing_record_id")
         target_id = (event.record_id
                      if event.record_id is not None else event.event_id)
+        # A lifecycle comment is not a replacement instruction: on a
+        # note-authority record the successor keeps the ORIGINAL payload
+        # digest (and note text below) — the screened comment still lands
+        # as its own blob evidence and history turn. Sub-user records
+        # keep the historic digest-replace so persisted observation-only
+        # logs reproduce their state digests.
+        prior = self._state.record(target_id)
+        retain_payload = (
+            event.op in ("block", "reopen", "complete", "retract",
+                         "invalidate")
+            and prior is not None
+            and prior.authority in _NOTE_AUTHORITIES)
         delta = StateDelta(
             delta_id=event.event_id[:200], branch=self._state.branch,
             base_seq=self._state.revision, authority=authority,
             operations=(DeltaOperation(
                 op=event.op, target=target_id, kind=event.kind,
-                payload_digest=sha256_text(screened),
+                payload_digest=(None if retain_payload
+                                else sha256_text(screened)),
                 evidence=event.evidence_refs),))
 
         # 5. C09 verification before C08 reduction.
@@ -955,7 +968,8 @@ class ContextSession:
                     authority=authority.name.lower(),
                     wire_meta=(("tameru.record_id", target_id),)),)))
         del self._recent_messages[:-_MAX_HISTORY_MESSAGES]
-        self._record_texts[target_id] = screened
+        if not retain_payload:
+            self._record_texts[target_id] = screened
         self._record_rev[target_id] = next_state.revision
         if authority == Authority.OBSERVATION_UNTRUSTED:
             self._untrusted_only_refs.add(blob.ref_id)
@@ -1258,7 +1272,8 @@ class ContextSession:
         self._last_valid_state = self._state
         return SessionDecision(
             committed=False, acted=acted, revision=self._state.revision,
-            receipt=receipt, projection=projection, unsealed=self._unsealed)
+            receipt=receipt, projection=projection, unsealed=self._unsealed,
+            blob_ref=original_ref)
 
     def _prepare_candidate(self) -> CandidateAction | None:
         """The one candidate this session knows: consolidate sparse notes

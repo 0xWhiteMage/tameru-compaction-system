@@ -290,6 +290,11 @@ def _validate_v4_compress(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
     kwargs = validate_request(v3_part)
     pins = list(kwargs.get("pin_patterns") or [])
+    # v4 is stricter than the legacy fail-open path: a pin whose compiled
+    # form exceeds the engine's pattern bound is a wire rejection here,
+    # not an unsafe_pin_patterns no-op downstream.
+    if any(len(pattern) > MAX_PIN_CHARS for pattern in pins):
+        raise ProtocolError("bad_pin_patterns")
     if len(pins) + len(pinned) + len(protected) > MAX_PIN_PATTERNS:
         raise ProtocolError(
             "invalid_pinned_lines" if pinned else "invalid_protected_errors")

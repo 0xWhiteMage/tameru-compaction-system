@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import secrets
+from dataclasses import replace
 from typing import Any, Mapping
 
 from ..core.pipeline import cache_stats, compress_context
@@ -418,7 +419,11 @@ class WorkerV4:
             return _error(req_id, "internal_error")
 
     def _handle_v4(
-        self, request: Mapping[str, Any], req_id: Any
+        self,
+        request: Mapping[str, Any],
+        req_id: Any,
+        *,
+        replay_step: bool = False,
     ) -> dict[str, Any]:
         validated = validate_v4_request(request)
         op = validated["op"]
@@ -438,9 +443,24 @@ class WorkerV4:
                 lossy_compress=params["lossy_compress"],
                 original_input=params["original_input"],
                 query=params["query"],
-                projection_fits=_projection_transient_fits,
+                projection_fits=(None if replay_step
+                                 else _projection_transient_fits),
             )
-            return _decision_reply(req_id, decision, for_step=True)
+            if replay_step:
+                # Durable-log replay: re-pin evidence and receipt without
+                # re-serializing a projection the reply cap would now
+                # refuse — and never mint a handle for replayed content.
+                return _decision_reply(
+                    req_id, replace(decision, projection=None),
+                    for_step=True)
+            reply = _decision_reply(req_id, decision, for_step=True)
+            if (reply.get("ok") is True
+                    and decision.reject_reason is None
+                    and decision.blob_ref is not None):
+                # a served lossy step pinned its screened original — hand
+                # back an opaque restore handle, never the raw ref
+                reply["handle"] = self._mint_handle(decision.blob_ref)
+            return reply
         if op == "restore":
             return self._v4_restore(req_id, params, auth)
         if op == "export_manifest":

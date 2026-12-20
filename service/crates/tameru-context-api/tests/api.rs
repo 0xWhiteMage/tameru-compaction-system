@@ -1048,6 +1048,9 @@ async fn step_evidence_survives_restart() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], true, "{v}");
+    // The served lossy step mints an opaque handle over the pinned
+    // screened original — never the raw ref.
+    let step_handle = v["handle"].as_str().expect("step handle").to_string();
 
     // Grab the pinned evidence ref from the receipts journal.
     let (s, v) = call(
@@ -1105,6 +1108,29 @@ async fn step_evidence_survives_restart() {
         st["state"]["records"].as_array().map(|r| r.len()),
         Some(1),
         "{st}"
+    );
+
+    // The step's opaque handle still resolves the pinned original
+    // after the restart — rehydration re-pinned the same blob under the
+    // re-derived session handle key.
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-step/restore",
+        Some(TOKEN),
+        Some(json!({"handle": step_handle})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(v["data_b64"].as_str().expect("data_b64"))
+        .expect("b64");
+    let text = String::from_utf8_lossy(&data);
+    assert!(
+        text.contains("[build 00]"),
+        "restored step original: {text}"
     );
 }
 

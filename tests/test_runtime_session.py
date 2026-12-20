@@ -1377,6 +1377,103 @@ def test_update_then_retract_replaces_only_target_history() -> None:
     assert res[0] == b"shared instruction text"
 
 
+def test_lifecycle_comments_keep_original_payload_and_note(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """block/reopen are status commentary, not replacement instructions:
+    the record keeps its ORIGINAL payload digest and the projected note
+    keeps the original text — while the screened comment still lands as
+    its own blob evidence. An explicit update still retires the old
+    wording."""
+    monkeypatch.setattr(
+        "tameru.runtime.session._MAX_HISTORY_MESSAGES", 1)
+    s = _session()
+    s.ingest(_ev("e1", "Keep the draft local.", kind="goal",
+                 record_id="g1"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None
+    original_digest = rec.payload_digest
+    d_block = s.ingest(_ev("c1", "Waiting for approval.", kind="goal",
+                           record_id="g1", op="block"), _meta())
+    assert d_block.committed
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "blocked"
+    assert rec.payload_digest == original_digest
+    d_reopen = s.ingest(_ev("c2", "Approval received.", kind="goal",
+                            record_id="g1", op="reopen"), _meta())
+    assert d_reopen.committed
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "active"
+    assert rec.payload_digest == original_digest
+    # window=1: only the latest comment survives in history — the note
+    # still renders the ORIGINAL instruction, never the commentary
+    assert len(s._recent_messages) == 1  # type: ignore[attr-defined]
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Keep the draft local."
+    proj = s.render_committed()
+    assert any("Keep the draft local." in m.text for m in proj.messages)
+    # the comment itself remains durable, screened evidence
+    res = s.restore(d_block.blob_ref)  # type: ignore[arg-type]
+    assert not isinstance(res, StoreRejected)
+    assert res[0] == b"Waiting for approval."
+    # an explicit update still replaces description and digest
+    d_up = s.ingest(_ev("u1", "Ship the draft.", kind="goal",
+                        record_id="g1", op="update"), _meta())
+    assert d_up.committed
+    rec = s.state().record("g1")
+    assert rec is not None
+    assert rec.payload_digest == sha256_text("Ship the draft.")
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Ship the draft."
+
+
+def test_invalidate_reopen_retains_digest_for_note_records() -> None:
+    """invalidate/reopen follow the same retention rule; sub-user
+    (observation) records keep the historic digest-replace so existing
+    persisted service logs still reproduce their state digests."""
+    s = _session()
+    s.ingest(_ev("e1", "Keep the draft local.", kind="goal",
+                 record_id="g1"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None
+    digest = rec.payload_digest
+    s.ingest(_ev("c1", "bad input", kind="goal", record_id="g1",
+                 op="invalidate"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "invalidated"
+    assert rec.payload_digest == digest
+    # an invalidated record projects no live note at all
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    assert all(n.record_id != "g1"
+               for n in (*view.active_snapshot, *view.sparse_notes))
+    s.ingest(_ev("c2", "re-check input", kind="goal", record_id="g1",
+                 op="reopen"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "active"
+    assert rec.payload_digest == digest
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Keep the draft local."
+    # sub-user records: the comment DOES replace the payload digest —
+    # historic behaviour preserved for persisted observation logs
+    s.ingest(_ev("o1", "first observation", kind="fact",
+                 record_id="r1"), _meta(authority=AuthEnum.OBSERVATION))
+    rec = s.state().record("r1")
+    assert rec is not None
+    obs_digest = rec.payload_digest
+    s.ingest(_ev("o2", "still observing", kind="fact",
+                 record_id="r1", op="block"), _meta(
+                     authority=AuthEnum.OBSERVATION))
+    rec = s.state().record("r1")
+    assert rec is not None and rec.status == "blocked"
+    assert rec.payload_digest == sha256_text("still observing")
+    assert rec.payload_digest != obs_digest
+
+
 def test_developer_authority_never_renders_as_system() -> None:
     """DEVELOPER is its own wire role — like the renderer's
     ``_authority_render``, never silently promoted to ``system``."""

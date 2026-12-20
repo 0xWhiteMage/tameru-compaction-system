@@ -231,6 +231,11 @@ class Worker:
         self._unidata_version = unicodedata.unidata_version
         # The live session worker, installed by `reset` + session_config.
         self._v4 = None
+        # Durable replay countdown installed by `reset` (`replay_count`):
+        # the next N replayable session ops re-run history — they re-pin
+        # evidence and receipts but skip the live wire-fit reply cap and
+        # never mint fresh handles or `_replay_frame`s.
+        self._replay_remaining = 0
         # Whether the active principal holds a write right — only then
         # may a non-committing step leave durable replay state.
         self._auth_can_write = False
@@ -378,6 +383,10 @@ class Worker:
             if op in SESSION_OPS:
                 if self._v4 is None:
                     return _error(req_id, "no_session")
+                replaying = (self._replay_remaining > 0
+                             and op in _REPLAYABLE_OPS)
+                if replaying:
+                    self._replay_remaining -= 1
                 screened_request = request
                 if op in _REPLAYABLE_OPS:
                     if self._has_unredactable_secret(request, op):
@@ -398,8 +407,13 @@ class Worker:
                         if key in screened_request:
                             screened_request[key] = self._redact_value(
                                 screened_request[key])
-                reply = self._v4.handle_request(screened_request)
-                if (isinstance(reply, dict) and reply.get("ok") is True
+                if replaying and op == "step":
+                    reply = self._v4._handle_v4(
+                        screened_request, req_id, replay_step=True)
+                else:
+                    reply = self._v4.handle_request(screened_request)
+                if (not replaying and isinstance(reply, dict)
+                        and reply.get("ok") is True
                         and op in _REPLAYABLE_OPS
                         and self._persistable(reply, op)):
                     # Non-lossy steps never read `query` — drop it so
@@ -563,6 +577,11 @@ class Worker:
 
     def _reset(self, req: dict, req_id) -> dict:
         cleared = self._reset_process_state()
+        self._replay_remaining = 0
+        replay_count = req.get("replay_count", 0)
+        if (not isinstance(replay_count, int)
+                or isinstance(replay_count, bool) or replay_count < 0):
+            return _error(req_id, "invalid_request")
         cfg = req.get("session_config")
         if cfg is None:
             self._v4 = None
@@ -572,6 +591,7 @@ class Worker:
         if parsed is None:
             return _error(req_id, "invalid_request")
         self._build_session(parsed)
+        self._replay_remaining = replay_count
         return {"id": req_id, "ok": True, "cleared": cleared,
                 "session": parsed["session_id"]}
 

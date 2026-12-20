@@ -234,6 +234,25 @@ def test_v4_pin_lines_bounded_by_engine_pattern_limit() -> None:
     assert ok["ok"] is True
 
 
+def test_v4_compress_rejects_overlong_escaped_pin_literal() -> None:
+    """Legacy parity: a raw ``{"literal": ...}`` inside the 200-char cap
+    may escape past the engine's compiled-pattern bound — v2/v3 requests
+    fail OPEN (``unsafe_pin_patterns``, input unchanged) while the
+    stricter v4 envelope refuses the same pin as ``bad_pin_patterns``."""
+    literal = {"literal": "." * 101}  # 101 raw chars → 202 escaped
+    text = "noise line\n" * 200
+    v3_req = {"id": 1, "op": "compress", "text": text,
+              "query": "noise", "pin_patterns": [literal]}
+    for w in (WorkerV3(), _worker()):
+        r = w.handle_request(v3_req)
+        assert r["ok"] is True and r["fail_open"] is True, r
+        assert r["text"] == text
+        assert "unsafe_pin_patterns" in r["reasons"]
+    r4 = _worker().handle_request(_v4(
+        "compress", text=text, query="noise", pin_patterns=[literal]))
+    assert r4["ok"] is False and r4["error"] == "bad_pin_patterns"
+
+
 # --------------------------------------------------------- raw JSON frames
 
 
@@ -973,6 +992,42 @@ def test_rejected_step_leaves_no_hard_pin() -> None:
     reply = decode_raw_json_frame(reply_raw)
     assert reply["ok"] is False and reply["error"] == "projection_too_large"
     assert len(session._blob_refs) == pins_before  # type: ignore[attr-defined]
+
+
+def test_step_reply_mints_opaque_handle_for_pinned_original() -> None:
+    """A served lossy step returns an opaque restore handle over the
+    pinned screened original — resolved by ``restore`` under the
+    caller's own rights, never exposing the raw ref."""
+    auth = mint_auth("alice", ("read", "blob_write", "restore"))
+    w = _worker(auth=auth)
+    original = "KEEP-THIS unique anchor\n" + "filler noise line\n" * 60
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    handle = reply["handle"]
+    assert isinstance(handle, str) and handle.startswith("v4h1.")
+    restored = w.handle_request(_v4("restore", handle=handle))
+    assert restored["ok"] is True
+    assert b"KEEP-THIS" in base64.b64decode(restored["data_b64"])
+    # journal-tier reads stay denied for this principal
+    assert w.handle_request(_v4("receipts"))["error"] == "unauthorised"
+    # a non-lossy step pins nothing → no handle
+    plain_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 3, event_kind="turn")))
+    plain = decode_raw_json_frame(plain_raw)
+    assert plain["ok"] is True and "handle" not in plain
+    # a rejected step mints nothing either
+    tiny = ContextSession(
+        MemoryStore(), auth, RuntimePolicy("extract", 1, 0),
+        session_id="sess-tiny")
+    w_tiny = _worker(session=tiny, auth=auth)
+    denied = w_tiny.handle_request(_v4(
+        "step", event_kind="turn", lossy_compress=True,
+        original_input="compress me", query="compress"))
+    assert denied["ok"] is True and denied["reject_reason"] == "budget_exceeded"
+    assert "handle" not in denied
 
 
 # ------------------------------------------------------- negotiation schema
