@@ -250,8 +250,17 @@ def evaluate(
     can_write = "write" in auth_context.rights
     if event.kind not in EVENT_KINDS:
         return _reject(event.event_id, "unknown_event_kind")
-    if max_work <= 0:
+    # Bounds fail closed before any traversal: bool is an int subclass and a
+    # non-int would raise inside the walk, breaking totality.
+    if (isinstance(max_work, bool) or not isinstance(max_work, int)
+            or max_work <= 0):
         return _reject(event.event_id, "bad_work_bound")
+    if ((isinstance(byte_budget, bool) or not isinstance(byte_budget, int)
+            or byte_budget <= 0)
+            or (isinstance(time_budget_ms, bool)
+                or not isinstance(time_budget_ms, int)
+                or time_budget_ms <= 0)):
+        return _reject(event.event_id, "bad_budget")
 
     # --- blocklist & revocation -------------------------------------------
     blocklist_additions: set[str] = set()
@@ -404,7 +413,21 @@ def evaluate(
                     and rec.status in _INVALIDATABLE_STATUSES):
                 ops.append(DeltaOperation("invalidate", rec.record_id))
             elif rec.kind == "task" and rec.status == "complete":
-                ops.append(DeltaOperation("reopen", rec.record_id))
+                # Same guard as explicit_reopen: an evidence-less reopen op
+                # makes the reducer KEEP the old refs — here those refs are
+                # the poisoned/revoked ones, so strip the blocklist and fail
+                # closed with a conflict when nothing clean remains.
+                clean_refs = tuple(
+                    sorted(set(rec.evidence_refs) - effective_blocklist))
+                if rec.evidence_refs and not clean_refs:
+                    conflicts.append(ConflictProposal(
+                        record_id=rec.record_id,
+                        reason=_STRIP_CONFLICT_REASON,
+                        lineages=(checkpoint.branch,),
+                        evidence_refs=tuple(sorted(rec.evidence_refs))))
+                    continue
+                ops.append(DeltaOperation(
+                    "reopen", rec.record_id, evidence=clean_refs))
         for cache_key, sources in checkpoint.derived_caches:
             if set(sources) & affected_evidence:
                 cache_invalidations.add(cache_key)

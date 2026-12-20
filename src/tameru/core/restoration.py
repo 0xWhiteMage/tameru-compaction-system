@@ -1542,7 +1542,9 @@ def _restored_block(
                             key = raw_key
                         else:
                             # ``a . b`` and ``a.b`` name the same dotted key.
-                            key = re.sub(r"\s*\.\s*", ".", raw_key)
+                            # ``\s{0,256}`` bounds the whitespace runs: unbounded
+                            # ``\s*`` rescans per position on space-heavy keys.
+                            key = re.sub(r"\s{0,256}\.\s{0,256}", ".", raw_key)
                         keys = scope_keys.setdefault(cur_scope, set())  # type: ignore[arg-type]
                         if key in keys:
                             l = None  # type: ignore[assignment]

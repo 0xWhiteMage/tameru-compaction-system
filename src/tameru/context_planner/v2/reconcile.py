@@ -84,6 +84,14 @@ class HysteresisGate:
     cooldown_steps: int
     last_trigger_step: int = -10**9
 
+    def __post_init__(self) -> None:
+        for name in ("margin_utok", "cooldown_steps", "last_trigger_step"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an int")
+        if self.margin_utok < 0 or self.cooldown_steps < 0:
+            raise ValueError("margin_utok and cooldown_steps must be nonnegative")
+
     def may_trigger(self, net_utility_utok: int, step: int) -> tuple[bool, "HysteresisGate"]:
         in_cooldown = step - self.last_trigger_step < self.cooldown_steps
         if in_cooldown or net_utility_utok < self.margin_utok:

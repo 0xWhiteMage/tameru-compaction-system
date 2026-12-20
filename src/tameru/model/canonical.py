@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 #: Hard cap on input size, in bytes. Contract payloads are small documents;
@@ -137,6 +138,41 @@ def _check_depth(obj: Any) -> None:
                 stack.append((child, depth + 1))
 
 
+#: Only the structural characters the depth pre-scan cares about; the regex
+#: skips everything else in C, so the scan stays O(N) on hostile input.
+_DEPTH_CHARS_RE = re.compile(r'["\\{}\[\]]')
+
+
+def _check_raw_depth(data: str) -> None:
+    """Reject container nesting beyond ``MAX_DEPTH`` before ``json.loads``.
+
+    Iterative and string/escape aware, so a nesting bomb fails closed without
+    reaching the C scanner's recursion at all. Runs on the decoded text:
+    scanning raw bytes would miscount UTF-16/32 input, where a multibyte
+    unit's low byte can alias a structural ASCII byte.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for match in _DEPTH_CHARS_RE.finditer(data):
+        ch = match.group(0)
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise CanonicalJSONError("nesting_too_deep")
+        else:
+            depth -= 1
+
+
 def strict_loads(data: str | bytes) -> Any:
     """Parse JSON under the canonical contract's strictness rules.
 
@@ -146,6 +182,8 @@ def strict_loads(data: str | bytes) -> Any:
     interpreter's conversion limit — always as ``CanonicalJSONError``, never a
     bare ``RecursionError`` or ``ValueError``.
     """
+    if not isinstance(data, (str, bytes)):
+        raise CanonicalJSONError("malformed_json")
     if isinstance(data, str):
         if len(data) > MAX_INPUT_BYTES:
             raise CanonicalJSONError("input_too_large")
@@ -153,6 +191,19 @@ def strict_loads(data: str | bytes) -> Any:
             raise CanonicalJSONError("input_too_large")
     elif len(data) > MAX_INPUT_BYTES:
         raise CanonicalJSONError("input_too_large")
+    if isinstance(data, bytes):
+        # Decode exactly as ``json.loads`` will (same ``detect_encoding``),
+        # so the pre-scan sees the same text the parser does. Undecodable
+        # input skips the scan — ``json.loads`` reports it below.
+        try:
+            depth_text = data.decode(
+                json.detect_encoding(data), "surrogatepass")
+        except (UnicodeDecodeError, LookupError):
+            depth_text = None
+        if depth_text is not None:
+            _check_raw_depth(depth_text)
+    else:
+        _check_raw_depth(data)
     try:
         obj = json.loads(
             data,

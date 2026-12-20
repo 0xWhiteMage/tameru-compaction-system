@@ -141,18 +141,23 @@ _OUTCOME_MAX_LINES = 12
 _OUTCOME_SECTION_BODY_MAX = 6
 _OUTCOME_FAIL_MAX = 6
 _OUTCOME_LONE_KV_MAX = 3
+# ``.{0,2048}`` bounds only the ``.*`` that precede a REQUIRED later term:
+# those backtrack per position and rescanned multi-KB lines quadratically.
+# Trailing ``.*`` before ``\s*$`` always succeeds on the first greedy pass,
+# so it stays unbounded — capping it would change match semantics for long
+# but legitimate summary lines.
 _OUTCOME_SUMMARY_RE = re.compile(
     r"^\s*(?:"
     r"Successfully\s+\w+.*"
-    r"|\d[\d,]*\s+(?:scenario|test|check|migration|example|step|spec|assertion)s?\b.*"
+    r"|\d[\d,]*\s+(?:scenario|test|check|migration|example|step|spec|assertion)s?\b.{0,2048}"
     r"\b(?:passed|failed|skipped|undefined|pending|error)\b.*"
     r"|\d[\d,]*\s+requests?\s+in\s+[\d.]+\s*[smh]\b.*"
     r"|Socket errors:.*"
     r"|Verify return code:.*"
     r"|Processed a total of \d.*"
-    r"|(?:Stopped|Started|Stopping|Starting)\b.*\b(?:service|daemon|unit|target|scope|slice)\b.*"
+    r"|(?:Stopped|Started|Stopping|Starting)\b.{0,2048}\b(?:service|daemon|unit|target|scope|slice)\b.*"
     r"|The\s+[\w -]{2,60}\s+was\s+\w+ed\b.*"
-    r"|.*\bpromiscuous mode\b.*"
+    r"|.{0,2048}\bpromiscuous mode\b.*"
     r"|\w[\w-]*\s+done\b.*"
     r")\s*$",
     re.IGNORECASE,
@@ -170,23 +175,30 @@ _OUTCOME_STATEKV_RE = re.compile(
 _OUTCOME_STANZA_OPENER_RE = re.compile(r"^\s*(?:Name|Node|Address|Service|Device|Brick|Member|Peer)\s*:\s*\S")
 _OUTCOME_STANZA_FIELD_RE = re.compile(r"^\s*\w[\w .-]{1,30}:")
 _OUTCOME_DATAROW_RE = re.compile(
-    r"(?:\$\d|\d+/(?:tcp|udp|sctp)\b|0(?:\.0+)?\s*(?:[KMG]i?bits|pkts|pps)\b"
+    # Bounded quantifiers: an unbounded ``\d+``/``0+``/``\s*`` rescans the
+    # whole run at every start position (O(n^2) on digit/space-heavy rows).
+    # The bounds sit far above any real pid/port/version/spacing value.
+    r"(?:\$\d|\d{1,15}/(?:tcp|udp|sctp)\b|0(?:\.0{1,12})?\s{0,4}"
+    r"(?:[KMG]i?bits|pkts|pps)\b"
     r"|\b(?:down|dead|decommission\w*|failed?|error\w*|unhealthy|offline|weak|"
     r"vulnerab\w*|insecure|non-?complian\w*)\b)",
     re.IGNORECASE,
 )
+# Digit runs are bounded (pids/ports/percentages/sizes never approach the
+# limits) and the mid-pattern ``.*`` is capped: ``search`` runs this on
+# uncapped lines, where unbounded quantifiers rescanned quadratically.
 _OUTCOME_EVIDROW_RE = re.compile(
-    r"^\s*\d+\.\|--"
-    r"|^\s*[UD]N\s+\d"
-    r"|\d+(?:\.\d+)?%"
-    r"|\b\d+(?:\.\d+)?\s?[KMGTPE]i?B\b"
-    r"|\|\s*\S.*\|"
+    r"^\s*\d{1,10}\.\|--"
+    r"|^\s*[UD]N\s+\d{1,10}"
+    r"|\d{1,12}(?:\.\d{1,6})?%"
+    r"|\b\d{1,12}(?:\.\d{1,6})?\s?[KMGTPE]i?B\b"
+    r"|\|\s*\S.{0,1024}\|"
     r"|\b(?:disk|part|lvm|rom)\b"
-    r"|\b[ds]ports?:\d"
+    r"|\b[ds]ports?:\d{1,6}"
     r"|(?-i:\b(?:ACCEPT|DROP|REJECT|DNAT|SNAT|MASQUERADE)\b)"
-    r"|^\d+:\d{2}\.\d\s"
-    r"|\(\d+ rows?\)"
-    r"|-(?:pci|isa|acpi|virt)-\d"
+    r"|^\d{1,8}:\d{2}\.\d\s"
+    r"|\(\d{1,10} rows?\)"
+    r"|-(?:pci|isa|acpi|virt)-\d{1,6}"
     r"|\bidle\b",
     re.IGNORECASE,
 )
@@ -251,7 +263,14 @@ def _outcome_lines_scan(lines: list[str]) -> tuple[tuple[int, str, str, str], ..
             # Prompts dedupe on the COMMAND shape (the part after the prompt
             # marker, digit-bearing tokens masked), so twenty ".stats()" calls
             # are one template and the single ".find()" / "exit" stand out.
-            cfp = re.sub(r"\w*\d\w*", "#", ln[pm.end(1):])
+            # ``\w*\d\w*`` masks a whole word-run containing a decimal digit;
+            # written as ``\w+`` + a digit probe it is the same replacement
+            # set in one linear pass (``\d`` == ``str.isdecimal``).
+            cfp = re.sub(
+                r"\w+",
+                lambda m: "#" if any(ch.isdecimal() for ch in m.group(0))
+                else m.group(0),
+                ln[pm.end(1):])
             prompts[cfp] = (i, ln)
             prompt_counts[cfp] = prompt_counts.get(cfp, 0) + 1
             continue

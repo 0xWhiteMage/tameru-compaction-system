@@ -397,13 +397,17 @@ def test_evidence_poisoned_blocklist_invalidation_caches() -> None:
                reason="upstream feed compromised"), cp, _auth())
     assert plan.blocklist_additions == ("ev-p",)
     assert _op_targets(plan, "invalidate") == {"h1", "h2"}
-    assert _op_targets(plan, "reopen") == {"t1"}
+    # t1's only citation is the poisoned ref: an evidence-less reopen op
+    # would let the reducer KEEP it, so the plan fails closed with a strip
+    # conflict instead of reviving the citation.
+    assert _op_targets(plan, "reopen") == set()
     assert plan.cache_invalidations == ("cache-1", "cache-3")
     # zero recovery for the poisoned ref — it is skipped, not revived
     assert plan.recovery_requests == ()
     assert plan.skipped_revoked_refs == ("ev-p",)
     # pinned record underpinned by poisoned evidence: conflict, not mutation
-    assert [c.reason for c in plan.conflicts] == ["pinned-record-affected"]
+    assert {c.reason for c in plan.conflicts} == {
+        "pinned-record-affected", "reopen-strips-all-evidence"}
     assert plan.conflicts[0].record_id == "p1"
     # permission_ref is never auto-touched
     assert "perm1" not in _op_targets(plan)

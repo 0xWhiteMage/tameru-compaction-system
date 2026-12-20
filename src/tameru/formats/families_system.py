@@ -345,7 +345,9 @@ def _classify_ps_aux(lines: list[str]) -> tuple[list[bool], list[int], list[int]
 
 _DOCKER_PS_HEADER_RE = re.compile(r"^(?:CONTAINER ID\s+IMAGE\s+COMMAND\s+CREATED\s+STATUS\s+PORTS\s+NAMES|NAME\s+IMAGE\s+COMMAND\s+SERVICE\s+CREATED\s+STATUS\s+PORTS)\s*$")
 
-_DOCKER_PS_UP_RE = re.compile(r"\s{2,}Up (?:\d+|About|Less than)[^\n]*?(?=\s{2,}|$)")
+# ``\s{2,32}``: docker ps column gaps are a few spaces; the bound keeps the
+# whitespace prefix from rescanning long space runs at every position.
+_DOCKER_PS_UP_RE = re.compile(r"\s{2,32}Up (?:\d+|About|Less than)[^\n]*?(?=\s{2,32}|$)")
 
 def _detect_docker_ps(text: str) -> bool:
     non_blank = [line for line in text.splitlines() if line.strip()]
@@ -394,7 +396,9 @@ def _systemd_duration_seconds(spec: str) -> float:
         "µs": 1e-6,
     }
     total = 0.0
-    for number, unit in re.findall(r"(\d+(?:\.\d+)?)(h|min|ms|us|µs|s)", spec):
+    # Bounded digits: durations never approach these limits, and unbounded
+    # ``\d+`` made findall quadratic on digit runs.
+    for number, unit in re.findall(r"(\d{1,20}(?:\.\d{1,10})?)(h|min|ms|us|µs|s)", spec):
         total += float(number) * units[unit]
     return total
 

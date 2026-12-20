@@ -19,9 +19,20 @@ from .directives import (
     _env_match as _env_match,
 )
 
-_SECRETS_RE = re.compile(
+# A PEM separator is a real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
+# found inside JSON-encoded text. Body lines exclude ``\r``, ``\n`` and ``\``
+# so the separator and body classes are disjoint: every block position parses
+# deterministically and the bounded scan stays linear (no ReDoS).
+_PEM_SEP = r"(?:\r\n|\n|\\r\\n|\\n)"
+_PEM_BLOCK = (
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"(?:" + _PEM_SEP + r"(?!-)[^\r\n\\]*){0,200}"
+    r"(?:" + _PEM_SEP
+    + r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?"
+)
+_SECRETS_RE = re.compile(
+    _PEM_BLOCK
+    + r"|\bAKIA[0-9A-Z]{16}\b"
     r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
@@ -104,7 +115,7 @@ _SECRETS_EXTRA_RE = re.compile(
     # scheme://[user]:password@host (the password holds no "/", "@" or space)
     r"|\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s:/@]{0,64}:"
     r"(?![<${%*{]|(?i:pass(?:word|wd)?|secret|token|xxx+|changeme|example|user(?:name)?)@)"
-    r"[^\s/@]{4,128}@[A-Za-z0-9._\[-]"
+    r"[^\s/@]{4,128}(?=@[A-Za-z0-9._\[-])"
     r"|(?i:\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]{12,})"
     r"|\bsshpass\s+-p\s*(?:\\?[\"'])?[^\s\\\"']{6,}"
     r"|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =](?:\\?[\"'])?[^\s\\\"']{1,64}:(?:\\?[\"'])?[^\s\\\"']{6,}"
@@ -145,6 +156,14 @@ _SECRETS_EXTRA_RE = re.compile(
     r"|(?m:^[ \t]*(?:\\[^\r\n]|[^:\\\s#]){1,256}:(?:\*|[0-9]{1,5}):"
     r"(?:\\[^\r\n]|[^:\\\s]){1,256}:(?:\\[^\r\n]|[^:\\\s]){1,256}:"
     r"(?:\\[^\r\n]|[^:\\\r\n]){1,1024}\r?$)"
+    # ``Cookie:`` / ``Set-Cookie:`` headers carrying a session-class credential.
+    # The bounded greedy scan reaches the LAST sensitive ``name=value`` in the
+    # header so every credential cookie is inside the match; benign cookies
+    # (``theme=dark``) never satisfy the name list or the 16-char value floor.
+    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{0,2048}"
+    r"\b(?:session|sessid|sessionid|session[_-]id|sid|token|auth|jwt|csrf"
+    r"|connect\.sid|access[_-]?token|id[_-]?token|refresh[_-]?token)"
+    r"[ \t]*=[ \t]*[^\s;,]{16,})"
 )
 
 # The one alternative that has no literal: a ``.pgpass`` record ``host:port:database:user:password`` at the start of
@@ -160,7 +179,7 @@ _SECRET_FOLDED_LITERALS = (
     "token", "private", "signing", "basic",
     "dbpass", "db_pass", "db-pass", "mysqlpwd", "mysql_pwd", "mysql-pwd",
     "pgpassword", "rediscliauth", "rediscli_auth", "rediscli-auth",
-    "redis-cli", "machine ", "login ",
+    "redis-cli", "machine ", "login ", "cookie",
 )
 
 

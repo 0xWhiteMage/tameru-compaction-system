@@ -40,7 +40,7 @@ def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], l
 
     def resource_type(address: str) -> str:
         addr = re.sub(r"^(?:module\.[^.]+)+\.", "", address)
-        addr = re.sub(r"\[.*\]", "", addr)
+        addr = re.sub(r"\[.{0,256}\]", "", addr)
         return addr.split(".", 1)[0] if "." in addr else addr
 
     blocks: list[tuple[int, int, str, str]] = []
@@ -576,7 +576,11 @@ def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[in
 
     return keep, [0] * len(lines), [0] * len(lines)
 
-_APT_UPGRADABLE_RE = re.compile(r"^(\S+)/(\S+) \S+ \S+ \[upgradable from: [^\]]+\]\s*$")
+_APT_UPGRADABLE_RE = re.compile(
+    # ``\S{1,128}``/``[^\]]{1,256}`` bounds: package specs and version lists
+    # are far shorter, and unbounded runs rescanned quadratically.
+    r"^(\S{1,128})/(\S{1,128}) \S{1,128} \S{1,128} "
+    r"\[upgradable from: [^\]]{1,256}\]\s*$")
 
 def _detect_apt_upgradable(text: str) -> bool:
     if "[upgradable from: " not in text:

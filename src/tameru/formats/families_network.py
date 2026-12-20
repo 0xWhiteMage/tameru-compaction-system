@@ -174,7 +174,10 @@ def _classify_ping(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
 
     return keep, [0] * len(lines), [0] * len(lines)
 
-_PROGRESS_LINE_RE = re.compile(r"^\s*(?:\[[=#>\-.*\s]*\d{1,3}(?:\.\d+)?%[=#>\-.*\s]*\]|(?:Verification|Progress:?|Scanning|Processing)?\s*\d{1,3}(?:\.\d+)?%\s*(?:complete|completed|done)?\.?|(?:Downloading|Installing|Preparing|Extracting|Verifying|Uploading)\b[^%\n]{0,80}?:\s*\d{1,3}(?:\.\d+)?%)\s*$", re.IGNORECASE)
+# ``{0,64}`` bounds the bar-chrome classes: real progress bars are far
+# shorter, and unbounded ``*`` over the ``\s``-inclusive class rescanned
+# long runs quadratically at every backtrack position.
+_PROGRESS_LINE_RE = re.compile(r"^\s*(?:\[[=#>\-.*\s]{0,64}\d{1,3}(?:\.\d+)?%[=#>\-.*\s]{0,64}\]|(?:Verification|Progress:?|Scanning|Processing)?\s*\d{1,3}(?:\.\d+)?%\s*(?:complete|completed|done)?\.?|(?:Downloading|Installing|Preparing|Extracting|Verifying|Uploading)\b[^%\n]{0,80}?:\s*\d{1,3}(?:\.\d+)?%)\s*$", re.IGNORECASE)
 
 def _progress_line(line: str) -> re.Match[str] | None:
     # Trailing padding is stripped once: ``\s*$`` in the pattern would

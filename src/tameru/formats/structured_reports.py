@@ -64,26 +64,35 @@ def loads_for_rewrite(text: str) -> Any:
 
 def _members(text: str, start: int, limit: int) -> list[tuple[str | None, int, int, Any]]:
     """Direct object fields/array entries and their raw value spans in validated JSON."""
+    if not 0 <= start < len(text):
+        raise ValueError("expected JSON container")
     opening = text[start]
     if opening not in "[{":
         raise ValueError("expected JSON container")
     closing = "}" if opening == "{" else "]"
     cursor = _ws_end(text, start + 1)
     members: list[tuple[str | None, int, int, Any]] = []
-    while text[cursor] != closing:
+    while True:
+        if cursor >= len(text):
+            raise ValueError("truncated JSON container")
+        if text[cursor] == closing:
+            break
         if len(members) >= limit:
             raise ValueError("record/field limit exceeded")
         key = None
         if opening == "{":
             key, cursor = _DECODER.raw_decode(text, cursor)
             cursor = _ws_end(text, cursor)
-            if not isinstance(key, str) or text[cursor] != ":":
+            if (cursor >= len(text) or not isinstance(key, str)
+                    or text[cursor] != ":"):
                 raise ValueError("invalid object field")
             cursor = _ws_end(text, cursor + 1)
         value_start = cursor
         value, cursor = _DECODER.raw_decode(text, cursor)
         members.append((key, value_start, cursor, value))
         cursor = _ws_end(text, cursor)
+        if cursor >= len(text):
+            raise ValueError("truncated JSON container")
         if text[cursor] == closing:
             break
         if text[cursor] != ",":
@@ -99,13 +108,20 @@ def _fields(text: str, start: int, limit: int) -> dict[str, tuple[int, int, Any]
 def _decoded_match(value: Any, matches: Callable[[str], bool]) -> bool:
     """True when ``matches`` hits anywhere in the decoded value: selectors see
     escaped strings while output keeps the original raw span."""
-    if isinstance(value, str):
-        return matches(value)
-    if isinstance(value, list):
-        return any(_decoded_match(item, matches) for item in value)
-    if isinstance(value, dict):
-        return any(matches(key) or _decoded_match(item, matches)
-                   for key, item in value.items())
+    # Iterative: decoded report values may nest far past the recursion limit.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if matches(item):
+                return True
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            for key, sub in item.items():
+                if matches(key):
+                    return True
+                stack.append(sub)
     return False
 
 

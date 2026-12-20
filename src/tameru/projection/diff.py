@@ -75,8 +75,11 @@ def diff(
     precedence when both are supplied. With neither, the result is the
     conservative index 0.
     """
-    if verified_common_prefix is not None and verified_common_prefix < 0:
-        raise ValueError("verified_common_prefix must be non-negative")
+    if verified_common_prefix is not None and (
+            isinstance(verified_common_prefix, bool)
+            or not isinstance(verified_common_prefix, int)
+            or verified_common_prefix < 0):
+        raise ValueError("verified_common_prefix must be a non-negative int")
 
     pi = prev.prefix_inputs
     ni = new.prefix_inputs

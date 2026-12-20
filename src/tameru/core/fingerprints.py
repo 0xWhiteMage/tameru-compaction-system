@@ -30,8 +30,11 @@ _FACT_KEY_HEAD = r"[\w.\-一-鿿]"
 
 _FACT_KEY = rf"{_FACT_KEY_HEAD}(?:[\w.\- 一-鿿]{{0,58}}{_FACT_KEY_HEAD})?"
 
+# Same ``A*B?A*`` merge as ``_CONTRA_LONG_ASSIGN_RE``: the optional comment
+# marker and its surrounding whitespace are grouped so space-padded lines
+# cannot backtrack quadratically.
 _FACT_ASSIGN_RE = re.compile(
-    rf"^[ \t]*(?:#|;|//|--)?[ \t]*"
+    rf"^[ \t]*(?:(?:#|;|//|--)[ \t]*)?"
     rf"(?P<key>{_FACT_KEY})[ \t]*(?:=>|->|=|:)[ \t]*"
     rf"(?P<value>\S[^\n]{{0,399}}?)[ \t]*$"
 )

@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from ..formats.structured_reports import loads_for_rewrite, report_format
 from ..trust.trust_lines import _contains_secret, _is_trust_risk_line
+from ..trust.secrets import _env_is_sensitive, _env_match, _secret_line_hit
 from .segment import estimate_tokens
 
 try:
@@ -100,7 +101,10 @@ def cache_wrap(compressed: str, query: str) -> str:
     # query is meant to be a question; a line of it that reads as a directive
     # is neutralized rather than echoed as engine-framed text.
     safe_query = query
-    if query and _is_trust_risk_line(query):
+    # The risk screen is line-anchored in places, so a multi-line query must
+    # be judged line by line: a benign first line must not shield a directive
+    # typed on line two.
+    if query and any(_is_trust_risk_line(ln) for ln in query.split("\n")):
         safe_query = "\n".join(
             "［" + ln.strip() + "］" if _is_trust_risk_line(ln) else ln
             for ln in query.split("\n")
@@ -146,7 +150,7 @@ def sweep_ccr_cache(
     """
     global _CCR_SWEEP_CURSOR
     root = Path(ccr_dir)
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return 0
     try:
         current = time.time() if now is None else float(now)
@@ -211,12 +215,34 @@ def sweep_ccr_cache(
             except OSError:
                 continue
     return removed
+def _ccr_line_hit(line: str) -> bool:
+    """Per-line credential decision for archival screening.
+
+    Once ``_contains_secret`` has cleared the whole text, an ASCII line can
+    only add the ``.env`` sensitivity hit (its ``_secret_scan`` share is a
+    subset of the whole-text scan); non-ASCII lines go through the canonical
+    ``_secret_line_hit`` so NFKC-obfuscated material is never archived.
+    """
+    if line.isascii():
+        em = _env_match(line)
+        return em is not None and _env_is_sensitive(em.group(1), em.group(2))
+    return _secret_line_hit(line)
+
+
 def _ccr_store(original: str, ccr_dir: str | Path) -> dict[str, Any] | None:
     # Secrets screen: archival would persist credentials to disk at rest.
     # The unwrapped payload is screened too — inside a JSON tool envelope a
     # line-start credential is escaped as ``\nX``, which the line-anchored
-    # rules cannot see on the raw envelope text.
-    if _contains_secret(original) or _contains_secret(unwrap_tool_payload(original).inner):
+    # rules cannot see on the raw envelope text. Lines are screened with the
+    # same per-line decision the trust screen applies so NFKC-obfuscated and
+    # ``.env``-sensitive secrets are never written to disk either.
+    inner = unwrap_tool_payload(original).inner
+    if (
+        _contains_secret(original)
+        or _contains_secret(inner)
+        or any(_ccr_line_hit(ln) for ln in original.split("\n"))
+        or any(_ccr_line_hit(ln) for ln in inner.split("\n"))
+    ):
         return None
     path = Path(ccr_dir)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -253,6 +279,10 @@ def _write_private_atomic(path: str | Path, content: str | bytes) -> None:
             target.parent.chmod(0o700)
         except OSError:
             pass
+    if target.parent.is_symlink():
+        # A symlinked parent would redirect the temp file and the final
+        # os.replace outside the intended directory.
+        raise OSError(f"refusing to write through symlinked parent: {target.parent}")
     fd: int | None = None
     temporary: str | None = None
     try:
@@ -267,7 +297,10 @@ def _write_private_atomic(path: str | Path, content: str | bytes) -> None:
             os.fsync(fh.fileno())
         os.replace(temporary, target)
         temporary = None
-        target.chmod(0o600)
+        if not hasattr(os, "fchmod"):
+            # POSIX already hardened the inode with fchmod before the rename;
+            # a post-replace path chmod would be a TOCTOU window on the target.
+            target.chmod(0o600)
     finally:
         if fd is not None:
             os.close(fd)
@@ -278,13 +311,30 @@ def _write_private_atomic(path: str | Path, content: str | bytes) -> None:
                 pass
 _CCR_MAX_RECORD_BYTES = 128 * 1024 * 1024  # exceeds 8M input chars at 12 JSON bytes per char
 def _read_ccr_record(fp: Path) -> Any:
-    info = fp.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError("CCR record must be a regular file")
-    if info.st_size > _CCR_MAX_RECORD_BYTES:
-        raise OSError("CCR record exceeds size limit")
-    with fp.open("rb") as fh:
-        raw = fh.read(_CCR_MAX_RECORD_BYTES + 1)
+    if hasattr(os, "O_NOFOLLOW"):
+        # O_NOFOLLOW + fstat closes the lstat-then-open symlink race: a record
+        # swapped for a symlink (or a non-regular file) fails the open itself.
+        fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("CCR record must be a regular file")
+            if info.st_size > _CCR_MAX_RECORD_BYTES:
+                raise OSError("CCR record exceeds size limit")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(_CCR_MAX_RECORD_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    else:
+        info = fp.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("CCR record must be a regular file")
+        if info.st_size > _CCR_MAX_RECORD_BYTES:
+            raise OSError("CCR record exceeds size limit")
+        with fp.open("rb") as fh:
+            raw = fh.read(_CCR_MAX_RECORD_BYTES + 1)
     if len(raw) > _CCR_MAX_RECORD_BYTES:
         raise OSError("CCR record exceeds size limit")
     return json.loads(raw.decode("utf-8-sig"))

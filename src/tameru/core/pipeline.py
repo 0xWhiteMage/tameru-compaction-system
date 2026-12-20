@@ -718,16 +718,22 @@ _FRAME_HIT_SLOTS = 1
 _STRUCT_COLLAPSE_MIN = 12  # structural (query-less) pass: templates seen fewer times stay verbatim
 
 
-_GO_FRAME_FUNC_RE = re.compile(r"^[\w./*()\[\]{}-]+\(.*\)$")
+# ``{1,256}``/``.{0,2048}`` bounds: Go frame signatures are short, and the
+# unbounded charset/``.*`` pair rescanned long paren runs quadratically.
+_GO_FRAME_FUNC_RE = re.compile(r"^[\w./*()\[\]{}-]{1,256}\(.{0,2048}\)$")
 
 
 def _indent_of(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+# ``[\w$]{0,128}``/``{0,64}`` bound identifier runs and dotted-chain depth:
+# the tail ``Exception|Error`` probe rescanned each backtracked segment
+# boundary, so unbounded repeats made one ``match`` quadratic on ``a.a.a…``
+# runs. Real exception class chains are far shallower.
 _INDENTED_HEAD_RE = re.compile(
     r"(?:--->|Caused by:|Suppressed:|\[cause\]|Unhandled exception|Exception in thread|Traceback|During handling|The above exception)"
-    r"|(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*(?:Exception|Error)\b(?::|\s|$)"
+    r"|(?:[A-Za-z_$][\w$]{0,128}\.){0,64}[A-Za-z_$][\w$]{0,128}(?:Exception|Error)\b(?::|\s|$)"
 )
 
 
@@ -881,7 +887,9 @@ _OUTCOME_SECRET_LINE_RE = re.compile(
     r"|\bsk-[\w-]{8,}|\beyJ[\w-]{8,}|\bAIza[\w-]{8,}|\bya29\.\w+|\bhf_[\w-]{8,}"
     r"|\bnpm_\w{8,}|pypi-AgE|SG\.[\w-]{8,}\.[\w-]{8,}|glpat-\w+|dckr_pat_\w+|xapp-\w+"
     r"|hooks\.slack\.com|/api/webhooks/|whsec_\w+|dop_v1_\w+|sshpass\b|1//0[\w-]{6,}"
-    r"|[a-z][a-z0-9+.-]*://[^\s/:]{1,64}:[^\s@]{1,256}@",
+    # ``{0,64}`` bounds the scheme run: unbounded, ``search`` rescanned a
+    # scheme-character tail at every start position (quadratic on ``a…a``).
+    r"|[a-z][a-z0-9+.-]{0,64}://[^\s/:]{1,64}:[^\s@]{1,256}@",
     re.IGNORECASE,
 )
 
@@ -1874,7 +1882,7 @@ def _prune_query(query: str, source: str) -> str:
     return " ".join(dict.fromkeys([*ents, *kept]))
 
 
-_LOCATOR_RE = re.compile(r"[\w./\\-]+\.[A-Za-z]{1,5}:\d+|[A-Za-z_][\w.$]*(?:Error|Exception)\b|\b[A-Za-z_][\w.]{3,}\b")
+_LOCATOR_RE = re.compile(r"[\w./\\-]{1,512}\.[A-Za-z]{1,5}:\d+|[A-Za-z_][\w.$]{0,254}(?:Error|Exception)\b|\b[A-Za-z_][\w.]{3,1024}\b")
 
 
 _LEVEL_WORDS = frozenset({"info", "debug", "warn", "warning", "error", "fatal", "trace", "notice", "critical"})
@@ -3012,7 +3020,9 @@ _ANCHOR_JS_FRAME_RE = re.compile(r"\((node:[\w/]+|[\w./@\\-]*node_modules/[\w./@
 _ANCHOR_JS_BARE_FRAME_RE = re.compile(r"^(\s*at\s+)(node:[\w/]+|[\w./@\\-]*node_modules/[\w./@\\-]*\.(?:js|mjs|cjs|ts|tsx|jsx|mts|cts)):\d+(?::\d+)?\s*$")
 
 
-_ANCHOR_LOGFMT_PAIR_RE = re.compile(r'(\w[\w.]*)=("(?:[^"\\]|\\.)*"|\S+)')
+# Key and locator bounds sit far above any real logfmt key / file:line
+# locator; unbounded ``*``/``+`` rescans made these O(n^2) on homogeneous runs.
+_ANCHOR_LOGFMT_PAIR_RE = re.compile(r'(\w[\w.]{0,254})=("(?:[^"\\]|\\.)*"|\S+)')
 
 
 def _rare_anchor_extras(line: str, lines: list[str]) -> list[str]:

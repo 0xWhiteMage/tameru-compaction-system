@@ -302,7 +302,9 @@ def _triple_state(open_kind: str | None, line: str) -> str | None:
                 cut = cm if cm is not None else len(line)
 
 
-_TRAILING_COMMENT_RE = re.compile(r"\s+(?:#|;).*$")
+# ``\s{1,256}``: an unbounded run rescans per position (O(n^2) on space-heavy
+# values); 256 whitespace before a comment marker is beyond any real value.
+_TRAILING_COMMENT_RE = re.compile(r"\s{1,256}(?:#|;).*$")
 _MIN_KEY_LENGTH = 5
 # Names too generic to be a distinctive ``=`` assignment key: cross-suite
 # ``result = PASS`` / ``result = FAIL`` lines are not one setting being
@@ -652,8 +654,11 @@ def _advance(state: list[Any], line: str, confirmed_scopes: set[tuple[Any, ...]]
     return None
 
 
-_FIELD_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./-]*=")
-_EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_./-]*=")
+# ``{0,254}`` bounds the field-name run: these are matched at every candidate
+# position of an unbounded line, so an unbounded ``*`` made the position loop
+# quadratic on long identifier runs. 255 chars is far past any real field.
+_FIELD_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./-]{0,254}=")
+_EVENT_SEMICOLON_FIELD_RE = re.compile(r"\s{0,32}[A-Za-z_][A-Za-z0-9_./-]{0,254}=")
 _NUMERIC_HASH_REF_RE = re.compile(r"[0-9]+(?=$|[\s,;:])")
 
 
@@ -1053,8 +1058,11 @@ def _typed_equals_value(value: str, validate_escapes: bool = True,
 
 
 _TOML_VALUE_TOKEN_RE = re.compile(r'''(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^ \t,\[\]{}="'#]+)''')
-_TOML_INLINE_KEY_PART = r'''(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')'''
-_TOML_INLINE_KEY_RE = re.compile(rf"{_TOML_INLINE_KEY_PART}(?:[ \t]*\.[ \t]*{_TOML_INLINE_KEY_PART})*[ \t]*=")
+# Segment count and bare-key length are bounded: real TOML inline tables are
+# shallow, and unbounded repeats let crafted keys backtrack quadratically.
+# (Callers additionally cap the candidate value at 4096 chars.)
+_TOML_INLINE_KEY_PART = r'''(?:[A-Za-z0-9_-]{1,64}|"[^"\\]{0,512}(?:\\.[^"\\]{0,512}){0,64}"|'[^']{0,512}')'''
+_TOML_INLINE_KEY_RE = re.compile(rf"{_TOML_INLINE_KEY_PART}(?:[ \t]*\.[ \t]*{_TOML_INLINE_KEY_PART}){{0,32}}[ \t]*=")
 _TOML_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TOML_SPACE_TIME_RE = re.compile(
     r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
