@@ -16,6 +16,7 @@ from ..foundation.scan_cache import _scan_cached
 from ..foundation.text import _DIGITS_RE
 
 from .detectors import (
+    _grouped_grep_parsed,
     detect_unified_diff,
 )
 from .diff import (
@@ -1647,8 +1648,47 @@ def apply_agent_adapters(
     if hint in (None, "diff") and detect_unified_diff(text):
         result = adapt_unified_diff(text, query, gap_marker=gap_marker)
     elif hint in (None, "grep"):
-        result = adapt_grep_lines(text, query, gap_marker=gap_marker, protected_lines=protected_lines)
-    if result is None or len(result.text) >= len(text):
+        result = adapt_grep_lines(
+            text,
+            query,
+            gap_marker=gap_marker,
+            protected_lines=protected_lines,
+            declared_grep=hint == "grep",
+        )
+    if result is None:
+        return text, None
+    if len(result.text) >= len(text):
+        if result.preserve_input and result.text == text:
+            # Input rows defy safe selection (unparsed grep rows): a generic
+            # keep-set could drop a row the query named, so claim the input
+            # and keep every block instead of falling through to scoring.
+            # ``preserved`` marks this as verbatim preservation, not a
+            # completed reduction: no rows were removed, so envelope
+            # unwrapping must not count as savings downstream.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": result.reason,
+                "preserved": True,
+            }
+        if (
+            result.format == "grep"
+            and result.text != text
+            and _grouped_grep_parsed(text, {}) is not None
+        ):
+            # A canonical grouped extract whose regrouped body cannot
+            # shrink (e.g. a recompacted context-only file that owes its
+            # prior omission marker) must not fall through to generic
+            # scoring either: kept context rows and omission counts would
+            # lose the file heading that names them. Preserve verbatim.
+            return text, {
+                "name": result.format,
+                "total_records": result.total_records,
+                "kept_records": result.kept_records,
+                "reason": "grouped extract cannot shrink; unchanged",
+                "preserved": True,
+            }
         return text, None
     if result.kept_records < result.total_records:
         contentless = weak_query and _matcher_for(query).empty

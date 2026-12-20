@@ -26,6 +26,7 @@ class AdapterResult:
     kept_records: int = 0
     reason: str = ""
     hit: bool = True  # False: a distinctive query selected nothing (orientation cut only)
+    preserve_input: bool = False  # True: input rows defy safe selection; keep everything
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

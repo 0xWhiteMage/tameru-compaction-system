@@ -133,6 +133,19 @@ def _run_cli(args) -> int:
     from .core.legacy_ccr import _write_private_atomic
     from .core.pipeline import compress_context
     from .foundation.limits import IndustrialLimits
+    # Redirected stdout is a byte stream a UTF-8 consumer reads: force UTF-8
+    # there so a legacy-codepage pipe (PYTHONIOENCODING) cannot leak bytes a
+    # UTF-8 reader cannot decode — the extract's own ``[…]`` omission
+    # markers are cp1252-representable, so honoring a caller-chosen codepage
+    # would emit invalid UTF-8 on ordinary output. An interactive terminal
+    # keeps its own code page — forcing UTF-8 would garble text it could
+    # display — and ``_cli_stdout_safe`` below escapes only what the
+    # terminal cannot encode.
+    try:
+        if not _sys.stdout.isatty():
+            _sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, ValueError):
+        pass
     if args.context_file == "-":
         try:
             ctx = _cli_read(_sys.stdin)
@@ -215,7 +228,93 @@ def _run_cli(args) -> int:
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
-    print(out.compressed_text)
+
+    def _cli_stdout_safe(text: str) -> str:
+        """``text`` made safe for a legacy-codepage stdout.
+
+        Plain-text lines keep the characters the configured encoding can
+        represent — escaping them would hand callers literal ``\\u00e9``
+        noise — and only unencodable characters become JSON ``\\uXXXX``
+        escapes (surrogate pairs for astral code points). A line that is
+        itself structured JSON keeps the all-ASCII ``\\uXXXX`` treatment for
+        every non-ASCII character: ``\\uXXXX`` inside JSON string values
+        round-trips through any transport encoding, while a raw codepage byte
+        would break UTF-8-assuming JSON consumers."""
+        import json as _json
+        import sys as _sys
+
+        encoding = getattr(_sys.stdout, "encoding", None) or "utf-8"
+        try:
+            text.encode(encoding)
+            return text
+        except UnicodeEncodeError:
+            pass
+
+        def _escape(s: str, *, keep_representable: bool) -> str:
+            parts: list = []
+            for ch in s:
+                cp = ord(ch)
+                if cp < 0x80:
+                    parts.append(ch)
+                    continue
+                if keep_representable:
+                    try:
+                        ch.encode(encoding)
+                    except UnicodeEncodeError:
+                        pass
+                    else:
+                        parts.append(ch)
+                        continue
+                if cp > 0xFFFF:
+                    cp -= 0x10000
+                    parts.append(
+                        "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+                    )
+                else:
+                    parts.append("\\u%04x" % cp)
+            return "".join(parts)
+
+        # A complete JSON document — pretty-printed or single-line, object,
+        # array or string root — keeps the all-ASCII ``\uXXXX`` treatment
+        # for every non-ASCII character: valid JSON holds non-ASCII only
+        # inside string literals, where the escape round-trips through any
+        # transport encoding, while a raw codepage byte would break
+        # UTF-8-assuming JSON consumers.
+        if text.lstrip()[:1] in "{[\"":
+            try:
+                _json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return _escape(text, keep_representable=False)
+
+        def _is_json_line(s: str) -> bool:
+            s = s.strip()
+            if not s or s[0] not in "{[\"":
+                return False
+            try:
+                _json.loads(s)
+            except (ValueError, RecursionError):
+                return False
+            return True
+
+        # JSON records in mixed output are single-line; split only on real
+        # line feeds — ``splitlines`` also breaks on U+2028/U+2029 and
+        # other boundaries that can sit inside a JSON string.
+        lines = text.split("\n")
+        return "".join(
+            _escape(part, keep_representable=not _is_json_line(part))
+            + ("\n" if i < len(lines) - 1 else "")
+            for i, part in enumerate(lines)
+        )
+
+    try:
+        print(out.compressed_text)
+    except UnicodeEncodeError:
+        # stdout's encoding cannot represent the result (a legacy
+        # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
+        # the unencodable characters instead of crashing with no output.
+        print(_cli_stdout_safe(out.compressed_text))
     # Persist decision cache if provided — ensure_ascii keeps lone
     # surrogates encodable, and a failed write is a clean error, not a
     # traceback after the result was already printed.

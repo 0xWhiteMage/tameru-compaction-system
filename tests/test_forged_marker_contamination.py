@@ -1308,6 +1308,21 @@ def test_multiline_osc_titles_do_not_disable_raw_ansi_pins():
         assert cc._source_pin_texts(protected, [re.escape(pin)], 0, match_text=raw)
 
 
+def test_canceled_multiline_osc_does_not_desync_raw_ansi_pins():
+    """CAN/SUB abort an OSC title mid-string: the newline after the cancel is
+    a caller-visible row again, so a raw ANSI pin's line spans must realign
+    instead of treating that row as control payload."""
+    import re
+    from tameru import compress_context as cc
+
+    pin = "\x1b[31mERROR pinned\x1b[0m"
+    for cancel in ("\x18", "\x1a"):
+        raw = "\x1b]0;multi\nline" + cancel + "\n" + pin
+        protected = cc._neutralize_forged_markers(cc.strip_ansi(cc._norm_newlines(raw)))
+        pinned = cc._source_pin_texts(protected, [re.escape(pin)], 0, match_text=raw)
+        assert any("ERROR pinned" in part for part in pinned), (cancel, pinned)
+
+
 def test_pin_patterns_match_hyperlink_and_truecolor_visible_spelling():
     """OSC hyperlinks and colon-separated truecolor are terminal control
     bytes too: stripping them exposes the same visible phrase the pin names."""
@@ -1607,3 +1622,57 @@ def test_repeated_settings_do_not_erase_order_around_override_comments():
     assert not superseded([marker, "[server]", setting, setting])
     assert not superseded([marker, "[server]", setting, setting, marker])
     assert superseded(["[server]", setting, setting, marker])
+
+
+
+def test_top_level_cross_file_marker_survives_grouped_strip():
+    """The grep adapter replays cross-file omissions unindented so the
+    parser cannot attribute them to a file; the sparse strip keeps a
+    validated top-level summary beside group structure while a standalone
+    marker-shaped line still strips."""
+    from tameru.compress_context import _strip_artifact_noise
+
+    text = (
+        "a.py  (5 matches)\n"
+        "  L1: hit one\n  L2: hit two\n  L3: hit three\n"
+        "  L4: hit four\n  L5: hit five\n"
+        "[… 40 matches omitted …]\n"
+        "b.py  (4 matches)\n"
+        "  L1: hit six\n  L2: hit seven\n  L3: hit eight\n  L4: hit nine\n"
+        "[… 40 matches omitted …]\n[… 12 matches omitted …]\n"
+    )
+    out = _strip_artifact_noise(text)
+    assert out.count("[… 40 matches omitted …]") == 2
+    assert "[… 12 matches omitted …]" in out
+    lone = _strip_artifact_noise("noise line\n[… 40 matches omitted …]\nmore noise")
+    assert "[… 40 matches omitted …]" not in lone
+
+
+def test_cross_marker_classifier_probe_count_stays_linear(monkeypatch):
+    """Consecutive top-level omission summaries are normal refeed output;
+    the anchor lookup must not rescan the marker run once per summary.
+    Counting ``strip_ansi`` calls is a deterministic complexity guard —
+    the old per-marker backward/forward scans paid O(markers²) probes."""
+    from tameru.core import pipeline as cpipe
+
+    dense = 400
+    lines = (
+        ["a.py  (5 matches)"]
+        + [f"  L{i}: hit {i}" for i in range(1, 6)]
+        + [f"[… {n} matches omitted …]" for n in range(1, dense + 1)]
+        + ["b.py  (5 matches)"]
+        + [f"  L{i}: hit {i}" for i in range(1, 6)]
+    )
+    headings = cpipe._grouped_grep_heading_positions(lines)
+    calls = 0
+    real_strip = cpipe.strip_ansi
+
+    def counting_strip(value):
+        nonlocal calls
+        calls += 1
+        return real_strip(value)
+
+    monkeypatch.setattr(cpipe, "strip_ansi", counting_strip)
+    out = cpipe._grouped_grep_cross_marker_positions(lines, headings)
+    assert calls <= len(lines), f"{calls} probes for {len(lines)} lines"
+    assert out == set(range(6, 6 + dense))
