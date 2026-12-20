@@ -118,7 +118,12 @@ def test_alternating_short_misses_collapse_to_one_summary_marker():
     """Interleaved short no-hit files make per-run markers cost more than the
     rows they omit; the extract must stay shorter than the input or the adapter
     rejects its own grouping. The budget collapse keeps every hit group with
-    its source path and emits a single compact summary instead."""
+    its source path and emits a single compact summary instead. A wide caller
+    marker is the documented trigger: the default summary is now cheap enough
+    at top level that per-run markers fit the budget on their own."""
+    def wide_marker(omitted, total):
+        return f"[WIDE {omitted} chars omitted]" + "-" * 60
+
     lines = []
     for i in range(20):
         body = "x" if i % 2 == 0 else f"# FIXME: stage {i}"
@@ -126,7 +131,7 @@ def test_alternating_short_misses_collapse_to_one_summary_marker():
         lines.append(f"  L1: {body}")
     text = "\n".join(lines)
 
-    result = adapt_grep_lines(text, "FIXME")
+    result = adapt_grep_lines(text, "FIXME", gap_marker=wide_marker)
 
     assert result is not None
     assert len(result.text) < len(text)
@@ -136,11 +141,11 @@ def test_alternating_short_misses_collapse_to_one_summary_marker():
         assert f"FIXME: stage {i}" in result.text
     # one compact summary for the dropped files, not one marker per run
     assert result.text.count("omitted") == 1
-    assert "10 matches omitted" in result.text
+    assert result.text.count("[WIDE") == 1
     # the cross-file summary is a top-level marker at the first omitted file,
     # not an indented trailing gap under the final retained file
-    assert result.text.startswith("[… 10 matches omitted …]\n")
-    assert "\n  [… 10 matches omitted …]" not in result.text
+    assert result.text.startswith("[WIDE")
+    assert "\n  [WIDE" not in result.text
 
 
 def test_per_run_markers_kept_when_they_fit_the_budget():
