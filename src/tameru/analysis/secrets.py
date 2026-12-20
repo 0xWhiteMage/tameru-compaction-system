@@ -9,6 +9,7 @@ classification (C07) consumes the same decision through the kernel edge so
 a line can never be protected as a secret yet classified as fact — or
 flagged as a credential the trust screen itself would pass.
 """
+import bisect
 import re
 import unicodedata
 
@@ -30,8 +31,9 @@ from .directives import (
 # (``Version:``, ``Comment:``) after it are diagnostics, not key
 # material, and stay outside the span. An armor metadata header never
 # terminates the scan on length, and an unrecognized line triggers a
-# forward search for the END footer: a footer proves the block, so the
-# span runs through it; without one the strict footerless rule applies.
+# lookup in footer positions computed once for the whole text: a footer
+# proves the block, so the span runs through it; without one the strict
+# footerless rule applies.
 # Separators are real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
 # found in JSON-encoded text.
 _PEM_BEGIN_SRC = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -94,6 +96,14 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     pos = 0
     if _PEM_BEGIN_LITERAL not in text:
         return spans
+    # END-footer proof positions for the whole text, computed once:
+    # rescanning the remaining tail per malformed BEGIN made footerless
+    # input carrying many BEGINs quadratic.
+    footer_starts: list[int] = []
+    footer_ends: list[int] = []
+    for footer in _PEM_FOOTER_RE.finditer(text):
+        footer_starts.append(footer.start())
+        footer_ends.append(footer.end())
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
@@ -111,13 +121,13 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
                 break
             if kind == "other":
                 # An unrecognized line does not prove the block ended:
-                # scan forward for a matching END footer — if one
-                # exists the block is proven and redacts through it;
-                # otherwise the block is footerless and strict rules
-                # apply (span ends at the last payload line).
-                tail = _PEM_FOOTER_RE.search(text, sep.end())
-                if tail is not None:
-                    footer_end = tail.end()
+                # the first END footer at or after it proves the block
+                # and the span redacts through it; without one the block
+                # is footerless and strict rules apply (span ends at the
+                # last payload line).
+                i = bisect.bisect_left(footer_starts, sep.end())
+                if i < len(footer_starts):
+                    footer_end = footer_ends[i]
                 break
             if kind == "payload":
                 last_payload = end

@@ -800,6 +800,38 @@ def test_pem_unexpected_line_between_payloads_with_end_redacts_fully() -> None:
     assert "trailing diagnostic kept" in out
 
 
+def test_pem_many_footerless_malformed_begins_share_one_footer_scan(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many malformed BEGIN blocks in footerless input must not each
+    rescan the tail for an END footer — that was quadratic. Footer
+    positions are computed once and bisected per block."""
+    from tameru.analysis import secrets as analysis_secrets
+
+    real_footer_re = analysis_secrets._PEM_FOOTER_RE
+    calls: list[str] = []
+
+    class _FooterProbe:
+        def search(self, text: str, pos: int = 0):
+            calls.append("search")
+            return real_footer_re.search(text, pos)
+
+        def finditer(self, text: str, *args, **kwargs):
+            calls.append("finditer")
+            return real_footer_re.finditer(text, *args, **kwargs)
+
+    monkeypatch.setattr(analysis_secrets, "_PEM_FOOTER_RE", _FooterProbe())
+
+    block = ("-----BEGIN PRIVATE KEY-----\n"
+             "MIIEowIBAAKCAQEA7fakebase64body==\n"
+             "!!! not armor, no footer anywhere !!!\n")
+    out = redact_secrets_in(block * 40 + "trailing diagnostic kept")
+    assert calls.count("search") == 0
+    assert calls.count("finditer") <= 1
+    assert "fakebase64body" not in out
+    assert out.count("!!! not armor, no footer anywhere !!!") == 40
+    assert "trailing diagnostic kept" in out
+
+
 def test_cookie_overlong_header_redacts_whole_line() -> None:
     """A sensitive cookie beyond the 2,048-char scan window must not
     survive: an overlong header collapses to the marker whole."""
