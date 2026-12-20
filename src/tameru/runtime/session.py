@@ -92,7 +92,12 @@ from ..trust.quarantine import (
 from ..trust.secrets import redact_secrets_in
 from ..trust.trust_lines import contains_secret
 from ..verification import kernel as verification
-from ..verification.gates import ResourceBudget, ResourceUsage
+from ..verification.gates import (
+    ResourceBudget,
+    ResourceUsage,
+    V5Budget,
+    V5Response,
+)
 
 
 class _FunctionalFailure(RuntimeError):
@@ -213,7 +218,7 @@ _SECURITY_REJECT_REASONS = frozenset({
 
 _AUTHORITY_ROLES = {
     Authority.SYSTEM: ("system", "host_injected"),
-    Authority.DEVELOPER: ("system", "host_injected"),
+    Authority.DEVELOPER: ("developer", "host_injected"),
     Authority.USER_PIN: ("user", "user_authored"),
     Authority.USER: ("user", "user_authored"),
     Authority.ASSISTANT: ("assistant", "model_generated"),
@@ -230,6 +235,12 @@ _IMPORT_ID_CAP = 16
 # sparse-note representation.
 _NOTE_AUTHORITIES = frozenset({
     "system", "developer", "user_pin", "user", "assistant"})
+
+# the receipt/2 token-count source vocabulary — a count claiming any
+# other source, or ``estimate:v1`` claiming exactness, cannot be summed
+# into an honest receipt total.
+_TOKEN_SOURCES = frozenset({
+    "estimate:v1", "tokenizer", "provider_usage_field", "host_counter"})
 
 
 def _record_dict(r: IntentRecord) -> dict[str, Any]:
@@ -339,7 +350,6 @@ class ContextSession:
         self._last_valid_policy_epoch = policy.policy_epoch
         self._mutation_lock = threading.Lock()
         self._retention_epoch = 1  # store RetentionPolicy.policy_epoch default
-        self._step_input: str | None = None
 
         current = RuntimeTriple.current()
         self._runtime_triple = current
@@ -404,11 +414,77 @@ class ContextSession:
 
     # --------------------------------------------------------- receipts
 
-    def _token_count(self, text: str) -> TokenCount:
+    def _count_or_default(self, text: str) -> tuple[TokenCount, bool]:
+        """``(count, used_default)`` — a count the configured tokenizer
+        legitimately produced vs one the built-in estimator stood in for.
+
+        A tokenizer failure or an invalid result (not a ``TokenCount``, a
+        bool/negative/non-int or oversized value, a non-boolean ``exact``,
+        a source outside the receipt vocabulary, ``estimate:v1`` claiming
+        exactness, or zero for non-blank text) falls back to
+        ``DEFAULT_TOKENIZER`` — a count is never silently zero or
+        unreceiptable, and the fallback is always reported as an
+        estimate, never exact."""
         try:
-            return self._tokenizer.count(text)
+            count = self._tokenizer.count(text)
         except Exception:
+            count = None
+        if (
+            isinstance(count, TokenCount)
+            and type(count.value) is int
+            and 0 <= count.value <= (1 << 62)
+            and type(count.exact) is bool
+            and type(count.source) is str
+            and count.source in _TOKEN_SOURCES
+            and not (count.source == "estimate:v1" and count.exact)
+            and (count.value > 0 or not text.strip())
+        ):
+            return count, False
+        return DEFAULT_TOKENIZER.count(text), True
+
+    def _token_count(self, text: str) -> TokenCount:
+        return self._count_or_default(text)[0]
+
+    def _projection_count(self, projection: Projection) -> TokenCount:
+        """Token total for a whole rendered projection — every message,
+        system prompt and tool schemas included.
+
+        Per-message counts carry the tokenizer's own provenance —
+        ``_count_or_default`` already guarantees each source is a valid
+        receipt source and ``estimate:v1`` never claims exactness. When
+        ANY message fell back to the built-in estimator or the
+        per-message sources disagree, the WHOLE projection is recounted
+        with the estimator and reported ``estimate:v1``/inexact — a
+        total mixing two counting sources would misreport both."""
+        counted = [
+            self._count_or_default(m.text) for m in projection.messages]
+        if not counted:
             return TokenCount(value=0, exact=False, source="estimate:v1")
+        sources = {count.source for count, _fell_back in counted}
+        if (
+            any(fell_back for _count, fell_back in counted)
+            or len(sources) != 1
+        ):
+            total = sum(
+                DEFAULT_TOKENIZER.count(m.text).value
+                for m in projection.messages)
+            return TokenCount(
+                value=total, exact=False, source="estimate:v1")
+        total = sum(count.value for count, _fell_back in counted)
+        return TokenCount(
+            value=total,
+            exact=all(count.exact for count, _fell_back in counted),
+            source=counted[0][0].source)
+
+    @staticmethod
+    def _projection_transient(projection: Projection) -> bool:
+        """True when the projection carries a ``tameru.step_result``
+        message — a transient minted for ONE specific input. Re-serving
+        it for a different input would replay a stale result."""
+        return any(
+            part.meta("tameru.step_result") == "1"
+            for message in projection.messages
+            for part in message.parts)
 
     def _mint_receipt(
         self,
@@ -416,16 +492,24 @@ class ContextSession:
         correlation_id: str,
         input_digest: str,
         output_digest: str,
-        tokens_before: int,
-        tokens_after: int,
+        tokens_before: int | TokenCount,
+        tokens_after: int | TokenCount,
         reason_codes: tuple[str, ...] = (),
         veto: bool = False,
         risk_summary: str | None = None,
         selected: tuple[str, ...] = (),
     ) -> Receipt:
         seq = len(self._receipts)
-        probe = self._token_count("")
-        source = str(getattr(self._tokenizer, "source", "estimate:v1"))
+        # bare ints carry no provenance of their own — they are reported
+        # as estimates rather than borrowing the tokenizer's exactness.
+        before = (tokens_before if isinstance(tokens_before, TokenCount)
+                  else TokenCount(
+                      value=tokens_before, exact=False,
+                      source="estimate:v1"))
+        after = (tokens_after if isinstance(tokens_after, TokenCount)
+                 else TokenCount(
+                     value=tokens_after, exact=False,
+                     source="estimate:v1"))
         # receipt identifiers are durable: screen credentials exactly like
         # ingest payloads before any part of them reaches a blob or the
         # in-memory ledger.
@@ -438,10 +522,8 @@ class ContextSession:
             correlation_id=cid[:128],
             input_digest=input_digest,
             output_digest=output_digest,
-            tokens_before=TokenCount(
-                value=tokens_before, exact=bool(probe.exact), source=source),
-            tokens_after=TokenCount(
-                value=tokens_after, exact=bool(probe.exact), source=source),
+            tokens_before=before,
+            tokens_after=after,
             selected=selected,
             reason_codes=reason_codes, veto=veto, risk_summary=risk_summary)
 
@@ -517,7 +599,11 @@ class ContextSession:
         pinned: list[PinnedItem] = []
         notes: list[StateNote] = []
         for r in self._state.records:
-            if not r.current:
+            if not r.current or r.status in (
+                    "superseded", "retracted", "invalidated"):
+                # the reducer leaves a CURRENT successor tombstone for
+                # every terminal op — projecting it would resurface dead
+                # text as a live instruction.
                 continue
             is_pinned = r.pinned or r.record_id in self._session_pins
             if is_pinned and r.record_id not in self._quarantined_imported_pins:
@@ -530,10 +616,17 @@ class ContextSession:
                 continue  # sub-user content has no honest note rendering
             rev = self._record_rev.get(r.record_id, 0)
             text = self._record_texts.get(r.record_id, "")
-            first = text.splitlines()[0] if text else r.payload_digest
+            if r.authority == "assistant":
+                # assistant notes are descriptive: clip to the first line.
+                first = text.splitlines()[0] if text else r.payload_digest
+                summary = first[:120]
+            else:
+                # authoritative notes are instructions: the ENTIRE screened
+                # text survives — a second line is never silently dropped.
+                summary = text
             notes.append(StateNote(
                 record_id=r.record_id, kind=r.kind, status=r.status,
-                summary=first[:120], revision=rev, authority=r.authority,
+                summary=summary, revision=rev, authority=r.authority,
                 evidence_refs=r.evidence))
         pinned.sort(key=lambda p: p.record_id)
         snapshot = tuple(
@@ -581,17 +674,40 @@ class ContextSession:
         trusted_meta: TrustedIngestMeta,
         *,
         auth_context: AuthContext | None = None,
+        semantic_review: Callable[[str, V5Budget], V5Response] | None = None,
+        semantic_budget: V5Budget | None = None,
     ) -> SessionDecision:
-        """Screen → store → verify → reduce → commit one ingest event."""
+        """Screen → verify → reduce → optional review → store → commit
+        one ingest event.
+
+        ``semantic_review`` is an optional, per-ingest, host-requested
+        veto that runs only when ``policy.semantic_enabled`` is ``True``
+        and the event would actually change state — never on replays,
+        never without the callback. The trusted host binds its own
+        review criteria inside the callback; it receives ONLY the
+        C04-screened proposal text and the remaining ``V5Budget`` — it
+        cannot grant authority, performs no automatic network or wire
+        delivery, must not re-enter this session, and a hook timeout
+        only stops the engine waiting (the host must cancel the
+        underlying work itself). No callback means no extra call
+        regardless of policy. ``semantic_budget`` bounds the whole
+        attempt chain; ``None`` uses the gate defaults.
+        """
         auth = auth_context if auth_context is not None else self._auth
         with self._mutation_lock:
-            return self._ingest_locked(event, trusted_meta, auth)
+            return self._ingest_locked(
+                event, trusted_meta, auth,
+                semantic_review=semantic_review,
+                semantic_budget=semantic_budget)
 
     def _ingest_locked(
         self,
         event: IngestEvent,
         trusted_meta: TrustedIngestMeta,
         auth: AuthContext,
+        *,
+        semantic_review: Callable[[str, V5Budget], V5Response] | None = None,
+        semantic_budget: V5Budget | None = None,
     ) -> SessionDecision:
         input_digest = sha256_text(event.text)
         cid = f"ingest:{event.event_id[:96]}"
@@ -624,13 +740,11 @@ class ContextSession:
             screened = redact_secrets_in(screened)
         any_quarantined = any(line.quarantined for line in labelled)
 
-        # 3. Preflight size, then persist the screened payload (L3) via
-        #    C12 — the source key is session-namespaced: blob dedup
-        #    partitions by (tenant, branch) only, so two sessions sharing
-        #    an event id must never share a key. An over-limit ingest is
-        #    refused before any durable write so it cannot consume quota,
-        #    claim the event source key, or leave a dangling blob
-        #    reference after verification rejects.
+        # 3. Preflight size BEFORE any durable write — an over-limit
+        #    ingest is refused before it can consume quota, claim the
+        #    event source key, or leave a dangling blob reference after
+        #    verification rejects. The screened payload itself is only
+        #    persisted after every gate below has passed.
         payload_bytes = len(screened.encode("utf-8"))
         resource_budget = ResourceBudget()
         if payload_bytes > resource_budget.max_payload_bytes:
@@ -638,19 +752,6 @@ class ContextSession:
                 auth, correlation_id=cid, input_digest=input_digest,
                 reason="payload_limit_exceeded", security=True,
                 extra_codes=("payload_limit_exceeded",))
-        blob = self._storage.put_blob(
-            auth, self._scope, screened.encode("utf-8"),
-            BlobPolicy(
-                source_key=self._scoped_key(
-                    "blob", "ingest", event.event_id)))
-        if isinstance(blob, Rejected):
-            return self._reject_decision(
-                auth, correlation_id=cid, input_digest=input_digest,
-                reason=blob.reason,
-                security=blob.reason == "unauthorised",
-                extra_codes=((blob.missing_right,)
-                             if blob.missing_right else ()))
-        self._blob_refs[blob.ref_id] = blob.digest
 
         # 4. Build the delta; any quarantined line downgrades the event.
         authority = (Authority.OBSERVATION_UNTRUSTED
@@ -720,14 +821,76 @@ class ContextSession:
                 security=next_state.reason in _SECURITY_REJECT_REASONS,
                 extra_codes=(next_state.detail,) if next_state.detail else ())
 
-        # 7. C12 fenced commit. An idempotent replay (the reducer already
-        # applied this delta) is a no-op: re-committing would regress the
-        # write fence to the replayed revision and duplicate the event's
-        # history/message effects — report it without touching the store.
         state_changed = next_state is not self._state
+
+        # 6b. Optional host-requested semantic review — AFTER the
+        #     deterministic gates and the reducer, BEFORE any durable
+        #     write; replays (``state_changed`` False) never call back.
+        #     The callback sees only the screened text under a bounded
+        #     budget and cannot grant authority — its verdict can only
+        #     veto. Live read/commit/blob_write/lease rights are
+        #     re-checked here so an unauthorized caller can never spend
+        #     host review budget.
+        review_codes: tuple[str, ...] = ()
+        if state_changed and semantic_review is not None:
+            if self._policy.semantic_enabled is not True:
+                return self._reject_decision(
+                    auth, correlation_id=cid, input_digest=input_digest,
+                    reason="semantic_disabled")
+            if self._check_read_auth(auth) is not None or not all(
+                    auth.permits(r)
+                    for r in ("commit", "blob_write", "lease")):
+                return self._reject_decision(
+                    auth, correlation_id=cid, input_digest=input_digest,
+                    reason="unauthorised", security=True)
+            hook = semantic_review
+
+            def review(
+                _prep: verification.PreparedTransaction,
+                budget: V5Budget,
+            ) -> V5Response:
+                return hook(screened, budget)
+
+            result = verification.verify(replace(
+                prep, v5_hook=review, v5_budget=semantic_budget))
+            review_codes = result.v5_codes()
+            if not result.passed:
+                reason = (result.reason_codes[0]
+                          if result.reason_codes else "semantic_rejected")
+                if reason not in (
+                        "v5_timeout", "v5_malformed",
+                        "v5_budget_exceeded", "v5_unavailable",
+                        "semantic_verification_failed"):
+                    reason = "semantic_rejected"
+                return self._reject_decision(
+                    auth, correlation_id=cid, input_digest=input_digest,
+                    reason=reason, security=result.security_reject,
+                    extra_codes=review_codes)
+
+        # 7. C12 fenced commit. The screened payload (L3) is persisted
+        #    here — after every gate above, before the replay branch —
+        #    so a replayed event id carrying different text still hits
+        #    the store's source-key conflict. The blob registers as
+        #    session evidence only after the commit below succeeds. An
+        #    idempotent replay (the reducer already applied this delta)
+        #    is a no-op: re-committing would regress the write fence to
+        #    the replayed revision and duplicate the event's
+        #    history/message effects — report it without a new commit.
+        blob = self._storage.put_blob(
+            auth, self._scope, screened.encode("utf-8"),
+            BlobPolicy(
+                source_key=self._scoped_key(
+                    "blob", "ingest", event.event_id)))
+        if isinstance(blob, Rejected):
+            return self._reject_decision(
+                auth, correlation_id=cid, input_digest=input_digest,
+                reason=blob.reason,
+                security=blob.reason == "unauthorised",
+                extra_codes=review_codes + ((blob.missing_right,)
+                             if blob.missing_right else ()))
         if not state_changed:
             # A replay reports a committed outcome AND serves a projection
-            # without touching the store — the same authority decision the
+            # without a new commit — the same authority decision the
             # commit path applies must pass first: commit right for the
             # committed claim, read right + live fencing for the projection.
             # A write-only, revoked or foreign-scope caller gets no success.
@@ -743,19 +906,18 @@ class ContextSession:
                     reason=read_err.reason, security=True,
                     extra_codes=((read_err.missing_right,)
                                  if read_err.missing_right else ()))
-            tokens_after = sum(
-                self._token_count(m.text).value
-                for m in self._recent_messages)
+            projection = self._render_current()
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
-                tokens_before=0, tokens_after=tokens_after,
+                tokens_before=0,
+                tokens_after=self._projection_count(projection),
                 reason_codes=("replayed",))
             self._persist_receipt(auth, receipt)
             return SessionDecision(
                 committed=True, acted=False,
                 revision=self._state.revision, receipt=receipt,
-                projection=self._render_current(), unsealed=self._unsealed)
+                projection=projection, unsealed=self._unsealed)
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"ingest:{event.event_id}",
             referenced_blobs=(blob.ref_id,), correlation_id=cid,
@@ -765,19 +927,34 @@ class ContextSession:
                 auth, correlation_id=cid, input_digest=input_digest,
                 reason=committed.reason,
                 security=committed.reason == "unauthorised",
-                extra_codes=((committed.missing_right,)
+                extra_codes=review_codes + ((committed.missing_right,)
                              if committed.missing_right else ()))
 
-        # 8. Commit accepted — advance session state.
+        # 8. Commit accepted — advance session state; the blob becomes
+        #    citable session evidence only now that the commit holding
+        #    it has landed.
+        self._blob_refs[blob.ref_id] = blob.digest
         self._state = next_state
         self._head = committed.checkpoint
         self._commit_revision = committed.revision
         role, provenance = _AUTHORITY_ROLES.get(authority, _UNTRUSTED_ROLES)
-        self._recent_messages.append(Message(
-            role=role,
-            parts=(Part.text_part(
-                screened, provenance=provenance,
-                authority=authority.name.lower()),)))
+        # the bounded window mirrors the reducer: a non-add op retires the
+        # target's earlier text FIRST (an update must not leave the old
+        # wording alive as a fresh instruction, a retract/invalidate/
+        # supersede leaves nothing), then the surviving ops append the new
+        # screened text tagged with its record id for the next update.
+        if event.op != "add":
+            self._recent_messages[:] = [
+                m for m in self._recent_messages
+                if m.parts[0].meta("tameru.record_id") != target_id]
+        if event.op not in ("retract", "invalidate", "supersede"):
+            self._recent_messages.append(Message(
+                role=role,
+                parts=(Part.text_part(
+                    screened, provenance=provenance,
+                    authority=authority.name.lower(),
+                    wire_meta=(("tameru.record_id", target_id),)),)))
+        del self._recent_messages[:-_MAX_HISTORY_MESSAGES]
         self._record_texts[target_id] = screened
         self._record_rev[target_id] = next_state.revision
         if authority == Authority.OBSERVATION_UNTRUSTED:
@@ -789,27 +966,27 @@ class ContextSession:
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
 
-        tokens_after = sum(
-            self._token_count(m.text).value for m in self._recent_messages)
+        rendered = self._render_current()
         receipt = self._mint_receipt(
             correlation_id=cid, input_digest=input_digest,
             output_digest=committed.checkpoint.state_digest,
-            tokens_before=0, tokens_after=tokens_after,
-            reason_codes=("committed",))
+            tokens_before=0,
+            tokens_after=self._projection_count(rendered),
+            reason_codes=("committed", *review_codes))
         self._persist_receipt(auth, receipt)
-        projection: Projection | None = self._render_current()
-        self._last_valid_projection = projection
+        self._last_valid_projection = rendered
         self._last_valid_state = self._state
         # the commit ran under the caller's write rights; the projection is
         # session content and passes the same read + live-fencing gate every
         # served projection does — a commit-only caller gets the honest
         # committed decision with the projection withheld.
+        served: Projection | None = rendered
         if self._check_read_auth(auth) is not None:
-            projection = None
+            served = None
         return SessionDecision(
             committed=True, acted=state_changed,
             revision=next_state.revision, receipt=receipt,
-            projection=projection, unsealed=self._unsealed,
+            projection=served, unsealed=self._unsealed,
             blob_ref=blob.ref_id)
 
     def _commit_state(
@@ -901,12 +1078,11 @@ class ContextSession:
                     lossy_compress=lossy_compress,
                     original_input=original_input, query=query,
                     projection_fits=projection_fits)
-            except _FunctionalFailure:
-                return self._functional_fallback(
-                    auth, original_input=original_input, query=query)
             except RuntimeError:
+                # _FunctionalFailure subclasses RuntimeError — one catch.
                 return self._functional_fallback(
-                    auth, original_input=original_input, query=query)
+                    auth, original_input=original_input,
+                    projection_fits=projection_fits)
 
     def _step_locked(
         self,
@@ -977,13 +1153,13 @@ class ContextSession:
 
         prev_projection = self._last_valid_projection
         projection = self._render_current(extra)
-        total_tokens = sum(
-            self._token_count(m.text).value for m in projection.messages)
+        projection_count = self._projection_count(projection)
+        total_tokens = projection_count.value
         if total_tokens > self._policy.budget_tokens:
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=projection.digest,
-                tokens_before=0, tokens_after=total_tokens,
+                tokens_before=0, tokens_after=projection_count,
                 reason_codes=("budget_exceeded",))
             self._persist_receipt(auth, receipt)
             return SessionDecision(
@@ -1000,7 +1176,7 @@ class ContextSession:
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=projection.digest,
-                tokens_before=0, tokens_after=total_tokens,
+                tokens_before=0, tokens_after=projection_count,
                 reason_codes=("projection_too_large",))
             self._persist_receipt(auth, receipt)
             return SessionDecision(
@@ -1014,7 +1190,7 @@ class ContextSession:
         # unreachable hard-pinned blob and no quota leak. If the pin
         # cannot be written the lossy result is refused fail-open.
         if lossy is not None:
-            compressed_text, screened_original = lossy
+            screened_original = lossy[1]
             original = self._storage.put_blob(
                 auth, self._scope, screened_original.encode("utf-8"),
                 BlobPolicy(
@@ -1036,7 +1212,6 @@ class ContextSession:
                     unsealed=self._unsealed)
             self._blob_refs[original.ref_id] = original.digest
             original_ref = original.ref_id
-            self._step_input = compressed_text
 
         # diff + reusable prefix + joint select — no provider token streams
         # are available in-process, so the diff stays conservative.
@@ -1068,13 +1243,12 @@ class ContextSession:
             self._consolidated_revision = self._state.revision
 
         tokens_before = (
-            sum(self._token_count(m.text).value
-                for m in prev_projection.messages)
+            self._projection_count(prev_projection)
             if prev_projection is not None else 0)
         receipt = self._mint_receipt(
             correlation_id=cid, input_digest=input_digest,
             output_digest=projection.digest,
-            tokens_before=tokens_before, tokens_after=total_tokens,
+            tokens_before=tokens_before, tokens_after=projection_count,
             reason_codes=(
                 ("planner-act",) if acted else ("keep-now",))
             + (change.reason,),
@@ -1169,12 +1343,20 @@ class ContextSession:
         auth: AuthContext,
         *,
         original_input: str | None,
-        query: str,
+        projection_fits: Callable[[Projection], bool] | None,
     ) -> SessionDecision:
         """Degrade to last verified state — NEVER a security accept.
 
         Re-validates auth (revocation, epoch, scope), policy drift and
-        projection freshness before serving anything cached.
+        projection freshness before serving anything cached. The cached
+        projection is served only when the caller supplied NO fresh
+        ``original_input`` (a cached view must never stand in for new
+        input), it is currently authorised, fresh, carries no transient
+        step result minted for a different input, the policy is
+        unchanged AND the whole rendered view still fits both the token
+        budget and the caller's wire-fit predicate; the original-input
+        fallback renders through ``_render_current`` so pins, notes,
+        history, system prompt and tool schemas all count.
         """
         cid = f"fallback:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
@@ -1197,57 +1379,49 @@ class ContextSession:
         policy_ok = (
             self._policy.digest() == self._last_valid_policy_digest
             and self._policy.policy_epoch == self._last_valid_policy_epoch)
-        if policy_ok and self._last_valid_projection is not None \
-                and self._projection_records_valid():
-            receipt = self._mint_receipt(
-                correlation_id=cid, input_digest=input_digest,
-                output_digest=self._last_valid_projection.digest,
-                tokens_before=0,
-                tokens_after=sum(
-                    self._token_count(m.text).value
-                    for m in self._last_valid_projection.messages),
-                reason_codes=("functional_fallback_cached",))
-            self._persist_receipt(auth, receipt)
-            return SessionDecision(
-                committed=False, acted=False,
-                revision=self._state.revision, receipt=receipt,
-                projection=self._last_valid_projection, degraded=True,
-                reject_reason="functional_fallback_cached",
-                unsealed=self._unsealed)
+        cached = self._last_valid_projection
+        if (original_input is None and policy_ok and cached is not None
+                and self._projection_records_valid()
+                and not self._projection_transient(cached)):
+            cached_count = self._projection_count(cached)
+            if (cached_count.value <= self._policy.budget_tokens
+                    and (projection_fits is None
+                         or projection_fits(cached))):
+                receipt = self._mint_receipt(
+                    correlation_id=cid, input_digest=input_digest,
+                    output_digest=cached.digest,
+                    tokens_before=0, tokens_after=cached_count,
+                    reason_codes=("functional_fallback_cached",))
+                self._persist_receipt(auth, receipt)
+                return SessionDecision(
+                    committed=False, acted=False,
+                    revision=self._state.revision, receipt=receipt,
+                    projection=cached, degraded=True,
+                    reject_reason="functional_fallback_cached",
+                    unsealed=self._unsealed)
 
-        # policy drifted or projection stale: the unchanged original input
-        # is the honest fallback when it fits the declared budget.
-        fallback_input = original_input if original_input is not None \
-            else self._step_input
-        if fallback_input is not None:
-            fits = (self._token_count(fallback_input).value
-                    <= self._policy.budget_tokens)
-            if fits:
-                env = Envelope(
-                    messages=(Message("user", (Part.text_part(
-                        fallback_input, provenance="user_authored",
-                        authority="user"),)),),
-                    provider=self._target.provider)
-                target = RenderTarget(
-                    provider=self._target.provider, model=self._target.model,
-                    chat_template_id=self._target.chat_template_id,
-                    tokenizer_id=self._target.tokenizer_id,
-                    cache_block_size=self._target.cache_block_size,
-                    consolidated_revision=self._consolidated_revision)
-                checkpoint = Checkpoint(
-                    checkpoint_id="ckpt-fallback",
-                    branch=self._state.branch,
-                    state_digest=_state_digest(self._state),
-                    created_seq=self._state.revision, record_count=0)
-                projection = render_projection(
-                    checkpoint, EvidenceView(), env, target,
-                    system_prompt=self._system_prompt,
-                    tool_schemas=self._tool_schemas)
+        # policy drifted, the cached view is stale/transient/over-budget,
+        # or it fails the wire predicate: the CURRENT original input is
+        # the honest fallback when the ENTIRE rendered view — system
+        # prompt, tool schemas, pins, notes and history included — fits
+        # both budgets. Nothing is pinned on this path.
+        if original_input is not None:
+            screened = original_input
+            if contains_secret(screened):
+                screened = redact_secrets_in(screened)
+            projection = self._render_current((Message(
+                "user", (Part.text_part(
+                    screened, provenance="user_authored",
+                    authority="user",
+                    wire_meta=(("tameru.step_result", "1"),)),)),))
+            count = self._projection_count(projection)
+            if (count.value <= self._policy.budget_tokens
+                    and (projection_fits is None
+                         or projection_fits(projection))):
                 receipt = self._mint_receipt(
                     correlation_id=cid, input_digest=input_digest,
                     output_digest=projection.digest,
-                    tokens_before=0,
-                    tokens_after=self._token_count(fallback_input).value,
+                    tokens_before=0, tokens_after=count,
                     reason_codes=("functional_fallback_original",))
                 self._persist_receipt(auth, receipt)
                 return SessionDecision(
@@ -1621,28 +1795,36 @@ class ContextSession:
                         .name.lower()),))
                 # re-importing overlapping content must not stack identical
                 # copies in the history window — the bytes are already
-                # visible, only the record bindings are new.
-                if msg not in self._recent_messages:
+                # visible, only the record bindings are new. Equality is
+                # role+text, not Message identity: ingest entries carry a
+                # ``tameru.record_id`` wire tag the import copy lacks, and
+                # that internal tag must not defeat the dedup.
+                if not any(
+                        m.role == msg.role and m.text == msg.text
+                        for m in self._recent_messages):
                     self._recent_messages.append(msg)
+        del self._recent_messages[:-_MAX_HISTORY_MESSAGES]
+        rendered = self._render_current()
         receipt = self._mint_receipt(
             correlation_id=f"import:{manifest_id[:96]}",
             input_digest=sha256_text(manifest_id),
             output_digest=committed.checkpoint.state_digest,
-            tokens_before=0, tokens_after=0,
+            tokens_before=0,
+            tokens_after=self._projection_count(rendered),
             reason_codes=("imported", f"records:{len(imported)}"))
         self._persist_receipt(auth, receipt)
-        projection: Projection | None = self._render_current()
-        self._last_valid_projection = projection
+        self._last_valid_projection = rendered
         self._last_valid_state = self._state
         # same gate as the ingest commit: ``import`` + ``commit`` rights
         # authorise the write, never the read — the projection is withheld
         # from a caller that fails the read/live-fencing check.
+        served: Projection | None = rendered
         if self._check_read_auth(auth) is not None:
-            projection = None
+            served = None
         return SessionDecision(
             committed=True, acted=bool(imported),
             revision=next_state.revision, receipt=receipt,
-            projection=projection, unsealed=self._unsealed)
+            projection=served, unsealed=self._unsealed)
 
     def _verify_import_transition(
         self,

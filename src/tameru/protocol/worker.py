@@ -79,6 +79,7 @@ _MAX_PROJECTION_TEXT_CHARS = 1_048_576
 # char cap alone cannot keep the reply inside the frame codec — bound the
 # accumulated wire bytes too, with headroom for the reply envelope.
 _MAX_PROJECTION_WIRE_BYTES = _MAX_FRAME_BYTES - 16 * 1024
+_STEP_RESULT_META = "tameru.step_result"
 
 
 def _error(req_id: Any, code: str) -> dict[str, Any]:
@@ -189,30 +190,59 @@ def _line_dict(line: LabelledLine) -> dict[str, Any]:
     }
 
 
+def _message_wire_size(message: Any) -> tuple[dict[str, Any], int, int]:
+    """``(doc, text_chars, wire_bytes)`` for one message — the single
+    wire-size source ``_projection_dict`` and the step-fit predicate
+    share, so they can never disagree about what fits."""
+    doc = _message_doc(message)
+    size = sum(len(p["text"] or "") for p in doc["parts"])
+    doc_bytes = len(json.dumps(
+        doc, ensure_ascii=True, separators=(",", ":")))
+    return doc, size, doc_bytes
+
+
+def _projection_required(projection: Projection) -> frozenset[int]:
+    """Message indices a step reply may never drop: the transient
+    ``tameru.step_result`` plus every NON-history message — the stable
+    prefix (system/tools/pins/snapshot notes) and the sparse-notes tail —
+    located through ``layout_map`` boundaries. Only history-window
+    messages are droppable; silently cutting authoritative state would
+    let a step "succeed" while withholding protected instructions."""
+    required = {
+        i for i, message in enumerate(projection.messages)
+        if any(part.meta(_STEP_RESULT_META) == "1"
+               for part in message.parts)}
+    for section in projection.layout_map:
+        if section.name != "history_window":
+            required.update(
+                range(section.start_message, section.end_message))
+    return frozenset(required)
+
+
 def _projection_transient_fits(projection: Projection) -> bool:
-    """The transient step-result budget ``_projection_dict`` enforces,
-    as a predicate the session can run BEFORE it pins the original or
-    caches the projection — a step whose result cannot be served must
-    not consume storage quota. Mirrors the early return in
-    ``_projection_dict``: only ``tameru.step_result`` messages count
+    """The required-message budget ``_projection_dict`` enforces on a
+    step reply, as a predicate the session can run BEFORE it pins the
+    original or caches the projection — a step whose result cannot be
+    served must not consume storage quota. Only the required set (the
+    transient step result plus every non-history message) counts
     against the caps; older history may always be truncated."""
+    required = _projection_required(projection)
     count = chars = wire_bytes = 0
-    for message in projection.messages:
-        if not any(
-                part.meta(_STEP_RESULT_META) == "1"
-                for part in message.parts):
+    for i, message in enumerate(projection.messages):
+        if i not in required:
             continue
-        doc = _message_doc(message)
+        _doc, size, doc_bytes = _message_wire_size(message)
         count += 1
-        chars += sum(len(p["text"] or "") for p in doc["parts"])
-        wire_bytes += len(json.dumps(
-            doc, ensure_ascii=True, separators=(",", ":")))
+        chars += size
+        wire_bytes += doc_bytes
     return (count <= _MAX_PROJECTION_MESSAGES
             and chars <= _MAX_PROJECTION_TEXT_CHARS
             and wire_bytes <= _MAX_PROJECTION_WIRE_BYTES)
 
 
-def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
+def _decision_reply(
+    req_id: Any, decision: SessionDecision, *, for_step: bool = False
+) -> dict[str, Any]:
     if decision.reject_reason == "projection_too_large":
         # the session refused before pinning/caching: same closed error
         # the post-hoc ``_projection_dict`` check used to produce, minus
@@ -237,8 +267,11 @@ def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
         # the wire. ``_projection_dict`` budgets that transient result
         # ahead of older history and returns ``None`` when even it cannot
         # fit; the reply then fails open instead of handing back a
-        # success that contains only history.
-        projected = _projection_dict(decision.projection)
+        # success that contains only history. ``for_step`` extends the
+        # protected set to every non-history message so a step can never
+        # silently drop pins or state notes to fit the wire.
+        projected = _projection_dict(
+            decision.projection, for_step=for_step)
         if projected is None:
             return _error(req_id, "projection_too_large")
         reply["projection"] = projected
@@ -251,10 +284,9 @@ def _v4_marked(request: Mapping[str, Any]) -> bool:
     )
 
 
-_STEP_RESULT_META = "tameru.step_result"
-
-
-def _projection_dict(projection: Projection) -> dict[str, Any] | None:
+def _projection_dict(
+    projection: Projection, *, for_step: bool = False
+) -> dict[str, Any] | None:
     """Bounded wire form of the committed projection.
 
     Messages serialize through the renderer's canonical ``_message_doc``
@@ -265,42 +297,49 @@ def _projection_dict(projection: Projection) -> dict[str, Any] | None:
     ``digest`` still names the FULL projection, so a caller can never
     mistake a cut context for the whole one.
 
-    A transient step result — the compacted input a lossy ``step`` appends
-    after history — is budgeted FIRST, independently of older messages:
-    it is the payload the reply exists to carry. When even it exceeds a
-    cap the function returns ``None`` and the caller fails open rather
-    than report success on a history-only reply.
+    Required messages — the transient step result, and on a step reply
+    (``for_step``) every non-history message too — are budgeted FIRST,
+    independently of older history: they are the payload the reply
+    exists to carry and the protected state it must not silently drop.
+    When even they exceed a cap the function returns ``None`` and the
+    caller fails open rather than report success on a history-only
+    reply. Ordinary projections keep the historic transient-only rule so
+    an oversized committed message still reports ``truncated`` instead
+    of erroring after the commit already landed.
     """
+    if for_step:
+        required = _projection_required(projection)
+    else:
+        required = frozenset(
+            i for i, message in enumerate(projection.messages)
+            if any(part.meta(_STEP_RESULT_META) == "1"
+                   for part in message.parts))
     entries: list[tuple[dict[str, Any], int, int, bool]] = []
-    transient_count = transient_chars = transient_bytes = 0
-    for message in projection.messages:
-        doc = _message_doc(message)
-        size = sum(len(p["text"] or "") for p in doc["parts"])
-        doc_bytes = len(json.dumps(
-            doc, ensure_ascii=True, separators=(",", ":")))
-        transient = any(
-            part.meta(_STEP_RESULT_META) == "1" for part in message.parts)
-        entries.append((doc, size, doc_bytes, transient))
-        if transient:
-            transient_count += 1
-            transient_chars += size
-            transient_bytes += doc_bytes
-    if (transient_count > _MAX_PROJECTION_MESSAGES
-            or transient_chars > _MAX_PROJECTION_TEXT_CHARS
-            or transient_bytes > _MAX_PROJECTION_WIRE_BYTES):
+    req_count = req_chars = req_bytes = 0
+    for i, message in enumerate(projection.messages):
+        doc, size, doc_bytes = _message_wire_size(message)
+        keep = i in required
+        entries.append((doc, size, doc_bytes, keep))
+        if keep:
+            req_count += 1
+            req_chars += size
+            req_bytes += doc_bytes
+    if (req_count > _MAX_PROJECTION_MESSAGES
+            or req_chars > _MAX_PROJECTION_TEXT_CHARS
+            or req_bytes > _MAX_PROJECTION_WIRE_BYTES):
         return None
     messages: list[dict[str, Any]] = []
-    count = transient_count
-    chars = transient_chars
-    wire_bytes = transient_bytes
+    count = req_count
+    chars = req_chars
+    wire_bytes = req_bytes
     truncated = False
-    for doc, size, doc_bytes, transient in entries:
-        if transient or (
+    for doc, size, doc_bytes, keep in entries:
+        if keep or (
                 count < _MAX_PROJECTION_MESSAGES
                 and chars + size <= _MAX_PROJECTION_TEXT_CHARS
                 and wire_bytes + doc_bytes <= _MAX_PROJECTION_WIRE_BYTES):
             messages.append(doc)
-            if not transient:
+            if not keep:
                 count += 1
                 chars += size
                 wire_bytes += doc_bytes
@@ -401,7 +440,7 @@ class WorkerV4:
                 query=params["query"],
                 projection_fits=_projection_transient_fits,
             )
-            return _decision_reply(req_id, decision)
+            return _decision_reply(req_id, decision, for_step=True)
         if op == "restore":
             return self._v4_restore(req_id, params, auth)
         if op == "export_manifest":

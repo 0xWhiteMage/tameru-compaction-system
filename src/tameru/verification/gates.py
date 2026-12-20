@@ -38,6 +38,16 @@ _MAX_V5_ATTEMPTS = 3
 #: Largest V5 hook timeout accepted, in milliseconds — far above any real
 #: budget and far below the float/time_t range where ``thread.join`` raises.
 _V5_TIMEOUT_MAX_MS = (1 << 31) - 1
+#: Largest measurement any gate accepts — far above any real quota, far
+#: below float-precision and bigint pathologies (shared by V5's token
+#: budget and V8's resource bounds).
+_RESOURCE_VALUE_MAX = 1 << 62
+#: Bound on concurrently-running V5 hook threads process-wide: a timed-out
+#: hook keeps running as a daemon the host must reap, so runaway callbacks
+#: across calls can never accumulate unbounded threads. Non-blocking —
+#: a busy pool rejects ``v5_unavailable`` rather than queueing work the
+#: caller already gave up on.
+_V5_SLOTS = threading.BoundedSemaphore(8)
 
 # Destinations that never leave the host — taint may flow to them.
 _LOCAL_DESTINATIONS = frozenset({"local", "localhost", "loopback", "127.0.0.1", "::1"})
@@ -162,13 +172,21 @@ def _call_hook(
 ) -> tuple[object, str]:
     """Invoke the synchronous hook under a wall-clock deadline.
 
-    Returns ``(response, "ok")``, ``(None, "raised")`` or
-    ``(None, "timeout")``. The engine cannot safely kill a running hook,
-    so a timed-out call keeps running in a daemon thread — hard
-    cancellation and isolation are the host's responsibility (run
-    ``verify`` where the host can reap it). At most ``_MAX_V5_ATTEMPTS``
-    such threads can accumulate per call and they never block exit.
+    Returns ``(response, "ok")``, ``(None, "raised")``,
+    ``(None, "timeout")`` or ``(None, "unavailable")`` — the last when no
+    ``_V5_SLOTS`` runner slot is free or the thread cannot start, in
+    which case NOTHING was dispatched. The engine cannot safely kill a
+    running hook, so a timed-out call keeps running in a daemon thread —
+    hard cancellation and isolation are the host's responsibility (run
+    ``verify`` where the host can reap it). A slot is held from before
+    ``Thread.start`` until the hook returns, bounding orphaned threads
+    process-wide; they never block exit.
     """
+    # bind the pool locally: an orphaned timed-out thread must release
+    # the SAME semaphore it acquired — never a monkeypatched replacement
+    slots = _V5_SLOTS
+    if not slots.acquire(blocking=False):
+        return None, "unavailable"
     box: list[object] = []
 
     def run() -> None:
@@ -176,9 +194,15 @@ def _call_hook(
             box.append(hook(prep, budget))
         except BaseException:
             box.append(_HOOK_RAISED)
+        finally:
+            slots.release()
 
     thread = threading.Thread(target=run, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError:
+        slots.release()
+        return None, "unavailable"
     thread.join(max(0.0, timeout_s))
     if thread.is_alive():
         return None, "timeout"
@@ -202,14 +226,26 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         return GateResult("V5", True, NOT_APPLICABLE)
     try:
         budget = prep.v5_budget if prep.v5_budget is not None else V5Budget()
-        max_attempts = max(1, min(int(budget.max_attempts), _MAX_V5_ATTEMPTS))
+        # the budget is host input, never coerced: a non-V5Budget object,
+        # wrong field types, non-positive attempts, a negative timeout
+        # or an out-of-range token cap are all malformed — the hook is
+        # never invoked with a budget the host did not actually declare.
+        if not isinstance(budget, V5Budget) \
+                or type(budget.max_attempts) is not int \
+                or type(budget.timeout_ms) is not int \
+                or type(budget.max_tokens) is not int \
+                or budget.max_attempts <= 0 \
+                or budget.timeout_ms < 0 \
+                or not 0 <= budget.max_tokens <= _RESOURCE_VALUE_MAX:
+            return GateResult("V5", False, "v5_malformed")
+        # attempts above the cap clamp to it; a zero token budget still
+        # reaches the hook — only measured use can exceed the cap.
+        max_attempts = min(budget.max_attempts, _MAX_V5_ATTEMPTS)
         timeout_ms = float(budget.timeout_ms)
         if not math.isfinite(timeout_ms) or timeout_ms > _V5_TIMEOUT_MAX_MS:
             raise ValueError("timeout budget out of range")
-        timeout_s = max(0.0, timeout_ms) / 1000.0
-        max_tokens = int(budget.max_tokens)
-        if max_tokens < 0:
-            raise ValueError("negative token budget")
+        timeout_s = timeout_ms / 1000.0
+        max_tokens = budget.max_tokens
     except (TypeError, ValueError, OverflowError, AttributeError):
         return GateResult("V5", False, "v5_malformed")
     deadline = time.monotonic() + timeout_s
@@ -228,12 +264,16 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         # no pre-invocation rejection: a zero remaining budget still
         # reaches the hook — only measured use can exceed the cap
         remaining_tokens = max_tokens - tokens_spent
-        attempts += 1
         resp, status = _call_hook(
             deadline - now, hook, prep,
             V5Budget(max_attempts=max_attempts,
                      timeout_ms=budget.timeout_ms,
                      max_tokens=remaining_tokens))
+        if status == "unavailable":
+            # no runner slot or thread ever existed — zero attempts were
+            # dispatched and nothing was spent
+            return GateResult("V5", False, "v5_unavailable", metrics())
+        attempts += 1
         if status == "timeout":
             return GateResult("V5", False, "v5_timeout", metrics())
         if status == "raised":
@@ -244,7 +284,10 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
             failure = "v5_malformed"
             continue
         tokens = resp.tokens_used
-        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+        # bounded like every other measurement: bools, floats, strings,
+        # negatives and values past the resource ceiling are all
+        # malformed — an absurd count must never reach a receipt
+        if not _resource_values_valid(tokens):
             failure = "v5_malformed"
             continue
         # measured consumption is carried forward even when the verdict
@@ -290,11 +333,6 @@ def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
         if auth.tenant != tenant or auth.branch != branch:
             return GateResult("V7", False, "scope_mismatch")
     return GateResult("V7", True, "ok")
-
-
-#: Largest measurement the resource gates accept — far above any real
-#: quota, far below float-precision and bigint pathologies.
-_RESOURCE_VALUE_MAX = 1 << 62
 
 
 def _resource_values_valid(*values: object) -> bool:

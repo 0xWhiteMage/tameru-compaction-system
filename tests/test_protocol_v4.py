@@ -897,6 +897,64 @@ def test_projection_dict_fails_open_when_step_result_cannot_fit() -> None:
     assert _projection_dict(proj) is None
 
 
+def test_step_reply_protects_notes_and_transient_over_history(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tiny message cap: a step reply budgets REQUIRED messages first —
+    the constraint's sparse note and the transient step result both
+    survive while the redundant history-window copy is cut and
+    ``truncated`` stays honest."""
+    import tameru.protocol.worker as worker_mod
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    monkeypatch.setattr(worker_mod, "_MAX_PROJECTION_MESSAGES", 2)
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req(
+        "d-constraint", "Never round 17.09 EUR.", kind="constraint"))
+    original = "KEEP-THIS unique anchor\n" + "noise line\n" * 50
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="noise")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    assert proj["truncated"] is True
+    # exactly the two required messages: transient result + sparse note
+    assert len(proj["messages"]) == 2
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    assert "Never round 17.09 EUR." in joined
+    assert "KEEP-THIS" in joined
+    assert original not in joined
+
+
+def test_step_reply_refuses_when_required_cannot_fit(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the cap cannot hold the protected note AND the transient
+    together, the step is refused BEFORE the original is pinned — no
+    new ``_blob_refs``, storage stays neutral."""
+    import tameru.protocol.worker as worker_mod
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    monkeypatch.setattr(worker_mod, "_MAX_PROJECTION_MESSAGES", 1)
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req(
+        "d-constraint", "Never round 17.09 EUR.", kind="constraint"))
+    pins_before = len(session._blob_refs)  # type: ignore[attr-defined]
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input="compress me please", query="compress")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is False
+    assert reply["error"] == "projection_too_large"
+    assert len(session._blob_refs) == pins_before  # type: ignore[attr-defined]
+
+
 def test_rejected_step_leaves_no_hard_pin() -> None:
     """Raw-frame regression: a lossy step whose rendered result exceeds
     the reply budget fails with ``projection_too_large`` BEFORE the

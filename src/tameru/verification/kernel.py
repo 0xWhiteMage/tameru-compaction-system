@@ -124,6 +124,16 @@ class VerificationOutcome:
 
         return self.rejecting_gate in service_held_gates()
 
+    def v5_codes(self) -> tuple[str, ...]:
+        """The ``v5:`` receipt stamps for this outcome's hook accounting —
+        empty when the V5 hook never ran (or measured nothing)."""
+        if not (self.v5_attempts or self.v5_tokens_used
+                or self.v5_llm_calls):
+            return ()
+        return (f"v5:attempts={self.v5_attempts}",
+                f"v5:tokens={self.v5_tokens_used}",
+                f"v5:llm_calls={self.v5_llm_calls}")
+
 
 def prepare(
     delta_data: dict[str, Any],
@@ -433,12 +443,8 @@ def build_receipt(
         if g.passed and g.reason == "ok"))
     if prep.policy_digest is not None:
         codes.append("policy:" + prep.policy_digest[:16])
-    if (outcome.v5_attempts or outcome.v5_tokens_used
-            or outcome.v5_llm_calls):
-        # the semantic hook's real cost is receipted, never hidden
-        codes.append(f"v5:attempts={outcome.v5_attempts}")
-        codes.append(f"v5:tokens={outcome.v5_tokens_used}")
-        codes.append(f"v5:llm_calls={outcome.v5_llm_calls}")
+    # the semantic hook's real cost is receipted, never hidden
+    codes.extend(outcome.v5_codes())
     cid = correlation_id[:100]
     return Receipt(
         receipt_id=f"rcpt:{cid}:{input_digest[:16]}"[:128],

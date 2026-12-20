@@ -153,6 +153,7 @@ def test_v5_malformed_returns() -> None:
         V5Response(True, -1),
         V5Response(True, "many"),          # type: ignore[arg-type]
         V5Response("yes", 5),              # type: ignore[arg-type]
+        V5Response(True, 1 << 70),         # past the measurement ceiling
     ]
     for ret in bad_returns:
         out = verify(_v5_prep(lambda p, b, r=ret: r))
@@ -243,6 +244,95 @@ def test_v5_clean_reject_returns_immediately() -> None:
     assert not out.passed and out.rejecting_gate == "V5"
     assert calls["n"] == 1  # a definitive verdict is not retried
     assert "semantic_rejected" in out.reason_codes
+
+
+def test_v5_budget_must_be_well_formed() -> None:
+    """Non-V5Budget objects and wrong-typed/out-of-range fields are
+    malformed input — never coerced into a real budget, and the hook
+    is never invoked."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    bad_budgets: list[Any] = [
+        "not-a-budget",
+        V5Budget(max_attempts=0),
+        V5Budget(max_attempts=-1),
+        V5Budget(max_attempts=1.5),
+        V5Budget(max_attempts=True),
+        V5Budget(timeout_ms=-1),
+        V5Budget(timeout_ms=1.5),
+        V5Budget(max_tokens=-1),
+        V5Budget(max_tokens=1 << 70),
+        V5Budget(max_tokens=2.5),
+    ]
+    for bad in bad_budgets:
+        calls["n"] = 0
+        out = verify(_v5_prep(hook, bad))
+        assert not out.passed and out.rejecting_gate == "V5", bad
+        assert "v5_malformed" in out.reason_codes, bad
+        assert calls["n"] == 0, bad
+
+
+def test_v5_attempts_clamp_preserved() -> None:
+    """``max_attempts`` above the cap still clamps to 3 — only
+    non-positive or non-int values are malformed."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        raise RuntimeError("always fails")
+
+    out = verify(_v5_prep(hook, V5Budget(max_attempts=99)))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert calls["n"] == 3  # clamped to _MAX_V5_ATTEMPTS
+    assert "semantic_verification_failed" in out.reason_codes
+
+
+def test_v5_unavailable_when_runner_slots_busy(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """All runner slots occupied → ``v5_unavailable`` functional reject
+    with ZERO dispatched attempts — the hook never ran and no cost is
+    fabricated."""
+    import threading
+
+    import tameru.verification.gates as v5_gates
+
+    monkeypatch.setattr(
+        v5_gates, "_V5_SLOTS", threading.BoundedSemaphore(0))
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 1)
+
+    prep = _v5_prep(hook)
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_unavailable" in out.reason_codes
+    assert calls["n"] == 0
+    assert out.v5_attempts == 0 and out.v5_tokens_used == 0
+    assert out.v5_llm_calls == 0
+    assert out.v5_codes() == ()
+
+
+def test_v5_codes_helper_matches_receipt_stamps() -> None:
+    """``VerificationOutcome.v5_codes`` is the single source of the
+    ``v5:`` receipt stamps — populated after a real hook run, empty
+    when V5 never measured anything."""
+    prep = _v5_prep(lambda p, b: V5Response(True, 7))
+    out = verify(prep)
+    assert out.v5_codes() == (
+        "v5:attempts=1", "v5:tokens=7", "v5:llm_calls=1")
+    receipt = build_receipt(
+        prep, out, correlation_id="c", input_digest="aa" * 32,
+        output_digest="bb" * 32)
+    for code in out.v5_codes():
+        assert code in receipt.reason_codes
+    plain = verify(prepare(_delta(), auth_context=_auth()))
+    assert plain.v5_codes() == ()
 
 
 def test_v5_failures_all_receiptable() -> None:
