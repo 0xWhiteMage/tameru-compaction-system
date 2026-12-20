@@ -28,14 +28,25 @@ from .directives import (
 # end-to-end at any size, while a footerless block keeps only the lines
 # up to the LAST base64 payload line — trailing armor-shaped headers
 # (``Version:``, ``Comment:``) after it are diagnostics, not key
-# material, and stay outside the span. Separators are real CRLF/LF or
-# the literal ``\n`` / ``\r\n`` escapes found in JSON-encoded text.
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-_PEM_SEP_RE = re.compile(r"\\r\\n|\\n|\r\n|\n")
+# material, and stay outside the span. An armor metadata header never
+# terminates the scan on length, and an unrecognized line triggers a
+# forward search for the END footer: a footer proves the block, so the
+# span runs through it; without one the strict footerless rule applies.
+# Separators are real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
+# found in JSON-encoded text.
+_PEM_BEGIN_SRC = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_END_SRC = r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_SEP_SRC = r"\\r\\n|\\n|\r\n|\n"
+_PEM_BEGIN_RE = re.compile(_PEM_BEGIN_SRC)
+_PEM_END_RE = re.compile(_PEM_END_SRC)
+_PEM_SEP_RE = re.compile(_PEM_SEP_SRC)
+# A footer on its own armor line: separator + END dashes. Used to scan
+# forward past an unrecognized line — a matching footer proves the
+# block continues, so the whole span through it redacts.
+_PEM_FOOTER_RE = re.compile(r"(?:" + _PEM_SEP_SRC + r")" + _PEM_END_SRC)
 _PEM_HEAD_RE = re.compile(
     r"[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash"
-    r"|MessageID):[^\r\n\\]{0,200}")
+    r"|MessageID):[^\r\n\\]*")
 _PEM_PAYLOAD_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
 _PEM_BEGIN_LITERAL = "-----BEGIN "
@@ -44,7 +55,8 @@ _PEM_BEGIN_LITERAL = "-----BEGIN "
 def _pem_line_kind(text: str, pos: int) -> tuple[str, int]:
     """Classify the armor line starting at ``pos`` (just past a
     separator); ``end`` is the offset of the next separator or
-    end-of-text. ``other`` lines terminate the block."""
+    end-of-text. ``other`` lines are not armor; the caller decides
+    whether a later END footer still proves the block."""
     m = _PEM_END_RE.match(text, pos)
     if m is not None:
         return "end", m.end()
@@ -98,6 +110,14 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
                 footer_end = end
                 break
             if kind == "other":
+                # An unrecognized line does not prove the block ended:
+                # scan forward for a matching END footer — if one
+                # exists the block is proven and redacts through it;
+                # otherwise the block is footerless and strict rules
+                # apply (span ends at the last payload line).
+                tail = _PEM_FOOTER_RE.search(text, sep.end())
+                if tail is not None:
+                    footer_end = tail.end()
                 break
             if kind == "payload":
                 last_payload = end

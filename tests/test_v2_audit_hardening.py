@@ -752,6 +752,54 @@ def test_pem_json_escaped_oversized_block_redacts_fully() -> None:
     assert "trailing" in out
 
 
+def test_pem_overlong_armor_header_before_payload_redacts_fully() -> None:
+    """An armor metadata header over the old 200-char value cap must
+    not terminate the block — payload and END footer still redact."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "Comment: " + "x" * 300 + "\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            "-----END PRIVATE KEY-----\n"
+            "trailing diagnostic kept")
+    out = redact_secrets_in(text)
+    for gone in ("BEGIN PRIVATE KEY", "END PRIVATE KEY",
+                 "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo", "x" * 300):
+        assert gone not in out
+    assert "trailing diagnostic kept" in out
+
+
+def test_pem_unexpected_line_with_later_payload_and_end_redacts_fully() -> None:
+    """An unrecognized line before later payload does not end the
+    scan: the matching END footer proves the block and everything
+    through it redacts."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "unexpected line inside armor! @#$%\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            "-----END PRIVATE KEY-----\n"
+            "trailing diagnostic kept")
+    out = redact_secrets_in(text)
+    for gone in ("BEGIN PRIVATE KEY", "END PRIVATE KEY",
+                 "unexpected line inside armor", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo"):
+        assert gone not in out
+    assert "trailing diagnostic kept" in out
+
+
+def test_pem_unexpected_line_between_payloads_with_end_redacts_fully() -> None:
+    """Same proof rule after some payload: junk plus later payload and
+    END all fall inside the redacted span."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            "weird trailing-ish line %%%\n"
+            "SECONDLINEOFTHEKEY==\n"
+            "-----END PRIVATE KEY-----\n"
+            "trailing diagnostic kept")
+    out = redact_secrets_in(text)
+    for gone in ("BEGIN PRIVATE KEY", "END PRIVATE KEY",
+                 "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo",
+                 "weird trailing-ish line", "SECONDLINEOFTHEKEY"):
+        assert gone not in out
+    assert "trailing diagnostic kept" in out
+
+
 def test_cookie_overlong_header_redacts_whole_line() -> None:
     """A sensitive cookie beyond the 2,048-char scan window must not
     survive: an overlong header collapses to the marker whole."""
