@@ -230,6 +230,10 @@ struct AuthTriple {
     epoch: i64,
     branch: String,
     tenant: Option<String>,
+    /// Recorded `policy.budget_tokens` — a same-principal replay can
+    /// switch budgets, so it rides `set_auth` like the rest of the
+    /// triple instead of needing a per-op control message.
+    budget_tokens: Option<u64>,
 }
 
 /// Durable session identity for `call_scoped_session`: the worker-side
@@ -864,9 +868,23 @@ impl Pool {
         for op in committed {
             // Replayed ops ran under their own principal — re-mint that
             // auth before the frame so rights/epoch match the commit.
-            if let Some(triple) = auth_triple(&op.session_config) {
-                self.maybe_set_auth(slot, &triple).await?;
+            // A logged step must also re-run under the budget it was
+            // committed with: an explicitly declared non-integer budget
+            // is malformed durable data and fails closed, while an
+            // absent one (legacy config) means the live budget.
+            if op.kind == OpKind::Step
+                && op
+                    .session_config
+                    .pointer("/policy/budget_tokens")
+                    .is_some_and(|v| !v.is_u64())
+            {
+                return Err(PoolError::ProtocolViolation("invalid_replay_budget".into()));
             }
+            // Missing credentials must never carry an older entry's
+            // auth (or budget) into this replay.
+            let triple = auth_triple(&op.session_config)
+                .ok_or_else(|| PoolError::ProtocolViolation("invalid_replay_auth".into()))?;
+            self.maybe_set_auth(slot, &triple).await?;
             // The durable frame must BE the op kind the log recorded —
             // a mismatch would let the worker's replay counter (or a
             // live request) consume a slot meant for committed history.
@@ -953,6 +971,7 @@ impl Pool {
             "epoch": auth.epoch,
             "branch": auth.branch,
             "tenant": auth.tenant,
+            "budget_tokens": auth.budget_tokens,
         })
         .to_string()
         .into_bytes()
@@ -1527,8 +1546,9 @@ fn session_tag(session: &str, config: Option<&Value>) -> String {
 }
 
 /// Extract the auth triple a `session_config` object carries. `None`
-/// when the config lacks the fields (legacy callers) — `set_auth` is
-/// then skipped and the worker keeps whatever `reset` installed.
+/// when the config lacks the fields (legacy callers) — live calls then
+/// skip `set_auth` and keep whatever `reset` installed, while durable
+/// replay fails closed rather than carry an older entry's auth.
 fn auth_triple(config: &Value) -> Option<AuthTriple> {
     let principal = config.get("principal")?.as_str()?;
     if principal.is_empty() {
@@ -1550,6 +1570,14 @@ fn auth_triple(config: &Value) -> Option<AuthTriple> {
             .get("tenant")
             .and_then(|t| t.as_str())
             .map(String::from),
+        // A same-principal replay can switch budgets: the recorded
+        // commit-time budget rides set_auth so historical steps re-pin
+        // under the policy they were logged with. Absent (legacy
+        // configs) means "use the live budget" — never a stale value.
+        budget_tokens: config
+            .get("policy")
+            .and_then(|p| p.get("budget_tokens"))
+            .and_then(Value::as_u64),
     })
 }
 

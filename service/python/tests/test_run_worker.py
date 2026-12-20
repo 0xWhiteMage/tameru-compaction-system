@@ -32,6 +32,7 @@ def make_worker(**attrs):
         json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
     w._v4 = None
     w._replay_remaining = 0
+    w._replay_budget = None
     w._auth_can_write = False
     w._protocol_error = ValueError
     for k, v in attrs.items():
@@ -331,6 +332,48 @@ class TestReplayCount(unittest.TestCase):
             "replay_step": True})
         self.assertFalse(reply["ok"])
         self.assertEqual(reply["error"], "unknown_field")
+
+    def test_replay_budget_follows_recorded_commit_budget(self):
+        """A logged lossy step re-runs under the budget its op was
+        committed with — carried on ``set_auth`` — not the deployment's
+        current (tighter) live budget."""
+        worker = run_worker.Worker(ENGINE_SRC)
+        cfg = self._cfg()
+        cfg["policy"]["budget_tokens"] = 1  # live budget
+        worker._reset({"session_config": cfg, "replay_count": 2}, "r0")
+        auth_req = {
+            "principal": "alice", "rights": cfg["rights"], "epoch": 1,
+            "branch": "main", "tenant": "t1", "budget_tokens": 10000}
+        reply = worker._set_auth(auth_req, "a1")
+        self.assertTrue(reply["ok"], reply)
+        session = worker._v4._session
+        step = {"id": "s1", "op": "step", "protocol": 4,
+                "event_kind": "optional", "cache_state": "unknown",
+                "lossy_compress": True,
+                "original_input": "compress me please " * 50,
+                "query": "compress"}
+        # first replayed op runs under the recorded 10000 budget: the
+        # input fits, pins evidence, and the live policy is untouched
+        reply = worker.handle(step)
+        self.assertTrue(reply["ok"], reply)
+        self.assertNotIn("projection", reply)
+        self.assertNotIn("handle", reply)
+        self.assertGreaterEqual(len(session._blob_refs), 1)
+        self.assertEqual(session.policy.budget_tokens, 1)
+        # second replayed op recorded under budget 1: the SAME input now
+        # genuinely exceeds it and must reject — proving the swap ran
+        worker._set_auth({**auth_req, "budget_tokens": 1}, "a2")
+        reply = worker.handle({**step, "id": "s2"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["reject_reason"], "budget_exceeded")
+        self.assertNotIn("handle", reply)
+        # malformed budgets are refused before any side effect
+        for bad in (True, -1, "1"):
+            reply = worker._set_auth(
+                {**auth_req, "budget_tokens": bad}, "a3")
+            self.assertFalse(reply["ok"], bad)
+            self.assertEqual(reply["error"], "invalid_request")
+        self.assertEqual(worker._replay_budget, 1)
 
 
 if __name__ == "__main__":

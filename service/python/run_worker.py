@@ -22,6 +22,7 @@ Every reply is ``{"id", "ok": true, ...}`` or ``{"id", "ok": false,
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -236,6 +237,10 @@ class Worker:
         # evidence and receipts but skip the live wire-fit reply cap and
         # never mint fresh handles or `_replay_frame`s.
         self._replay_remaining = 0
+        # Commit-time budget_tokens carried on `set_auth` during replay:
+        # a logged lossy step re-runs under the budget it was recorded
+        # with, never the deployment's current (possibly smaller) one.
+        self._replay_budget = None
         # Whether the active principal holds a write right — only then
         # may a non-committing step leave durable replay state.
         self._auth_can_write = False
@@ -408,8 +413,19 @@ class Worker:
                             screened_request[key] = self._redact_value(
                                 screened_request[key])
                 if replaying and op == "step":
-                    reply = self._v4._handle_v4(
-                        screened_request, req_id, replay_step=True)
+                    # Replay under the budget this op was committed
+                    # with (carried on set_auth), restored immediately —
+                    # the worker is synchronous, one frame at a time.
+                    session = self._v4._session
+                    live = session.policy
+                    try:
+                        if self._replay_budget is not None:
+                            session._policy = replace(
+                                live, budget_tokens=self._replay_budget)
+                        reply = self._v4._handle_v4(
+                            screened_request, req_id, replay_step=True)
+                    finally:
+                        session._policy = live
                 else:
                     reply = self._v4.handle_request(screened_request)
                 if (not replaying and isinstance(reply, dict)
@@ -578,6 +594,7 @@ class Worker:
     def _reset(self, req: dict, req_id) -> dict:
         cleared = self._reset_process_state()
         self._replay_remaining = 0
+        self._replay_budget = None
         replay_count = req.get("replay_count", 0)
         if (not isinstance(replay_count, int)
                 or isinstance(replay_count, bool) or replay_count < 0):
@@ -625,6 +642,11 @@ class Worker:
                     and (not isinstance(tenant, str)
                          or len(tenant) > _MAX_ID_CHARS))):
             return _error(req_id, "invalid_request")
+        budget = req.get("budget_tokens")
+        if (budget is not None
+                and (type(budget) is not int
+                     or not 0 <= budget < (1 << 64))):
+            return _error(req_id, "invalid_request")
         scope = self._v4._session._scope
         if branch != scope.branch or tenant != scope.tenant:
             return _error(req_id, "invalid_request")
@@ -639,6 +661,9 @@ class Worker:
         self._v4._session._auth = auth
         self._auth_can_write = any(
             r in ("blob_write", "commit") for r in rights)
+        # Only a live replay window may carry a budget — outside it the
+        # recorded value is cleared so it can never go stale.
+        self._replay_budget = budget if self._replay_remaining else None
         return {"id": req_id, "ok": True}
 
     def _canary(self, req: dict, req_id) -> dict:
