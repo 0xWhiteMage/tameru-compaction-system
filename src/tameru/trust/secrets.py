@@ -14,6 +14,7 @@ from ..analysis.directives import (
     _SECRET_LITERALS as _SECRET_LITERALS,
     _SECRET_LITERALS_CASEFOLDED as _SECRET_LITERALS_CASEFOLDED,
     _env_is_sensitive as _env_is_sensitive,
+    _env_key_is_sensitive as _env_key_is_sensitive,
     _env_match as _env_match,
 )
 from ..analysis.secrets import (
@@ -24,6 +25,7 @@ from ..analysis.secrets import (
     _SECRET_NOT_CODE as _SECRET_NOT_CODE,
     _SECRETS_EXTRA_RE as _SECRETS_EXTRA_RE,
     _SECRETS_RE as _SECRETS_RE,
+    _pem_block_spans as _pem_block_spans,
     _secret_line_hit as _secret_line_hit,
     _secret_scan as _secret_scan,
 )
@@ -81,6 +83,25 @@ def _redact_screen_only_lines(text: str, *, scan_open: bool) -> str:
     return text if out is None else "".join(out)
 
 
+def _pem_blocks_redacted(text: str) -> str:
+    """Replace every ``_pem_block_spans`` armor block with the marker.
+
+    Runs before the regex passes: the scanner owns PEM/PGP private-key
+    armor end-to-end (any size, footerless strictness included), so the
+    value patterns never see a half-redacted block."""
+    spans = _pem_block_spans(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    prev = 0
+    for start, end in spans:
+        out.append(text[prev:start])
+        out.append(REDACTED_MARKER)
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
 def redact_secrets_in(text: str) -> str:
     """Replace every match of the engine's own secret patterns with ``[tameru:redacted]``.
 
@@ -89,6 +110,7 @@ def redact_secrets_in(text: str) -> str:
     untouched (the same object). A final line pass keeps parity with
     ``_secret_line_hit``: NFKC-obfuscated secrets and ``.env``-sensitive
     assignments the value regexes cannot see are still redacted."""
+    text = _pem_blocks_redacted(text)
     scan_open = _secret_scan(text)
     for _ in range(_REDACT_PASSES):
         if not scan_open:

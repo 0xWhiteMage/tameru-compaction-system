@@ -519,6 +519,14 @@ def _env_is_sensitive(key: str, value: str) -> bool:
     return bool(_ENV_SECRET_KEY_RE.search(key) or (len(value) >= 20 and " " not in value))
 
 
+def _env_key_is_sensitive(line: str) -> bool:
+    """True when ``line`` is a ``.env``-style assignment whose KEY names a
+    credential — the key half of ``_env_is_sensitive`` without its
+    value-entropy clause, so ``build=01234567890123456789`` stays benign."""
+    em = _env_match(line)
+    return em is not None and _ENV_SECRET_KEY_RE.search(em.group(1)) is not None
+
+
 def _env_match(line: str) -> re.Match[str] | None:
     if len(line) > _LINE_CAP:
         return None

@@ -19,43 +19,106 @@ from .directives import (
     _env_match as _env_match,
 )
 
-# A PEM separator is a real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
-# found inside JSON-encoded text. Body lines are restricted to real
-# PEM/PGP armor content so the separator and body classes stay disjoint:
-# every block position parses deterministically and the bounded scan
-# stays linear (no ReDoS). Each body line must run to the next separator
-# or end-of-text (the trailing lookahead), so a truncated header can
-# never half-eat — or swallow whole lines of — diagnostic text that
-# follows it.
-_PEM_SEP = r"(?:\r\n|\n|\\r\\n|\\n)"
-_PEM_ARMOR_HEAD = (
+# PEM/PGP armor is scanned by a small linear state machine, not a regex:
+# the old bounded ``{0,200}`` body repeat and per-line caps could leave
+# the END footer and tail of an oversized block outside the match, and
+# the footerless path could swallow diagnostic lines that merely look
+# like armor. ``_pem_block_spans`` walks BEGIN -> armor lines -> optional
+# END footer in one pass; a proven block (footer present) redacts
+# end-to-end at any size, while a footerless block keeps only the lines
+# up to the LAST base64 payload line — trailing armor-shaped headers
+# (``Version:``, ``Comment:``) after it are diagnostics, not key
+# material, and stay outside the span. Separators are real CRLF/LF or
+# the literal ``\n`` / ``\r\n`` escapes found in JSON-encoded text.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_SEP_RE = re.compile(r"\\r\\n|\\n|\r\n|\n")
+_PEM_HEAD_RE = re.compile(
     r"[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash"
-    r"|MessageID):"
-)
-_PEM_BODY_LINE = (
-    # base64 / PGP checksum payload — never a leading "-" line, which
-    # keeps ``-----END``/markdown rules outside the body classes. The cap
-    # covers unwrapped single-line keys (CI env vars, k8s secrets): real
-    # armor wraps at 64 chars, but an unwrapped 4096-bit RSA key runs to
-    # ~3.2 KB of base64 on one line.
-    r"(?![ \t]*-)[ \t]*[A-Za-z0-9+/=_-]{1,16384}[ \t]*"
-    # PEM/PGP armor metadata header — free text to end-of-line.
-    r"|" + _PEM_ARMOR_HEAD + r"[^\r\n\\]{0,200}"
-    # whitespace-only armor separator — only when another armor line
-    # (or the footer's leading dashes) follows, so trailing blank lines
-    # before diagnostics are never pulled into the match.
-    r"|[ \t]*(?=" + _PEM_SEP + r"(?:[ \t]*[A-Za-z0-9+/=_-]"
-    r"|" + _PEM_ARMOR_HEAD + r"|-))"
-)
-_PEM_BLOCK = (
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-    r"(?:" + _PEM_SEP + r"(?:" + _PEM_BODY_LINE + r")"
-    r"(?=" + _PEM_SEP + r"|$)){0,200}"
-    r"(?:" + _PEM_SEP
-    + r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?"
-)
+    r"|MessageID):[^\r\n\\]{0,200}")
+_PEM_PAYLOAD_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
+_PEM_BEGIN_LITERAL = "-----BEGIN "
+
+
+def _pem_line_kind(text: str, pos: int) -> tuple[str, int]:
+    """Classify the armor line starting at ``pos`` (just past a
+    separator); ``end`` is the offset of the next separator or
+    end-of-text. ``other`` lines terminate the block."""
+    m = _PEM_END_RE.match(text, pos)
+    if m is not None:
+        return "end", m.end()
+    i = pos
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i < len(text) and text[i] != "-":
+        j = i
+        while j < len(text) and text[j] in _PEM_PAYLOAD_CHARS:
+            j += 1
+        if j > i:
+            k = j
+            while k < len(text) and text[k] in " \t":
+                k += 1
+            if k >= len(text) or _PEM_SEP_RE.match(text, k) is not None:
+                return "payload", k
+    m = _PEM_HEAD_RE.match(text, pos)
+    if m is not None:
+        k = m.end()
+        if k >= len(text) or _PEM_SEP_RE.match(text, k) is not None:
+            return "head", k
+    if i >= len(text) or _PEM_SEP_RE.match(text, i) is not None:
+        return "blank", i
+    return "other", pos
+
+
+def _pem_block_spans(text: str) -> list[tuple[int, int]]:
+    """``[start, end)`` spans of PEM/PGP private-key armor blocks.
+
+    A block runs from ``-----BEGIN ... PRIVATE KEY-----`` through the
+    matching ``-----END`` footer when one follows the armor lines, else
+    through the last armor payload line only.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    if _PEM_BEGIN_LITERAL not in text:
+        return spans
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            return spans
+        cursor = begin.end()
+        last_payload = None
+        footer_end = None
+        while True:
+            sep = _PEM_SEP_RE.match(text, cursor)
+            if sep is None:
+                break
+            kind, end = _pem_line_kind(text, sep.end())
+            if kind == "end":
+                footer_end = end
+                break
+            if kind == "other":
+                break
+            if kind == "payload":
+                last_payload = end
+            cursor = end
+        if footer_end is not None:
+            spans.append((begin.start(), footer_end))
+            pos = footer_end
+        elif last_payload is not None:
+            spans.append((begin.start(), last_payload))
+            pos = last_payload
+        else:
+            spans.append((begin.start(), begin.end()))
+            pos = begin.end()
+
+
+# Detection parity anchor: the BEGIN header alone still trips the secret
+# screen (and gets span-redacted by ``redact_secrets_in``); the armor
+# body is handled by ``_pem_block_spans``, not by this pattern.
+_PEM_HEADER = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _SECRETS_RE = re.compile(
-    _PEM_BLOCK
+    _PEM_HEADER
     + r"|\bAKIA[0-9A-Z]{16}\b"
     r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
@@ -181,6 +244,12 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?:\\[^\r\n]|[^:\\\s]){1,256}:(?:\\[^\r\n]|[^:\\\s]){1,256}:"
     r"(?:\\[^\r\n]|[^:\\\r\n]){1,1024}\r?$)"
     # ``Cookie:`` / ``Set-Cookie:`` headers carrying a session-class credential.
+    # An overlong header is redacted WHOLE: the bounded scan below reaches
+    # at most ~2,048 chars in, so a sensitive pair deeper in the header
+    # would survive — the whole line is the conservative collapse. This
+    # alternative must precede the bounded one or the bounded match
+    # would win and leave the tail (and its secrets) behind.
+    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{2048,})"
     # The bounded greedy scan reaches the LAST sensitive ``name=value`` in the
     # header so every credential cookie is inside the match; benign cookies
     # (``theme=dark``) never satisfy the name list or the 16-char value floor.

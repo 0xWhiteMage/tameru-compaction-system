@@ -668,3 +668,112 @@ def test_pem_unwrapped_body_scan_stays_linear() -> None:
     start = time.perf_counter()
     _SECRETS_RE.sub("[tameru:redacted]", hostile)
     assert time.perf_counter() - start < 0.1
+
+
+def test_pem_overlong_single_line_body_redacts_fully() -> None:
+    """A base64 body line past the old 16,384-char cap must not leak the
+    END footer and trailer: the scanner has no per-line bound."""
+    body = "QUJD" * 5000  # 20,000 chars on one line
+    text = (f"-----BEGIN PRIVATE KEY-----\n{body}\n"
+            "-----END PRIVATE KEY-----\ntrailing diagnostic")
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "END PRIVATE KEY" not in out
+    assert body not in out
+    assert "trailing diagnostic" in out
+
+
+def test_pem_over_200_body_lines_redacts_fully() -> None:
+    """A block with more than 200 armor lines must still redact
+    end-to-end — the old ``{0,200}`` repeat left the tail exposed."""
+    line = "QUJD" * 16  # 64 chars, real armor wrap width
+    body = "\n".join([line] * 250)
+    text = (f"-----BEGIN PRIVATE KEY-----\n{body}\n"
+            "-----END PRIVATE KEY-----\ntrailer kept")
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "END PRIVATE KEY" not in out
+    assert line not in out
+    assert "trailer kept" in out
+
+
+def test_pem_footerless_armor_head_diagnostics_survive() -> None:
+    """Strict footerless validation: a truncated block ends at the LAST
+    payload line. Armor-shaped header lines after it (``Version:``,
+    ``Comment:`` carrying paths and prose) are diagnostics, not key
+    material, and stay visible."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            "Version: build 42 deployed to /artifacts/release/2026-12-20\n"
+            "Comment: wrote report to /out/final/summary\n"
+            "ERROR: disk quota exceeded")
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" not in out
+    assert "Version: build 42 deployed" in out
+    assert "Comment: wrote report" in out
+    assert "ERROR: disk quota exceeded" in out
+
+
+def test_pem_long_artifact_path_diagnostic_survives() -> None:
+    """A long artifact path after a truncated block is clearly not
+    armor (dots, slashes, dashes break the payload charset) and must
+    survive redaction with the rest of the diagnostics."""
+    path = "/artifacts/build/output/final-report-2026-12-20.txt"
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+            f"{path}\n"
+            "ERROR: disk quota exceeded")
+    out = redact_secrets_in(text)
+    assert path in out
+    assert "ERROR: disk quota exceeded" in out
+    assert "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" not in out
+
+
+def test_pem_block_truncated_at_eof_redacts_partial_body() -> None:
+    """A block cut off mid-payload at end-of-text still redacts the
+    partial key material it does contain."""
+    text = "-----BEGIN PRIVATE KEY-----\nQUJDREVGR0hI"
+    out = redact_secrets_in(text)
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "QUJDREVGR0hI" not in out
+
+
+def test_pem_json_escaped_oversized_block_redacts_fully() -> None:
+    """JSON-escaped separators (literal ``\\n``) get the same
+    end-to-end redaction for an over-cap block."""
+    body = "QUJD" * 5000
+    text = (f"-----BEGIN PRIVATE KEY-----\\n{body}\\n"
+            "-----END PRIVATE KEY-----\\ntrailing")
+    out = redact_secrets_in(text)
+    assert body not in out
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "END PRIVATE KEY" not in out
+    assert "trailing" in out
+
+
+def test_cookie_overlong_header_redacts_whole_line() -> None:
+    """A sensitive cookie beyond the 2,048-char scan window must not
+    survive: an overlong header collapses to the marker whole."""
+    prefix = "theme=dark; " * 200  # ~2,200 chars of benign pairs
+    text = f"Cookie: {prefix}sessionid=abcdef1234567890xyz"
+    out = redact_secrets_in(text)
+    assert "abcdef1234567890xyz" not in out
+    assert "sessionid" not in out
+    assert "theme=dark" not in out
+
+
+def test_set_cookie_overlong_header_redacts_whole_line() -> None:
+    prefix = "pref=abc; " * 250
+    text = f"Set-Cookie: {prefix}token=abcdef1234567890xyz; Path=/"
+    out = redact_secrets_in(text)
+    assert "abcdef1234567890xyz" not in out
+    assert "token=" not in out
+    assert "Path=/" not in out
+
+
+def test_cookie_benign_header_stays_visible() -> None:
+    """A benign Cookie header under the window is untouched
+    byte-identically."""
+    text = "Cookie: theme=dark; lang=en-US; session_pref=light"
+    assert redact_secrets_in(text) == text

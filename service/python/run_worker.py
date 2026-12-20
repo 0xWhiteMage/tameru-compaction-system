@@ -202,7 +202,10 @@ class Worker:
             validate_v4_request,
         )
         from tameru.protocol.worker import WorkerV4
-        from tameru.trust.secrets import redact_secrets_in
+        from tameru.trust.secrets import (
+            _env_key_is_sensitive,
+            redact_secrets_in,
+        )
         from tameru.trust.trust_lines import contains_secret
 
         self._protocol_error = ProtocolError
@@ -218,6 +221,7 @@ class Worker:
         self._validate_v4_request = validate_v4_request
         self._WorkerV4 = WorkerV4
         self._contains_secret = contains_secret
+        self._env_key_is_sensitive = _env_key_is_sensitive
         self._redact_secrets_in = redact_secrets_in
         self._AuthContext = AuthContext
         self._ContextSession = ContextSession
@@ -246,17 +250,21 @@ class Worker:
     # ------------------------------------------------------- session build
 
     def _has_secret(self, s: str) -> bool:
-        """Credential screen plus an NFKC-normalised probe.
+        """Canonical ``_secret_line_hit`` parity for replay screening.
 
-        ``contains_secret`` already covers real secrets and sensitive
-        ``.env`` assignments; the second probe catches fullwidth /
-        confusable lookalikes that only normalise to a known key shape.
-        The env-sensitivity layer is deliberately absent: its value-
-        entropy clause flags innocent identifiers like
-        ``build=01234567890123456789`` and breaks replay of persisted
-        sessions."""
+        ``contains_secret`` is only the value-shape regex scan; the
+        canonical screen also normalises non-ASCII probes (NFKC) and
+        applies the ``.env`` sensitivity test. This worker adds the
+        NARROW key-sensitive half of that test — a credential-named
+        assignment like ``DB_PASSWORD=correcthorse`` whose value is too
+        short or too plain for the value shapes still trips — while the
+        broad value-entropy clause stays out: it flags innocent
+        identifiers like ``build=01234567890123456789`` and breaks
+        replay of persisted sessions."""
+        probe = s if s.isascii() else unicodedata.normalize("NFKC", s)
         return (self._contains_secret(s)
-                or self._contains_secret(unicodedata.normalize("NFKC", s)))
+                or self._contains_secret(probe)
+                or self._env_key_is_sensitive(probe))
 
     def _redact_value(self, val):
         """Deep-redact credential-shaped strings for durable replay.
