@@ -159,9 +159,13 @@ mod imp {
             Ok(())
         }
 
-        /// `(flags, limit)` readback — flags are unused on unix.
-        pub fn limit_info(&self) -> io::Result<(u32, usize)> {
-            Ok((0, *self.limit.lock().unwrap_or_else(|e| e.into_inner())))
+        /// `(flags, proc_limit, job_limit)` readback — same 3-tuple as the
+        /// Windows API. `RLIMIT_AS` bounds the whole process address
+        /// space, so it stands in for both the per-process and job-wide
+        /// limits; flags are unused on unix.
+        pub fn limit_info(&self) -> io::Result<(u32, usize, usize)> {
+            let limit = *self.limit.lock().unwrap_or_else(|e| e.into_inner());
+            Ok((0, limit, limit))
         }
 
         /// Bind the spawned child's pid so `terminate` can killpg.

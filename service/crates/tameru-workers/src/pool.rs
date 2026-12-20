@@ -1721,34 +1721,36 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn test_pool() -> Arc<Pool> {
+    fn test_cfg() -> WorkerConfig {
         // Any readable dir works — the bundle digest just hashes .py/.json.
         let dir = std::env::temp_dir().join(format!("tameru-pool-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("engine.py"), "x = 1\n").unwrap();
-        let cfg = WorkerConfig {
+        WorkerConfig {
             python: PathBuf::from("python"),
             run_worker: PathBuf::from("run_worker.py"),
             engine_src: dir.clone(),
             temp_root: dir,
             ..WorkerConfig::default()
-        };
-        Pool::new_with_clock(cfg, Arc::new(Instant::now)).unwrap()
+        }
     }
 
     #[test]
     fn consume_prepare_is_tenant_scoped_single_use_and_expiring() {
-        let pool = test_pool();
+        // Frozen deterministic clock — `Instant::now() - Duration` can
+        // panic on a host with <1s uptime; expiry is judged against t0.
+        let t0 = Instant::now();
+        let pool = Pool::new_with_clock(test_cfg(), Arc::new(move || t0)).unwrap();
         {
             let mut st = pool.state.lock().unwrap();
-            let future = Instant::now() + Duration::from_secs(60);
-            let past = Instant::now() - Duration::from_secs(1);
+            let future = t0 + Duration::from_secs(60);
             st.pending_prepares
                 .insert(("t1".to_string(), "c1".to_string()), future);
             st.pending_prepares
                 .insert(("t2".to_string(), "c1".to_string()), future);
+            // expiry == now already fails the `expiry > now` check.
             st.pending_prepares
-                .insert(("t1".to_string(), "old".to_string()), past);
+                .insert(("t1".to_string(), "old".to_string()), t0);
         }
         // The same correlation id under another tenant is a DIFFERENT
         // prepare — consuming t1's must not burn t2's.

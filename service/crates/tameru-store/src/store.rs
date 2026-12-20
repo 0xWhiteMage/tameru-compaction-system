@@ -107,10 +107,15 @@ CREATE TABLE IF NOT EXISTS source_keys(
   digest TEXT NOT NULL, ref_id TEXT NOT NULL,
   PRIMARY KEY(scope_id, source_key)
 );
-CREATE TABLE IF NOT EXISTS blob_refs(
-  ref_id TEXT NOT NULL, state_digest TEXT NOT NULL,
-  PRIMARY KEY(ref_id, state_digest)
+-- Commit-reference back index keyed by commit identity (branch, revision),
+-- not state_digest — memory.py `blob_backrefs`. Rows survive blob GC so a
+-- restored blob (same deterministic ref_id) inherits retention protection.
+CREATE TABLE IF NOT EXISTS commit_refs(
+  scope_id TEXT NOT NULL, ref_id TEXT NOT NULL,
+  branch TEXT NOT NULL, revision INTEGER NOT NULL,
+  PRIMARY KEY(scope_id, ref_id, branch, revision)
 );
+CREATE INDEX IF NOT EXISTS commit_refs_ref ON commit_refs(ref_id);
 CREATE TABLE IF NOT EXISTS snapshots(
   snapshot_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL,
   tenant TEXT, branch TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -157,7 +162,15 @@ struct BlobRow {
     expires_at: Option<f64>,
     source_key: Option<String>,
     tombstoned: bool,
-    referenced_by: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+struct DedupRow {
+    committed: String,
+    created_at: f64,
+    journal_seq: i64,
+    fingerprint: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -191,6 +204,7 @@ impl SqliteStore {
     ) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_string_lossy().to_string(),
@@ -209,6 +223,7 @@ impl SqliteStore {
     pub fn open_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: ":memory:".into(),
@@ -228,6 +243,7 @@ impl SqliteStore {
     pub fn restart(&self) -> Result<SqliteStore, StoreError> {
         let conn = Connection::open(Path::new(&self.path))?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(SqliteStore {
             conn: Mutex::new(conn),
             path: self.path.clone(),
@@ -240,6 +256,39 @@ impl SqliteStore {
             handle_seq: AtomicU64::new(self.handle_seq.load(Ordering::SeqCst)),
             fail_next_at: Mutex::new(None),
         })
+    }
+
+    /// Idempotent schema migrations for DBs written by older builds:
+    /// `dedup.fingerprint` (idempotency request fingerprint) and the
+    /// legacy `blob_refs(ref_id, state_digest)` back index, folded into
+    /// `commit_refs` keyed by commit identity. Over-approximates on
+    /// digest collisions — retention may hold a blob slightly longer,
+    /// never shorter.
+    fn migrate(conn: &Connection) -> Result<(), StoreError> {
+        let has_fingerprint = conn
+            .prepare("PRAGMA table_info(dedup)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|n| n == "fingerprint");
+        if !has_fingerprint {
+            conn.execute("ALTER TABLE dedup ADD COLUMN fingerprint TEXT", [])?;
+        }
+        let has_legacy: bool = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name='blob_refs'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if has_legacy {
+            conn.execute(
+                "INSERT OR IGNORE INTO commit_refs(scope_id, ref_id, branch, revision)
+                 SELECT DISTINCT c.scope_id, b.ref_id, c.branch, c.revision
+                 FROM blob_refs b JOIN commits c ON c.state_digest = b.state_digest",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------- test hooks
@@ -487,10 +536,6 @@ impl SqliteStore {
         let Some(t) = row else { return Ok(None) };
         let block_digests: Vec<String> = serde_json::from_str(&t.7)?;
         let policy_v: Value = serde_json::from_str(&t.8)?;
-        let refs: Vec<String> = conn
-            .prepare("SELECT state_digest FROM blob_refs WHERE ref_id=?1")?
-            .query_map(params![ref_id], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
         Ok(Some(BlobRow {
             ref_id: t.0,
             scope_id: t.1,
@@ -506,7 +551,6 @@ impl SqliteStore {
             expires_at: t.11,
             source_key: t.12,
             tombstoned: t.13 != 0,
-            referenced_by: refs,
         }))
     }
 
@@ -524,6 +568,9 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// memory.py `_referenced_in_retention`: a live commit backref keyed by
+    /// `(branch, revision)` retains the blob while `now - commit.timestamp`
+    /// is within `default_ttl_seconds` (`None` = retained forever).
     fn referenced_in_retention(
         conn: &Connection,
         scope: &ScopeRow,
@@ -531,21 +578,17 @@ impl SqliteStore {
         now: f64,
     ) -> Result<bool, StoreError> {
         let ttl = scope.policy.default_ttl_seconds;
-        for digest in &rec.referenced_by {
-            // commits_by_digest: last commit with this state_digest wins.
-            let ts: Option<f64> = conn
-                .query_row(
-                    "SELECT timestamp FROM commits
-                 WHERE scope_id=?1 AND state_digest=?2
-                 ORDER BY journal_seq DESC, rowid DESC LIMIT 1",
-                    params![scope.scope_id, digest],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(ts) = ts {
-                if ttl.is_none() || now - ts <= ttl.unwrap() {
-                    return Ok(true);
-                }
+        let mut stmt = conn.prepare(
+            "SELECT c.timestamp FROM commit_refs r
+             JOIN commits c ON c.scope_id=r.scope_id AND c.branch=r.branch
+                          AND c.revision=r.revision
+             WHERE r.scope_id=?1 AND r.ref_id=?2",
+        )?;
+        let rows = stmt.query_map(params![scope.scope_id, rec.ref_id], |r| r.get::<_, f64>(0))?;
+        for ts in rows {
+            let ts = ts?;
+            if ttl.is_none() || now - ts <= ttl.unwrap() {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -659,6 +702,9 @@ impl SqliteStore {
         }
         if req.checkpoint.payload_digest() != req.payload_digest {
             return Err(Rejected::detail("malformed", "payload_digest_mismatch"));
+        }
+        if req.checkpoint.branch != req.branch {
+            return Err(Rejected::detail("malformed", "checkpoint_branch_mismatch"));
         }
         Ok(())
     }
@@ -776,11 +822,47 @@ impl SqliteStore {
             .map_err(StoreError::Rejected)?;
         Self::validate_commit(req).map_err(StoreError::Rejected)?;
         let now = self.now();
+        // Idempotency request fingerprint (memory.py `commit`): binds the
+        // key to the exact request shape — a replay with any different
+        // field is `idempotency_conflict`, not a silent dedup hit.
+        let fingerprint = sha256_canonical(&Value::Array(vec![
+            Value::String(req.commit_id.clone()),
+            req.parent_revision.map(Value::from).unwrap_or(Value::Null),
+            req.parent_digest
+                .as_ref()
+                .map(|s| Value::String(s.clone()))
+                .unwrap_or(Value::Null),
+            Value::String(req.payload_digest.clone()),
+            Value::Array(
+                req.referenced_blobs
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+            Value::Bool(req.is_fork),
+            req.fork_parent_branch
+                .as_ref()
+                .map(|s| Value::String(s.clone()))
+                .unwrap_or(Value::Null),
+            Value::Array(
+                req.merged_branches
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        ]));
         // Idempotency BEFORE parent/lease/policy (memory.py order).
-        if let Some((committed_json, created_at, jseq)) = Self::dedup_lookup(&conn, &scope, req)? {
-            let expired = self.dedup_expired(&scope, created_at, jseq, now);
+        if let Some(prior) = Self::dedup_lookup(&conn, &scope, req)? {
+            let expired = self.dedup_expired(&scope, prior.created_at, prior.journal_seq, now);
             if !expired {
-                let mut c: Committed = serde_json::from_str(&committed_json)
+                // NULL fingerprint = pre-migration row: cannot verify, so
+                // replay stays available (fail-open on legacy data only).
+                if let Some(fp) = &prior.fingerprint {
+                    if *fp != fingerprint {
+                        return rej(Rejected::detail("malformed", "idempotency_conflict"));
+                    }
+                }
+                let mut c: Committed = serde_json::from_str(&prior.committed)
                     .map_err(|e| StoreError::Io(e.to_string()))?;
                 c.deduplicated = true;
                 return Ok(c);
@@ -902,8 +984,9 @@ impl SqliteStore {
         tx.execute(
             "INSERT OR REPLACE INTO dedup(scope_id, session, branch, idem,
                                           committed, created_at,
-                                          journal_seq, revision, branch_head)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                                          journal_seq, revision, branch_head,
+                                          fingerprint)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 scope.scope_id,
                 req.scope.session,
@@ -913,14 +996,15 @@ impl SqliteStore {
                 now,
                 seq,
                 revision,
-                req.branch
+                req.branch,
+                fingerprint
             ],
         )?;
         for r in &req.referenced_blobs {
             tx.execute(
-                "INSERT OR IGNORE INTO blob_refs(ref_id, state_digest)
-                 VALUES(?1,?2)",
-                params![r, state_digest],
+                "INSERT OR IGNORE INTO commit_refs(scope_id, ref_id, branch, revision)
+                 VALUES(?1,?2,?3,?4)",
+                params![scope.scope_id, r, req.branch, revision],
             )?;
         }
         tx.commit()?;
@@ -931,10 +1015,10 @@ impl SqliteStore {
         conn: &Connection,
         scope: &ScopeRow,
         req: &StoreCommitRequest,
-    ) -> Result<Option<(String, f64, i64)>, StoreError> {
+    ) -> Result<Option<DedupRow>, StoreError> {
         let row = conn
             .query_row(
-                "SELECT committed, created_at, journal_seq FROM dedup
+                "SELECT committed, created_at, journal_seq, fingerprint FROM dedup
              WHERE scope_id=?1 AND session=?2 AND branch=?3 AND idem=?4",
                 params![
                     scope.scope_id,
@@ -943,11 +1027,12 @@ impl SqliteStore {
                     req.idempotency_key
                 ],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
+                    Ok(DedupRow {
+                        committed: r.get(0)?,
+                        created_at: r.get(1)?,
+                        journal_seq: r.get(2)?,
+                        fingerprint: r.get(3)?,
+                    })
                 },
             )
             .optional()?;
@@ -1045,32 +1130,6 @@ impl SqliteStore {
         }
         let now = self.now();
         let digest = sha256_bytes(data);
-        if let Some(sk) = &pol.source_key {
-            // source_keys → (digest, ref_id); blob row may be gone after gc.
-            let seen: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT digest, ref_id FROM source_keys
-                 WHERE scope_id=?1 AND source_key=?2",
-                    params![scope.scope_id, sk],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((seen_digest, seen_ref)) = seen {
-                if seen_digest != digest {
-                    return rej(Rejected::detail("malformed", "source_key_conflict"));
-                }
-                if let Some(rec) = Self::blob_row(&conn, &seen_ref)? {
-                    return Ok(BlobRef {
-                        ref_id: rec.ref_id,
-                        scope_id: rec.scope_id,
-                        digest: rec.digest,
-                        size_bytes: rec.size_bytes,
-                    });
-                }
-                // gc'd blob: fall through and rewrite (deviation: Python
-                // would KeyError; unreachable in vectors).
-            }
-        }
         let scope_id_json = Value::Array(vec![
             Value::String(scope.scope_id.clone()),
             Value::String(digest.clone()),
@@ -1083,17 +1142,44 @@ impl SqliteStore {
                 .collect::<Vec<u8>>(),
         );
         let existing = Self::blob_row(&conn, &ref_id)?;
-        if let Some(e) = &existing {
-            if !e.tombstoned {
-                return Ok(BlobRef {
-                    ref_id: e.ref_id.clone(),
-                    scope_id: e.scope_id.clone(),
-                    digest: e.digest.clone(),
-                    size_bytes: e.size_bytes,
-                });
+        // memory.py put_blob: source-key binding runs against the
+        // content-derived ref BEFORE any tombstone/dedup decision.
+        if let Some(sk) = &pol.source_key {
+            let seen: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT digest, ref_id FROM source_keys
+                 WHERE scope_id=?1 AND source_key=?2",
+                    params![scope.scope_id, sk],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((seen_digest, _seen_ref)) = seen {
+                if seen_digest != digest {
+                    return rej(Rejected::detail("malformed", "source_key_conflict"));
+                }
+                if let Some(e) = &existing {
+                    // A deletion tombstone is not upgraded away: retries
+                    // against deleted content refuse until GC collects it.
+                    if e.tombstoned {
+                        return rej(Rejected::detail("malformed", "tombstoned"));
+                    }
+                    return Self::reuse_dedup_hit(&conn, &scope, e, &pol);
+                }
+                // The index entry outlived its blob (GC) — fall through
+                // and let the fresh write below re-bind the source key.
             }
         }
-        // Quota: evict only unprotected blobs.
+        if let Some(e) = &existing {
+            if e.tombstoned {
+                return rej(Rejected::detail("malformed", "tombstoned"));
+            }
+            return Self::reuse_dedup_hit(&conn, &scope, e, &pol);
+        }
+        // Quota: candidates are SIMULATED first and deleted only once the
+        // incoming write is known to fit — a rejected write changes
+        // nothing (no phantom eviction). commit_refs/source_keys rows
+        // intentionally survive blob deletion (memory.py keeps the scope
+        // backrefs and source-key index for restored content).
         let mut projected = Self::scope_bytes(&conn, &scope.scope_id)? + data.len() as i64
             - existing.as_ref().map(|e| e.size_bytes).unwrap_or(0);
         let mut evicted: Vec<String> = Vec::new();
@@ -1124,15 +1210,13 @@ impl SqliteStore {
             evicted.push(c.ref_id.clone());
             projected -= c.size_bytes;
         }
+        if projected > self.bytes_quota {
+            return rej(Rejected::new("quota_exceeded"));
+        }
         if !evicted.is_empty() {
             for r in &evicted {
                 conn.execute("DELETE FROM blobs WHERE ref_id=?1", params![r])?;
-                conn.execute("DELETE FROM blob_refs WHERE ref_id=?1", params![r])?;
-                conn.execute("DELETE FROM source_keys WHERE ref_id=?1", params![r])?;
             }
-        }
-        if projected > self.bytes_quota {
-            return rej(Rejected::new("quota_exceeded"));
         }
         let expires_at = pol.ttl_seconds.map(|t| now + t);
         let block_digests: Vec<String> = if data.is_empty() {
@@ -1192,6 +1276,88 @@ impl SqliteStore {
             |r| r.get(0),
         )?;
         Ok(n)
+    }
+
+    /// memory.py `_merge_dedup_policy`: strongest-wins reconciliation on
+    /// dedup reuse — `pinned`/`legal_hold` OR together, a non-default
+    /// `retention_class` upgrades `default`, `ttl_seconds` keeps the
+    /// longer retention (`None` beats any finite value). Two different
+    /// non-default classes cannot be ordered → `None` (reject).
+    fn merge_dedup_policy(stored: &BlobPolicy, requested: &BlobPolicy) -> Option<BlobPolicy> {
+        let stored_class = stored.retention_pinned();
+        let requested_class = requested.retention_pinned();
+        if stored_class && requested_class && stored.retention_class != requested.retention_class {
+            return None;
+        }
+        let ttl = match (stored.ttl_seconds, requested.ttl_seconds) {
+            (None, _) | (_, None) => None,
+            (Some(a), Some(b)) => Some(a.max(b)),
+        };
+        Some(BlobPolicy {
+            ttl_seconds: ttl,
+            pinned: stored.pinned || requested.pinned,
+            legal_hold: stored.legal_hold || requested.legal_hold,
+            retention_class: if stored_class {
+                stored.retention_class.clone()
+            } else {
+                requested.retention_class.clone()
+            },
+            // dataclasses.replace keeps the stored source_key.
+            source_key: stored.source_key.clone(),
+        })
+    }
+
+    /// memory.py `_reuse_dedup_hit`: dedup hit on live content — merge
+    /// protection strongest-wins, bind any newly accepted source key, and
+    /// re-derive `expires_at` from creation so a longer/absent TTL
+    /// extends protection and a weaker request never shortens it.
+    fn reuse_dedup_hit(
+        conn: &Connection,
+        scope: &ScopeRow,
+        rec: &BlobRow,
+        pol: &BlobPolicy,
+    ) -> Result<BlobRef, StoreError> {
+        let Some(merged) = Self::merge_dedup_policy(&rec.policy, pol) else {
+            return rej(Rejected::detail("malformed", "retention_class_conflict"));
+        };
+        let mut changed = merged != rec.policy;
+        if let Some(sk) = &pol.source_key {
+            let bound: bool = conn.query_row(
+                "SELECT COUNT(*) FROM source_keys
+                 WHERE scope_id=?1 AND source_key=?2 AND ref_id=?3",
+                params![scope.scope_id, sk, rec.ref_id],
+                |r| r.get::<_, i64>(0),
+            )? > 0;
+            if !bound {
+                conn.execute(
+                    "INSERT OR REPLACE INTO source_keys(scope_id, source_key,
+                                                       digest, ref_id)
+                     VALUES(?1,?2,?3,?4)",
+                    params![scope.scope_id, sk, rec.digest, rec.ref_id],
+                )?;
+                changed = true;
+            }
+        }
+        let new_expiry = merged.ttl_seconds.map(|t| rec.created_at + t);
+        if new_expiry != rec.expires_at {
+            changed = true;
+        }
+        if changed {
+            conn.execute(
+                "UPDATE blobs SET policy=?2, expires_at=?3 WHERE ref_id=?1",
+                params![
+                    rec.ref_id,
+                    serde_json::to_string(&merged.to_json())?,
+                    new_expiry
+                ],
+            )?;
+        }
+        Ok(BlobRef {
+            ref_id: rec.ref_id.clone(),
+            scope_id: rec.scope_id.clone(),
+            digest: rec.digest.clone(),
+            size_bytes: rec.size_bytes,
+        })
     }
 
     pub fn read_range(
@@ -2111,9 +2277,10 @@ impl SqliteStore {
             if self.blob_collectable(&conn, &scope, &b, now, live_refs)? {
                 reclaimed += 1;
                 reclaimed_bytes += b.size_bytes;
+                // commit_refs + source_keys rows survive: memory.py keeps
+                // the scope backrefs/index so a restored blob inherits
+                // commit retention and source-key binding immediately.
                 conn.execute("DELETE FROM blobs WHERE ref_id=?1", params![b.ref_id])?;
-                conn.execute("DELETE FROM blob_refs WHERE ref_id=?1", params![b.ref_id])?;
-                conn.execute("DELETE FROM source_keys WHERE ref_id=?1", params![b.ref_id])?;
             } else {
                 retained += 1;
             }
