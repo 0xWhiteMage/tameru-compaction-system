@@ -393,19 +393,29 @@ class _ArmorLineIndex:
         ob = self.next_other_begin[i0]
         hb = self.next_meta_begin[gate_from]
         em = self._footer_ge(label, i0)
-        s = em if em < ob else ob
-        if hb < s:
-            s = hb
         footer_end = None
         pay_limit = ev_end
-        if s < ev_end:
+        # Boundary events resolve in offset order. A metadata-quoted
+        # BEGIN proven to be comment text is skipped like it never
+        # existed: the walk keeps resolving the remaining BEGIN and
+        # footer events before accepting the enclosing footer, so a
+        # real second block between the quote and that footer still
+        # splits the walk instead of being swallowed by it.
+        while True:
+            s = em if em < ob else ob
+            if hb < s:
+                s = hb
+            if s >= ev_end:
+                break
             if s == em:
                 footer_end = self.footer_ends[s]
-            elif s == hb and self._meta_quote_is_comment(
+                break
+            if s == hb and self._meta_quote_is_comment(
                     hb, label, em, ev_end):
-                footer_end = self.footer_ends[em]
-            else:
-                pay_limit = s
+                hb = self.next_meta_begin[hb + 1]
+                continue
+            pay_limit = s
+            break
         last_payload = None
         if footer_end is None:
             lp = self.last_payload[pay_limit]

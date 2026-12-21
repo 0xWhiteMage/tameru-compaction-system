@@ -967,6 +967,60 @@ def test_pem_metadata_begin_different_label_preserves_enclosing_block() -> None:
     assert out.count("[tameru:redacted]") == 1
 
 
+def test_pem_comment_quote_does_not_hide_later_real_block() -> None:
+    """A ``Comment:``-quoted different-label BEGIN proven to be comment
+    text must not end the boundary walk: a real BEGIN and the shared
+    footer between the quote and the enclosing footer still split the
+    block, so the first block stays footerless at its last payload while
+    the second key redacts independently and the diagnostics survive."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "WARN first export failed\n"
+            "Comment: -----BEGIN RSA PRIVATE KEY-----\n"
+            "recovery note before second export\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "after text")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstpayload", "QUJDsecondpayload",
+                 "END PRIVATE KEY", "RSA PRIVATE KEY"):
+        assert gone not in out
+    for kept in ("WARN first export failed",
+                 "recovery note before second export", "after text"):
+        assert kept in out
+    assert out.count("[tameru:redacted]") == 3
+
+
+def test_pem_comment_quote_with_own_footer_splits_as_real_block() -> None:
+    """Positive control for the ordering rule: the same ``Comment:``-
+    quoted different-label BEGIN is a real separate block when a footer
+    carrying the quoted label lands before the enclosing footer. The
+    quote splits the first block footerless, the quoted block redacts
+    through its own END footer, and the later same-label block still
+    proves the enclosing footer."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "WARN first export failed\n"
+            "Comment: -----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDrsapayload==\n"
+            "-----END RSA PRIVATE KEY-----\n"
+            "recovery note before second export\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "after text")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstpayload", "QUJDrsapayload",
+                 "QUJDsecondpayload", "END RSA PRIVATE KEY",
+                 "END PRIVATE KEY", "RSA PRIVATE KEY"):
+        assert gone not in out
+    for kept in ("WARN first export failed",
+                 "recovery note before second export", "after text"):
+        assert kept in out
+    assert out.count("[tameru:redacted]") == 3
+
+
 def test_pem_json_unrecognized_last_line_keeps_sibling() -> None:
     """Armor inside a JSON string whose last line is unrecognized ends
     its proof search at the string's closing quote: the record still
