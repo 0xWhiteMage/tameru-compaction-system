@@ -1090,6 +1090,74 @@ def test_pem_many_begins_with_nonstructural_quotes_stay_linear(
     assert "trailing diagnostic kept" in out
 
 
+def test_pem_plaintext_quote_comma_does_not_bound_footerless_block() -> None:
+    """``" , `` punctuation in plain text is not a JSON boundary: with
+    membership proven by parsing, the footerless walk scans to end of
+    input and payload after the punctuation still redacts."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            'tail ", note\n'
+            "QUJDsecondpayload==\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "QUJDsecondpayload" not in out
+    assert "kept diagnostics" in out
+
+
+def test_pem_plaintext_fake_json_opener_does_not_bound_block() -> None:
+    """A quote after ``:`` in plain text used to count as a JSON string
+    opener by position alone. Membership now requires the enclosing
+    record to parse, so the manufactured string cannot bound the block
+    and every payload line redacts."""
+    text = ('note: " -----BEGIN PRIVATE KEY-----\n'
+            "QUJDfirstpayload==\n"
+            'more ", tail\n'
+            "QUJDsecondpayload==\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "QUJDsecondpayload" not in out
+    assert "kept diagnostics" in out
+
+
+def test_pem_many_begins_in_one_json_string_share_membership(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated BEGIN markers inside one whitespace-prefixed JSON string
+    must not rescan the record per marker: membership is computed once
+    per enclosing record and memoized, so json.loads runs a bounded
+    number of times regardless of marker count."""
+    from tameru.analysis import secrets as analysis_secrets
+
+    real_loads = analysis_secrets.json.loads
+    loads_calls = 0
+
+    def _counting_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_secrets.json, "loads", _counting_loads)
+
+    # One JSON array whose single string element holds 30 footerless
+    # BEGIN blocks behind a 5,000-space indent — the opener's preceding
+    # whitespace is exactly what a per-marker backward walk would rescan.
+    armor = "".join(
+        "-----BEGIN PRIVATE KEY-----\\nPAYLOAD%02d==\\n" % i
+        for i in range(30))
+    doc = "[\n" + " " * 5000 + '"' + armor + '", "tail" ]'
+    json.loads(doc)  # sanity: the fixture is valid JSON
+    loads_calls = 0
+    out = redact_secrets_in(doc)
+    parsed = json.loads(out)
+    assert parsed[1] == "tail"
+    for i in range(30):
+        assert ("PAYLOAD%02d==" % i) not in out
+    # Two records are validated at most once each: the physical line
+    # (fails) and the whole document (succeeds) — never per BEGIN.
+    assert loads_calls <= 4
+
+
 def test_cookie_overlong_header_redacts_whole_line() -> None:
     """A sensitive cookie beyond the 2,048-char scan window must not
     survive: an overlong header collapses to the marker whole."""
@@ -1246,6 +1314,31 @@ def test_cookie_overlong_pretty_json_round_trips() -> None:
     assert parsed["nested"] == {"a": [1, 2]}
     assert "abcdef1234567890xyz" not in out
     assert "theme=dark" not in out
+
+
+def test_cookie_overlong_plaintext_fake_string_does_not_leak_tail() -> None:
+    """``note: "Cookie: ...", "tail": "..."`` in plain text used to pass
+    positional membership: the span stopped at the manufactured closing
+    quote and cookie material after it survived. Membership now requires
+    a parseable record, so the whole line collapses."""
+    prefix = "a=1; " * 500
+    text = (f'note: "Cookie: {prefix}sessionid=aaaa1111bbbb2222", '
+            '"tail": "sessionid=cccc3333dddd4444"')
+    out = redact_secrets_in(text)
+    assert "aaaa1111bbbb2222" not in out
+    assert "cccc3333dddd4444" not in out
+
+
+def test_cookie_overlong_malformed_json_line_collapses_whole() -> None:
+    """A line that merely starts like JSON (``{`` plus quotes) but does
+    not parse is plain text: the overlong header collapses to end of
+    line rather than bounding on manufactured quote punctuation."""
+    prefix = "a=1; " * 500
+    text = (f'{{broken "Cookie: {prefix}sessionid=aaaa1111bbbb2222", '
+            '"tail": "sessionid=cccc3333dddd4444"')
+    out = redact_secrets_in(text)
+    assert "aaaa1111bbbb2222" not in out
+    assert "cccc3333dddd4444" not in out
 
 
 def test_env_author_key_is_not_secret_material() -> None:

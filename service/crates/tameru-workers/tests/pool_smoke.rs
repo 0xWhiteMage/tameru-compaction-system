@@ -179,7 +179,7 @@ async fn replay_screen_mismatch_returns_worker_untouched() {
     };
     for _ in 0..2 {
         let err = pool
-            .call_scoped_session("tenant-scr", &identity, &ping, &cfg, &[stale.clone()])
+            .call_scoped_session("tenant-scr", &identity, &ping, &cfg, std::slice::from_ref(&stale))
             .await
             .expect_err("screen mismatch must refuse");
         match err {

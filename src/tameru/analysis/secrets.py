@@ -10,6 +10,7 @@ a line can never be protected as a secret yet classified as fact — or
 flagged as a credential the trust screen itself would pass.
 """
 import bisect
+import json
 import re
 import unicodedata
 
@@ -106,42 +107,79 @@ def _unescaped_quote_positions(text: str) -> list[int]:
     return out
 
 
-def _json_string_open(quotes: list[int], text: str, pos: int) -> int | None:
-    """Index into ``quotes`` of the opener of the JSON string whose
-    content contains ``pos``, or ``None`` when membership cannot be
-    proven. The nearest unescaped quote before ``pos`` is the opener
-    only when it sits in value position (after ``:``, ``,``, ``[`` or
-    ``{``, or at text start) across any JSON whitespace; a closer or
-    plain-text quote proves nothing."""
-    i = bisect.bisect_left(quotes, pos) - 1
-    if i < 0:
+def _record_string_spans(
+        text: str, start: int, end: int,
+        cache: dict) -> tuple[list[int], list[int]] | None:
+    """``(opens, closes)`` absolute quote offsets of every JSON string
+    inside ``text[start:end]`` — ``None`` when the segment is not JSON.
+
+    Quote pairing is trusted only after ``json.loads`` accepts the
+    segment: valid JSON strings never contain an unescaped quote, so
+    consecutive unescaped quotes pair open/close. Malformed or plaintext
+    input fails the parse and can never manufacture a containing
+    string. Results are memoized per record span.
+    """
+    key = (start, end)
+    if key in cache:
+        return cache[key]
+    try:
+        json.loads(text[start:end])
+    except Exception:
+        cache[key] = None
         return None
-    q = quotes[i]
-    k = q - 1
-    while k >= 0 and text[k] in " \t\r\n":
-        k -= 1
-    if k < 0 or text[k] in ":,[{":
-        return i
+    qs = _unescaped_quote_positions(text[start:end])
+    opens = [start + qs[i] for i in range(0, len(qs) - 1, 2)]
+    closes = [start + qs[i + 1] for i in range(0, len(qs) - 1, 2)]
+    cache[key] = (opens, closes)
+    return opens, closes
+
+
+def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
+    """Offset of the closing quote of the JSON string containing ``pos``,
+    or ``None`` when membership cannot be proven.
+
+    The enclosing record is the physical line when it parses as a JSON
+    document (NDJSON and log-line records), else the whole text
+    (pretty-printed documents). Each candidate is validated by an actual
+    ``json.loads`` plus quote pairing — delimiter position alone is not
+    proof, and anything ambiguous is plain text. Newline offsets, record
+    spans and their pairings are memoized once per input, so repeated
+    markers inside one string cost a bisect after the first lookup.
+    """
+    nls = cache.get("newlines")
+    if nls is None:
+        nls = [i for i, ch in enumerate(text) if ch == "\n"]
+        cache["newlines"] = nls
+    ni = bisect.bisect_right(nls, pos) - 1
+    ls = nls[ni] + 1 if ni >= 0 else 0
+    le = nls[ni + 1] if ni + 1 < len(nls) else len(text)
+    for start, end in ((ls, le), (0, len(text))):
+        if end <= start:
+            continue
+        spans = _record_string_spans(text, start, end, cache)
+        if spans is None:
+            continue
+        opens, closes = spans
+        i = bisect.bisect_right(opens, pos) - 1
+        if i >= 0 and pos < closes[i]:
+            return closes[i]
+        return None
     return None
 
 
-def _armor_region_bound(text: str, quotes: list[int], begin: re.Match[str]) -> int:
+def _armor_region_bound(
+        text: str, begin: re.Match[str], cache: dict) -> int:
     """Offset bounding one armor block's line walk.
 
     When the BEGIN marker provably sits inside a JSON string, the walk
     must not cross that string's closing quote — payload-looking words
     in later sibling fields are not this block's key material, and a
-    span that crosses the quote would corrupt the record. When
-    membership cannot be proven the surrounding text is plain: a
-    quote followed by ``,`` ``:`` ``}`` or ``]`` there is punctuation,
-    not structure, and bounding on it would truncate the block and
-    leave its payload visible — so the walk scans to end of input.
+    span that crosses the quote would corrupt the record. Membership is
+    proven by parsing the enclosing record, never by delimiter
+    position; anything ambiguous scans to end of input as plain text.
     """
-    opener = _json_string_open(quotes, text, begin.start())
-    if opener is None:
-        return len(text)
-    close = opener + 1
-    return quotes[close] if close < len(quotes) else len(text)
+    close = _json_string_close(text, begin.start(), cache)
+    return close if close is not None else len(text)
 
 
 def _pem_block_spans(text: str) -> list[tuple[int, int]]:
@@ -161,17 +199,16 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     pos = 0
     if _PEM_BEGIN_LITERAL not in text:
         return spans
-    quotes: list[int] | None = None
+    has_quote = '"' in text
+    cache: dict = {}
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
             return spans
         label = begin.group(1)
         bound = len(text)
-        if '"' in text:
-            if quotes is None:
-                quotes = _unescaped_quote_positions(text)
-            bound = _armor_region_bound(text, quotes, begin)
+        if has_quote:
+            bound = _armor_region_bound(text, begin, cache)
         cursor = begin.end()
         last_payload = None
         footer_end = None
@@ -231,22 +268,19 @@ def _cookie_block_spans(text: str) -> list[tuple[int, int]]:
     span runs to end of line and the whole header collapses.
     """
     spans: list[tuple[int, int]] = []
-    quotes: list[int] | None = None
     has_quote = '"' in text
+    cache: dict = {}
     covered = -1
     for m in _COOKIE_HEADER_RE.finditer(text):
         if m.start() < covered:
             continue
         body_start = m.end()
-        if quotes is None:
-            quotes = _unescaped_quote_positions(text) if has_quote else []
-        opener = _json_string_open(quotes, text, m.start())
-        if opener is not None:
-            close = opener + 1
-            end = quotes[close] if close < len(quotes) else len(text)
-            if end - body_start >= _COOKIE_OVERLONG:
-                spans.append((m.start(), end))
-                covered = end
+        close = (_json_string_close(text, m.start(), cache)
+                 if has_quote else None)
+        if close is not None:
+            if close - body_start >= _COOKIE_OVERLONG:
+                spans.append((m.start(), close))
+                covered = close
             continue
         nl = text.find("\n", body_start)
         cr = text.find("\r", body_start)
