@@ -3,8 +3,10 @@
 The transaction pipeline every state mutation must clear: a proposal is
 prepared into canonical form, verified gate by gate (V0–V4 functional, V5
 bounded-semantic hook, V6–V10 service-held security), and only then becomes
-a commit request. Pure computation — no I/O, no clock, no randomness;
-identical inputs always yield identical verdicts.
+a commit request. Verdicts are pure and deterministic — identical inputs
+yield identical outcomes. The V5 hook alone is wall-clock bounded through
+a daemon-thread runner (see ``gates._call_hook``): timing affects when a
+verdict arrives, never what the verdict is.
 """
 from __future__ import annotations
 

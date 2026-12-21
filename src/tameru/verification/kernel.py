@@ -51,14 +51,26 @@ if TYPE_CHECKING:
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
+#: Reason marker for a gate whose check context was legitimately absent.
+#: It is recorded explicitly on the gate result but is neither a pass
+#: stamp nor a rejection code — missing versus not-applicable stays
+#: distinguishable all the way to the commit request.
+NOT_APPLICABLE = "not_applicable"
+
 
 @dataclass(frozen=True)
 class GateResult:
-    """One gate's verdict: gate id, pass/reject, reason code."""
+    """One gate's verdict: gate id, pass/reject, reason code.
+
+    ``metrics`` carries optional integer accounting produced while the
+    gate ran (the V5 hook's attempts/tokens/model calls). It is evidence
+    for the outcome and receipt — never an input to the verdict.
+    """
 
     gate: str
     passed: bool
-    reason: str  # "ok" or the closed reason-code for the rejection
+    reason: str  # "ok", NOT_APPLICABLE or the closed rejection code
+    metrics: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +110,12 @@ class VerificationOutcome:
     rejecting_gate: str | None
     reason_codes: tuple[str, ...]
     policy_digest: str | None = None
+    # V5 hook accounting — attempts dispatched, tokens measured across the
+    # whole retry chain, and model calls (= attempts). Zero when V5 did
+    # not run; carried into the receipt as reason-code stamps.
+    v5_attempts: int = 0
+    v5_tokens_used: int = 0
+    v5_llm_calls: int = 0
 
     @property
     def security_reject(self) -> bool:
@@ -105,6 +123,16 @@ class VerificationOutcome:
         from .gates import service_held_gates
 
         return self.rejecting_gate in service_held_gates()
+
+    def v5_codes(self) -> tuple[str, ...]:
+        """The ``v5:`` receipt stamps for this outcome's hook accounting —
+        empty when the V5 hook never ran (or measured nothing)."""
+        if not (self.v5_attempts or self.v5_tokens_used
+                or self.v5_llm_calls):
+            return ()
+        return (f"v5:attempts={self.v5_attempts}",
+                f"v5:tokens={self.v5_tokens_used}",
+                f"v5:llm_calls={self.v5_llm_calls}")
 
 
 def prepare(
@@ -307,11 +335,25 @@ def verify(prep: PreparedTransaction) -> VerificationOutcome:
             rejecting = gate_id
             break
     passed = rejecting is None
-    codes = tuple(r.reason for r in results if r.reason != "ok")
+    # not_applicable is dropped only for a gate that genuinely did not
+    # run (passed with no check context); a rejected not_applicable —
+    # e.g. a V5 hook verdict — is the rejection reason and must surface
+    codes = tuple(
+        r.reason for r in results
+        if r.reason != "ok"
+        and not (r.passed and r.reason == NOT_APPLICABLE))
+    v5_metrics: dict[str, int] = {}
+    for g in results:
+        if g.gate == "V5" and g.metrics:
+            v5_metrics = dict(g.metrics)
+            break
     return VerificationOutcome(
         gates=tuple(results), passed=passed,
         rejecting_gate=rejecting, reason_codes=codes,
         policy_digest=prep.policy_digest,
+        v5_attempts=v5_metrics.get("attempts", 0),
+        v5_tokens_used=v5_metrics.get("tokens", 0),
+        v5_llm_calls=v5_metrics.get("llm_calls", 0),
     )
 
 
@@ -367,7 +409,11 @@ def to_commit(
         "delta_id": prep.delta.delta_id,
         "branch": prep.delta.branch,
         "auth_context_digest": auth_context_digest,
-        "gates_passed": [g.gate for g in outcome.gates],
+        # only gates that actually ran AND passed are stamped — a gate
+        # with no check context is not_applicable, never a passed check
+        "gates_passed": [
+            g.gate for g in outcome.gates
+            if g.passed and g.reason == "ok"],
     }
     validate(request, load_schema("commit-request/1"))
     return request
@@ -393,9 +439,12 @@ def build_receipt(
     """
     codes = list(outcome.reason_codes)
     codes.append("gates:" + ",".join(
-        g.gate for g in outcome.gates if g.passed))
+        g.gate for g in outcome.gates
+        if g.passed and g.reason == "ok"))
     if prep.policy_digest is not None:
         codes.append("policy:" + prep.policy_digest[:16])
+    # the semantic hook's real cost is receipted, never hidden
+    codes.extend(outcome.v5_codes())
     cid = correlation_id[:100]
     return Receipt(
         receipt_id=f"rcpt:{cid}:{input_digest[:16]}"[:128],

@@ -101,3 +101,54 @@ The default pipeline combines bounded preflight, format adapters, lexical/entity
 The recursion guard avoids compacting recognised Tameru output again. `inspect_compressibility()` estimates duplicate-removal headroom. `fold_lossless`, `error_fingerprints`, `brief_context` and `extract_evidence_lines` are available for host-specific reduction.
 
 For implementation details, see [the source](../src/tameru/), [architecture](ARCHITECTURE.md) and [research digest](RESEARCH.md). Research inspiration is documented separately from implemented mechanisms.
+
+## In-process v2 session: optional semantic review
+
+`ContextSession.ingest` accepts two keyword-only arguments for a
+host-requested, per-ingest semantic veto:
+
+```python
+from tameru.verification import V5Budget, V5Response
+
+
+def my_review(text, budget):
+    # illustrative local check only — not a model and not a semantic
+    # proof; a real host binds its own review criteria here
+    return V5Response(
+        passed="Keep the draft local." in text, tokens_used=0)
+
+
+decision = session.ingest(
+    event, trusted_meta,
+    semantic_review=my_review,                          # Callable[[str, V5Budget], V5Response]
+    semantic_budget=V5Budget(max_attempts=2, timeout_ms=500, max_tokens=256),
+)
+```
+
+The review runs only when `policy.semantic_enabled` is `True`, the
+ingest would actually change state (replays never call back), and the
+caller holds live read plus commit/blob_write/lease rights — checked
+after the deterministic gates and reducer but before any durable
+write. The callback receives ONLY the C04-screened proposal text and
+the remaining `V5Budget`; it cannot grant authority, must not re-enter
+the session, and its verdict can only veto. Attempts, tokens and
+callbacks dispatched are stamped on the receipt as
+`v5:attempts=`/`v5:tokens=`/`v5:llm_calls=` codes alongside `committed`
+or the closed rejection reason (`semantic_disabled`,
+`semantic_rejected`, `v5_timeout`, `v5_malformed`,
+`v5_budget_exceeded`, `v5_unavailable`,
+`semantic_verification_failed`).
+
+Limitations: in-process v2 only — there is no wire op and no v1 path.
+No callback means no extra call regardless of policy; a disabled policy
+declines `semantic_disabled` before the callback runs. The engine
+issues zero generation calls itself: review cost is whatever the host
+callback reports — `v5:llm_calls` counts dispatched callbacks, not
+independently verified provider calls, and `v5:tokens` are
+host-reported measurements. `V5Budget` bounds the whole attempt chain
+(at most 3 attempts after clamping, a cumulative token cap) under ONE
+wall-clock deadline shared by all retries — it is not per-attempt. A
+timed-out hook keeps running as a daemon thread the host must reap —
+the engine stops waiting but cannot cancel the underlying work, and at
+most 8 runner threads exist process-wide (`v5_unavailable` beyond
+that).

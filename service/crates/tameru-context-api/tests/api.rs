@@ -1039,7 +1039,7 @@ async fn step_evidence_survives_restart() {
         Some(TOKEN),
         Some(json!({
             "lossy_compress": true,
-            "original_input": build_log,
+            "original_input": build_log.as_str(),
             "query": "build failures",
             "event_kind": "optional",
             "cache_state": "unknown",
@@ -1048,6 +1048,9 @@ async fn step_evidence_survives_restart() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], true, "{v}");
+    // The served lossy step mints an opaque handle over the pinned
+    // screened original — never the raw ref.
+    let step_handle = v["handle"].as_str().expect("step handle").to_string();
 
     // Grab the pinned evidence ref from the receipts journal.
     let (s, v) = call(
@@ -1093,11 +1096,20 @@ async fn step_evidence_survives_restart() {
     api1._task.abort();
     drop(api1);
 
-    // Restart: replay must re-pin the step's evidence blob BEFORE the
-    // ingest replays — otherwise the evidence ref is unknown and the
-    // commit diverges (or the read 502s).
+    // Restart under a TIGHTER live budget: the logged step must still
+    // re-pin under the budget it was committed with — carried on the
+    // set_auth control channel — while live traffic keeps budget 1.
     let pool2 = Pool::new(worker_config()).expect("pool2");
-    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let api2 = serve(Arc::new(ApiState::new(
+        pool2,
+        store,
+        auth,
+        SessionDefaults {
+            budget_tokens: 1,
+            ..SessionDefaults::default()
+        },
+    )))
+    .await;
     let st = session_state(&api2, "s-step").await;
     assert_eq!(st["ok"], true, "{st}");
     assert_eq!(st["state"]["revision"], 1, "{st}");
@@ -1106,6 +1118,46 @@ async fn step_evidence_survives_restart() {
         Some(1),
         "{st}"
     );
+
+    // The step's opaque handle still resolves the pinned original
+    // after the restart — rehydration re-pinned the same blob under the
+    // re-derived session handle key.
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-step/restore",
+        Some(TOKEN),
+        Some(json!({"handle": step_handle})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(v["data_b64"].as_str().expect("data_b64"))
+        .expect("b64");
+    assert_eq!(data, build_log.as_bytes());
+
+    // The identical step as LIVE traffic runs under the tightened
+    // budget and is refused honestly — the recorded budget never
+    // leaks into the live policy.
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-step/step",
+        Some(TOKEN),
+        Some(json!({
+            "event_kind": "optional",
+            "lossy_compress": true,
+            "original_input": build_log.as_str(),
+            "query": "build failures",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["reject_reason"], "budget_exceeded", "{v}");
+    assert!(v.get("handle").is_none(), "{v}");
 }
 
 #[tokio::test]

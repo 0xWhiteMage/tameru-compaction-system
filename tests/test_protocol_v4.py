@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from tameru.foundation.canonical_json import canonical_bytes
+from tameru.foundation.digest import sha256_canonical
 from tameru.model.records import AuthContext
 from tameru.model.validate import load_schema, validate
 from tameru.protocol.schema import PROTOCOL_VERSION, ProtocolError
@@ -214,6 +215,44 @@ def test_v4_compress_field_bounds() -> None:
     assert reply["error"] == "unsupported_protocol"
 
 
+def test_v4_pin_lines_bounded_by_engine_pattern_limit() -> None:
+    w = _worker()
+    base = {"op": "compress", "protocol": 4, "text": "t\n" * 40}
+    # pins compile as escaped literals bounded at 200 chars: a line whose
+    # ESCAPED form exceeds that must be rejected on the wire instead of
+    # being accepted and then failing open as unsafe_pin_patterns
+    over = "." * 195   # 195 raw chars, 390 escaped
+    for field, code in [
+        ({"pinned_lines": [over]}, "invalid_pinned_lines"),
+        ({"protected_errors": [over]}, "invalid_protected_errors"),
+        ({"pinned_lines": ["x" * 4097]}, "invalid_pinned_lines"),
+    ]:
+        reply = w.handle_request({**base, **field})
+        assert reply["ok"] is False and reply["error"] == code, field
+    # boundary: 100 escaped pairs land exactly on the bound and pass
+    ok = w.handle_request({**base, "pinned_lines": ["." * 100]})
+    assert ok["ok"] is True
+
+
+def test_v4_compress_rejects_overlong_escaped_pin_literal() -> None:
+    """Legacy parity: a raw ``{"literal": ...}`` inside the 200-char cap
+    may escape past the engine's compiled-pattern bound — v2/v3 requests
+    fail OPEN (``unsafe_pin_patterns``, input unchanged) while the
+    stricter v4 envelope refuses the same pin as ``bad_pin_patterns``."""
+    literal = {"literal": "." * 101}  # 101 raw chars → 202 escaped
+    text = "noise line\n" * 200
+    v3_req = {"id": 1, "op": "compress", "text": text,
+              "query": "noise", "pin_patterns": [literal]}
+    for w in (WorkerV3(), _worker()):
+        r = w.handle_request(v3_req)
+        assert r["ok"] is True and r["fail_open"] is True, r
+        assert r["text"] == text
+        assert "unsafe_pin_patterns" in r["reasons"]
+    r4 = _worker().handle_request(_v4(
+        "compress", text=text, query="noise", pin_patterns=[literal]))
+    assert r4["ok"] is False and r4["error"] == "bad_pin_patterns"
+
+
 # --------------------------------------------------------- raw JSON frames
 
 
@@ -370,6 +409,65 @@ def test_full_session_op_parity() -> None:
     assert replay["reject_reason"] == "manifest_replay"
 
 
+def test_ingest_reply_withholds_projection_without_read() -> None:
+    """Commit rights alone must not serve session content: a caller with
+    ``blob_write``/``commit`` but no ``read`` gets the honest committed
+    decision with the projection withheld — and a read-capable caller on
+    the same session still receives it."""
+    session = _session()
+    w_full = _worker(session=session)
+    w_writer = _worker(session=session, auth=mint_auth(
+        "bob", STORAGE_RIGHTS - {"read"}))
+    seeded = w_full.handle_request(_ingest_req("d1", "seed fact"))
+    assert "projection" in seeded
+    reply = w_writer.handle_request(_ingest_req("d2", "writer fact"))
+    assert reply["ok"] is True and reply["committed"] is True
+    assert reply["revision"] == seeded["revision"] + 1
+    assert "projection" not in reply
+    control = w_full.handle_request(_ingest_req("d3", "read fact"))
+    assert control["committed"] is True and "projection" in control
+
+
+def _refs_free(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Drop blob refs and re-seal integrity — a no-read caller never
+    reaches ``read_range``, so the import commit path stays reachable."""
+    bundle["refs"] = []
+    bundle["integrity_digest"] = sha256_canonical({
+        "manifest": bundle["manifest"],
+        "records": bundle["records"],
+        "refs": bundle["refs"],
+        "lineage": bundle["lineage"],
+        "parents": bundle["parents"],
+        "workspace_fingerprint": bundle["workspace_fingerprint"],
+        "source_tenant": bundle["source_tenant"],
+        "source_branch": bundle["source_branch"],
+    })
+    return bundle
+
+
+def test_import_reply_withholds_projection_without_read() -> None:
+    """Same gate on the import path: a refs-free bundle lets a no-read
+    caller reach the commit (``read_range`` is never called), but the
+    decision reply still withholds the projection; a read-capable import
+    of a fresh bundle receives it."""
+    session = _session()
+    w_full = _worker(session=session)
+    w_writer = _worker(session=session, auth=mint_auth(
+        "bob", STORAGE_RIGHTS - {"read"}))
+    w_full.handle_request(_ingest_req("i1", "seed fact"))
+    bundle = _refs_free(
+        w_full.handle_request(_v4("export_manifest"))["bundle"])
+    imp = w_writer.handle_request(_v4("import_manifest", bundle=bundle))
+    assert imp["ok"] is True and imp["committed"] is True
+    assert "projection" not in imp
+    # positive control: the post-import export carries a new manifest_id,
+    # so a read-capable import commits and serves the projection
+    bundle2 = _refs_free(
+        w_full.handle_request(_v4("export_manifest"))["bundle"])
+    imp2 = w_full.handle_request(_v4("import_manifest", bundle=bundle2))
+    assert imp2["committed"] is True and "projection" in imp2
+
+
 def test_session_ops_reject_unknown_fields() -> None:
     w = _worker()
     for op in ("session_state", "receipts", "export_manifest"):
@@ -503,6 +601,89 @@ def test_import_bundle_structural_bounds() -> None:
     assert reply["ok"] is True and reply["committed"] is False
 
 
+def test_export_manifest_enforces_import_size_contract() -> None:
+    """One size contract: export never returns a successful bundle the
+    import validator would reject — record and ref caps fail closed."""
+    from types import SimpleNamespace
+
+    from tameru.storage.port import ScopeKey
+
+    class _StubSession:
+        scope = ScopeKey(tenant=None, branch="main", session="s")
+
+        def __init__(self, bundle: dict[str, Any]) -> None:
+            self._bundle = bundle
+
+        def state(self) -> Any:
+            return SimpleNamespace(branch="main")
+
+        def export_manifest(self, auth: AuthContext) -> dict[str, Any]:
+            return self._bundle
+
+    def _export(bundle: dict[str, Any]) -> dict[str, Any]:
+        return WorkerV4(_StubSession(bundle), _auth()).handle_request(
+            _v4("export_manifest", 9))
+
+    base = {"manifest": {}, "records": [], "refs": []}
+    for records, refs in ((1025, 0), (0, 4097)):
+        reply = _export({**base, "records": [{}] * records,
+                         "refs": [{}] * refs})
+        assert reply["ok"] is False and reply["error"] == "manifest_too_large"
+    # at the caps the bundle round-trips the worker untouched
+    ok = _export({**base, "records": [{}] * 1024, "refs": [{}] * 4096})
+    assert ok["ok"] is True and ok["id"] == 9
+    assert len(ok["bundle"]["records"]) == 1024
+
+
+def test_export_manifest_real_session_over_record_cap() -> None:
+    """End-to-end: a session whose export exceeds the record cap gets an
+    honest error, not a successful-but-unimportable bundle."""
+    from dataclasses import replace
+
+    from tameru.intent.state import IntentRecord
+
+    session = _session()
+    records = tuple(
+        IntentRecord(
+            record_id=f"bulk-{i}", kind="task", status="active",
+            authority="user", payload_digest=f"{i:064x}",
+            valid_from_revision=1, branch="main", provenance="host")
+        for i in range(1025))
+    session._state = replace(  # type: ignore[attr-defined]
+        session._state, records=session._state.records + records)
+    reply = _worker(session=session).handle_request(_v4("export_manifest"))
+    assert reply["ok"] is False and reply["error"] == "manifest_too_large"
+
+
+def test_oversized_reply_fails_closed_reply_too_large() -> None:
+    """A successful reply that would exceed the decoder's frame cap is
+    never emitted: ``handle_raw_frame`` swaps it for an honest
+    ``reply_too_large`` error frame the decoder accepts."""
+    from types import SimpleNamespace
+
+    from tameru.storage.port import ScopeKey
+
+    class _StubSession:
+        scope = ScopeKey(tenant=None, branch="main", session="s")
+
+        def state(self) -> Any:
+            return SimpleNamespace(branch="main")
+
+        def export_manifest(self, auth: AuthContext) -> dict[str, Any]:
+            # under the record/ref caps but far over the 2 MiB frame cap —
+            # the count contract alone cannot bound reply bytes
+            return {"manifest": {}, "refs": [],
+                    "records": [{"payload_digest": "x" * 3_000_000}]}
+
+    worker = WorkerV4(_StubSession(), _auth())
+    raw = worker.handle_raw_frame(
+        encode_raw_json_frame(_v4("export_manifest", "big-1")))
+    reply = decode_raw_json_frame(raw)  # must itself stay decodable
+    assert reply["ok"] is False
+    assert reply["error"] == "reply_too_large"
+    assert reply["id"] == "big-1"
+
+
 def test_import_expected_workspace_is_not_a_wire_field() -> None:
     """Workspace validation is receiver-bound: the caller cannot assert an
     expectation, so the field left the wire contract entirely."""
@@ -582,9 +763,34 @@ def test_read_ops_honour_trusted_wire_auth() -> None:
 # ------------------------------------------------------------- projection
 
 
+def test_step_reply_serves_rendered_projection() -> None:
+    w = _worker()
+    w.handle_request(_ingest_req("s1", "seed fact"))
+    original = "KEEP-THIS unique anchor\n" + "filler noise line\n" * 300
+    reply = w.handle_request(_v4(
+        "step", event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler"))
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    # the step's rendered result — including the transient compacted
+    # input — is served, and its digest is the receipt's output digest
+    assert proj["digest"] == reply["state_digest"]
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    assert "KEEP-THIS" in joined
+    assert original not in joined
+
+
 def test_projection_op_serves_committed_context() -> None:
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
     session = _session()
-    w = _worker(session=session)
+    # USER-authority ingest: representable on the provider wire — the
+    # default OBSERVATION source lands as standalone untrusted tool
+    # output, which the projection honestly omits (no tool pairing).
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
     w.handle_request(_ingest_req("p1", "a fact to project"))
     step = w.handle_request(_v4("step", event_kind="turn"))
     assert step["ok"] is True
@@ -619,6 +825,209 @@ def test_projection_op_is_bounded() -> None:
         for m in proj["messages"] for p in m["parts"])
     assert total <= 1_048_576
     assert len(proj["messages"]) <= 1024
+
+
+def test_projection_reply_frame_survives_escape_expansion() -> None:
+    """``ensure_ascii`` expands one char to a 12-byte surrogate pair, so a
+    char-capped reply can still overflow the frame codec. The reply is
+    bounded in wire bytes: the frame must decode and ``truncated`` marks
+    the cut prefix."""
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    # USER-authority ingest: OBSERVATION content is honestly omitted from
+    # the provider projection, leaving nothing to bound here. v2 caps
+    # ingest payloads, so the oversized history entry is placed directly.
+    from tameru.transcript.envelope import Message, Part
+
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req("d1", "hello"))
+    # ~2.4 MB of escaped wire bytes from 400K chars — over the frame cap
+    session._recent_messages.append(  # type: ignore[attr-defined]
+        Message("user", (Part.text_part(
+            "€" * 400_000, provenance="user_authored",
+            authority="user"),)))
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4("projection", 2)))
+    reply = decode_raw_json_frame(reply_raw)  # must not raise raw_json_invalid
+    assert reply["ok"] is True
+    assert reply["projection"]["truncated"] is True
+    assert reply["projection"]["messages"]
+
+
+def test_step_result_budgets_ahead_of_history_on_the_wire() -> None:
+    """Raw-frame regression: history beyond the wire budget must not
+    crowd out the transient compacted input — the step result is
+    budgeted first, so the reply still carries it with ``truncated``
+    honestly marking the cut history."""
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+    from tameru.transcript.envelope import Message, Part
+
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req("d1", "hello"))
+    # ~2.4 MB of escaped wire bytes — over the reply cap on its own
+    session._recent_messages.append(  # type: ignore[attr-defined]
+        Message("user", (Part.text_part(
+            "€" * 400_000, provenance="user_authored",
+            authority="user"),)))
+    original = "KEEP-THIS unique anchor\n" + "filler noise line\n" * 300
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    assert proj["truncated"] is True
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    assert "KEEP-THIS" in joined
+    assert original not in joined
+
+
+def test_projection_dict_fails_open_when_step_result_cannot_fit() -> None:
+    """A transient step result larger than every reply cap has no honest
+    bounded form — ``_projection_dict`` declines so the worker can fail
+    open instead of reporting success on history alone."""
+    from tameru.projection import PrefixInputs, Projection, RenderTarget
+    from tameru.protocol.worker import (
+        _MAX_PROJECTION_TEXT_CHARS,
+        _projection_dict,
+    )
+    from tameru.transcript.envelope import Message, Part
+
+    target = RenderTarget(
+        provider="prov-a", model="m", chat_template_id="t",
+        tokenizer_id="tok")
+    prefix = PrefixInputs(
+        system_prompt="", tool_schemas=(),
+        chat_template_id="t", tokenizer_id="tok")
+    oversized = Message("user", (Part.text_part(
+        "x" * (_MAX_PROJECTION_TEXT_CHARS + 1),
+        provenance="user_authored", authority="user",
+        wire_meta=(("tameru.step_result", "1"),)),))
+    proj = Projection(
+        messages=(oversized,), digest="ab" * 32, layout_map=(),
+        prefix_inputs=prefix, target=target,
+        checkpoint_id="cp", branch="main", consolidated_revision=0)
+    assert _projection_dict(proj) is None
+
+
+def test_step_reply_protects_notes_and_transient_over_history(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tiny message cap: a step reply budgets REQUIRED messages first —
+    the constraint's sparse note and the transient step result both
+    survive while the redundant history-window copy is cut and
+    ``truncated`` stays honest."""
+    import tameru.protocol.worker as worker_mod
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    monkeypatch.setattr(worker_mod, "_MAX_PROJECTION_MESSAGES", 2)
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req(
+        "d-constraint", "Never round 17.09 EUR.", kind="constraint"))
+    original = "KEEP-THIS unique anchor\n" + "noise line\n" * 50
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="noise")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    assert proj["truncated"] is True
+    # exactly the two required messages: transient result + sparse note
+    assert len(proj["messages"]) == 2
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    assert "Never round 17.09 EUR." in joined
+    assert "KEEP-THIS" in joined
+    assert original not in joined
+
+
+def test_step_reply_refuses_when_required_cannot_fit(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the cap cannot hold the protected note AND the transient
+    together, the step is refused BEFORE the original is pinned — no
+    new ``_blob_refs``, storage stays neutral."""
+    import tameru.protocol.worker as worker_mod
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    monkeypatch.setattr(worker_mod, "_MAX_PROJECTION_MESSAGES", 1)
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    w.handle_request(_ingest_req(
+        "d-constraint", "Never round 17.09 EUR.", kind="constraint"))
+    pins_before = len(session._blob_refs)  # type: ignore[attr-defined]
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input="compress me please", query="compress")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is False
+    assert reply["error"] == "projection_too_large"
+    assert len(session._blob_refs) == pins_before  # type: ignore[attr-defined]
+
+
+def test_rejected_step_leaves_no_hard_pin() -> None:
+    """Raw-frame regression: a lossy step whose rendered result exceeds
+    the reply budget fails with ``projection_too_large`` BEFORE the
+    session pins the original or caches the projection — the rejection
+    stays storage-neutral instead of leaking quota on every retry."""
+    session = _session()
+    w = _worker(session=session)
+    pins_before = len(session._blob_refs)  # type: ignore[attr-defined]
+    # 174K emoji escape to ~2.09 MB of ASCII wire bytes — inside the 2 MiB
+    # request frame but over the projection reply cap; compression returns
+    # them unchanged, so the transient step result alone cannot fit.
+    original = "😀" * 174_000
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is False and reply["error"] == "projection_too_large"
+    assert len(session._blob_refs) == pins_before  # type: ignore[attr-defined]
+
+
+def test_step_reply_mints_opaque_handle_for_pinned_original() -> None:
+    """A served lossy step returns an opaque restore handle over the
+    pinned screened original — resolved by ``restore`` under the
+    caller's own rights, never exposing the raw ref."""
+    auth = mint_auth("alice", ("read", "blob_write", "restore"))
+    w = _worker(auth=auth)
+    original = "KEEP-THIS unique anchor\n" + "filler noise line\n" * 60
+    reply_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 2, event_kind="turn", lossy_compress=True,
+        original_input=original, query="filler")))
+    reply = decode_raw_json_frame(reply_raw)
+    assert reply["ok"] is True
+    handle = reply["handle"]
+    assert isinstance(handle, str) and handle.startswith("v4h1.")
+    restored = w.handle_request(_v4("restore", handle=handle))
+    assert restored["ok"] is True
+    assert b"KEEP-THIS" in base64.b64decode(restored["data_b64"])
+    # journal-tier reads stay denied for this principal
+    assert w.handle_request(_v4("receipts"))["error"] == "unauthorised"
+    # a non-lossy step pins nothing → no handle
+    plain_raw = w.handle_raw_frame(encode_raw_json_frame(_v4(
+        "step", 3, event_kind="turn")))
+    plain = decode_raw_json_frame(plain_raw)
+    assert plain["ok"] is True and "handle" not in plain
+    # a rejected step mints nothing either
+    tiny = ContextSession(
+        MemoryStore(), auth, RuntimePolicy("extract", 1, 0),
+        session_id="sess-tiny")
+    w_tiny = _worker(session=tiny, auth=auth)
+    denied = w_tiny.handle_request(_v4(
+        "step", event_kind="turn", lossy_compress=True,
+        original_input="compress me", query="compress"))
+    assert denied["ok"] is True and denied["reject_reason"] == "budget_exceeded"
+    assert "handle" not in denied
 
 
 # ------------------------------------------------------- negotiation schema

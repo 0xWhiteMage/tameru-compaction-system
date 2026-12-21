@@ -230,6 +230,10 @@ struct AuthTriple {
     epoch: i64,
     branch: String,
     tenant: Option<String>,
+    /// Recorded `policy.budget_tokens` — a same-principal replay can
+    /// switch budgets, so it rides `set_auth` like the rest of the
+    /// triple instead of needing a per-op control message.
+    budget_tokens: Option<u64>,
 }
 
 /// Durable session identity for `call_scoped_session`: the worker-side
@@ -595,7 +599,7 @@ impl Pool {
                     let reset_reply = self
                         .roundtrip_internal(
                             &mut slot,
-                            &self.reset_frame(session.unwrap(), session_config)?,
+                            &self.reset_frame(session.unwrap(), session_config, 0)?,
                             None,
                             None,
                         )
@@ -835,7 +839,7 @@ impl Pool {
         let reset_reply = self
             .roundtrip_internal(
                 slot,
-                &self.reset_frame(&identity.session, Some(session_config))?,
+                &self.reset_frame(&identity.session, Some(session_config), committed.len())?,
                 None,
                 None,
             )
@@ -864,8 +868,34 @@ impl Pool {
         for op in committed {
             // Replayed ops ran under their own principal — re-mint that
             // auth before the frame so rights/epoch match the commit.
-            if let Some(triple) = auth_triple(&op.session_config) {
-                self.maybe_set_auth(slot, &triple).await?;
+            // A logged step must also re-run under the budget it was
+            // committed with: an explicitly declared non-integer budget
+            // is malformed durable data and fails closed, while an
+            // absent one (legacy config) means the live budget.
+            if op.kind == OpKind::Step
+                && op
+                    .session_config
+                    .pointer("/policy/budget_tokens")
+                    .is_some_and(|v| !v.is_u64())
+            {
+                return Err(PoolError::ProtocolViolation("invalid_replay_budget".into()));
+            }
+            // Missing credentials must never carry an older entry's
+            // auth (or budget) into this replay.
+            let triple = auth_triple(&op.session_config)
+                .ok_or_else(|| PoolError::ProtocolViolation("invalid_replay_auth".into()))?;
+            self.maybe_set_auth(slot, &triple).await?;
+            // The durable frame must BE the op kind the log recorded —
+            // a mismatch would let the worker's replay counter (or a
+            // live request) consume a slot meant for committed history.
+            let validated = validate_frame(&op.frame)
+                .map_err(|_| PoolError::ProtocolViolation("replay_frame_invalid".into()))?;
+            let kind_ok = match op.kind {
+                OpKind::Step => validated.op == "step",
+                OpKind::Commit => matches!(validated.op, "ingest" | "import_manifest"),
+            };
+            if !kind_ok {
+                return Err(PoolError::ProtocolViolation("replay_kind_mismatch".into()));
             }
             let reply = self.roundtrip_internal(slot, &op.frame, None, None).await?;
             let v: Value = serde_json::from_slice(&reply)
@@ -873,14 +903,19 @@ impl Pool {
             let ok = v.get("ok").and_then(|x| x.as_bool()) == Some(true);
             // Commits must reproduce their recorded (revision, digest);
             // steps may legitimately return committed:false — they only
-            // re-pin their recovery blob in MemoryStore.
+            // re-pin their recovery blob in MemoryStore — but a step
+            // that now REJECTS (or security-rejects) means the engine no
+            // longer reproduces the logged history: divergence.
             let reproduces = match op.kind {
                 OpKind::Commit => {
                     let digest = v.get("state_digest").and_then(|x| x.as_str()).unwrap_or("");
                     let revision = v.get("revision").and_then(|x| x.as_i64());
                     revision == Some(op.revision) && digest == op.state_digest
                 }
-                OpKind::Step => true,
+                OpKind::Step => {
+                    v.get("reject_reason").is_none_or(Value::is_null)
+                        && v.get("security_reject").and_then(Value::as_bool) != Some(true)
+                }
             };
             if !ok || !reproduces {
                 return Err(PoolError::ProtocolViolation("replay_diverged".into()));
@@ -936,6 +971,7 @@ impl Pool {
             "epoch": auth.epoch,
             "branch": auth.branch,
             "tenant": auth.tenant,
+            "budget_tokens": auth.budget_tokens,
         })
         .to_string()
         .into_bytes()
@@ -1455,6 +1491,7 @@ impl Pool {
         &self,
         session: &str,
         session_config: Option<&Value>,
+        replay_count: usize,
     ) -> Result<Vec<u8>, PoolError> {
         let mut frame = serde_json::json!({
             "id": format!("__reset_{}__", self.seq.fetch_add(1, Ordering::Relaxed)),
@@ -1464,6 +1501,9 @@ impl Pool {
         });
         if let Some(cfg) = session_config {
             frame["session_config"] = cfg.clone();
+        }
+        if replay_count > 0 {
+            frame["replay_count"] = serde_json::json!(replay_count);
         }
         serde_json::to_vec(&frame).map_err(|e| PoolError::Config(e.to_string()))
     }
@@ -1506,8 +1546,9 @@ fn session_tag(session: &str, config: Option<&Value>) -> String {
 }
 
 /// Extract the auth triple a `session_config` object carries. `None`
-/// when the config lacks the fields (legacy callers) — `set_auth` is
-/// then skipped and the worker keeps whatever `reset` installed.
+/// when the config lacks the fields (legacy callers) — live calls then
+/// skip `set_auth` and keep whatever `reset` installed, while durable
+/// replay fails closed rather than carry an older entry's auth.
 fn auth_triple(config: &Value) -> Option<AuthTriple> {
     let principal = config.get("principal")?.as_str()?;
     if principal.is_empty() {
@@ -1529,6 +1570,14 @@ fn auth_triple(config: &Value) -> Option<AuthTriple> {
             .get("tenant")
             .and_then(|t| t.as_str())
             .map(String::from),
+        // A same-principal replay can switch budgets: the recorded
+        // commit-time budget rides set_auth so historical steps re-pin
+        // under the policy they were logged with. Absent (legacy
+        // configs) means "use the live budget" — never a stale value.
+        budget_tokens: config
+            .get("policy")
+            .and_then(|p| p.get("budget_tokens"))
+            .and_then(Value::as_u64),
     })
 }
 
