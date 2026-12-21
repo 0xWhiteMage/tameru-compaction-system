@@ -216,6 +216,181 @@ def _armor_region_bound(
     return close if close is not None else len(text)
 
 
+# A label that never matches an armor footer: classifying lines with it
+# makes ``_pem_line_kind`` report every END footer as a plain ``other``
+# line, which the index then re-tags as ``endcand`` carrying its real
+# label for per-block matching.
+_PEM_NEVER_LABEL = "\x00"
+
+
+class _ArmorLineIndex:
+    """Separator-delimited line index for ``_pem_block_spans``.
+
+    The armor walk resolves each BEGIN marker by scanning forward, but
+    scanning the suffix again per marker is quadratic on marker-dense
+    input (repeated ``Comment:`` lines quoting an opening marker with no
+    payload or footer). The index splits the text into physical lines
+    once, classifies each with the same rules as ``_pem_line_kind``
+    (bound = end of text; a JSON-string ``bound`` inside a line is
+    re-classified on demand), and precomputes the jump targets the walk
+    needs — next BEGIN boundary on an ``other``/footer line, next
+    BEGIN-carrying metadata line, next state change, next matching END
+    footer per label — so each block resolves in a few bisects instead
+    of a suffix rescan.
+
+    Line kinds are label-independent except END footers: a footer line
+    is stored as ``endcand`` with its label, and only counts as ``end``
+    for a block whose BEGIN carries the same label; for any other block
+    it behaves exactly like an ``other`` line.
+    """
+
+    __slots__ = (
+        "text", "starts", "cends", "kinds", "term_begin", "footers",
+        "footer_ends", "last_payload", "payload_idxs", "other_idxs",
+        "next_other_begin", "next_meta_begin",
+    )
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        segs: list[tuple[int, int]] = []
+        pos = 0
+        for m in _PEM_SEP_RE.finditer(text):
+            segs.append((pos, m.start()))
+            pos = m.end()
+        segs.append((pos, len(text)))
+        n = len(segs)
+        self.starts = [s for s, _ in segs]
+        self.cends = [e for _, e in segs]
+        kinds: list[str] = []
+        term_begin = [False] * n
+        footers: dict[str, list[int]] = {}
+        footer_ends = [0] * n
+        for i, (s, e) in enumerate(segs):
+            kind, _ = _pem_line_kind(text, s, _PEM_NEVER_LABEL, len(text))
+            if kind == "other":
+                footer = _PEM_END_RE.match(text, s)
+                if footer is not None:
+                    kind = "endcand"
+                    footer_ends[i] = footer.end()
+                    footers.setdefault(footer.group(1), []).append(i)
+            kinds.append(kind)
+            if kind in ("head", "other", "endcand") and any(
+                    _PEM_SEP_RE.match(text, m.end()) is not None
+                    for m in _PEM_BEGIN_RE.finditer(text, s, e)):
+                term_begin[i] = True
+        self.kinds = kinds
+        self.term_begin = term_begin
+        self.footers = footers
+        self.footer_ends = footer_ends
+        # Prefix/suffix tables; index n is the "none" sentinel.
+        last_payload = [-1] * (n + 1)
+        last = -1
+        for i in range(n):
+            last_payload[i] = last
+            if kinds[i] == "payload":
+                last = i
+        last_payload[n] = last
+        self.last_payload = last_payload
+        self.payload_idxs = [i for i, k in enumerate(kinds)
+                             if k == "payload"]
+        self.other_idxs = [i for i, k in enumerate(kinds)
+                           if k in ("other", "endcand")]
+        next_other_begin = [n] * (n + 1)
+        next_meta_begin = [n] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            kind = kinds[i]
+            next_other_begin[i] = (
+                i if term_begin[i] and kind in ("other", "endcand")
+                else next_other_begin[i + 1])
+            next_meta_begin[i] = (
+                i if term_begin[i] and kind == "head"
+                else next_meta_begin[i + 1])
+        self.next_other_begin = next_other_begin
+        self.next_meta_begin = next_meta_begin
+
+    def _footer_ge(self, label: str, i: int) -> int:
+        """First ``endcand`` line at or after ``i`` carrying ``label``."""
+        idxs = self.footers.get(label)
+        if not idxs:
+            return len(self.starts)
+        j = bisect.bisect_left(idxs, i)
+        return idxs[j] if j < len(idxs) else len(self.starts)
+
+    def _first_ge(self, idxs: list[int], i: int, limit: int) -> int:
+        """First index in ``idxs`` at or after ``i`` and before ``limit``."""
+        j = bisect.bisect_left(idxs, i)
+        if j < len(idxs) and idxs[j] < limit:
+            return idxs[j]
+        return limit
+
+    def block_end(self, begin: re.Match[str], bound: int) -> int:
+        """Offset where the block opened by ``begin`` ends: the matching
+        END footer's end, the last payload line's end, or the BEGIN
+        marker's own end when neither exists. ``bound`` is the containing
+        JSON string's closing quote (or end of text); the line holding it
+        is re-classified with the real bound since classification near
+        the boundary differs from end-of-text."""
+        text = self.text
+        sep = _PEM_SEP_RE.match(text, begin.end())
+        if sep is None:
+            return begin.end()
+        line_start = sep.end()
+        if line_start >= bound:
+            return begin.end()
+        i0 = bisect.bisect_left(self.starts, line_start)
+        bound_idx = bisect.bisect_left(self.starts, bound)
+        straddle = -1
+        if (bound < len(text) and bound_idx - 1 >= i0
+                and self.cends[bound_idx - 1] >= bound):
+            straddle = bound_idx - 1
+        ev_end = straddle if straddle >= 0 else bound_idx
+        label = begin.group(1)
+        # A separator-terminated BEGIN inside armor metadata is header
+        # text until the block has seen BOTH a payload line and a
+        # non-armor line; only then is it a candidate boundary for a
+        # separate block. ``gate_from`` is the first line index past
+        # both first sightings, so metadata BEGINs before it are skipped
+        # wholesale and every remaining candidate is a real stop — the
+        # walk resolves in one step.
+        gate_from = max(
+            self._first_ge(self.payload_idxs, i0, ev_end),
+            self._first_ge(self.other_idxs, i0, ev_end)) + 1
+        if gate_from > len(self.starts):
+            gate_from = len(self.starts)
+        ob = self.next_other_begin[i0]
+        hb = self.next_meta_begin[gate_from]
+        em = self._footer_ge(label, i0)
+        s = em if em < ob else ob
+        if hb < s:
+            s = hb
+        footer_end = None
+        pay_limit = ev_end
+        if s < ev_end:
+            if s == em:
+                footer_end = self.footer_ends[s]
+            else:
+                pay_limit = s
+        last_payload = None
+        if footer_end is None:
+            lp = self.last_payload[pay_limit]
+            if lp >= i0:
+                last_payload = self.cends[lp]
+            # The bound-straddling line is only reachable when the walk
+            # ran out of events before it; an earlier stop ends the walk.
+            if straddle >= 0 and pay_limit == ev_end:
+                kind, end = _pem_line_kind(
+                    text, self.starts[straddle], label, bound)
+                if kind == "end":
+                    footer_end = end
+                elif kind == "payload":
+                    last_payload = end
+        if footer_end is not None:
+            return footer_end
+        if last_payload is not None:
+            return last_payload
+        return begin.end()
+
+
 def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     """``[start, end)`` spans of PEM/PGP private-key armor blocks.
 
@@ -226,8 +401,8 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     proves the block and the span redacts through it; without one the
     span ends at the last payload line — payload after an unrecognized
     line still redacts, while diagnostics after the last payload
-    survive. Block walks cover disjoint line ranges, so the whole scan
-    stays linear.
+    survive. Line events come from a shared index, so the whole scan
+    stays linear even on marker-dense input.
     """
     spans: list[tuple[int, int]] = []
     pos = 0
@@ -235,57 +410,17 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
         return spans
     has_quote = '"' in text
     cache = _ScanCache()
+    index = _ArmorLineIndex(text)
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
             return spans
-        label = begin.group(1)
         bound = len(text)
         if has_quote:
             bound = _armor_region_bound(text, begin, cache)
-        cursor = begin.end()
-        last_payload = None
-        footer_end = None
-        while True:
-            sep = _PEM_SEP_RE.match(text, cursor)
-            if sep is None:
-                break
-            line_start = sep.end()
-            if line_start >= bound:
-                break
-            kind, end = _pem_line_kind(text, line_start, label, bound)
-            if kind == "end":
-                footer_end = end
-                break
-            # A next BEGIN ends this block's proof search wherever it
-            # sits on the line — a log-prefixed ``note: -----BEGIN ...``
-            # is still a new block, and letting this walk claim its
-            # footer would merge two blocks and delete the diagnostics
-            # between them. Payload and blank lines cannot carry the
-            # marker (it contains spaces). Armor metadata (``head``)
-            # never restarts the block: marker text inside a
-            # ``Comment:``/``Version:`` line is block content, and
-            # splitting there would orphan the metadata prefix outside
-            # both spans. On ``other`` lines the marker must be
-            # separator-terminated — marker text with more content
-            # after it cannot open a block either.
-            if kind == "other" and any(
-                    _PEM_SEP_RE.match(text, m.end()) is not None
-                    for m in _PEM_BEGIN_RE.finditer(
-                        text, line_start, min(end, bound))):
-                break
-            if kind == "payload":
-                last_payload = end
-            cursor = end
-        if footer_end is not None:
-            spans.append((begin.start(), footer_end))
-            pos = footer_end
-        elif last_payload is not None:
-            spans.append((begin.start(), last_payload))
-            pos = last_payload
-        else:
-            spans.append((begin.start(), begin.end()))
-            pos = begin.end()
+        end = index.block_end(begin, bound)
+        spans.append((begin.start(), end))
+        pos = end
 
 
 # An overlong ``Cookie:``/``Set-Cookie:`` header is redacted by span, not

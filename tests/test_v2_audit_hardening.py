@@ -923,6 +923,54 @@ def test_pem_consecutive_same_label_blocks_redact_independently() -> None:
     assert out.count("[tameru:redacted]") == 2
 
 
+def test_pem_metadata_begin_after_payload_splits_blocks() -> None:
+    """A separator-terminated BEGIN inside a ``Comment:`` line after the
+    first block's payload and intervening diagnostics is a candidate
+    boundary for a separate block, not more of the first block's
+    metadata: the diagnostic between the two keys survives while both
+    keys still redact."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstblockpayload==\n"
+            "ERROR: certificate export timed out\n"
+            "Comment: -----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondblockpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "after text")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstblockpayload", "QUJDsecondblockpayload",
+                 "END PRIVATE KEY"):
+        assert gone not in out
+    assert "ERROR: certificate export timed out" in out
+    assert "after text" in out
+    assert out.count("[tameru:redacted]") == 2
+
+
+def test_pem_metadata_marker_scan_stays_linear(monkeypatch) -> None:
+    """Repeated footerless ``Comment:`` lines ending in BEGIN markers must
+    not send the armor walk back over the same suffix per marker: line
+    classifications stay proportional to the input, not the marker count
+    squared."""
+    import tameru.analysis.secrets as secrets
+
+    calls = 0
+    real = secrets._pem_line_kind
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(secrets, "_pem_line_kind", counting)
+    n = 2000
+    hostile = "".join(
+        f"Comment: note {i} -----BEGIN PRIVATE KEY-----\n"
+        for i in range(n))
+    secrets._pem_block_spans(hostile)
+    # One classification per physical line during indexing; per-block
+    # work adds only bound-straddling re-checks on JSON-bounded input.
+    assert calls <= n + n // 10
+
+
 def test_pem_footer_label_must_match_begin_label() -> None:
     """An END footer for a different armor label does not prove the block:
     ``BEGIN RSA PRIVATE KEY`` truncated before a stray ``END EC PRIVATE
