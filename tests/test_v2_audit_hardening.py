@@ -865,10 +865,11 @@ def test_pem_quoted_plaintext_metadata_does_not_truncate_block() -> None:
 
 
 def test_pem_marker_text_inside_armor_metadata_keeps_block_redacted() -> None:
-    """BEGIN-marker text inside armor metadata or log noise with trailing
-    content cannot open a block — the walk needs a separator right after
-    the marker — so it must not truncate the enclosing block and orphan
-    its payload and footer."""
+    """BEGIN-marker text inside armor metadata or log noise cannot open a
+    block — armor metadata (``head``) never restarts the walk, and on
+    ``other`` lines the marker must be separator-terminated — so marker
+    text must not truncate the enclosing block and orphan its payload,
+    footer or the metadata line's own prefix."""
     payload = "QUJDREVGR0hJSktMTU5PUA=="
     for line in ("Comment: x -----BEGIN PRIVATE KEY----- y",
                  "note: -----BEGIN PRIVATE KEY----- trailing"):
@@ -879,6 +880,30 @@ def test_pem_marker_text_inside_armor_metadata_keeps_block_redacted() -> None:
         assert "END PRIVATE KEY" not in out
         assert "kept" in out
         assert out.count("[tameru:redacted]") == 1
+
+
+def test_pem_eol_marker_inside_armor_metadata_redacts_whole_block() -> None:
+    """A BEGIN marker at end of line inside ``Comment``/``Version``/
+    ``Proc-Type``/``DEK-Info`` metadata is still metadata, not a block
+    boundary: the whole armor block — metadata prefix included — must
+    redact as one span, with and without a matching footer, while later
+    diagnostics survive."""
+    payload = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
+    for meta in ("Comment: meeting notes -----BEGIN PRIVATE KEY-----",
+                 "Version: 1 -----BEGIN PRIVATE KEY-----",
+                 "Proc-Type: 4,ENCRYPTED -----BEGIN PRIVATE KEY-----",
+                 "DEK-Info: AES-128-CBC,0123 -----BEGIN PRIVATE KEY-----"):
+        for middle in ("\n-----END PRIVATE KEY-----\n", "\n"):
+            text = ("-----BEGIN PRIVATE KEY-----\n" + meta + "\n" + payload +
+                    middle + "after diagnostic")
+            out = redact_secrets_in(text)
+            assert payload not in out, meta
+            assert "END PRIVATE KEY" not in out, meta
+            for prefix in ("Comment:", "Version:", "Proc-Type:",
+                           "DEK-Info:", "meeting notes", "AES-128-CBC"):
+                assert prefix not in out, (meta, prefix)
+            assert "after diagnostic" in out, meta
+            assert out.count("[tameru:redacted]") == 1, (meta, out)
 
 
 def test_pem_consecutive_same_label_blocks_redact_independently() -> None:

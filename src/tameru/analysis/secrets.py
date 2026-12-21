@@ -13,6 +13,7 @@ import bisect
 import json
 import re
 import unicodedata
+from dataclasses import dataclass, field
 
 from .directives import (
     _SECRET_LITERALS as _SECRET_LITERALS,
@@ -95,6 +96,18 @@ def _pem_line_kind(text: str, pos: int, label: str,
 # ``\\r\\n`` pair is one break, never two.
 _RECORD_BREAK_RE = re.compile(r"\r\n|[\r\n]")
 
+# Per-input memoization for the span scans: parsed-record string spans
+# keyed by ``(start, end)``, and the record-break offsets that bound
+# candidate records and plaintext lines.
+_RecordSpansCache = dict[tuple[int, int],
+                        tuple[list[int], list[int]] | None]
+
+
+@dataclass
+class _ScanCache:
+    records: _RecordSpansCache = field(default_factory=dict)
+    break_bounds: tuple[list[int], list[int]] | None = None
+
 
 def _unescaped_quote_positions(text: str) -> list[int]:
     """Offsets of every ``"`` not escaped by an odd backslash run —
@@ -115,7 +128,7 @@ def _unescaped_quote_positions(text: str) -> list[int]:
 
 def _record_string_spans(
         text: str, start: int, end: int,
-        cache: dict) -> tuple[list[int], list[int]] | None:
+        cache: _RecordSpansCache) -> tuple[list[int], list[int]] | None:
     """``(opens, closes)`` absolute quote offsets of every JSON string
     inside ``text[start:end]`` — ``None`` when the segment is not JSON.
 
@@ -145,7 +158,8 @@ def _record_string_spans(
     return opens, closes
 
 
-def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
+def _json_string_close(text: str, pos: int,
+                       cache: _ScanCache) -> int | None:
     """Offset of the closing quote of the JSON string containing ``pos``,
     or ``None`` when membership cannot be proven.
 
@@ -161,12 +175,12 @@ def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
     repeated markers inside one string cost a bisect after the first
     lookup.
     """
-    bounds = cache.get("break_bounds")
+    bounds = cache.break_bounds
     if bounds is None:
         br = [(m.start(), m.end())
               for m in _RECORD_BREAK_RE.finditer(text)]
         bounds = ([b[0] for b in br], [b[1] for b in br])
-        cache["break_bounds"] = bounds
+        cache.break_bounds = bounds
     starts, ends = bounds
     ni = bisect.bisect_left(starts, pos)
     le = starts[ni] if ni < len(starts) else len(text)
@@ -175,7 +189,7 @@ def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
     for start, end in ((ls, le), (0, len(text))):
         if end <= start:
             continue
-        spans = _record_string_spans(text, start, end, cache)
+        spans = _record_string_spans(text, start, end, cache.records)
         if spans is None:
             continue
         opens, closes = spans
@@ -187,7 +201,8 @@ def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
 
 
 def _armor_region_bound(
-        text: str, begin: re.Match[str], cache: dict) -> int:
+        text: str, begin: re.Match[str],
+        cache: _ScanCache) -> int:
     """Offset bounding one armor block's line walk.
 
     When the BEGIN marker provably sits inside a JSON string, the walk
@@ -219,7 +234,7 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     if _PEM_BEGIN_LITERAL not in text:
         return spans
     has_quote = '"' in text
-    cache: dict = {}
+    cache = _ScanCache()
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
@@ -247,12 +262,14 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
             # is still a new block, and letting this walk claim its
             # footer would merge two blocks and delete the diagnostics
             # between them. Payload and blank lines cannot carry the
-            # marker (it contains spaces). Marker text with more content
-            # after it on the same line cannot open a block — the walk
-            # needs a separator right after the marker — so armor
-            # metadata like ``Comment: x -----BEGIN ... y`` is block
-            # content, not a boundary.
-            if kind in ("other", "head") and any(
+            # marker (it contains spaces). Armor metadata (``head``)
+            # never restarts the block: marker text inside a
+            # ``Comment:``/``Version:`` line is block content, and
+            # splitting there would orphan the metadata prefix outside
+            # both spans. On ``other`` lines the marker must be
+            # separator-terminated — marker text with more content
+            # after it cannot open a block either.
+            if kind == "other" and any(
                     _PEM_SEP_RE.match(text, m.end()) is not None
                     for m in _PEM_BEGIN_RE.finditer(
                         text, line_start, min(end, bound))):
@@ -294,7 +311,7 @@ def _cookie_block_spans(text: str) -> list[tuple[int, int]]:
     """
     spans: list[tuple[int, int]] = []
     has_quote = '"' in text
-    cache: dict = {}
+    cache = _ScanCache()
     covered = -1
     for m in _COOKIE_HEADER_RE.finditer(text):
         if m.start() < covered:
