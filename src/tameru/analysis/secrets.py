@@ -324,6 +324,31 @@ class _ArmorLineIndex:
         j = bisect.bisect_left(idxs, i)
         return idxs[j] if j < len(idxs) else len(self.starts)
 
+    def _line_begin_label(self, i: int) -> str | None:
+        """Armor label of the first separator-terminated BEGIN marker on
+        line ``i`` — the label a block split at this line would open."""
+        for m in _PEM_BEGIN_RE.finditer(
+                self.text, self.starts[i], self.cends[i]):
+            if _PEM_SEP_RE.match(self.text, m.end()) is not None:
+                return m.group(1)
+        return None
+
+    def _meta_quote_is_comment(self, hb: int, label: str,
+                               em: int, ev_end: int) -> bool:
+        """True when the BEGIN quoted on metadata line ``hb`` is comment
+        text rather than a new block: its armor label differs from the
+        enclosing block's and the enclosing footer (``em``, already
+        known to follow ``hb``) lands before any footer carrying the
+        quoted label. Without that ordering the quote may open a real
+        block, so the split stands; without an in-bound enclosing
+        footer there is nothing to preserve."""
+        if em >= ev_end:
+            return False
+        qlabel = self._line_begin_label(hb)
+        if qlabel is None or qlabel == label:
+            return False
+        return em < self._footer_ge(qlabel, hb)
+
     def _first_ge(self, idxs: list[int], i: int, limit: int) -> int:
         """First index in ``idxs`` at or after ``i`` and before ``limit``."""
         j = bisect.bisect_left(idxs, i)
@@ -376,6 +401,9 @@ class _ArmorLineIndex:
         if s < ev_end:
             if s == em:
                 footer_end = self.footer_ends[s]
+            elif s == hb and self._meta_quote_is_comment(
+                    hb, label, em, ev_end):
+                footer_end = self.footer_ends[em]
             else:
                 pay_limit = s
         last_payload = None

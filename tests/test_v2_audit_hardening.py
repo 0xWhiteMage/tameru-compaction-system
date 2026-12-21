@@ -945,6 +945,46 @@ def test_pem_metadata_begin_after_payload_splits_blocks() -> None:
     assert out.count("[tameru:redacted]") == 2
 
 
+def test_pem_metadata_begin_different_label_preserves_enclosing_block() -> None:
+    """A ``Comment:`` line quoting a BEGIN with a DIFFERENT armor label
+    after payload and an unrecognized line is still metadata when the
+    enclosing footer closes before any footer for the quoted label: the
+    proven block redacts through its own END footer and the status line
+    after it survives, instead of a phantom block erasing it."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "WARN diagnostic inside armor\n"
+            "Comment: -----BEGIN RSA PRIVATE KEY-----\n"
+            "-----END PRIVATE KEY-----\n"
+            "SUCCESS\n"
+            "kept tail")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstpayload", "WARN diagnostic",
+                 "RSA PRIVATE KEY", "END PRIVATE KEY"):
+        assert gone not in out
+    assert "SUCCESS" in out
+    assert "kept tail" in out
+    assert out.count("[tameru:redacted]") == 1
+
+
+def test_pem_json_unrecognized_last_line_keeps_sibling() -> None:
+    """Armor inside a JSON string whose last line is unrecognized ends
+    its proof search at the string's closing quote: the record still
+    parses after redaction, the armor payload is gone, and the sibling
+    string carrying armor-looking text stays byte-identical."""
+    sibling = ("note -----END PRIVATE KEY----- and "
+               "QUJDlookalikepayload== text")
+    record = {"k": "-----BEGIN PRIVATE KEY-----\nQUJDpayload==\n"
+                    "WARN unrecognized tail",
+              "sib": sibling}
+    line = json.dumps(record, separators=(",", ":"))
+    out = redact_secrets_in(line)
+    parsed = json.loads(out)
+    assert parsed["sib"] == sibling
+    assert "QUJDpayload" not in out
+    assert "WARN unrecognized tail" in out
+
+
 def test_pem_metadata_marker_scan_stays_linear(monkeypatch) -> None:
     """Repeated footerless ``Comment:`` lines ending in BEGIN markers must
     not send the armor walk back over the same suffix per marker: line
