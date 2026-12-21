@@ -255,7 +255,7 @@ class _ArmorLineIndex:
     __slots__ = (
         "text", "starts", "cends", "kinds", "term_begin", "footers",
         "footer_ends", "last_payload", "payload_idxs", "other_idxs",
-        "next_other_begin", "next_meta_begin",
+        "next_other_begin", "next_meta_begin", "comment_begins",
     )
 
     def __init__(self, text: str) -> None:
@@ -315,6 +315,10 @@ class _ArmorLineIndex:
                 else next_meta_begin[i + 1])
         self.next_other_begin = next_other_begin
         self.next_meta_begin = next_meta_begin
+        # BEGIN-marker offsets proven to be armor-metadata comment text
+        # by ``_meta_quote_is_comment``; ``_pem_block_spans`` must not
+        # reopen them as block candidates.
+        self.comment_begins: set[int] = set()
 
     def _footer_ge(self, label: str, i: int) -> int:
         """First ``endcand`` line at or after ``i`` carrying ``label``."""
@@ -324,14 +328,12 @@ class _ArmorLineIndex:
         j = bisect.bisect_left(idxs, i)
         return idxs[j] if j < len(idxs) else len(self.starts)
 
-    def _line_begin_label(self, i: int) -> str | None:
-        """Armor label of the first separator-terminated BEGIN marker on
-        line ``i`` — the label a block split at this line would open."""
-        for m in _PEM_BEGIN_RE.finditer(
-                self.text, self.starts[i], self.cends[i]):
-            if _PEM_SEP_RE.match(self.text, m.end()) is not None:
-                return m.group(1)
-        return None
+    def _line_begin_matches(self, i: int) -> list[re.Match[str]]:
+        """Separator-terminated BEGIN markers on line ``i`` — the
+        markers a block split at this line could open."""
+        return [m for m in _PEM_BEGIN_RE.finditer(
+                self.text, self.starts[i], self.cends[i])
+                if _PEM_SEP_RE.match(self.text, m.end()) is not None]
 
     def _meta_quote_is_comment(self, hb: int, label: str,
                                em: int, ev_end: int) -> bool:
@@ -344,10 +346,21 @@ class _ArmorLineIndex:
         footer there is nothing to preserve."""
         if em >= ev_end:
             return False
-        qlabel = self._line_begin_label(hb)
-        if qlabel is None or qlabel == label:
+        matches = self._line_begin_matches(hb)
+        if not matches:
             return False
-        return em < self._footer_ge(qlabel, hb)
+        qlabel = matches[0].group(1)
+        if qlabel == label or em >= self._footer_ge(qlabel, hb):
+            return False
+        # Proven comment text: mask every same-label BEGIN marker on the
+        # line so the outer scan cannot reopen it as a phantom block.
+        # The marker text itself is still redacted by the PEM-header
+        # secret pattern; different-label markers keep their own
+        # footer-ordering proof.
+        for m in matches:
+            if m.group(1) == qlabel:
+                self.comment_begins.add(m.start())
+        return True
 
     def _first_ge(self, idxs: list[int], i: int, limit: int) -> int:
         """First index in ``idxs`` at or after ``i`` and before ``limit``."""
@@ -461,6 +474,9 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
             return spans
+        if begin.start() in index.comment_begins:
+            pos = begin.end()
+            continue
         bound = len(text)
         if has_quote:
             bound = _armor_region_bound(text, begin, cache)
