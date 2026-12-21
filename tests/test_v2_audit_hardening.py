@@ -864,6 +864,23 @@ def test_pem_quoted_plaintext_metadata_does_not_truncate_block() -> None:
     assert "plain tail" in out
 
 
+def test_pem_marker_text_inside_armor_metadata_keeps_block_redacted() -> None:
+    """BEGIN-marker text inside armor metadata or log noise with trailing
+    content cannot open a block — the walk needs a separator right after
+    the marker — so it must not truncate the enclosing block and orphan
+    its payload and footer."""
+    payload = "QUJDREVGR0hJSktMTU5PUA=="
+    for line in ("Comment: x -----BEGIN PRIVATE KEY----- y",
+                 "note: -----BEGIN PRIVATE KEY----- trailing"):
+        text = ("-----BEGIN PRIVATE KEY-----\n" + line + "\n" + payload +
+                "\n-----END PRIVATE KEY-----\nkept")
+        out = redact_secrets_in(text)
+        assert payload not in out
+        assert "END PRIVATE KEY" not in out
+        assert "kept" in out
+        assert out.count("[tameru:redacted]") == 1
+
+
 def test_pem_consecutive_same_label_blocks_redact_independently() -> None:
     """Two same-label blocks back to back: the footerless first ends at its
     last payload line; the second proves its own END footer."""
@@ -1280,6 +1297,49 @@ def test_cookie_overlong_ndjson_round_trip() -> None:
     assert [r["trace_id"] for r in parsed] == ["t-1", "t-2", "t-3"]
     assert [r["status"] for r in parsed] == [200, 404, 302]
     for gone in ("aaaa1111bbbb2222", "cccc3333dddd4444", "theme=dark"):
+        assert gone not in out
+
+
+def test_cookie_overlong_json_text_sequence_keeps_fields() -> None:
+    """RFC 7464 ``\\x1e``-prefixed records are still JSON records: an
+    overlong cookie redacts to its string's closing quote and the
+    record's later fields and closing delimiters survive."""
+    prefix = "theme=dark; " * 200
+    rows = [
+        {"msg": f"Cookie: {prefix}sessionid=aaaa1111bbbb2222",
+         "status": 503, "request_id": "case-21"},
+        {"msg": "plain", "status": 200},
+    ]
+    text = "".join("\x1e" + json.dumps(r, separators=(",", ":")) + "\n"
+                   for r in rows)
+    out = redact_secrets_in(text)
+    parsed = [json.loads(rec[1:]) for rec in out.split("\n") if rec.strip()]
+    assert parsed[0]["status"] == 503
+    assert parsed[0]["request_id"] == "case-21"
+    assert parsed[0]["msg"] == "[tameru:redacted]"
+    assert parsed[1]["status"] == 200
+    for gone in ("aaaa1111bbbb2222", "theme=dark"):
+        assert gone not in out
+
+
+def test_cookie_overlong_cr_delimited_records_keep_fields() -> None:
+    """CR-delimited JSON records get the same quote-bounded redaction:
+    the record iterator accepts CR framing, so membership is proven and
+    later fields survive instead of collapsing to the physical break."""
+    prefix = "theme=dark; " * 200
+    rows = [
+        {"msg": f"Cookie: {prefix}sessionid=aaaa1111bbbb2222",
+         "status": 503, "request_id": "case-21"},
+        {"msg": "plain", "status": 200},
+    ]
+    text = "\r".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\r"
+    out = redact_secrets_in(text)
+    parsed = [json.loads(rec) for rec in out.split("\r") if rec.strip()]
+    assert parsed[0]["status"] == 503
+    assert parsed[0]["request_id"] == "case-21"
+    assert parsed[0]["msg"] == "[tameru:redacted]"
+    assert parsed[1]["status"] == 200
+    for gone in ("aaaa1111bbbb2222", "theme=dark"):
         assert gone not in out
 
 

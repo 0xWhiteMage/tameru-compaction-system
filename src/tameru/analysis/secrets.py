@@ -90,6 +90,12 @@ def _pem_line_kind(text: str, pos: int, label: str,
     return "other", nxt.start() if nxt is not None else len(text)
 
 
+# Record boundaries for JSON-membership proofs and plaintext line ends:
+# the engine's record iterator accepts CR, LF and CRLF framing, and a
+# ``\\r\\n`` pair is one break, never two.
+_RECORD_BREAK_RE = re.compile(r"\r\n|[\r\n]")
+
+
 def _unescaped_quote_positions(text: str) -> list[int]:
     """Offsets of every ``"`` not escaped by an odd backslash run —
     the string delimiters of JSON-encoded content."""
@@ -117,19 +123,24 @@ def _record_string_spans(
     segment: valid JSON strings never contain an unescaped quote, so
     consecutive unescaped quotes pair open/close. Malformed or plaintext
     input fails the parse and can never manufacture a containing
-    string. Results are memoized per record span.
+    string. A leading RFC 7464 record separator (``\\x1e``) is skipped
+    for the parse; returned offsets stay absolute. Results are memoized
+    per record span.
     """
     key = (start, end)
     if key in cache:
         return cache[key]
+    s = start
+    while s < end and text[s] == "\x1e":
+        s += 1
     try:
-        json.loads(text[start:end])
+        json.loads(text[s:end])
     except Exception:
         cache[key] = None
         return None
-    qs = _unescaped_quote_positions(text[start:end])
-    opens = [start + qs[i] for i in range(0, len(qs) - 1, 2)]
-    closes = [start + qs[i + 1] for i in range(0, len(qs) - 1, 2)]
+    qs = _unescaped_quote_positions(text[s:end])
+    opens = [s + qs[i] for i in range(0, len(qs) - 1, 2)]
+    closes = [s + qs[i + 1] for i in range(0, len(qs) - 1, 2)]
     cache[key] = (opens, closes)
     return opens, closes
 
@@ -140,19 +151,27 @@ def _json_string_close(text: str, pos: int, cache: dict) -> int | None:
 
     The enclosing record is the physical line when it parses as a JSON
     document (NDJSON and log-line records), else the whole text
-    (pretty-printed documents). Each candidate is validated by an actual
-    ``json.loads`` plus quote pairing — delimiter position alone is not
-    proof, and anything ambiguous is plain text. Newline offsets, record
-    spans and their pairings are memoized once per input, so repeated
-    markers inside one string cost a bisect after the first lookup.
+    (pretty-printed documents). Record framing follows the engine's
+    record iterator: CR, LF and CRLF all bound a record, and a leading
+    RFC 7464 record separator (``\\x1e``) is skipped for the parse while
+    quote offsets stay absolute. Each candidate is validated by an
+    actual ``json.loads`` plus quote pairing — delimiter position alone
+    is not proof, and anything ambiguous is plain text. Break offsets,
+    record spans and their pairings are memoized once per input, so
+    repeated markers inside one string cost a bisect after the first
+    lookup.
     """
-    nls = cache.get("newlines")
-    if nls is None:
-        nls = [i for i, ch in enumerate(text) if ch == "\n"]
-        cache["newlines"] = nls
-    ni = bisect.bisect_right(nls, pos) - 1
-    ls = nls[ni] + 1 if ni >= 0 else 0
-    le = nls[ni + 1] if ni + 1 < len(nls) else len(text)
+    bounds = cache.get("break_bounds")
+    if bounds is None:
+        br = [(m.start(), m.end())
+              for m in _RECORD_BREAK_RE.finditer(text)]
+        bounds = ([b[0] for b in br], [b[1] for b in br])
+        cache["break_bounds"] = bounds
+    starts, ends = bounds
+    ni = bisect.bisect_left(starts, pos)
+    le = starts[ni] if ni < len(starts) else len(text)
+    pi = bisect.bisect_right(ends, pos) - 1
+    ls = ends[pi] if pi >= 0 else 0
     for start, end in ((ls, le), (0, len(text))):
         if end <= start:
             continue
@@ -228,9 +247,15 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
             # is still a new block, and letting this walk claim its
             # footer would merge two blocks and delete the diagnostics
             # between them. Payload and blank lines cannot carry the
-            # marker (it contains spaces).
-            if kind in ("other", "head") and _PEM_BEGIN_RE.search(
-                    text, line_start, min(end, bound)) is not None:
+            # marker (it contains spaces). Marker text with more content
+            # after it on the same line cannot open a block — the walk
+            # needs a separator right after the marker — so armor
+            # metadata like ``Comment: x -----BEGIN ... y`` is block
+            # content, not a boundary.
+            if kind in ("other", "head") and any(
+                    _PEM_SEP_RE.match(text, m.end()) is not None
+                    for m in _PEM_BEGIN_RE.finditer(
+                        text, line_start, min(end, bound))):
                 break
             if kind == "payload":
                 last_payload = end
@@ -282,10 +307,10 @@ def _cookie_block_spans(text: str) -> list[tuple[int, int]]:
                 spans.append((m.start(), close))
                 covered = close
             continue
-        nl = text.find("\n", body_start)
-        cr = text.find("\r", body_start)
-        ends = [e for e in (nl, cr) if e != -1]
-        eol = min(ends) if ends else len(text)
+        # One scan to the first break: separate LF/CR finds rescan to
+        # end of input per header on logs missing the other separator.
+        br = _RECORD_BREAK_RE.search(text, body_start)
+        eol = br.start() if br is not None else len(text)
         if eol - body_start >= _COOKIE_OVERLONG:
             spans.append((m.start(), eol))
             covered = eol
