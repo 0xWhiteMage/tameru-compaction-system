@@ -800,6 +800,65 @@ def test_pem_unexpected_line_between_payloads_with_end_redacts_fully() -> None:
     assert "trailing diagnostic kept" in out
 
 
+def test_pem_footer_proof_does_not_cross_next_begin() -> None:
+    """A truncated block followed by diagnostics and a complete block must
+    not merge into one span: the second block's END footer sits past its own
+    BEGIN, so the first block stays footerless and the diagnostics survive."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstblockpayload==\n"
+            "ERROR: first block truncated, diagnostics follow\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondblockpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "trailing kept")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstblockpayload", "QUJDsecondblockpayload",
+                 "END PRIVATE KEY"):
+        assert gone not in out
+    assert "ERROR: first block truncated, diagnostics follow" in out
+    assert "trailing kept" in out
+    assert out.count("[tameru:redacted]") == 2
+    # JSON-escaped separators behave the same.
+    escaped = text.replace("\n", "\\n")
+    out2 = redact_secrets_in(escaped)
+    assert "QUJDfirstblockpayload" not in out2
+    assert "QUJDsecondblockpayload" not in out2
+    assert "ERROR: first block truncated" in out2
+
+
+def test_pem_consecutive_same_label_blocks_redact_independently() -> None:
+    """Two same-label blocks back to back: the footerless first ends at its
+    last payload line; the second proves its own END footer."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstblockpayload==\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondblockpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "kept")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstblockpayload" not in out
+    assert "QUJDsecondblockpayload" not in out
+    assert "END PRIVATE KEY" not in out
+    assert "kept" in out
+    assert out.count("[tameru:redacted]") == 2
+
+
+def test_pem_footer_label_must_match_begin_label() -> None:
+    """An END footer for a different armor label does not prove the block:
+    ``BEGIN RSA PRIVATE KEY`` truncated before a stray ``END EC PRIVATE
+    KEY`` stays footerless and the stray footer survives."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDpayload==\n"
+            "odd line inside armor\n"
+            "-----END EC PRIVATE KEY-----\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDpayload" not in out
+    assert "odd line inside armor" in out
+    assert "END EC PRIVATE KEY" in out
+    assert "kept diagnostics" in out
+
+
 def test_pem_many_footerless_malformed_begins_share_one_footer_scan(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Many malformed BEGIN blocks in footerless input must not each
@@ -850,6 +909,41 @@ def test_set_cookie_overlong_header_redacts_whole_line() -> None:
     assert "abcdef1234567890xyz" not in out
     assert "token=" not in out
     assert "Path=/" not in out
+
+
+def test_cookie_overlong_header_preserves_json_record() -> None:
+    """An overlong Cookie header inside an NDJSON record redacts only the
+    header value: the record still parses and keeps trace_id/status."""
+    prefix = "theme=dark; " * 200
+    record = {"ts": "2026-12-20T00:00:00Z", "level": "info",
+              "msg": f"Cookie: {prefix}sessionid=abcdef1234567890xyz",
+              "trace_id": "t-123", "status": 200}
+    line = json.dumps(record, separators=(",", ":"))
+    out = redact_secrets_in(line)
+    parsed = json.loads(out)
+    assert parsed["trace_id"] == "t-123"
+    assert parsed["status"] == 200
+    assert "abcdef1234567890xyz" not in out
+    assert "sessionid" not in out
+    assert "theme=dark" not in out
+
+
+def test_cookie_overlong_plain_text_quote_is_not_a_json_boundary() -> None:
+    """A quote inside an overlong plain-text header followed by ordinary
+    text is not a record boundary: the whole line still collapses."""
+    prefix = "a=1; " * 500
+    text = f'Cookie: {prefix}"tail sessionid=abcdef1234567890xyz'
+    out = redact_secrets_in(text)
+    assert "abcdef1234567890xyz" not in out
+    assert "sessionid" not in out
+
+
+def test_env_author_key_is_not_secret_material() -> None:
+    """``author`` contains ``auth`` but names no credential: benign
+    assignments must survive redaction (replay of saved sessions)."""
+    assert redact_secrets_in("author=alice") == "author=alice"
+    assert redact_secrets_in("AUTHOR=alice") == "AUTHOR=alice"
+    assert redact_secrets_in("DB_PASSWORD=correcthorse") == "DB_PASSWORD=[tameru:redacted]"
 
 
 def test_cookie_benign_header_stays_visible() -> None:

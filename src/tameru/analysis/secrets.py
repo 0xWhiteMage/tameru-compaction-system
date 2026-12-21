@@ -36,8 +36,8 @@ from .directives import (
 # footerless rule applies.
 # Separators are real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
 # found in JSON-encoded text.
-_PEM_BEGIN_SRC = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-_PEM_END_SRC = r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_BEGIN_SRC = r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----"
+_PEM_END_SRC = r"-----END ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----"
 _PEM_SEP_SRC = r"\\r\\n|\\n|\r\n|\n"
 _PEM_BEGIN_RE = re.compile(_PEM_BEGIN_SRC)
 _PEM_END_RE = re.compile(_PEM_END_SRC)
@@ -96,14 +96,20 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     pos = 0
     if _PEM_BEGIN_LITERAL not in text:
         return spans
-    # END-footer proof positions for the whole text, computed once:
-    # rescanning the remaining tail per malformed BEGIN made footerless
-    # input carrying many BEGINs quadratic.
+    # END-footer proof positions and BEGIN positions for the whole text,
+    # computed once: rescanning the remaining tail per malformed BEGIN made
+    # footerless input carrying many BEGINs quadratic. A footer only proves
+    # a block when its armor label matches the BEGIN's and no other BEGIN
+    # stands between them — a footer past the next BEGIN belongs to that
+    # block, not this one.
     footer_starts: list[int] = []
     footer_ends: list[int] = []
+    footer_labels: list[str] = []
     for footer in _PEM_FOOTER_RE.finditer(text):
         footer_starts.append(footer.start())
         footer_ends.append(footer.end())
+        footer_labels.append(footer.group(1))
+    begin_starts: list[int] = [m.start() for m in _PEM_BEGIN_RE.finditer(text)]
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
@@ -120,14 +126,21 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
                 footer_end = end
                 break
             if kind == "other":
-                # An unrecognized line does not prove the block ended:
-                # the first END footer at or after it proves the block
-                # and the span redacts through it; without one the block
-                # is footerless and strict rules apply (span ends at the
-                # last payload line).
+                # An unrecognized line does not prove the block ended: the
+                # first END footer at or after it that matches this block's
+                # armor label — and sits before the next BEGIN — proves the
+                # block and the span redacts through it. Without one the
+                # block is footerless and strict rules apply (span ends at
+                # the last payload line); the next BEGIN is then processed
+                # as its own block.
                 i = bisect.bisect_left(footer_starts, sep.end())
-                if i < len(footer_starts):
-                    footer_end = footer_ends[i]
+                j = bisect.bisect_left(begin_starts, sep.end())
+                bound = begin_starts[j] if j < len(begin_starts) else len(text) + 1
+                while i < len(footer_starts) and footer_starts[i] < bound:
+                    if footer_labels[i] == begin.group(1):
+                        footer_end = footer_ends[i]
+                        break
+                    i += 1
                 break
             if kind == "payload":
                 last_payload = end
@@ -274,11 +287,18 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?:\\[^\r\n]|[^:\\\s]){1,256}:(?:\\[^\r\n]|[^:\\\s]){1,256}:"
     r"(?:\\[^\r\n]|[^:\\\r\n]){1,1024}\r?$)"
     # ``Cookie:`` / ``Set-Cookie:`` headers carrying a session-class credential.
-    # An overlong header is redacted WHOLE: the bounded scan below reaches
-    # at most ~2,048 chars in, so a sensitive pair deeper in the header
-    # would survive — the whole line is the conservative collapse. This
-    # alternative must precede the bounded one or the bounded match
-    # would win and leave the tail (and its secrets) behind.
+    # An overlong header is redacted WHOLE in plain text: the bounded scan
+    # below reaches at most ~2,048 chars in, so a sensitive pair deeper in
+    # the header would survive — the whole line is the conservative collapse.
+    # Inside a JSON string the header ends at the string's closing quote:
+    # the first alternative stops there (``\\"`` escapes stay inside the
+    # value) but only fires when a real record boundary follows — a comma
+    # then a quoted key, or ``}``/``]`` — so sibling fields survive while
+    # ``Cookie: ...\"",secret`` plain text still collapses whole. The
+    # bounded alternative must come last or it would win and leave the
+    # tail (and its secrets) behind.
+    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*(?:[^\"\\\r\n]|\\[^\r\n]){2048,})"
+    r"(?=\"(?:[ \t]*,[ \t]*\"|[ \t]*[}\]]))"
     r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{2048,})"
     # The bounded greedy scan reaches the LAST sensitive ``name=value`` in the
     # header so every credential cookie is inside the match; benign cookies

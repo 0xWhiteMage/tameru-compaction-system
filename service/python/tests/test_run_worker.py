@@ -181,6 +181,18 @@ class TestSecretScanHardening(unittest.TestCase):
         self.assertTrue(worker._has_secret(line))
         self.assertTrue(worker._contains_secret_deep(line, 0))
 
+    def test_benign_author_assignment_is_not_a_secret(self):
+        worker = make_worker()
+        # Regression: ``auth`` inside ``author`` used to trip the key
+        # screen, so benign replay text like ``author=alice`` was treated
+        # as credential material.
+        for line in ("author=alice", "AUTHOR=alice", "git_author=alice"):
+            self.assertFalse(worker._has_secret(line))
+            self.assertEqual(worker._redact_value(line), line)
+        # Credential-named auth keys still trip.
+        self.assertTrue(worker._has_secret("AUTH=abcdef123456"))
+        self.assertTrue(worker._has_secret("OAUTH_TOKEN=abcdef123456"))
+
 
 class TestVerifyPrepareHardening(unittest.TestCase):
     def _cr(self, **over):
