@@ -1050,6 +1050,35 @@ def test_pem_footerless_span_stays_inside_json_string() -> None:
     assert "SIBLINGPAYLOADLOOKSBASE64" in out
 
 
+def test_pem_cr_delimited_and_rfc7464_records_keep_fields() -> None:
+    """Armor inside JSON strings gets the same record-framing proof as
+    cookies: CR-delimited records and RFC 7464 ``\\x1e`` sequences are
+    framings the engine's record iterator accepts, so the block bounds
+    at its string's closing quote and sibling fields still parse."""
+    armor = ("-----BEGIN PRIVATE KEY-----\n"
+             "QUJDREVGR0hJSktMTU5PUA==\n"
+             "-----END PRIVATE KEY-----")
+    rows = [
+        {"msg": armor, "status": 503, "request_id": "case-22"},
+        {"msg": "plain", "status": 200},
+    ]
+    for text, split in (
+            ("\r".join(json.dumps(r, separators=(",", ":"))
+                       for r in rows) + "\r", "\r"),
+            ("".join("\x1e" + json.dumps(r, separators=(",", ":")) + "\n"
+                     for r in rows), "\n")):
+        out = redact_secrets_in(text)
+        recs = [r for r in out.split(split) if r.strip()]
+        parsed = [json.loads(r[1:] if r.startswith("\x1e") else r)
+                  for r in recs]
+        assert parsed[0]["status"] == 503
+        assert parsed[0]["request_id"] == "case-22"
+        assert parsed[0]["msg"] == "[tameru:redacted]"
+        assert parsed[1]["status"] == 200
+        for gone in ("QUJDREVGR0hJSktMTU5PUA", "END PRIVATE KEY"):
+            assert gone not in out
+
+
 def test_pem_footerless_json_payload_before_quote_still_redacts() -> None:
     """The last payload line may run into the string's closing quote —
     it still counts as payload, so the span ends at the quote and the
@@ -1414,6 +1443,38 @@ def test_cookie_overlong_cr_delimited_records_keep_fields() -> None:
     assert parsed[1]["status"] == 200
     for gone in ("aaaa1111bbbb2222", "theme=dark"):
         assert gone not in out
+
+
+def test_cookie_overlong_lf_only_headers_share_one_break_index(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """LF-only logs have no CR delimiter: the old fallback ran a separate
+    LF and CR find per header, and the absent-CR find scanned to end of
+    input on every header — quadratic. Line ends now come from one
+    precomputed break index shared by the whole pass, so the index is
+    built exactly once no matter how many headers the log carries."""
+    from tameru.analysis import secrets as analysis_secrets
+
+    real = analysis_secrets._RECORD_BREAK_RE
+    builds = 0
+
+    class _CountingBreaks:
+        def finditer(self, text, *args, **kwargs):
+            nonlocal builds
+            builds += 1
+            return real.finditer(text, *args, **kwargs)
+
+    monkeypatch.setattr(analysis_secrets, "_RECORD_BREAK_RE",
+                        _CountingBreaks())
+
+    prefix = "a=1; " * 600  # ~2,400 chars: overlong on every line
+    lines = [f"Cookie: {prefix}sessionid=aaaa{i:04d}bbbb" for i in range(60)]
+    text = "\n".join(lines) + "\n"
+    assert '"' not in text  # plaintext path: no JSON membership proofs
+    out = redact_secrets_in(text)
+    assert builds == 1
+    for i in range(60):
+        assert f"aaaa{i:04d}bbbb" not in out
+    assert out.count("[tameru:redacted]") == 60
 
 
 def test_cookie_overlong_pretty_json_round_trips() -> None:

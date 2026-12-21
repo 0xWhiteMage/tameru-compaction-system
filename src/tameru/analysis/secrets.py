@@ -109,6 +109,20 @@ class _ScanCache:
     break_bounds: tuple[list[int], list[int]] | None = None
 
 
+def _break_bounds(
+        text: str, cache: _ScanCache) -> tuple[list[int], list[int]]:
+    """``(starts, ends)`` offsets of every record break (CR, LF, CRLF),
+    built once per input and shared by membership proofs and plaintext
+    line ends so per-marker work stays a bisect."""
+    bounds = cache.break_bounds
+    if bounds is None:
+        br = [(m.start(), m.end())
+              for m in _RECORD_BREAK_RE.finditer(text)]
+        bounds = ([b[0] for b in br], [b[1] for b in br])
+        cache.break_bounds = bounds
+    return bounds
+
+
 def _unescaped_quote_positions(text: str) -> list[int]:
     """Offsets of every ``"`` not escaped by an odd backslash run —
     the string delimiters of JSON-encoded content."""
@@ -175,13 +189,7 @@ def _json_string_close(text: str, pos: int,
     repeated markers inside one string cost a bisect after the first
     lookup.
     """
-    bounds = cache.break_bounds
-    if bounds is None:
-        br = [(m.start(), m.end())
-              for m in _RECORD_BREAK_RE.finditer(text)]
-        bounds = ([b[0] for b in br], [b[1] for b in br])
-        cache.break_bounds = bounds
-    starts, ends = bounds
+    starts, ends = _break_bounds(text, cache)
     ni = bisect.bisect_left(starts, pos)
     le = starts[ni] if ni < len(starts) else len(text)
     pi = bisect.bisect_right(ends, pos) - 1
@@ -459,10 +467,12 @@ def _cookie_block_spans(text: str) -> list[tuple[int, int]]:
                 spans.append((m.start(), close))
                 covered = close
             continue
-        # One scan to the first break: separate LF/CR finds rescan to
-        # end of input per header on logs missing the other separator.
-        br = _RECORD_BREAK_RE.search(text, body_start)
-        eol = br.start() if br is not None else len(text)
+        # Line ends come from the shared precomputed break index — a
+        # per-header scan to the next break is still linear, but the
+        # bisect keeps marker-dense input strictly sub-linear per hit.
+        starts, _ends = _break_bounds(text, cache)
+        bi = bisect.bisect_left(starts, body_start)
+        eol = starts[bi] if bi < len(starts) else len(text)
         if eol - body_start >= _COOKIE_OVERLONG:
             spans.append((m.start(), eol))
             covered = eol
