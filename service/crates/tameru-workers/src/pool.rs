@@ -724,6 +724,27 @@ impl Pool {
         let mut slot = self
             .acquire_worker(tenant, Some(identity.tag.as_str()))
             .await?;
+        // Replay frames are bound to the secret screen that wrote them:
+        // every frame is re-screened before the engine runs, so an op
+        // written under a different screen can never reproduce its
+        // recorded digest. Refuse up front with an explicit reason —
+        // sessions persisted before a screen change must be restarted,
+        // not silently diverge mid-log as `replay_diverged`. The check
+        // runs before any frame reaches the worker, so the slot goes
+        // back to the pool untouched: killing it would burn healthy
+        // capacity and record a poison strike for a payload it never
+        // saw. On the fast path (already bound and hydrated to this
+        // log) the screens necessarily matched when the ops replayed,
+        // so this predicate can only fire when rehydration is needed.
+        if committed
+            .iter()
+            .any(|op| !replay_screen_compatible(op.screen_version, slot.screen_version))
+        {
+            let mut st = self.state.lock().unwrap();
+            st.workers.push(slot);
+            self.free_notify.notify_one();
+            return Err(PoolError::ProtocolViolation("replay_screen_version".into()));
+        }
         let pool = self.clone();
         let result = Box::pin(async {
             // Fast path: worker already bound to this session AND its
@@ -841,18 +862,9 @@ impl Pool {
         committed: &[CommittedOp],
         want_revision: Option<i64>,
     ) -> Result<(), PoolError> {
-        // Replay frames are bound to the secret screen that wrote them:
-        // every frame is re-screened before the engine runs, so an op
-        // written under a different screen can never reproduce its
-        // recorded digest. Refuse up front with an explicit reason —
-        // sessions persisted before a screen change must be restarted,
-        // not silently diverge mid-log as `replay_diverged`.
-        if committed
-            .iter()
-            .any(|op| !replay_screen_compatible(op.screen_version, slot.screen_version))
-        {
-            return Err(PoolError::ProtocolViolation("replay_screen_version".into()));
-        }
+        // The screen-compatibility gate runs in the caller before this
+        // slot is touched — reaching here means every committed op can
+        // reproduce its recorded digest under this worker's screen.
         let reset_reply = self
             .roundtrip_internal(
                 slot,

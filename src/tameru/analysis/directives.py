@@ -253,14 +253,22 @@ _ENV_LINE_RE = re.compile(r"^(?:export |declare -x )?([A-Za-z_][A-Za-z0-9_.]*)=(
 # Credential names match whole key COMPONENTS, not substrings: ``author``,
 # ``authority`` and ``authorize`` name no credential, while ``AUTH``,
 # ``OAUTH``, ``AUTH_TOKEN``, ``AUTHORIZATION`` and ``AUTHENTICATION`` do.
-# A component boundary is any non-letter, so digits and ``_``/``.`` also
-# delimit (``PASSWORD2``, ``DB.TOKEN`` stay sensitive); a letter on either
-# side means the word is part of a longer name (``TOKENIZE``,
-# ``PASSWORDLESS`` stay benign). The NFKC/fullwidth coverage is unchanged.
+# A component boundary is a non-letter, a camelCase hump (lower->upper, so
+# ``clientSecret`` and ``secretKey`` still split), or a plural ``s`` before
+# a boundary (``CREDENTIALS``, ``TOKENS``); digits and ``_``/``.`` also
+# delimit (``PASSWORD2``, ``DB.TOKEN`` stay sensitive). The hump check must
+# stay case-sensitive — under ``(?i)`` ``[a-z]``/``[A-Z]`` would match
+# either case and every letter pair would look like a boundary. All-caps
+# runs and lowercase compounds stay whole words, so ``TOKENIZE``,
+# ``PASSWORDLESS``, ``authenticated`` and ``AUTHENTICATED`` remain benign.
+# The NFKC/fullwidth coverage is unchanged.
+_ENV_CAMEL_BOUNDARY = r"(?-i:(?<=[a-z])(?=[A-Z]))"
 _ENV_SECRET_KEY_RE = re.compile(
-    r"(?i)(?:^|[^a-z])(?:password|passwd|secret|token|auth|oauth|"
+    r"(?i)(?:^|[^a-z]|" + _ENV_CAMEL_BOUNDARY + r")"
+    r"(?:password|passwd|secret|token|auth|oauth|"
     r"authorization|authentication|api_?key|access_?key|private_?key|credential)"
-    r"(?:[^a-z]|$)")
+    r"(?:[^a-z]|s(?=$|[^a-z]|" + _ENV_CAMEL_BOUNDARY + r")"
+    r"|" + _ENV_CAMEL_BOUNDARY + r"|$)")
 
 
 _ENV_LOGFMT_TAIL_RE = re.compile(r"\s[A-Za-z_][\w.]*=")

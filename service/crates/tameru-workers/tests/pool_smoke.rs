@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 use std::time::Duration;
-use tameru_workers::{compute_bundle_digest, Pool, WorkerConfig};
+use tameru_workers::{
+    compute_bundle_digest, CommittedOp, OpKind, Pool, PoolError, SessionIdentity, WorkerConfig,
+};
 
 fn repo_root() -> PathBuf {
     // Canonicalize so `..` components resolve: parent() is lexical and
@@ -129,6 +131,73 @@ async fn tenant_isolation_and_env_scrub() {
     }
 
     std::env::remove_var("OPENAI_API_KEY");
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn replay_screen_mismatch_returns_worker_untouched() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let cfg = serde_json::json!({
+        "tenant": "tenant-scr",
+        "branch": "main",
+        "session_id": "sess-scr",
+        "principal": "tester",
+        "rights": ["blob_write", "commit"],
+        "epoch": 1,
+        "policy": {
+            "strategy": "extract",
+            "budget_tokens": 200000,
+            "pin_count": 0,
+            "policy_epoch": 1,
+            "workspace_fingerprint": "",
+        },
+    });
+    let identity = SessionIdentity::new("tenant-scr", "main", "sess-scr", &cfg);
+    let ping = br#"{"id":"p1","op":"ping","protocol":4}"#.to_vec();
+
+    // Warm the session binding with an empty durable log.
+    pool.call_scoped_session("tenant-scr", &identity, &ping, &cfg, &[])
+        .await
+        .expect("warm-up call");
+    let pid_before = pool.worker_pid("tenant-scr").expect("pid before");
+
+    // A committed op written under a different secret screen can never
+    // replay: the pool must refuse BEFORE any frame reaches the worker,
+    // hand the slot back untouched, and record no poison strike — so
+    // the same request keeps refusing deterministically.
+    let stale = CommittedOp {
+        kind: OpKind::Commit,
+        revision: 1,
+        state_digest: "0".repeat(64),
+        session_config: cfg.clone(),
+        frame: ping.clone(),
+        screen_version: Some(u64::MAX),
+    };
+    for _ in 0..2 {
+        let err = pool
+            .call_scoped_session("tenant-scr", &identity, &ping, &cfg, &[stale.clone()])
+            .await
+            .expect_err("screen mismatch must refuse");
+        match err {
+            PoolError::ProtocolViolation(m) => assert_eq!(m, "replay_screen_version"),
+            other => panic!("expected replay_screen_version, got {other}"),
+        }
+    }
+    assert_eq!(
+        pool.worker_pid("tenant-scr"),
+        Some(pid_before),
+        "refused worker must return to the pool, not be killed"
+    );
+
+    // The warm binding still serves: the fast path proves the slot —
+    // and its in-memory session state — survived the refusals.
+    pool.call_scoped_session("tenant-scr", &identity, &ping, &cfg, &[])
+        .await
+        .expect("worker still serves after refusal");
     pool.shutdown().await;
 }
 

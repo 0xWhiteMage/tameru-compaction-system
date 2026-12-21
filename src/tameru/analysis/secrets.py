@@ -111,14 +111,14 @@ def _json_string_open(quotes: list[int], text: str, pos: int) -> int | None:
     content contains ``pos``, or ``None`` when membership cannot be
     proven. The nearest unescaped quote before ``pos`` is the opener
     only when it sits in value position (after ``:``, ``,``, ``[`` or
-    ``{``, or at text start); a closer or plain-text quote proves
-    nothing."""
+    ``{``, or at text start) across any JSON whitespace; a closer or
+    plain-text quote proves nothing."""
     i = bisect.bisect_left(quotes, pos) - 1
     if i < 0:
         return None
     q = quotes[i]
     k = q - 1
-    while k >= 0 and text[k] in " \t":
+    while k >= 0 and text[k] in " \t\r\n":
         k -= 1
     if k < 0 or text[k] in ":,[{":
         return i
@@ -128,28 +128,20 @@ def _json_string_open(quotes: list[int], text: str, pos: int) -> int | None:
 def _armor_region_bound(text: str, quotes: list[int], begin: re.Match[str]) -> int:
     """Offset bounding one armor block's line walk.
 
-    When the BEGIN marker sits inside a JSON string, the walk must not
-    cross that string's closing quote — payload-looking words in later
-    sibling fields are not this block's key material, and a span that
-    crosses the quote would corrupt the record. When membership cannot
-    be proven, the walk still may not cross a quote that structurally
-    closes a JSON string; plain text without such a delimiter scans to
-    end of input as before.
+    When the BEGIN marker provably sits inside a JSON string, the walk
+    must not cross that string's closing quote — payload-looking words
+    in later sibling fields are not this block's key material, and a
+    span that crosses the quote would corrupt the record. When
+    membership cannot be proven the surrounding text is plain: a
+    quote followed by ``,`` ``:`` ``}`` or ``]`` there is punctuation,
+    not structure, and bounding on it would truncate the block and
+    leave its payload visible — so the walk scans to end of input.
     """
     opener = _json_string_open(quotes, text, begin.start())
-    if opener is not None:
-        close = opener + 1
-        return quotes[close] if close < len(quotes) else len(text)
-    j = bisect.bisect_right(quotes, begin.end())
-    while j < len(quotes):
-        q = quotes[j]
-        k = q + 1
-        while k < len(text) and text[k] in " \t":
-            k += 1
-        if k >= len(text) or text[k] in ",:}]":
-            return q
-        j += 1
-    return len(text)
+    if opener is None:
+        return len(text)
+    close = opener + 1
+    return quotes[close] if close < len(quotes) else len(text)
 
 
 def _pem_block_spans(text: str) -> list[tuple[int, int]]:
@@ -194,7 +186,14 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
             if kind == "end":
                 footer_end = end
                 break
-            if kind == "other" and _PEM_BEGIN_RE.match(text, line_start) is not None:
+            # A next BEGIN ends this block's proof search wherever it
+            # sits on the line — a log-prefixed ``note: -----BEGIN ...``
+            # is still a new block, and letting this walk claim its
+            # footer would merge two blocks and delete the diagnostics
+            # between them. Payload and blank lines cannot carry the
+            # marker (it contains spaces).
+            if kind in ("other", "head") and _PEM_BEGIN_RE.search(
+                    text, line_start, min(end, bound)) is not None:
                 break
             if kind == "payload":
                 last_payload = end

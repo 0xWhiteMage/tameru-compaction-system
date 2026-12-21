@@ -826,6 +826,44 @@ def test_pem_footer_proof_does_not_cross_next_begin() -> None:
     assert "ERROR: first block truncated" in out2
 
 
+def test_pem_prefixed_second_begin_splits_blocks() -> None:
+    """A log-prefixed ``note: -----BEGIN ...`` is still a new block: the
+    first block's walk must stop there instead of claiming the second
+    block's footer, so diagnostics and the prefix survive."""
+    text = ("-----BEGIN PRIVATE KEY-----\n"
+            "QUJDfirstblockpayload==\n"
+            "critical failure id=57\n"
+            "second item: -----BEGIN PRIVATE KEY-----\n"
+            "QUJDsecondblockpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "after text")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDfirstblockpayload", "QUJDsecondblockpayload",
+                 "END PRIVATE KEY"):
+        assert gone not in out
+    assert "critical failure id=57" in out
+    assert "second item: " in out
+    assert "after text" in out
+    assert out.count("[tameru:redacted]") == 2
+
+
+def test_pem_quoted_plaintext_metadata_does_not_truncate_block() -> None:
+    """Plain-text armor metadata with quoted punctuation (``Comment:
+    "signed",``) is not a JSON boundary: bounding the footerless walk on
+    it would leave every payload line visible."""
+    text = ("log line\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            'Comment: "signed", trail\n'
+            "QUJDREVGR0hJSktMTU5PUA==\n"
+            "QUJDREVGR0hJSktMTU5P\n"
+            "plain tail")
+    out = redact_secrets_in(text)
+    for gone in ("QUJDREVGR0hJSktMTU5PUA==", "QUJDREVGR0hJSktMTU5P"):
+        assert gone not in out
+    assert "log line" in out
+    assert "plain tail" in out
+
+
 def test_pem_consecutive_same_label_blocks_redact_independently() -> None:
     """Two same-label blocks back to back: the footerless first ends at its
     last payload line; the second proves its own END footer."""
@@ -1131,6 +1169,28 @@ def test_env_authorization_family_keys_are_secret_material() -> None:
     for line in ("author=alice", "authority=bob", "authorize=yes",
                  "AUTHENTICATED=false", "authenticated=true"):
         assert redact_secrets_in(line) == line
+
+
+def test_env_camel_case_and_plural_keys_are_secret_material() -> None:
+    """Component boundaries include camelCase humps and plural ``s``:
+    ``clientSecret``, ``CREDENTIALS`` and friends still name credentials
+    even when the value alone would not trip the entropy clause."""
+    for line in ("clientSecret=abc123", "CREDENTIALS=hunter2",
+                 "authToken=xyz987", "secretKey=abcd1234",
+                 "myApiKey=k3y9999", "sessionToken=t0k3n44",
+                 "secretAccessKey=AKIAfake0000"):
+        out = redact_secrets_in(line)
+        assert "[tameru:redacted]" in out, line
+
+
+def test_env_camel_and_plural_benign_keys_survive() -> None:
+    """The wider boundaries must not swallow author-family or
+    all-caps/lowercase compound words that name no credential."""
+    for line in ("author=alice", "authority=bob", "authorize=yes",
+                 "AUTHENTICATED=false", "authenticated=true",
+                 "TOKENIZE=fast", "tokenize=fast",
+                 "PASSWORDLESS=true", "gitAuthor=carol"):
+        assert redact_secrets_in(line) == line, line
 
 
 def test_cookie_benign_header_stays_visible() -> None:
