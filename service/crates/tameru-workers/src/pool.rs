@@ -847,12 +847,11 @@ impl Pool {
         // recorded digest. Refuse up front with an explicit reason —
         // sessions persisted before a screen change must be restarted,
         // not silently diverge mid-log as `replay_diverged`.
-        if committed.iter().any(|op| {
-            !replay_screen_compatible(op.screen_version, slot.screen_version)
-        }) {
-            return Err(PoolError::ProtocolViolation(
-                "replay_screen_version".into(),
-            ));
+        if committed
+            .iter()
+            .any(|op| !replay_screen_compatible(op.screen_version, slot.screen_version))
+        {
+            return Err(PoolError::ProtocolViolation("replay_screen_version".into()));
         }
         let reset_reply = self
             .roundtrip_internal(

@@ -7,6 +7,8 @@ the trust-side memoized entry point plus the redaction action. The flat
 compat layer's published names are re-exported unchanged; behavior is
 byte-identical.
 """
+from collections.abc import Callable
+
 from ..foundation.content_cache import _MEMO_MAX_CHARS, content_memo
 from ..foundation.version import ENGINE_VERSION
 from .markers import REDACTED_MARKER
@@ -84,7 +86,9 @@ def _redact_screen_only_lines(text: str, *, scan_open: bool) -> str:
     return text if out is None else "".join(out)
 
 
-def _span_blocks_redacted(text: str, spans_of) -> str:
+def _span_blocks_redacted(
+    text: str, spans_of: Callable[[str], list[tuple[int, int]]]
+) -> str:
     spans = spans_of(text)
     if not spans:
         return text
