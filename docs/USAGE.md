@@ -152,3 +152,48 @@ timed-out hook keeps running as a daemon thread the host must reap —
 the engine stops waiting but cannot cancel the underlying work, and at
 most 8 runner threads exist process-wide (`v5_unavailable` beyond
 that).
+
+## In-process v2 host transaction planning (opt-in)
+
+`LifecycleAdapter.handle_event` accepts an optional `transactions`
+tuple of `HostTransaction` values — each one WHOLE, mutually-exclusive,
+pre-screened rendered transaction the trusted host priced itself —
+plus `cost_profile` (a `PROFILES` name), `capacity_tokens` and
+`output_reserve`. The engine never executes them: it prices every
+transaction against the event's comparator and returns the cheapest
+feasible choice as `LifecycleOutcome.transaction`. A pending proposal
+digest is registered only when an alternate beats the baseline; a
+keep/fallback win publishes none. Reconciliation then requires the
+host report to name the stored action at the proposal's revision
+against an unchanged session.
+
+```python
+from tameru.api import HostTransaction
+
+outcome = adapter.handle_event(
+    event, auth_context=auth,
+    transactions=(
+        HostTransaction("keep_now", baseline_digest, rendered_tokens=100,
+                        verified_prefix_tokens=100),
+        HostTransaction("compact", compact_digest, rendered_tokens=40),
+    ),
+    cost_profile="cloud_cached",
+    capacity_tokens=8_000, output_reserve=1_000,
+)
+```
+
+Only `observed` provenance with a host-supported `cache_state` earns
+verified-prefix reuse — `estimated` telemetry and unsupported
+observations price as `unknown`, and a
+`cache_cold_or_prefix_invalidated` event forces `cold`. `restore`
+candidates need the `restore` right and `update` candidates the
+`commit` right or they are never priced. The host must re-check
+eligibility, rights and feasibility before acting, and must apply the
+winner through the real runtime restore/ingest APIs — the proposal is
+not permission to execute. `event.budget_target` is a preference,
+never a hard cap; `capacity_tokens - output_reserve` and the policy
+budget bound feasibility, and a baseline that cannot fit is refused
+(`infeasible_comparator`) rather than silently authorised. The
+default path is unchanged: callers that pass no `transactions` keep
+the same step contract and `cloud_cached` pricing. In-process only —
+there is no wire op and no gateway behaviour claim.
