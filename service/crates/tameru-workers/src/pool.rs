@@ -202,6 +202,9 @@ struct WorkerSlot {
     /// worker's in-memory store currently reflects, and the last auth
     /// triple minted into it (for `set_auth` diffing).
     session_tag: Option<SessionBinding>,
+    /// Secret-screen version the hello handshake advertised
+    /// (`None` = worker predates screen versioning).
+    screen_version: Option<u64>,
     stderr_tail: Arc<Mutex<String>>,
     temp_dir: PathBuf,
 }
@@ -282,6 +285,12 @@ pub struct CommittedOp {
     pub session_config: Value,
     /// Raw v4 request frame bytes (surrogate-safe — never decoded).
     pub frame: Vec<u8>,
+    /// Secret-screen version the writing worker applied to the frame's
+    /// redactable fields (`None` = written before screen versioning).
+    /// Replay re-screens stored frames, so an op whose screen differs
+    /// from the replaying worker's can never reproduce its recorded
+    /// digest — rehydration refuses it explicitly.
+    pub screen_version: Option<u64>,
 }
 
 pub struct Pool {
@@ -719,6 +728,27 @@ impl Pool {
         let mut slot = self
             .acquire_worker(tenant, Some(identity.tag.as_str()))
             .await?;
+        // Replay frames are bound to the secret screen that wrote them:
+        // every frame is re-screened before the engine runs, so an op
+        // written under a different screen can never reproduce its
+        // recorded digest. Refuse up front with an explicit reason —
+        // sessions persisted before a screen change must be restarted,
+        // not silently diverge mid-log as `replay_diverged`. The check
+        // runs before any frame reaches the worker, so the slot goes
+        // back to the pool untouched: killing it would burn healthy
+        // capacity and record a poison strike for a payload it never
+        // saw. On the fast path (already bound and hydrated to this
+        // log) the screens necessarily matched when the ops replayed,
+        // so this predicate can only fire when rehydration is needed.
+        if committed
+            .iter()
+            .any(|op| !replay_screen_compatible(op.screen_version, slot.screen_version))
+        {
+            let mut st = self.state.lock().unwrap();
+            st.workers.push(slot);
+            self.free_notify.notify_one();
+            return Err(PoolError::ProtocolViolation("replay_screen_version".into()));
+        }
         let pool = self.clone();
         let result = Box::pin(async {
             // Fast path: worker already bound to this session AND its
@@ -836,6 +866,9 @@ impl Pool {
         committed: &[CommittedOp],
         want_revision: Option<i64>,
     ) -> Result<(), PoolError> {
+        // The screen-compatibility gate runs in the caller before this
+        // slot is touched — reaching here means every committed op can
+        // reproduce its recorded digest under this worker's screen.
         let reset_reply = self
             .roundtrip_internal(
                 slot,
@@ -1344,6 +1377,7 @@ impl Pool {
             stdout: BufReader::new(stdout),
             job,
             session_tag: None,
+            screen_version: None,
             stderr_tail,
             temp_dir: temp,
         };
@@ -1396,6 +1430,9 @@ impl Pool {
                 tail_of(&slot)
             )));
         }
+        slot.screen_version = serde_json::from_slice::<Value>(&reply)
+            .ok()
+            .and_then(|v| v.get("screen_version").and_then(|x| x.as_u64()));
 
         {
             let mut st = self.state.lock().unwrap();
@@ -1708,6 +1745,16 @@ fn check_reply_envelope(
     Ok(())
 }
 
+/// Whether a durable op may replay under the worker's screen: the op's
+/// recorded screen must equal the version the worker advertised at
+/// hello. `None` means pre-versioning on that side — only equal
+/// versions (including both-legacy) are compatible. A mismatch is a
+/// hard incompatibility: replay re-screens the stored frame, so the
+/// recorded digest is unreachable and the session must be restarted.
+fn replay_screen_compatible(op_screen: Option<u64>, worker_screen: Option<u64>) -> bool {
+    op_screen == worker_screen
+}
+
 fn verify_identity(
     reply: &[u8],
     expected: &ExpectedIdentity,
@@ -1782,6 +1829,20 @@ mod tests {
             temp_root: dir,
             ..WorkerConfig::default()
         }
+    }
+
+    #[test]
+    fn replay_screen_version_gate() {
+        // Same screen on both sides replays; any mismatch — including a
+        // pre-versioning (`None`) op under a versioned worker, the
+        // upgrade path this PR introduces — is a hard incompatibility
+        // refused as `replay_screen_version` before any frame replays.
+        assert!(replay_screen_compatible(Some(1), Some(1)));
+        assert!(replay_screen_compatible(Some(2), Some(2)));
+        assert!(replay_screen_compatible(None, None));
+        assert!(!replay_screen_compatible(None, Some(1)));
+        assert!(!replay_screen_compatible(Some(1), None));
+        assert!(!replay_screen_compatible(Some(1), Some(2)));
     }
 
     #[test]

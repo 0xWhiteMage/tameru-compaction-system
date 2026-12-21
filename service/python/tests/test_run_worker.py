@@ -19,13 +19,17 @@ ENGINE_SRC = os.path.abspath(
 sys.path.insert(0, ENGINE_SRC)
 
 import run_worker  # noqa: E402
-from tameru.trust.secrets import redact_secrets_in  # noqa: E402
+from tameru.trust.secrets import (  # noqa: E402
+    _env_key_is_sensitive,
+    redact_secrets_in,
+)
 from tameru.trust.trust_lines import contains_secret  # noqa: E402
 
 
 def make_worker(**attrs):
     w = run_worker.Worker.__new__(run_worker.Worker)
     w._contains_secret = contains_secret
+    w._env_key_is_sensitive = _env_key_is_sensitive
     w._redact_secrets_in = redact_secrets_in
     w._decode_raw_json_frame = lambda line: json.loads(line)
     w._encode_raw_json_frame = lambda obj: (
@@ -147,6 +151,66 @@ class TestSecretScanHardening(unittest.TestCase):
         self.assertNotEqual(redacted, line)
         self.assertIn("redacted", redacted)
         self.assertNotIn("01234567890123456789", redacted)
+
+    def test_key_sensitive_letters_only_assignment_caught(self):
+        worker = make_worker()
+        # Letters-only, 12 chars: too short and too plain for every
+        # value shape, but the KEY names a credential — the canonical
+        # env-key layer (the missing half of _secret_line_hit) trips.
+        line = "DB_PASSWORD=correcthorse"
+        self.assertFalse(contains_secret(line))
+        self.assertTrue(worker._has_secret(line))
+        self.assertTrue(worker._contains_secret_deep(line, 0))
+        redacted = worker._redact_value(line)
+        self.assertIn("redacted", redacted)
+        self.assertNotIn("correcthorse", redacted)
+
+    def test_benign_build_digits_control_stays_clean(self):
+        worker = make_worker()
+        # The broad _env_is_sensitive entropy clause would flag this;
+        # the narrow key layer must not (replay of persisted sessions).
+        line = "build=01234567890123456789"
+        self.assertFalse(worker._has_secret(line))
+        self.assertFalse(worker._contains_secret_deep(line, 0))
+        self.assertEqual(worker._redact_value(line), line)
+
+    def test_nfkc_obfuscated_key_assignment_caught(self):
+        worker = make_worker()
+        # Fullwidth DB_PASSWORD — raw screen misses, NFKC probe
+        # normalises to the credential-named key.
+        line = "ＤＢ_ＰＡＳＳＷＯＲＤ=correcthorse"
+        self.assertFalse(contains_secret(line))
+        self.assertTrue(worker._has_secret(line))
+        self.assertTrue(worker._contains_secret_deep(line, 0))
+
+    def test_identity_advertises_screen_version(self):
+        worker = make_worker(
+            _engine_version="eng", _bundle_digest="bd",
+            _python_version="3", _unidata_version="u")
+        identity = worker._identity()
+        self.assertEqual(identity["screen_version"], run_worker._SCREEN_VERSION)
+
+    def test_benign_author_assignment_is_not_a_secret(self):
+        worker = make_worker()
+        # Regression: ``auth`` inside ``author`` used to trip the key
+        # screen, so benign replay text like ``author=alice`` was treated
+        # as credential material.
+        for line in ("author=alice", "AUTHOR=alice", "git_author=alice"):
+            self.assertFalse(worker._has_secret(line))
+            self.assertEqual(worker._redact_value(line), line)
+        # Credential-named auth keys still trip — including the
+        # ``authorization``/``authentication`` family that shares the
+        # ``author`` prefix.
+        self.assertTrue(worker._has_secret("AUTH=abcdef123456"))
+        self.assertTrue(worker._has_secret("OAUTH_TOKEN=abcdef123456"))
+        self.assertTrue(worker._has_secret("AUTHORIZATION=Ab3xY9kLm"))
+        self.assertTrue(worker._has_secret("AUTHENTICATION=tok12345"))
+        # ``authenticated`` names a status, not a credential: the
+        # component matcher must not read ``auth`` inside it.
+        for line in ("AUTHENTICATED=false", "authenticated=true",
+                     "authority=bob", "authorize=yes"):
+            self.assertFalse(worker._has_secret(line))
+            self.assertEqual(worker._redact_value(line), line)
 
 
 class TestVerifyPrepareHardening(unittest.TestCase):

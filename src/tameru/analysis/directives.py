@@ -250,7 +250,25 @@ _LINE_CAP = 400  # test-runner structure lines are short; a longer line is data
 _ENV_LINE_RE = re.compile(r"^(?:export |declare -x )?([A-Za-z_][A-Za-z0-9_.]*)=(.*)$")
 
 
-_ENV_SECRET_KEY_RE = re.compile(r"(?i)password|passwd|secret|token|api_?key|access_?key|private_?key|credential|auth")
+# Credential names match whole key COMPONENTS, not substrings: ``author``,
+# ``authority`` and ``authorize`` name no credential, while ``AUTH``,
+# ``OAUTH``, ``AUTH_TOKEN``, ``AUTHORIZATION`` and ``AUTHENTICATION`` do.
+# A component boundary is a non-letter, a camelCase hump (lower->upper, so
+# ``clientSecret`` and ``secretKey`` still split), or a plural ``s`` before
+# a boundary (``CREDENTIALS``, ``TOKENS``); digits and ``_``/``.`` also
+# delimit (``PASSWORD2``, ``DB.TOKEN`` stay sensitive). The hump check must
+# stay case-sensitive — under ``(?i)`` ``[a-z]``/``[A-Z]`` would match
+# either case and every letter pair would look like a boundary. All-caps
+# runs and lowercase compounds stay whole words, so ``TOKENIZE``,
+# ``PASSWORDLESS``, ``authenticated`` and ``AUTHENTICATED`` remain benign.
+# The NFKC/fullwidth coverage is unchanged.
+_ENV_CAMEL_BOUNDARY = r"(?-i:(?<=[a-z])(?=[A-Z]))"
+_ENV_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:^|[^a-z]|" + _ENV_CAMEL_BOUNDARY + r")"
+    r"(?:password|passwd|secret|token|auth|oauth|"
+    r"authorization|authentication|api_?key|access_?key|private_?key|credential)"
+    r"(?:[^a-z]|s(?=$|[^a-z]|" + _ENV_CAMEL_BOUNDARY + r")"
+    r"|" + _ENV_CAMEL_BOUNDARY + r"|$)")
 
 
 _ENV_LOGFMT_TAIL_RE = re.compile(r"\s[A-Za-z_][\w.]*=")
@@ -517,6 +535,14 @@ def _is_trust_risk_line(line: str) -> bool:
 
 def _env_is_sensitive(key: str, value: str) -> bool:
     return bool(_ENV_SECRET_KEY_RE.search(key) or (len(value) >= 20 and " " not in value))
+
+
+def _env_key_is_sensitive(line: str) -> bool:
+    """True when ``line`` is a ``.env``-style assignment whose KEY names a
+    credential — the key half of ``_env_is_sensitive`` without its
+    value-entropy clause, so ``build=01234567890123456789`` stays benign."""
+    em = _env_match(line)
+    return em is not None and _ENV_SECRET_KEY_RE.search(em.group(1)) is not None
 
 
 def _env_match(line: str) -> re.Match[str] | None:

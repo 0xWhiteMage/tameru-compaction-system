@@ -7,6 +7,8 @@ the trust-side memoized entry point plus the redaction action. The flat
 compat layer's published names are re-exported unchanged; behavior is
 byte-identical.
 """
+from collections.abc import Callable
+
 from ..foundation.content_cache import _MEMO_MAX_CHARS, content_memo
 from ..foundation.version import ENGINE_VERSION
 from .markers import REDACTED_MARKER
@@ -14,6 +16,7 @@ from ..analysis.directives import (
     _SECRET_LITERALS as _SECRET_LITERALS,
     _SECRET_LITERALS_CASEFOLDED as _SECRET_LITERALS_CASEFOLDED,
     _env_is_sensitive as _env_is_sensitive,
+    _env_key_is_sensitive as _env_key_is_sensitive,
     _env_match as _env_match,
 )
 from ..analysis.secrets import (
@@ -24,6 +27,8 @@ from ..analysis.secrets import (
     _SECRET_NOT_CODE as _SECRET_NOT_CODE,
     _SECRETS_EXTRA_RE as _SECRETS_EXTRA_RE,
     _SECRETS_RE as _SECRETS_RE,
+    _cookie_block_spans as _cookie_block_spans,
+    _pem_block_spans as _pem_block_spans,
     _secret_line_hit as _secret_line_hit,
     _secret_scan as _secret_scan,
 )
@@ -81,6 +86,41 @@ def _redact_screen_only_lines(text: str, *, scan_open: bool) -> str:
     return text if out is None else "".join(out)
 
 
+def _span_blocks_redacted(
+    text: str, spans_of: Callable[[str], list[tuple[int, int]]]
+) -> str:
+    spans = spans_of(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    prev = 0
+    for start, end in spans:
+        out.append(text[prev:start])
+        out.append(REDACTED_MARKER)
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def _pem_blocks_redacted(text: str) -> str:
+    """Replace every ``_pem_block_spans`` armor block with the marker.
+
+    Runs before the regex passes: the scanner owns PEM/PGP private-key
+    armor end-to-end (any size, footerless strictness included), so the
+    value patterns never see a half-redacted block."""
+    return _span_blocks_redacted(text, _pem_block_spans)
+
+
+def _cookie_blocks_redacted(text: str) -> str:
+    """Replace every ``_cookie_block_spans`` overlong header with the marker.
+
+    Runs before the regex passes for the same reason as the armor
+    scanner: the span pass alone knows whether the header sits inside a
+    JSON string, so the value patterns never see — or misjudge — an
+    overlong header."""
+    return _span_blocks_redacted(text, _cookie_block_spans)
+
+
 def redact_secrets_in(text: str) -> str:
     """Replace every match of the engine's own secret patterns with ``[tameru:redacted]``.
 
@@ -89,6 +129,8 @@ def redact_secrets_in(text: str) -> str:
     untouched (the same object). A final line pass keeps parity with
     ``_secret_line_hit``: NFKC-obfuscated secrets and ``.env``-sensitive
     assignments the value regexes cannot see are still redacted."""
+    text = _pem_blocks_redacted(text)
+    text = _cookie_blocks_redacted(text)
     scan_open = _secret_scan(text)
     for _ in range(_REDACT_PASSES):
         if not scan_open:
