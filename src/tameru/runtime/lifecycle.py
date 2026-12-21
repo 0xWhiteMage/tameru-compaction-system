@@ -17,7 +17,7 @@ never reported as applied.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from ..context_planner import v2 as _v2
 from ..context_planner.v2 import adoption as _adoption
@@ -47,6 +47,9 @@ OUTCOME_REASONS = (
     "telemetry_absent_deterministic",
     "session_closed",
     "security_rejected",
+    "step_rejected",
+    "stale_revision",
+    "infeasible_comparator",
 )
 
 
@@ -192,6 +195,7 @@ class LifecycleOutcome:
     decision_record: _v2.DecisionRecord | None
     session_decision: SessionDecision | None
     invalidated_proposals: int = 0
+    transaction: _v2.HostTransaction | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.accepted, bool):
@@ -205,6 +209,9 @@ class LifecycleOutcome:
         if self.proposal_digest is not None:
             _non_empty_str(self.proposal_digest, "proposal_digest")
         _non_negative_int(self.invalidated_proposals, "invalidated_proposals")
+        if self.transaction is not None \
+                and not isinstance(self.transaction, _v2.HostTransaction):
+            raise ValueError("transaction must be a HostTransaction")
 
 
 class LifecycleAdapter:
@@ -230,7 +237,9 @@ class LifecycleAdapter:
             capabilities if capabilities is not None else HostCapabilities())
         self._commit_authority_id = commit_authority_id
         self._closed = False
-        self._pending_proposals: set[str] = set()
+        # digest -> None for legacy step proposals, or
+        # (committed_revision, winner.action) for host transaction plans
+        self._pending_proposals: dict[str, tuple[int, str] | None] = {}
 
     @property
     def generation(self) -> LifecycleGeneration:
@@ -257,14 +266,54 @@ class LifecycleAdapter:
         event: LifecycleEvent,
         *,
         auth_context: AuthContext | None = None,
+        transactions: tuple[_v2.HostTransaction, ...] = (),
+        cost_profile: str = "cloud_cached",
+        capacity_tokens: int | None = None,
+        output_reserve: int = 0,
     ) -> LifecycleOutcome:
         """Route one lifecycle event through the shared decision contract.
 
-        Fail-closed order: closed session → foreign authority → stale
-        generation → session_end/model_switch short-circuits → telemetry
-        degradation → optional/forced step → security gate → proposal
-        registration → content-free decision record.
+        Fail-closed order: argument validation → closed session → foreign
+        authority → stale generation → session_end/model_switch
+        short-circuits → telemetry degradation → optional/forced step →
+        security gate → proposal registration → content-free decision
+        record. ``transactions`` is the opt-in host-planning branch: the
+        host supplies whole pre-screened rendered transactions and gets a
+        proposal back — the engine never executes them.
         """
+        profile = _v2.PROFILES.get(cost_profile)
+        if profile is None:
+            raise ValueError(f"unknown cost_profile: {cost_profile!r}")
+        if not isinstance(transactions, tuple) or len(transactions) > 64 \
+                or not all(
+                    isinstance(t, _v2.HostTransaction)
+                    for t in transactions):
+            raise ValueError(
+                "transactions must be a tuple of at most 64 "
+                "HostTransaction values")
+        if capacity_tokens is not None:
+            _non_negative_int(capacity_tokens, "capacity_tokens")
+        _non_negative_int(output_reserve, "output_reserve")
+        if not transactions \
+                and (capacity_tokens is not None or output_reserve):
+            raise ValueError(
+                "capacity_tokens/output_reserve require transactions")
+        if transactions:
+            if auth_context is None:
+                raise ValueError(
+                    "transactions require an explicit auth_context")
+            if event.event_type in ("session_end", "model_switch"):
+                raise ValueError(
+                    "transactions are not valid on "
+                    "session_end/model_switch")
+            if len({(t.action, t.content_digest)
+                    for t in transactions}) != len(transactions):
+                raise ValueError(
+                    "duplicate (action, content_digest) in transactions")
+            if any(t.action not in ("compact", "restore", "update")
+                   for t in transactions[1:]):
+                raise ValueError(
+                    "only transactions[0] may carry a comparator action")
         if self._closed:
             return self._outcome(False, "session_closed")
         if event.authority_id and event.authority_id != self._commit_authority_id:
@@ -301,31 +350,55 @@ class LifecycleAdapter:
         step_event_kind = (
             "forced" if event.event_type == "host_forced_action" else "optional")
 
+        if transactions:
+            return self._plan_transactions(
+                event, auth_context, transactions, profile,
+                effective_cache_state, step_event_kind,
+                capacity_tokens, output_reserve)
+
         decision = self._session.step(
             event_kind=step_event_kind,
             cache_state=effective_cache_state,
-            auth_context=auth_context)
+            auth_context=auth_context,
+            cost_profile=profile)
         if decision.security_reject:
             return LifecycleOutcome(
                 accepted=False, reason="security_rejected",
                 generation_id=self._generation.generation_id,
                 proposal_digest=None, decision_record=None,
                 session_decision=decision)
+        if decision.projection is None:
+            # a refused step (budget, wire fit, fail-open lossy) earns no
+            # adoptable digest — report the rejection, keep the decision
+            return LifecycleOutcome(
+                accepted=False, reason="step_rejected",
+                generation_id=self._generation.generation_id,
+                proposal_digest=None, decision_record=None,
+                session_decision=decision)
 
         policy_id = self._session.policy.digest()[:16]
+        plan = decision.planner
+        chosen = len(plan.chosen) if plan is not None else 0
+        rejected = plan.rejected_count if plan is not None else 0
+        considered = chosen + rejected
+        comparator = (
+            plan.comparator if plan is not None
+            else ("keep_now" if step_event_kind == "optional"
+                  else "actual_host_fallback"))
         proposal_digest = _adoption.proposal_digest_for(
             (_adoption.ProposalCandidate(
                 candidate_id=event.event_id,
-                action=step_event_kind,
+                action="planner-act" if decision.acted else "keep",
                 position=decision.revision,
                 content_digest=decision.receipt.output_digest,
-                provenance=f"lifecycle:{event.event_type}:{event.provenance}",
+                provenance=(
+                    f"lifecycle:{event.event_type}:{event.provenance}"
+                    f":profile={profile.name}"),
             ),),
             policy_id=policy_id,
             parent_revision=decision.revision)
-        self._pending_proposals.add(proposal_digest)
+        self._pending_proposals[proposal_digest] = None
 
-        considered = 1 if decision.acted else 0
         record = _v2.DecisionRecord(
             correlation_id=sha256_text(event.event_id),
             policy_id=policy_id,
@@ -335,7 +408,7 @@ class LifecycleAdapter:
             event_kind=step_event_kind,
             event_source=event.event_type,
             cache_state=effective_cache_state,
-            comparator="stock_action",
+            comparator=comparator,
             budget_current=(
                 event.budget_current
                 if event.budget_current is not None else 0),
@@ -344,8 +417,8 @@ class LifecycleAdapter:
                 if event.budget_target is not None
                 else self._session.policy.budget_tokens),
             candidates_considered=considered,
-            candidates_chosen=considered,
-            candidates_rejected=0,
+            candidates_chosen=chosen,
+            candidates_rejected=rejected,
             acted=decision.acted,
             adoption_status="adoption_unknown",
         )
@@ -373,6 +446,23 @@ class LifecycleAdapter:
             raise ValueError("stale generation")
         if report.proposal_digest not in self._pending_proposals:
             raise ValueError("unknown or invalidated proposal_digest")
+        plan_meta = self._pending_proposals[report.proposal_digest]
+        if plan_meta is not None:
+            # host transaction plans bind (revision, action): the report
+            # must name exactly that action at the proposal's revision,
+            # against an unchanged session, with a real bool confirmation
+            expected_revision, expected_action = plan_meta
+            sole = (report.candidate_outcomes[0]
+                    if len(report.candidate_outcomes) == 1 else None)
+            if (report.committed_revision != expected_revision
+                    or self._session.state().revision != expected_revision):
+                raise ValueError(
+                    "host plan report does not match the proposal")
+            if (sole is None
+                    or sole.candidate_id != expected_action
+                    or type(sole.host_confirmed) is not bool):
+                raise ValueError(
+                    "host plan report is malformed")
         scope = self._session.scope
         receipt = _adoption.reconcile(
             report.candidate_outcomes,
@@ -382,8 +472,146 @@ class LifecycleAdapter:
             proposal_digest=report.proposal_digest,
             cache_state_at_apply=report.cache_state_at_apply,
             config_digest=self._generation.config_digest())
-        self._pending_proposals.discard(report.proposal_digest)
+        self._pending_proposals.pop(report.proposal_digest)
         return receipt
+
+    def _plan_transactions(
+        self,
+        event: LifecycleEvent,
+        auth_context: AuthContext | None,
+        transactions: tuple[_v2.HostTransaction, ...],
+        profile: _v2.CostProfile,
+        effective_cache_state: str,
+        step_event_kind: str,
+        capacity_tokens: int | None,
+        output_reserve: int,
+    ) -> LifecycleOutcome:
+        """Opt-in host transaction planning — a proposal, never execution.
+
+        Pure read path: no ``session.step``, no restore, no blob access,
+        no state mutation beyond registering a pending proposal digest.
+        The host re-verifies eligibility, rights and feasibility before
+        acting; this branch only prices whole transactions against the
+        event's comparator and reports the cheapest feasible one.
+        """
+        if auth_context is None \
+                or self._session.check_read_auth(auth_context, "read") \
+                is not None:
+            return self._outcome(False, "security_rejected")
+        if event.committed_revision != self._session.state().revision:
+            return self._outcome(False, "stale_revision")
+
+        # cache credit only for host-observed telemetry on observed
+        # events; an invalidation event forces cold, anything else is
+        # priced as unknown — estimated cache earns no reuse
+        if event.event_type == "cache_cold_or_prefix_invalidated":
+            cache = "cold"
+        elif event.provenance != "observed":
+            cache = "unknown"
+        else:
+            cache = effective_cache_state
+
+        baseline = transactions[0]
+        comparator = _v2.comparator_for(_v2.DecisionContext(
+            step_event_kind, cache,
+            "enabled" if self._capabilities.supports_operation(
+                "stock_action") else "disabled",
+            baseline.rendered_tokens, 1))
+        if baseline.action != comparator:
+            return self._outcome(False, "infeasible_comparator")
+
+        policy = self._session.policy
+        if capacity_tokens is not None:
+            limit = min(policy.budget_tokens,
+                        capacity_tokens - output_reserve)
+        else:
+            limit = policy.budget_tokens - output_reserve
+        if baseline.rendered_tokens > limit:
+            # the host must supply a feasible forced baseline — never
+            # silently authorise a loss-making comparator
+            return self._outcome(False, "infeasible_comparator")
+
+        winner = baseline
+        best = baseline.net_cost(profile, cache)
+        for candidate in sorted(
+                transactions[1:],
+                key=lambda c: (c.action, c.content_digest)):
+            if candidate.rendered_tokens > limit:
+                # an unservable transaction is never priced or selected —
+                # no score justifies a prompt the budget cannot carry
+                continue
+            if candidate.action == "restore" \
+                    and not auth_context.permits("restore"):
+                continue
+            if candidate.action == "update" \
+                    and not auth_context.permits("commit"):
+                continue
+            cost = candidate.net_cost(profile, cache)
+            if cost < best:
+                winner, best = candidate, cost
+
+        considered = len(transactions) - 1
+        policy_id = policy.digest()[:16]
+        if winner is baseline:
+            chosen, rejected = 0, considered
+            reason_code = (
+                "keep_now" if comparator == "keep_now" else "host_fallback")
+            proposal_digest = None
+            acted = False
+            adoption_status = "applied"
+        else:
+            chosen, rejected = 1, considered - 1
+            reason_code = winner.action
+            scope = self._session.scope
+            proposal_digest = sha256_canonical({
+                "event_id": event.event_id,
+                "scope": {
+                    "session": scope.session,
+                    "tenant": scope.tenant,
+                    "branch": scope.branch,
+                },
+                "generation": self._generation.config_digest(),
+                "profile": profile.name,
+                "policy": policy.digest(),
+                "committed_revision": event.committed_revision,
+                "comparator": comparator,
+                "cache_state": cache,
+                "action": winner.action,
+                "content_digest": winner.content_digest,
+                "limit": limit,
+                "economics": asdict(winner),
+            })
+            self._pending_proposals[proposal_digest] = (
+                event.committed_revision, winner.action)
+            acted = True
+            adoption_status = "adoption_unknown"
+
+        record = _v2.DecisionRecord(
+            correlation_id=sha256_text(event.event_id),
+            policy_id=policy_id,
+            reason_code=reason_code,
+            event_kind=step_event_kind,
+            event_source=event.event_type,
+            cache_state=cache,
+            comparator=comparator,
+            budget_current=baseline.rendered_tokens,
+            budget_target=(
+                event.budget_target
+                if event.budget_target is not None else limit),
+            candidates_considered=considered,
+            candidates_chosen=chosen,
+            candidates_rejected=rejected,
+            acted=acted,
+            adoption_status=adoption_status,
+        )
+        _v2.assert_content_free(record.to_dict())
+        return LifecycleOutcome(
+            accepted=True, reason="ok",
+            generation_id=self._generation.generation_id,
+            proposal_digest=proposal_digest,
+            decision_record=record,
+            session_decision=None,
+            transaction=winner)
 
     def _outcome(
         self,
