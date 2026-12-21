@@ -30,10 +30,11 @@ from .directives import (
 # up to the LAST base64 payload line — trailing armor-shaped headers
 # (``Version:``, ``Comment:``) after it are diagnostics, not key
 # material, and stay outside the span. An armor metadata header never
-# terminates the scan on length, and an unrecognized line triggers a
-# lookup in footer positions computed once for the whole text: a footer
-# proves the block, so the span runs through it; without one the strict
-# footerless rule applies.
+# terminates the scan on length, an unrecognized line never ends it
+# either, and only an END footer carrying the same armor label proves
+# the block: the walk continues linearly until that footer, the next
+# BEGIN, or end of input, so key material after stray lines still
+# redacts while diagnostics after the last payload survive.
 # Separators are real CRLF/LF or the literal ``\n`` / ``\r\n`` escapes
 # found in JSON-encoded text.
 _PEM_BEGIN_SRC = r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----"
@@ -42,10 +43,6 @@ _PEM_SEP_SRC = r"\\r\\n|\\n|\r\n|\n"
 _PEM_BEGIN_RE = re.compile(_PEM_BEGIN_SRC)
 _PEM_END_RE = re.compile(_PEM_END_SRC)
 _PEM_SEP_RE = re.compile(_PEM_SEP_SRC)
-# A footer on its own armor line: separator + END dashes. Used to scan
-# forward past an unrecognized line — a matching footer proves the
-# block continues, so the whole span through it redacts.
-_PEM_FOOTER_RE = re.compile(r"(?:" + _PEM_SEP_SRC + r")" + _PEM_END_SRC)
 _PEM_HEAD_RE = re.compile(
     r"[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash"
     r"|MessageID):[^\r\n\\]*")
@@ -54,86 +51,135 @@ _PEM_PAYLOAD_CHARS = frozenset(
 _PEM_BEGIN_LITERAL = "-----BEGIN "
 
 
-def _pem_line_kind(text: str, pos: int) -> tuple[str, int]:
+def _pem_line_kind(text: str, pos: int, label: str,
+                   limit: int | None = None) -> tuple[str, int]:
     """Classify the armor line starting at ``pos`` (just past a
     separator); ``end`` is the offset of the next separator or
-    end-of-text. ``other`` lines are not armor; the caller decides
-    whether a later END footer still proves the block."""
+    end-of-text. ``end`` is returned only for an END footer whose armor
+    label matches the block's ``label`` — a wrong-label footer is just
+    another unrecognized line and never proves the block. ``limit``
+    bounds the line: content at or past it (the containing JSON
+    string's closing quote) behaves as end-of-text, so a payload line
+    that runs into the quote still counts as payload."""
+    bound = len(text) if limit is None else limit
     m = _PEM_END_RE.match(text, pos)
-    if m is not None:
+    if m is not None and m.group(1) == label:
         return "end", m.end()
     i = pos
-    while i < len(text) and text[i] in " \t":
+    while i < bound and text[i] in " \t":
         i += 1
-    if i < len(text) and text[i] != "-":
+    if i < bound and text[i] != "-":
         j = i
-        while j < len(text) and text[j] in _PEM_PAYLOAD_CHARS:
+        while j < bound and text[j] in _PEM_PAYLOAD_CHARS:
             j += 1
         if j > i:
             k = j
-            while k < len(text) and text[k] in " \t":
+            while k < bound and text[k] in " \t":
                 k += 1
-            if k >= len(text) or _PEM_SEP_RE.match(text, k) is not None:
+            if k >= bound or _PEM_SEP_RE.match(text, k) is not None:
                 return "payload", k
     m = _PEM_HEAD_RE.match(text, pos)
     if m is not None:
         k = m.end()
-        if k >= len(text) or _PEM_SEP_RE.match(text, k) is not None:
+        if k >= bound or _PEM_SEP_RE.match(text, k) is not None:
             return "head", k
-    if i >= len(text) or _PEM_SEP_RE.match(text, i) is not None:
+    if i >= bound or _PEM_SEP_RE.match(text, i) is not None:
         return "blank", i
-    return "other", pos
+    nxt = _PEM_SEP_RE.search(text, pos)
+    return "other", nxt.start() if nxt is not None else len(text)
+
+
+def _unescaped_quote_positions(text: str) -> list[int]:
+    """Offsets of every ``"`` not escaped by an odd backslash run —
+    the string delimiters of JSON-encoded content."""
+    out: list[int] = []
+    backslashes = 0
+    for i, ch in enumerate(text):
+        if ch == "\\":
+            backslashes += 1
+        elif ch == '"':
+            if backslashes % 2 == 0:
+                out.append(i)
+            backslashes = 0
+        else:
+            backslashes = 0
+    return out
+
+
+def _json_string_open(quotes: list[int], text: str, pos: int) -> int | None:
+    """Index into ``quotes`` of the opener of the JSON string whose
+    content contains ``pos``, or ``None`` when membership cannot be
+    proven. The nearest unescaped quote before ``pos`` is the opener
+    only when it sits in value position (after ``:``, ``,``, ``[`` or
+    ``{``, or at text start); a closer or plain-text quote proves
+    nothing."""
+    i = bisect.bisect_left(quotes, pos) - 1
+    if i < 0:
+        return None
+    q = quotes[i]
+    k = q - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    if k < 0 or text[k] in ":,[{":
+        return i
+    return None
+
+
+def _armor_region_bound(text: str, quotes: list[int], begin: re.Match[str]) -> int:
+    """Offset bounding one armor block's line walk.
+
+    When the BEGIN marker sits inside a JSON string, the walk must not
+    cross that string's closing quote — payload-looking words in later
+    sibling fields are not this block's key material, and a span that
+    crosses the quote would corrupt the record. When membership cannot
+    be proven, the walk still may not cross a quote that structurally
+    closes a JSON string; plain text without such a delimiter scans to
+    end of input as before.
+    """
+    opener = _json_string_open(quotes, text, begin.start())
+    if opener is not None:
+        close = opener + 1
+        return quotes[close] if close < len(quotes) else len(text)
+    j = bisect.bisect_right(quotes, begin.end())
+    while j < len(quotes):
+        q = quotes[j]
+        k = q + 1
+        while k < len(text) and text[k] in " \t":
+            k += 1
+        if k >= len(text) or text[k] in ",:}]":
+            return q
+        j += 1
+    return len(text)
 
 
 def _pem_block_spans(text: str) -> list[tuple[int, int]]:
     """``[start, end)`` spans of PEM/PGP private-key armor blocks.
 
-    A block runs from ``-----BEGIN ... PRIVATE KEY-----`` through the
-    matching ``-----END`` footer when one follows the armor lines, else
-    through the last armor payload line only.
+    A block runs from ``-----BEGIN ... PRIVATE KEY-----``; the walk
+    continues linearly until the END footer carrying the same armor
+    label, the next BEGIN, the containing JSON string's closing quote,
+    or end of input, tracking the last payload line. A matching footer
+    proves the block and the span redacts through it; without one the
+    span ends at the last payload line — payload after an unrecognized
+    line still redacts, while diagnostics after the last payload
+    survive. Block walks cover disjoint line ranges, so the whole scan
+    stays linear.
     """
     spans: list[tuple[int, int]] = []
     pos = 0
     if _PEM_BEGIN_LITERAL not in text:
         return spans
-    # END-footer proof positions and BEGIN positions for the whole text,
-    # computed once: rescanning the remaining tail per malformed BEGIN made
-    # footerless input carrying many BEGINs quadratic. A footer only proves
-    # a block when its armor label matches the BEGIN's and no other BEGIN
-    # stands between them — a footer past the next BEGIN belongs to that
-    # block, not this one.
-    footer_starts: list[int] = []
-    footer_ends: list[int] = []
-    footer_labels: list[str] = []
-    for footer in _PEM_FOOTER_RE.finditer(text):
-        footer_starts.append(footer.start())
-        footer_ends.append(footer.end())
-        footer_labels.append(footer.group(1))
-    begin_starts: list[int] = [m.start() for m in _PEM_BEGIN_RE.finditer(text)]
-    # Payload line ends for the whole text, computed once: when no footer
-    # proves a block, the footerless span still ends at the LAST payload
-    # line — which may sit after an unrecognized armor line — so the
-    # per-block lookup bisects this list instead of rescanning the tail.
-    payload_ends: list[int] = []
-    scan = 0
-    while True:
-        sep = _PEM_SEP_RE.search(text, scan)
-        if sep is None:
-            break
-        kind, end = _pem_line_kind(text, sep.end())
-        if kind == "payload":
-            payload_ends.append(end)
-        if end > sep.end():
-            scan = end
-        else:
-            nxt = _PEM_SEP_RE.search(text, sep.end())
-            if nxt is None:
-                break
-            scan = nxt.start()
+    quotes: list[int] | None = None
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
             return spans
+        label = begin.group(1)
+        bound = len(text)
+        if '"' in text:
+            if quotes is None:
+                quotes = _unescaped_quote_positions(text)
+            bound = _armor_region_bound(text, quotes, begin)
         cursor = begin.end()
         last_payload = None
         footer_end = None
@@ -141,41 +187,14 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
             sep = _PEM_SEP_RE.match(text, cursor)
             if sep is None:
                 break
-            kind, end = _pem_line_kind(text, sep.end())
+            line_start = sep.end()
+            if line_start >= bound:
+                break
+            kind, end = _pem_line_kind(text, line_start, label, bound)
             if kind == "end":
                 footer_end = end
                 break
-            if kind == "other":
-                if _PEM_BEGIN_RE.match(text, sep.end()) is not None:
-                    break
-                # An unrecognized line does not prove the block ended: the
-                # first END footer at or after it that matches this block's
-                # armor label — and sits before the next BEGIN — proves the
-                # block and the span redacts through it.
-                i = bisect.bisect_left(footer_starts, sep.end())
-                j = bisect.bisect_left(begin_starts, sep.end())
-                bound = begin_starts[j] if j < len(begin_starts) else len(text) + 1
-                while i < len(footer_starts) and footer_starts[i] < bound:
-                    if footer_labels[i] == begin.group(1):
-                        footer_end = footer_ends[i]
-                        break
-                    i += 1
-                if footer_end is not None:
-                    break
-                # No footer proves the block: it is footerless, but its
-                # span still runs to the LAST payload line — payload after
-                # this unrecognized line is key material too. The region
-                # ends at the next BEGIN or the next END footer of any
-                # label (a mismatched footer terminates armor without
-                # proving the block, so it stays outside the span).
-                k = bisect.bisect_left(begin_starts, sep.end())
-                region = begin_starts[k] if k < len(begin_starts) else len(text) + 1
-                f = bisect.bisect_left(footer_starts, sep.end())
-                if f < len(footer_starts):
-                    region = min(region, footer_starts[f])
-                p = bisect.bisect_right(payload_ends, region)
-                if p > 0 and payload_ends[p - 1] > begin.end():
-                    last_payload = payload_ends[p - 1]
+            if kind == "other" and _PEM_BEGIN_RE.match(text, line_start) is not None:
                 break
             if kind == "payload":
                 last_payload = end
@@ -189,6 +208,55 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
         else:
             spans.append((begin.start(), begin.end()))
             pos = begin.end()
+
+
+# An overlong ``Cookie:``/``Set-Cookie:`` header is redacted by span, not
+# by a regex alternative: only a Python-side check can prove whether the
+# header sits inside a JSON string, which decides where the value ends.
+# ``_cookie_block_spans`` measures the header body (everything after the
+# colon, escapes included, up to the string's closing quote or end of
+# line): inside a proven JSON string the span stops at that quote so
+# sibling fields survive untouched; anywhere else the whole physical
+# line collapses, so quote/comma/quote punctuation in plain text can
+# never fake a record boundary and leave later cookie material visible.
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:set-cookie|cookie)[ \t]*:")
+_COOKIE_OVERLONG = 2048
+
+
+def _cookie_block_spans(text: str) -> list[tuple[int, int]]:
+    """``[start, end)`` spans of overlong cookie headers.
+
+    Inside a proven JSON string the span ends at the string's closing
+    quote (exclusive); the header value must itself reach the 2,048-char
+    floor. Outside JSON — or when membership cannot be proven — the
+    span runs to end of line and the whole header collapses.
+    """
+    spans: list[tuple[int, int]] = []
+    quotes: list[int] | None = None
+    has_quote = '"' in text
+    covered = -1
+    for m in _COOKIE_HEADER_RE.finditer(text):
+        if m.start() < covered:
+            continue
+        body_start = m.end()
+        if quotes is None:
+            quotes = _unescaped_quote_positions(text) if has_quote else []
+        opener = _json_string_open(quotes, text, m.start())
+        if opener is not None:
+            close = opener + 1
+            end = quotes[close] if close < len(quotes) else len(text)
+            if end - body_start >= _COOKIE_OVERLONG:
+                spans.append((m.start(), end))
+                covered = end
+            continue
+        nl = text.find("\n", body_start)
+        cr = text.find("\r", body_start)
+        ends = [e for e in (nl, cr) if e != -1]
+        eol = min(ends) if ends else len(text)
+        if eol - body_start >= _COOKIE_OVERLONG:
+            spans.append((m.start(), eol))
+            covered = eol
+    return spans
 
 
 # Detection parity anchor: the BEGIN header alone still trips the secret
@@ -322,25 +390,16 @@ _SECRETS_EXTRA_RE = re.compile(
     r"(?:\\[^\r\n]|[^:\\\s]){1,256}:(?:\\[^\r\n]|[^:\\\s]){1,256}:"
     r"(?:\\[^\r\n]|[^:\\\r\n]){1,1024}\r?$)"
     # ``Cookie:`` / ``Set-Cookie:`` headers carrying a session-class credential.
-    # An overlong header is redacted WHOLE in plain text: the bounded scan
-    # below reaches at most ~2,048 chars in, so a sensitive pair deeper in
-    # the header would survive — the whole line is the conservative collapse.
-    # Inside a JSON string the header ends at the string's closing quote:
-    # the first alternative stops there (``\\"`` escapes stay inside the
-    # value) but only fires when a real record boundary follows — a comma
-    # then a quoted member (key or array element) trailed by ``:`` ``,``
-    # ``}`` or ``]``, or a direct ``}``/``]`` close — so sibling fields
-    # survive while plain-text quote punctuation cannot fake the boundary.
-    # The body consumes the post-colon whitespace itself: a separate
-    # ``[ \t]*`` there overlaps it and makes padded plain-text headers
-    # retry every split point. The bounded alternative must come last or
-    # it would win and leave the tail (and its secrets) behind.
-    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:(?:[^\"\\\r\n]|\\[^\r\n]){2048,})"
-    r"(?=\"(?:[ \t]*,[ \t]*\"[^\"\\]{0,512}\"[ \t]*[:,}\]]|[ \t]*[}\]]))"
-    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{2048,})"
-    # The bounded greedy scan reaches the LAST sensitive ``name=value`` in the
-    # header so every credential cookie is inside the match; benign cookies
-    # (``theme=dark``) never satisfy the name list or the 16-char value floor.
+    # An overlong header is redacted by ``_cookie_block_spans`` — a span
+    # pass, not a regex alternative: only a Python-side check can prove
+    # whether the header sits inside a JSON string, which decides where
+    # the value ends. A lookahead cannot: quote/comma/quote punctuation
+    # in plain text fakes a record boundary, and real siblings longer
+    # than any fixed cap or carrying escapes would fail it. The bounded
+    # greedy scan below reaches the LAST sensitive ``name=value`` in the
+    # header so every credential cookie is inside the match; benign
+    # cookies (``theme=dark``) never satisfy the name list or the
+    # 16-char value floor.
     r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{0,2048}"
     r"\b(?:session|sessid|sessionid|session[_-]id|sid|token|auth|jwt|csrf"
     r"|connect\.sid|access[_-]?token|id[_-]?token|refresh[_-]?token)"
@@ -364,12 +423,22 @@ _SECRET_FOLDED_LITERALS = (
 )
 
 
+# Detection hint for the span-redacted overlong cookie: a physical line
+# whose post-colon body reaches the floor. Deliberately a superset of
+# ``_cookie_block_spans`` (a long JSON line can hold a short cookie
+# value): the screen flags suspicious, the span pass decides precisely.
+_COOKIE_OVERLONG_HINT_RE = re.compile(
+    r"(?i)\b(?:set-cookie|cookie)[ \t]*:[^\r\n]{2048,}")
+
+
 def _secret_scan(text: str) -> bool:
     if text.isascii() and not any(lit in text for lit in _SECRET_LITERALS):
         folded = text.lower()
         if not any(lit in folded for lit in _SECRET_FOLDED_LITERALS) and _PGPASS_HINT_RE.search(text) is None:
             return False
-    return _SECRETS_RE.search(text) is not None or _SECRETS_EXTRA_RE.search(text) is not None
+    return (_SECRETS_RE.search(text) is not None
+            or _SECRETS_EXTRA_RE.search(text) is not None
+            or _COOKIE_OVERLONG_HINT_RE.search(text) is not None)
 
 
 def _secret_line_hit(text: str) -> bool:

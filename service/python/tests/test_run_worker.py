@@ -181,6 +181,13 @@ class TestSecretScanHardening(unittest.TestCase):
         self.assertTrue(worker._has_secret(line))
         self.assertTrue(worker._contains_secret_deep(line, 0))
 
+    def test_identity_advertises_screen_version(self):
+        worker = make_worker(
+            _engine_version="eng", _bundle_digest="bd",
+            _python_version="3", _unidata_version="u")
+        identity = worker._identity()
+        self.assertEqual(identity["screen_version"], run_worker._SCREEN_VERSION)
+
     def test_benign_author_assignment_is_not_a_secret(self):
         worker = make_worker()
         # Regression: ``auth`` inside ``author`` used to trip the key
@@ -196,6 +203,12 @@ class TestSecretScanHardening(unittest.TestCase):
         self.assertTrue(worker._has_secret("OAUTH_TOKEN=abcdef123456"))
         self.assertTrue(worker._has_secret("AUTHORIZATION=Ab3xY9kLm"))
         self.assertTrue(worker._has_secret("AUTHENTICATION=tok12345"))
+        # ``authenticated`` names a status, not a credential: the
+        # component matcher must not read ``auth`` inside it.
+        for line in ("AUTHENTICATED=false", "authenticated=true",
+                     "authority=bob", "authorize=yes"):
+            self.assertFalse(worker._has_secret(line))
+            self.assertEqual(worker._redact_value(line), line)
 
 
 class TestVerifyPrepareHardening(unittest.TestCase):

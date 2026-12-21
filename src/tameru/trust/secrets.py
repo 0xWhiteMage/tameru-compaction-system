@@ -25,6 +25,7 @@ from ..analysis.secrets import (
     _SECRET_NOT_CODE as _SECRET_NOT_CODE,
     _SECRETS_EXTRA_RE as _SECRETS_EXTRA_RE,
     _SECRETS_RE as _SECRETS_RE,
+    _cookie_block_spans as _cookie_block_spans,
     _pem_block_spans as _pem_block_spans,
     _secret_line_hit as _secret_line_hit,
     _secret_scan as _secret_scan,
@@ -83,13 +84,8 @@ def _redact_screen_only_lines(text: str, *, scan_open: bool) -> str:
     return text if out is None else "".join(out)
 
 
-def _pem_blocks_redacted(text: str) -> str:
-    """Replace every ``_pem_block_spans`` armor block with the marker.
-
-    Runs before the regex passes: the scanner owns PEM/PGP private-key
-    armor end-to-end (any size, footerless strictness included), so the
-    value patterns never see a half-redacted block."""
-    spans = _pem_block_spans(text)
+def _span_blocks_redacted(text: str, spans_of) -> str:
+    spans = spans_of(text)
     if not spans:
         return text
     out: list[str] = []
@@ -102,6 +98,25 @@ def _pem_blocks_redacted(text: str) -> str:
     return "".join(out)
 
 
+def _pem_blocks_redacted(text: str) -> str:
+    """Replace every ``_pem_block_spans`` armor block with the marker.
+
+    Runs before the regex passes: the scanner owns PEM/PGP private-key
+    armor end-to-end (any size, footerless strictness included), so the
+    value patterns never see a half-redacted block."""
+    return _span_blocks_redacted(text, _pem_block_spans)
+
+
+def _cookie_blocks_redacted(text: str) -> str:
+    """Replace every ``_cookie_block_spans`` overlong header with the marker.
+
+    Runs before the regex passes for the same reason as the armor
+    scanner: the span pass alone knows whether the header sits inside a
+    JSON string, so the value patterns never see — or misjudge — an
+    overlong header."""
+    return _span_blocks_redacted(text, _cookie_block_spans)
+
+
 def redact_secrets_in(text: str) -> str:
     """Replace every match of the engine's own secret patterns with ``[tameru:redacted]``.
 
@@ -111,6 +126,7 @@ def redact_secrets_in(text: str) -> str:
     ``_secret_line_hit``: NFKC-obfuscated secrets and ``.env``-sensitive
     assignments the value regexes cannot see are still redacted."""
     text = _pem_blocks_redacted(text)
+    text = _cookie_blocks_redacted(text)
     scan_open = _secret_scan(text)
     for _ in range(_REDACT_PASSES):
         if not scan_open:

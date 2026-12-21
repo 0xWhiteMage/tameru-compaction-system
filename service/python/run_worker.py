@@ -48,6 +48,13 @@ SESSION_OPS = frozenset({
 # on replay).
 _REPLAYABLE_OPS = frozenset({"ingest", "step", "import_manifest"})
 
+# Version of the credential screen applied to replayable request fields
+# before the engine sees them. Every durable op records the writer's
+# screen version; rehydration refuses ops written under a different
+# screen because replay re-screens the stored frame and could never
+# reproduce the recorded digest. Bump when redaction output changes.
+_SCREEN_VERSION = 1
+
 # The exact top-level fields `ContextSession` itself redacts before
 # writing — the ONLY places `_redact_value` may differ from the live
 # request. Every other string is screened fail-closed instead, so live
@@ -426,6 +433,7 @@ class Worker:
                     # (the frame must fit the 2 MiB v4 cap on replay);
                     # lone surrogates stay escaped.
                     reply["_replay_frame"] = _encode_replay_frame(replay_obj)
+                    reply["_screen_version"] = _SCREEN_VERSION
             else:
                 handler = {
                     "hello": self._hello,
@@ -460,6 +468,7 @@ class Worker:
         return {
             "engine_version": self._engine_version,
             "bundle_digest": self._bundle_digest,
+            "screen_version": _SCREEN_VERSION,
             "python_version": self._python_version,
             "unidata_version": self._unidata_version,
             "protocol": PROTOCOL_V4,

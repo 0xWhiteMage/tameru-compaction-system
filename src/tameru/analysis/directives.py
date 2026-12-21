@@ -250,12 +250,17 @@ _LINE_CAP = 400  # test-runner structure lines are short; a longer line is data
 _ENV_LINE_RE = re.compile(r"^(?:export |declare -x )?([A-Za-z_][A-Za-z0-9_.]*)=(.*)$")
 
 
-# ``auth`` must not match inside ``author``/``authority``: those name no
-# credential. ``authorization`` and ``authentication`` are credential keys
-# despite sharing the prefix, so ``or`` is excluded only when it does NOT
-# continue into ``ization`` — ``AUTH``, ``AUTH_TOKEN``, ``OAUTH`` and the
-# NFKC/fullwidth coverage still match.
-_ENV_SECRET_KEY_RE = re.compile(r"(?i)password|passwd|secret|token|api_?key|access_?key|private_?key|credential|auth(?!or(?!ization))")
+# Credential names match whole key COMPONENTS, not substrings: ``author``,
+# ``authority`` and ``authorize`` name no credential, while ``AUTH``,
+# ``OAUTH``, ``AUTH_TOKEN``, ``AUTHORIZATION`` and ``AUTHENTICATION`` do.
+# A component boundary is any non-letter, so digits and ``_``/``.`` also
+# delimit (``PASSWORD2``, ``DB.TOKEN`` stay sensitive); a letter on either
+# side means the word is part of a longer name (``TOKENIZE``,
+# ``PASSWORDLESS`` stay benign). The NFKC/fullwidth coverage is unchanged.
+_ENV_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(?:password|passwd|secret|token|auth|oauth|"
+    r"authorization|authentication|api_?key|access_?key|private_?key|credential)"
+    r"(?:[^a-z]|$)")
 
 
 _ENV_LOGFMT_TAIL_RE = re.compile(r"\s[A-Za-z_][\w.]*=")

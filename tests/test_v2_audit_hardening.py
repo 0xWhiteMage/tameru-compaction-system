@@ -890,10 +890,56 @@ def test_pem_payload_after_unrecognized_line_footerless_redacts() -> None:
     assert "trailing diagnostic kept" in out
 
 
-def test_pem_payload_after_proven_footer_boundary_survives() -> None:
-    """The footerless region ends at the next END footer of any label:
-    base64-looking text AFTER a mismatched footer is outside the block
-    and survives."""
+def test_pem_direct_wrong_label_footer_does_not_close_block() -> None:
+    """An END footer for a different armor label on the very next line
+    is just another unrecognized line: it neither proves the block nor
+    ends the payload scan, and payload after it still redacts."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "-----END EC PRIVATE KEY-----\n"
+            "QUJDsecondpayload==\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "QUJDsecondpayload" not in out
+    assert "kept diagnostics" in out
+
+
+def test_pem_footerless_span_stays_inside_json_string() -> None:
+    """Truncated armor inside a JSON string must not let the footerless
+    span cross the string's closing quote: base64-looking words in a
+    later sibling field are not this block's payload, the record still
+    parses, and the sibling value is unchanged."""
+    sibling = "note\nSIBLINGPAYLOADLOOKSBASE64=="
+    record = {"a": "-----BEGIN PRIVATE KEY-----\nQUJDpayload==",
+              "b": sibling, "c": 7}
+    line = json.dumps(record, separators=(",", ":"))
+    out = redact_secrets_in(line)
+    parsed = json.loads(out)
+    assert parsed["b"] == sibling
+    assert parsed["c"] == 7
+    assert "QUJDpayload" not in out
+    assert "SIBLINGPAYLOADLOOKSBASE64" in out
+
+
+def test_pem_footerless_json_payload_before_quote_still_redacts() -> None:
+    """The last payload line may run into the string's closing quote —
+    it still counts as payload, so the span ends at the quote and the
+    record keeps its structure."""
+    record = {"a": "-----BEGIN PRIVATE KEY-----\nQUJDpayload==",
+              "b": "clean"}
+    line = json.dumps(record, separators=(",", ":"))
+    out = redact_secrets_in(line)
+    parsed = json.loads(out)
+    assert parsed["b"] == "clean"
+    assert "QUJDpayload" not in out
+
+
+def test_pem_payload_after_wrong_label_footer_redacts() -> None:
+    """A wrong-label END footer never proves or bounds the block: the
+    walk continues linearly, so base64-looking key material after it is
+    still redacted through the last payload line. Diagnostics after
+    that payload survive."""
     text = ("-----BEGIN RSA PRIVATE KEY-----\n"
             "QUJDfirstpayload==\n"
             "odd line inside armor\n"
@@ -902,38 +948,37 @@ def test_pem_payload_after_proven_footer_boundary_survives() -> None:
             "kept diagnostics")
     out = redact_secrets_in(text)
     assert "QUJDfirstpayload" not in out
-    assert "END EC PRIVATE KEY" in out
-    assert "QUJDafterfooter" in out
+    assert "QUJDafterfooter" not in out
     assert "kept diagnostics" in out
 
 
-def test_pem_many_footerless_malformed_begins_share_one_footer_scan(
+def test_pem_many_footerless_malformed_begins_share_one_line_scan(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Many malformed BEGIN blocks in footerless input must not each
-    rescan the tail for an END footer — that was quadratic. Footer
-    positions are computed once and bisected per block."""
+    """Many malformed BEGIN blocks in footerless input must not rescan
+    shared suffixes — that was quadratic. The linear walk visits each
+    armor line at most once across all blocks, so line classifications
+    stay bounded by the input's line count."""
     from tameru.analysis import secrets as analysis_secrets
 
-    real_footer_re = analysis_secrets._PEM_FOOTER_RE
-    calls: list[str] = []
+    real_kind = analysis_secrets._pem_line_kind
+    calls = 0
 
-    class _FooterProbe:
-        def search(self, text: str, pos: int = 0):
-            calls.append("search")
-            return real_footer_re.search(text, pos)
+    def _counting_kind(text, pos, label, limit=None):
+        nonlocal calls
+        calls += 1
+        return real_kind(text, pos, label, limit)
 
-        def finditer(self, text: str, *args, **kwargs):
-            calls.append("finditer")
-            return real_footer_re.finditer(text, *args, **kwargs)
-
-    monkeypatch.setattr(analysis_secrets, "_PEM_FOOTER_RE", _FooterProbe())
+    monkeypatch.setattr(analysis_secrets, "_pem_line_kind", _counting_kind)
 
     block = ("-----BEGIN PRIVATE KEY-----\n"
              "MIIEowIBAAKCAQEA7fakebase64body==\n"
              "!!! not armor, no footer anywhere !!!\n")
-    out = redact_secrets_in(block * 40 + "trailing diagnostic kept")
-    assert calls.count("search") == 0
-    assert calls.count("finditer") <= 1
+    text = block * 40 + "trailing diagnostic kept"
+    line_count = text.count("\n") + 1
+    out = redact_secrets_in(text)
+    # 40 blocks × 2 armor lines + the final block's diagnostic tail —
+    # every line classified once, never rescanned per BEGIN.
+    assert calls <= line_count
     assert "fakebase64body" not in out
     assert out.count("!!! not armor, no footer anywhere !!!") == 40
     assert "trailing diagnostic kept" in out
@@ -1000,12 +1045,68 @@ def test_cookie_overlong_plain_text_fake_member_is_not_a_json_boundary() -> None
 
 def test_cookie_overlong_padded_header_collapses_without_backtracking() -> None:
     """A header padded with thousands of spaces after the colon must still
-    collapse whole and fast: the body pattern owns the whitespace, so the
-    regex cannot retry every space split (that was quadratic)."""
+    collapse whole and fast: the span pass measures the physical line
+    directly, so no regex ever retries whitespace splits."""
     text = "Cookie: " + " " * 40_000 + "theme=dark"
     out = redact_secrets_in(text)
     assert "theme=dark" not in out
     assert "tameru:redacted" in out
+
+
+def test_cookie_overlong_plain_text_fake_member_with_colon_collapses() -> None:
+    """Plain-text ``", "name=value":`` punctuation — quote, comma, quoted
+    member AND a trailing colon — is the exact shape a JSON-boundary
+    lookahead cannot tell from a real record edge. Membership is not
+    proven, so the whole line collapses and the later session cookie
+    cannot survive."""
+    prefix = "a=1; " * 500
+    text = (f'Cookie: {prefix}", "sessionid=abcdef1234567890xyz": tail')
+    out = redact_secrets_in(text)
+    assert "abcdef1234567890xyz" not in out
+    assert "sessionid" not in out
+    assert "tail" not in out
+
+
+def test_cookie_overlong_json_escaped_and_long_siblings_survive() -> None:
+    """Valid JSON siblings are preserved regardless of key escapes or
+    length: the span ends at the containing string's closing quote, so
+    no fixed member cap or escape handling can reject the boundary and
+    let the plain-text fallback corrupt the record."""
+    prefix = "theme=dark; " * 200
+    long_key = "k" * 600
+    record = {
+        "msg": f"Cookie: {prefix}sessionid=abcdef1234567890xyz",
+        "trace_id": "t-1",
+        "nested": {"ke\"y": ["a", "b"], long_key: "v" * 900},
+    }
+    line = json.dumps(record, separators=(",", ":"))
+    out = redact_secrets_in(line)
+    parsed = json.loads(out)
+    assert parsed["trace_id"] == "t-1"
+    assert parsed["nested"][long_key] == "v" * 900
+    assert parsed["nested"]['ke"y'] == ["a", "b"]
+    assert "abcdef1234567890xyz" not in out
+    assert "theme=dark" not in out
+
+
+def test_cookie_overlong_ndjson_round_trip() -> None:
+    """Every record of an NDJSON stream keeps parsing after redaction:
+    each overlong header stops at its own string's closing quote."""
+    prefix = "theme=dark; " * 200
+    rows = [
+        {"msg": f"Cookie: {prefix}sessionid=aaaa1111bbbb2222",
+         "trace_id": "t-1", "status": 200},
+        {"msg": "plain line", "trace_id": "t-2", "status": 404},
+        {"msg": f"Set-Cookie: {prefix}token=cccc3333dddd4444; Path=/",
+         "trace_id": "t-3", "status": 302},
+    ]
+    text = "\n".join(json.dumps(r, separators=(",", ":")) for r in rows)
+    out = redact_secrets_in(text)
+    parsed = [json.loads(line) for line in out.splitlines()]
+    assert [r["trace_id"] for r in parsed] == ["t-1", "t-2", "t-3"]
+    assert [r["status"] for r in parsed] == [200, 404, 302]
+    for gone in ("aaaa1111bbbb2222", "cccc3333dddd4444", "theme=dark"):
+        assert gone not in out
 
 
 def test_env_author_key_is_not_secret_material() -> None:
@@ -1024,8 +1125,11 @@ def test_env_authorization_family_keys_are_secret_material() -> None:
         out = redact_secrets_in(line)
         assert "Ab3xY9kLm" not in out and "short1" not in out
         assert "tok12345" not in out and out.endswith("[tameru:redacted]")
-    # ``author``-family words still name no credential.
-    for line in ("author=alice", "authority=bob", "authorize=yes"):
+    # ``author``-family words still name no credential — including
+    # ``authenticated``, a boolean status that shares the ``auth``
+    # prefix without naming one.
+    for line in ("author=alice", "authority=bob", "authorize=yes",
+                 "AUTHENTICATED=false", "authenticated=true"):
         assert redact_secrets_in(line) == line
 
 
