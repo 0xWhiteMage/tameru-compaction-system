@@ -1022,6 +1022,74 @@ def test_pem_many_footerless_malformed_begins_share_one_line_scan(
     assert "trailing diagnostic kept" in out
 
 
+def test_pem_many_begins_with_nonstructural_quotes_stay_linear(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many malformed BEGIN blocks plus hundreds of non-JSON quotes must
+    not regress to per-block quote-suffix scans: unproven membership
+    fails closed to end-of-input, membership lookup bisects the quote
+    list (O(log n) element visits per BEGIN), and each armor line is
+    still classified at most once."""
+    from tameru.analysis import secrets as analysis_secrets
+
+    class _CountingQuotes:
+        """Sequence wrapper counting element visits — a per-BEGIN suffix
+        scan would show up as O(blocks × quotes) accesses."""
+
+        def __init__(self, items):
+            self.items = list(items)
+            self.accesses = 0
+
+        def __len__(self):
+            self.accesses += 1
+            return len(self.items)
+
+        def __getitem__(self, i):
+            self.accesses += 1
+            return self.items[i]
+
+    real_quotes = analysis_secrets._unescaped_quote_positions
+    built: list[_CountingQuotes] = []
+
+    def _counting_quotes(text):
+        wrapped = _CountingQuotes(real_quotes(text))
+        built.append(wrapped)
+        return wrapped
+
+    real_kind = analysis_secrets._pem_line_kind
+    kind_calls = 0
+
+    def _counting_kind(text, pos, label, limit=None):
+        nonlocal kind_calls
+        kind_calls += 1
+        return real_kind(text, pos, label, limit)
+
+    monkeypatch.setattr(analysis_secrets, "_unescaped_quote_positions",
+                        _counting_quotes)
+    monkeypatch.setattr(analysis_secrets, "_pem_line_kind", _counting_kind)
+
+    # Each diagnostic line carries 60 empty-string quote pairs plus
+    # JSON-looking punctuation — none of it is structural, so every
+    # BEGIN's membership stays unproven and the walk must not bound on it.
+    diag = 'noise ' + '""' * 60 + ' , : } ] tail'
+    block = ("-----BEGIN PRIVATE KEY-----\n"
+             "MIIEowIBAAKCAQEA7fakebase64body==\n"
+             + diag + "\n")
+    blocks = 40
+    text = block * blocks + "trailing diagnostic kept"
+    line_count = text.count("\n") + 1
+    out = redact_secrets_in(text)
+    # The quote list is built once for the PEM pass; membership lookups
+    # bisect it, so element visits stay ~blocks × log(quotes) — a
+    # suffix scan per BEGIN would cost ~blocks × quotes.
+    assert len(built) <= 2
+    total_accesses = sum(b.accesses for b in built)
+    assert total_accesses <= blocks * 30
+    assert kind_calls <= line_count
+    assert "fakebase64body" not in out
+    assert out.count(diag) == blocks
+    assert "trailing diagnostic kept" in out
+
+
 def test_cookie_overlong_header_redacts_whole_line() -> None:
     """A sensitive cookie beyond the 2,048-char scan window must not
     survive: an overlong header collapses to the marker whole."""
@@ -1145,6 +1213,39 @@ def test_cookie_overlong_ndjson_round_trip() -> None:
     assert [r["status"] for r in parsed] == [200, 404, 302]
     for gone in ("aaaa1111bbbb2222", "cccc3333dddd4444", "theme=dark"):
         assert gone not in out
+
+
+def test_cookie_overlong_pretty_json_round_trips() -> None:
+    """Pretty-printed JSON puts newlines and indentation before string
+    openers — all valid JSON whitespace. Membership must still be proven
+    so the span ends at the string's own closing quote and the whole
+    document keeps parsing with following elements intact."""
+    prefix = "theme=dark; " * 200
+    cookie = f"Cookie: {prefix}sessionid=abcdef1234567890xyz"
+
+    # Array form: element strings sit on their own indented lines.
+    array_doc = json.dumps(["pre", cookie, "post", {"k": "v"}], indent=2)
+    for text in (array_doc, array_doc.replace("\n", "\r\n")):
+        out = redact_secrets_in(text)
+        parsed = json.loads(out)
+        assert parsed[0] == "pre"
+        assert parsed[1] == "[tameru:redacted]"
+        assert parsed[2] == "post"
+        assert parsed[3] == {"k": "v"}
+        assert "abcdef1234567890xyz" not in out
+        assert "theme=dark" not in out
+
+    # Object form: the value string follows ``"key":`` plus whitespace.
+    obj_doc = json.dumps(
+        {"msg": cookie, "trace_id": "t-9", "nested": {"a": [1, 2]}},
+        indent=2)
+    out = redact_secrets_in(obj_doc)
+    parsed = json.loads(out)
+    assert parsed["msg"] == "[tameru:redacted]"
+    assert parsed["trace_id"] == "t-9"
+    assert parsed["nested"] == {"a": [1, 2]}
+    assert "abcdef1234567890xyz" not in out
+    assert "theme=dark" not in out
 
 
 def test_env_author_key_is_not_secret_material() -> None:
