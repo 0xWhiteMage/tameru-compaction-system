@@ -110,6 +110,26 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
         footer_ends.append(footer.end())
         footer_labels.append(footer.group(1))
     begin_starts: list[int] = [m.start() for m in _PEM_BEGIN_RE.finditer(text)]
+    # Payload line ends for the whole text, computed once: when no footer
+    # proves a block, the footerless span still ends at the LAST payload
+    # line — which may sit after an unrecognized armor line — so the
+    # per-block lookup bisects this list instead of rescanning the tail.
+    payload_ends: list[int] = []
+    scan = 0
+    while True:
+        sep = _PEM_SEP_RE.search(text, scan)
+        if sep is None:
+            break
+        kind, end = _pem_line_kind(text, sep.end())
+        if kind == "payload":
+            payload_ends.append(end)
+        if end > sep.end():
+            scan = end
+        else:
+            nxt = _PEM_SEP_RE.search(text, sep.end())
+            if nxt is None:
+                break
+            scan = nxt.start()
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
@@ -126,13 +146,12 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
                 footer_end = end
                 break
             if kind == "other":
+                if _PEM_BEGIN_RE.match(text, sep.end()) is not None:
+                    break
                 # An unrecognized line does not prove the block ended: the
                 # first END footer at or after it that matches this block's
                 # armor label — and sits before the next BEGIN — proves the
-                # block and the span redacts through it. Without one the
-                # block is footerless and strict rules apply (span ends at
-                # the last payload line); the next BEGIN is then processed
-                # as its own block.
+                # block and the span redacts through it.
                 i = bisect.bisect_left(footer_starts, sep.end())
                 j = bisect.bisect_left(begin_starts, sep.end())
                 bound = begin_starts[j] if j < len(begin_starts) else len(text) + 1
@@ -141,6 +160,22 @@ def _pem_block_spans(text: str) -> list[tuple[int, int]]:
                         footer_end = footer_ends[i]
                         break
                     i += 1
+                if footer_end is not None:
+                    break
+                # No footer proves the block: it is footerless, but its
+                # span still runs to the LAST payload line — payload after
+                # this unrecognized line is key material too. The region
+                # ends at the next BEGIN or the next END footer of any
+                # label (a mismatched footer terminates armor without
+                # proving the block, so it stays outside the span).
+                k = bisect.bisect_left(begin_starts, sep.end())
+                region = begin_starts[k] if k < len(begin_starts) else len(text) + 1
+                f = bisect.bisect_left(footer_starts, sep.end())
+                if f < len(footer_starts):
+                    region = min(region, footer_starts[f])
+                p = bisect.bisect_right(payload_ends, region)
+                if p > 0 and payload_ends[p - 1] > begin.end():
+                    last_payload = payload_ends[p - 1]
                 break
             if kind == "payload":
                 last_payload = end
@@ -293,12 +328,15 @@ _SECRETS_EXTRA_RE = re.compile(
     # Inside a JSON string the header ends at the string's closing quote:
     # the first alternative stops there (``\\"`` escapes stay inside the
     # value) but only fires when a real record boundary follows — a comma
-    # then a quoted key, or ``}``/``]`` — so sibling fields survive while
-    # ``Cookie: ...\"",secret`` plain text still collapses whole. The
-    # bounded alternative must come last or it would win and leave the
-    # tail (and its secrets) behind.
-    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*(?:[^\"\\\r\n]|\\[^\r\n]){2048,})"
-    r"(?=\"(?:[ \t]*,[ \t]*\"|[ \t]*[}\]]))"
+    # then a quoted member (key or array element) trailed by ``:`` ``,``
+    # ``}`` or ``]``, or a direct ``}``/``]`` close — so sibling fields
+    # survive while plain-text quote punctuation cannot fake the boundary.
+    # The body consumes the post-colon whitespace itself: a separate
+    # ``[ \t]*`` there overlaps it and makes padded plain-text headers
+    # retry every split point. The bounded alternative must come last or
+    # it would win and leave the tail (and its secrets) behind.
+    r"|(?i:\b(?:set-cookie|cookie)[ \t]*:(?:[^\"\\\r\n]|\\[^\r\n]){2048,})"
+    r"(?=\"(?:[ \t]*,[ \t]*\"[^\"\\]{0,512}\"[ \t]*[:,}\]]|[ \t]*[}\]]))"
     r"|(?i:\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^\r\n]{2048,})"
     # The bounded greedy scan reaches the LAST sensitive ``name=value`` in the
     # header so every credential cookie is inside the match; benign cookies

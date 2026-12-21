@@ -859,6 +859,54 @@ def test_pem_footer_label_must_match_begin_label() -> None:
     assert "kept diagnostics" in out
 
 
+def test_pem_payload_after_unrecognized_line_with_mismatched_footer() -> None:
+    """A footerless block keeps redacting through its LAST payload line:
+    key material after an unrecognized armor line is still secret even
+    when a mismatched END footer terminates the block unproven."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "odd line inside armor\n"
+            "QUJDsecondpayload==\n"
+            "-----END PRIVATE KEY-----\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "QUJDsecondpayload" not in out
+    assert "END PRIVATE KEY" in out
+    assert "kept diagnostics" in out
+
+
+def test_pem_payload_after_unrecognized_line_footerless_redacts() -> None:
+    """With no END footer at all, payload after the unrecognized line is
+    still key material and must not survive the footerless collapse."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "odd line inside armor\n"
+            "QUJDsecondpayload==\n"
+            "trailing diagnostic kept")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "QUJDsecondpayload" not in out
+    assert "trailing diagnostic kept" in out
+
+
+def test_pem_payload_after_proven_footer_boundary_survives() -> None:
+    """The footerless region ends at the next END footer of any label:
+    base64-looking text AFTER a mismatched footer is outside the block
+    and survives."""
+    text = ("-----BEGIN RSA PRIVATE KEY-----\n"
+            "QUJDfirstpayload==\n"
+            "odd line inside armor\n"
+            "-----END EC PRIVATE KEY-----\n"
+            "QUJDafterfooter==\n"
+            "kept diagnostics")
+    out = redact_secrets_in(text)
+    assert "QUJDfirstpayload" not in out
+    assert "END EC PRIVATE KEY" in out
+    assert "QUJDafterfooter" in out
+    assert "kept diagnostics" in out
+
+
 def test_pem_many_footerless_malformed_begins_share_one_footer_scan(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Many malformed BEGIN blocks in footerless input must not each
@@ -938,12 +986,47 @@ def test_cookie_overlong_plain_text_quote_is_not_a_json_boundary() -> None:
     assert "sessionid" not in out
 
 
+def test_cookie_overlong_plain_text_fake_member_is_not_a_json_boundary() -> None:
+    """Plain-text ``", "name=value"`` punctuation inside an overlong
+    header is not a record boundary: the quoted tail is not a JSON member
+    (no ``:`` ``,`` ``}`` ``]`` after it), so the whole line collapses and
+    the later session cookie cannot survive."""
+    prefix = "a=1; " * 500
+    text = (f'Cookie: {prefix}", "sessionid=abcdef1234567890xyz"')
+    out = redact_secrets_in(text)
+    assert "abcdef1234567890xyz" not in out
+    assert "sessionid" not in out
+
+
+def test_cookie_overlong_padded_header_collapses_without_backtracking() -> None:
+    """A header padded with thousands of spaces after the colon must still
+    collapse whole and fast: the body pattern owns the whitespace, so the
+    regex cannot retry every space split (that was quadratic)."""
+    text = "Cookie: " + " " * 40_000 + "theme=dark"
+    out = redact_secrets_in(text)
+    assert "theme=dark" not in out
+    assert "tameru:redacted" in out
+
+
 def test_env_author_key_is_not_secret_material() -> None:
     """``author`` contains ``auth`` but names no credential: benign
     assignments must survive redaction (replay of saved sessions)."""
     assert redact_secrets_in("author=alice") == "author=alice"
     assert redact_secrets_in("AUTHOR=alice") == "AUTHOR=alice"
     assert redact_secrets_in("DB_PASSWORD=correcthorse") == "DB_PASSWORD=[tameru:redacted]"
+
+
+def test_env_authorization_family_keys_are_secret_material() -> None:
+    """``authorization``/``authentication`` share the ``auth`` prefix but
+    DO name credentials: the author-word carve-out must not swallow them."""
+    for line in ("AUTHORIZATION=Ab3xY9kLm", "authorization=short1",
+                 "HTTP_AUTHORIZATION=x", "AUTHENTICATION=tok12345"):
+        out = redact_secrets_in(line)
+        assert "Ab3xY9kLm" not in out and "short1" not in out
+        assert "tok12345" not in out and out.endswith("[tameru:redacted]")
+    # ``author``-family words still name no credential.
+    for line in ("author=alice", "authority=bob", "authorize=yes"):
+        assert redact_secrets_in(line) == line
 
 
 def test_cookie_benign_header_stays_visible() -> None:

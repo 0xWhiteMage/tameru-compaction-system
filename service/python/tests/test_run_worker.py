@@ -189,9 +189,13 @@ class TestSecretScanHardening(unittest.TestCase):
         for line in ("author=alice", "AUTHOR=alice", "git_author=alice"):
             self.assertFalse(worker._has_secret(line))
             self.assertEqual(worker._redact_value(line), line)
-        # Credential-named auth keys still trip.
+        # Credential-named auth keys still trip — including the
+        # ``authorization``/``authentication`` family that shares the
+        # ``author`` prefix.
         self.assertTrue(worker._has_secret("AUTH=abcdef123456"))
         self.assertTrue(worker._has_secret("OAUTH_TOKEN=abcdef123456"))
+        self.assertTrue(worker._has_secret("AUTHORIZATION=Ab3xY9kLm"))
+        self.assertTrue(worker._has_secret("AUTHENTICATION=tok12345"))
 
 
 class TestVerifyPrepareHardening(unittest.TestCase):
