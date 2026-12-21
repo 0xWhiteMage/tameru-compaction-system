@@ -190,12 +190,13 @@ class StoragePort(Protocol):
     Every method requires an explicit right from ``STORAGE_RIGHTS`` —
     scope membership alone never implies one. ``read`` gates
     ``get_checkpoint``, ``heads``, ``usage``, ``snapshot`` and
-    ``read_range``; ``write`` gates ``close_snapshot`` (closing unpins
-    evidence, a mutation); ``export`` gates the export lifecycle;
-    ``commit``, ``blob_write``, ``delete``, ``journal``,
-    ``journal_compact``, ``lease``, ``retention_apply`` and ``gc`` gate
-    their namesake operations. A missing right is ``unauthorised`` with
-    ``missing_right`` set.
+    ``read_range``; ``close_snapshot`` requires ``write`` to close any
+    handle or the recorded opener's ``read`` right to close only its
+    own snapshot (closing unpins evidence, a mutation); ``export``
+    gates the export lifecycle; ``commit``, ``blob_write``, ``delete``,
+    ``journal``, ``journal_compact``, ``lease``, ``retention_apply``
+    and ``gc`` gate their namesake operations. A missing right is
+    ``unauthorised`` with ``missing_right`` set.
     """
 
     capability_profile: str

@@ -27,8 +27,10 @@ from tameru.api import (
     TrustedIngestMeta,
     reset_process_state,
 )
+from tameru.core.tokenizer import DEFAULT_TOKENIZER
 from tameru.foundation.digest import sha256_canonical, sha256_text
 from tameru.model.authority import Authority as AuthEnum
+from tameru.model.records import TokenCount
 from tameru.model.validate import load_schema, validate
 from tameru.storage.port import (
     STORAGE_RIGHTS,
@@ -37,6 +39,7 @@ from tameru.storage.port import (
     RetentionPolicy,
 )
 from tameru.trust.secrets import redact_secrets_in
+from tameru.verification import V5Budget, V5Response
 from support.auth import mint_auth
 from support.durable_store import SimulatedDurableStore
 
@@ -738,6 +741,93 @@ def test_import_downgrade_strips_pin_and_complete() -> None:
     assert pinned_texts == []
 
 
+def test_import_non_list_records_rejects_not_raises() -> None:
+    """A ``records`` field that is not a list must fail closed through the
+    schema rejection — never escape ``import_manifest`` as an exception."""
+    s = _session()
+    s.ingest(_ev("e1", "content"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    bundle["records"] = 5
+    _redigest(bundle)
+    d = s.import_manifest(_auth(), bundle)
+    assert d.committed is False
+    assert d.reject_reason == "manifest_schema_invalid"
+
+
+def test_import_overlapping_payload_dedupes_history() -> None:
+    """Re-importing content the window already carries must not stack
+    identical copies — record bindings still land, history stays honest."""
+    s = _session()
+    s.ingest(_ev("e1", "shared payload", kind="task",
+                 record_id="t1"), _meta())
+    first = s.export_manifest(_auth())
+    assert isinstance(first, dict)
+    assert s.import_manifest(_auth(), first).committed is True
+    second = s.export_manifest(_auth())
+    assert isinstance(second, dict)
+    assert (second["manifest"]["manifest_id"]
+            != first["manifest"]["manifest_id"])
+    assert s.import_manifest(_auth(), second).committed is True
+    surfaced = [m for m in s._recent_messages  # type: ignore[attr-defined]
+                if m.role == "tool" and "shared payload" in m.text]
+    assert len(surfaced) == 1
+    # the second import's records still bound their payload text
+    imported = [r for r in s.state().records
+                if r.authority == "observation_untrusted"]
+    assert imported
+    assert all(s._record_texts.get(r.record_id)  # type: ignore[attr-defined]
+               for r in imported)
+
+
+def test_import_payload_omitted_from_openai_wire() -> None:
+    """Hydrated import payloads stay in session history but have no honest
+    tool pairing — the provider projection omits them instead of emitting
+    a tool message the OpenAI serializer must reject."""
+    from tameru.projection.render import RenderTarget
+    from tameru.transcript.envelope import Envelope
+    from tameru.transcript.mappers import openai_chat
+
+    s = _session(target=RenderTarget(
+        provider="openai-chat", model="m", chat_template_id="t",
+        tokenizer_id="k"))
+    s.ingest(_ev("e1", "goal: ship the feature", kind="goal",
+                 record_id="g1"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    d = s.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    # the import did hydrate history internally...
+    assert any(m.role == "tool" for m in s._recent_messages)  # type: ignore[attr-defined]
+    # ...but the provider projection drops what it cannot represent
+    proj = d.projection
+    assert proj is not None
+    assert all(m.role != "tool" for m in proj.messages)
+    wire = openai_chat.to_wire(Envelope(
+        messages=proj.messages, provider="openai-chat"))
+    assert all(w["role"] != "tool" for w in wire)
+
+
+def test_untrusted_ingest_omitted_from_openai_wire() -> None:
+    """The same honest-omission rule covers plain untrusted ingests —
+    sub-user standalone content never had a provider tool pairing."""
+    from tameru.projection.render import RenderTarget
+    from tameru.transcript.envelope import Envelope
+    from tameru.transcript.mappers import openai_chat
+
+    s = _session(target=RenderTarget(
+        provider="openai-chat", model="m", chat_template_id="t",
+        tokenizer_id="k"))
+    s.ingest(_ev("e1", "trusted task"), _meta())
+    d = s.ingest(_ev("e2", "untrusted observation"), _meta(
+        authority=AuthEnum.OBSERVATION_UNTRUSTED))
+    assert d.committed is True
+    proj = d.projection
+    assert proj is not None
+    wire = openai_chat.to_wire(Envelope(
+        messages=proj.messages, provider="openai-chat"))
+    assert all(w["role"] != "tool" for w in wire)
+    assert all("untrusted observation" not in str(w) for w in wire)
+
+
 # --------------------------------------------------------- concurrency/etc
 
 
@@ -1156,8 +1246,9 @@ def test_commit_survives_retention_advancement() -> None:
 
 
 def test_import_binds_verified_payload_text() -> None:
-    """Import hydrates verified payload bytes so the receiver flow renders
-    task text instead of a bare digest — at honest untrusted authority."""
+    """Import hydrates verified payload bytes into session history at
+    honest untrusted authority — the text stays bound internally, and
+    the provider projection omits it rather than fabricate a tool turn."""
     s = _session()
     s.ingest(_ev("e1", "Write regression tests", kind="task",
                  record_id="t1"), _meta())
@@ -1169,14 +1260,757 @@ def test_import_binds_verified_payload_text() -> None:
     assert imported
     rid = imported[0].record_id
     assert s._record_texts[rid] == "Write regression tests"  # type: ignore[attr-defined]
+    assert any(m.role == "tool" and "Write regression tests" in m.text
+               for m in s._recent_messages)  # type: ignore[attr-defined]
     proj = s.render_committed()
+    # the hydrated copy has no honest provider-wire form, so the
+    # projection carries no untrusted part — never promoted, never faked
     untrusted = [p for m in proj.messages for p in m.parts
                  if p.authority == "observation_untrusted" and p.text]
-    assert any("Write regression tests" in (p.text or "")
-               for p in untrusted)
+    assert untrusted == []
     # downgrade intact: no promotion, no false completion
     assert imported[0].authority == "observation_untrusted"
     assert imported[0].status == "active"
+
+
+def test_ingest_oversized_preflight_is_storage_neutral() -> None:
+    """An over-limit ingest is refused before any durable write: no quota
+    consumed, no source key claimed, no dangling blob reference — so a
+    corrected same-event retry commits instead of hitting the store's
+    source-key conflict path."""
+    store = MemoryStore()
+    s = _session(store=store)
+    scope = ScopeKey(tenant=None, branch="main")
+    before = store.usage(_auth(), scope)
+    assert not isinstance(before, StoreRejected)
+    refs_before = len(s._blob_refs)  # type: ignore[attr-defined]
+    big = "x" * (1024 * 1024 + 1)
+    d = s.ingest(_ev("e-big", big), _meta())
+    assert d.committed is False
+    assert d.reject_reason == "payload_limit_exceeded"
+    assert d.security_reject is True
+    after = store.usage(_auth(), scope)
+    assert not isinstance(after, StoreRejected)
+    # at most the rejection receipt blob may exist — never the payload
+    assert after.bytes_used - before.bytes_used < len(big)
+    assert len(s._blob_refs) == refs_before  # type: ignore[attr-defined]
+    assert all(big.encode("utf-8") not in rec.data
+               for rec in store._blobs.values())  # type: ignore[attr-defined]
+    # same-event retry with in-limit bytes is not source-key-conflicted
+    d2 = s.ingest(_ev("e-big", "corrected smaller payload"), _meta())
+    assert d2.committed is True
+
+
+# --------------------------------------- history window / evidence view
+
+
+def test_multiline_user_note_survives_history_rolloff(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user instruction's SECOND line must survive: once its message
+    rolls off the bounded recent window the evidence note still carries
+    the entire screened text — never just the first 120 chars of line 1.
+    Step consolidation then folds the note into the stable snapshot
+    intact."""
+    monkeypatch.setattr(
+        "tameru.runtime.session._MAX_HISTORY_MESSAGES", 2)
+    s = _session()
+    body = ("Only prepare a draft. " + "long " * 30
+            + "\nNever round 17.09 EUR.")
+    s.ingest(_ev("e-goal", body, kind="goal", record_id="g1"), _meta())
+    for i in range(3):
+        s.ingest(_ev(f"e-fill-{i}", f"filler note {i}"), _meta())
+    # the bounded window kept only the newest two messages — the goal's
+    # own turn is gone from history entirely
+    assert len(s._recent_messages) == 2  # type: ignore[attr-defined]
+    assert all("Never round" not in m.text
+               for m in s._recent_messages)  # type: ignore[attr-defined]
+    # the authoritative note still carries the WHOLE screened text
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == body
+    # and step consolidation keeps it renderable, second line included
+    step = s.step()
+    assert step.projection is not None
+    assert any("Never round 17.09 EUR." in m.text
+               for m in step.projection.messages)
+    proj = s.render_committed()
+    assert any("Never round 17.09 EUR." in m.text
+               for m in proj.messages)
+
+
+def test_update_then_retract_replaces_only_target_history() -> None:
+    """A non-add op retires the target's earlier window entries before
+    appending: an update must not leave the old wording alive as a fresh
+    instruction, and a retract removes ONLY that record's messages —
+    equal text under a different record id survives, and the stored
+    source blob still restores."""
+    s = _session()
+    d1 = s.ingest(_ev("e1", "shared instruction text",
+                      kind="goal", record_id="g1"), _meta())
+    assert d1.committed
+    d2 = s.ingest(_ev("e2", "shared instruction text",
+                      kind="goal", record_id="g2"), _meta())
+    assert d2.committed
+    d3 = s.ingest(_ev("e3", "revised g1 wording",
+                      kind="goal", record_id="g1", op="update"), _meta())
+    assert d3.committed
+    texts = [m.text for m in s._recent_messages]  # type: ignore[attr-defined]
+    assert texts.count("shared instruction text") == 1  # g2's only
+    assert "revised g1 wording" in texts
+    d4 = s.ingest(_ev("e4", "withdraw g1",
+                      kind="goal", record_id="g1", op="retract"), _meta())
+    assert d4.committed
+    texts = [m.text for m in s._recent_messages]  # type: ignore[attr-defined]
+    assert "revised g1 wording" not in texts
+    assert "withdraw g1" not in texts  # terminal ops append nothing
+    assert texts.count("shared instruction text") == 1
+    assert s.state().record("g1").status == "retracted"  # type: ignore[union-attr]
+    assert s.state().record("g2").status == "active"  # type: ignore[union-attr]
+    # the dead record projects nowhere — not as note, not as history
+    proj = s.render_committed()
+    assert all("revised g1 wording" not in m.text
+               and "withdraw g1" not in m.text for m in proj.messages)
+    # but its earlier source blob is still durable and restores
+    res = s.restore(d1.blob_ref)  # type: ignore[arg-type]
+    assert not isinstance(res, StoreRejected)
+    assert res[0] == b"shared instruction text"
+
+
+def test_lifecycle_comments_keep_original_payload_and_note(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """block/reopen are status commentary, not replacement instructions:
+    the record keeps its ORIGINAL payload digest and the projected note
+    keeps the original text — while the screened comment still lands as
+    its own blob evidence. An explicit update still retires the old
+    wording."""
+    monkeypatch.setattr(
+        "tameru.runtime.session._MAX_HISTORY_MESSAGES", 1)
+    s = _session()
+    s.ingest(_ev("e1", "Keep the draft local.", kind="goal",
+                 record_id="g1"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None
+    original_digest = rec.payload_digest
+    d_block = s.ingest(_ev("c1", "Waiting for approval.", kind="goal",
+                           record_id="g1", op="block"), _meta())
+    assert d_block.committed
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "blocked"
+    assert rec.payload_digest == original_digest
+    d_reopen = s.ingest(_ev("c2", "Approval received.", kind="goal",
+                            record_id="g1", op="reopen"), _meta())
+    assert d_reopen.committed
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "active"
+    assert rec.payload_digest == original_digest
+    # window=1: only the latest comment survives in history — the note
+    # still renders the ORIGINAL instruction, never the commentary
+    assert len(s._recent_messages) == 1  # type: ignore[attr-defined]
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Keep the draft local."
+    proj = s.render_committed()
+    assert any("Keep the draft local." in m.text for m in proj.messages)
+    # the comment itself remains durable, screened evidence
+    res = s.restore(d_block.blob_ref)  # type: ignore[arg-type]
+    assert not isinstance(res, StoreRejected)
+    assert res[0] == b"Waiting for approval."
+    # an explicit update still replaces description and digest
+    d_up = s.ingest(_ev("u1", "Ship the draft.", kind="goal",
+                        record_id="g1", op="update"), _meta())
+    assert d_up.committed
+    rec = s.state().record("g1")
+    assert rec is not None
+    assert rec.payload_digest == sha256_text("Ship the draft.")
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Ship the draft."
+
+
+def test_invalidate_reopen_retains_digest_for_note_records() -> None:
+    """invalidate/reopen follow the same retention rule; sub-user
+    (observation) records keep the historic digest-replace so existing
+    persisted service logs still reproduce their state digests."""
+    s = _session()
+    s.ingest(_ev("e1", "Keep the draft local.", kind="goal",
+                 record_id="g1"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None
+    digest = rec.payload_digest
+    s.ingest(_ev("c1", "bad input", kind="goal", record_id="g1",
+                 op="invalidate"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "invalidated"
+    assert rec.payload_digest == digest
+    # an invalidated record projects no live note at all
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    assert all(n.record_id != "g1"
+               for n in (*view.active_snapshot, *view.sparse_notes))
+    s.ingest(_ev("c2", "re-check input", kind="goal", record_id="g1",
+                 op="reopen"), _meta())
+    rec = s.state().record("g1")
+    assert rec is not None and rec.status == "active"
+    assert rec.payload_digest == digest
+    view = s._evidence_view()  # type: ignore[attr-defined]
+    note = next(n for n in (*view.active_snapshot, *view.sparse_notes)
+                if n.record_id == "g1")
+    assert note.summary == "Keep the draft local."
+    # sub-user records: the comment DOES replace the payload digest —
+    # historic behaviour preserved for persisted observation logs
+    s.ingest(_ev("o1", "first observation", kind="fact",
+                 record_id="r1"), _meta(authority=AuthEnum.OBSERVATION))
+    rec = s.state().record("r1")
+    assert rec is not None
+    obs_digest = rec.payload_digest
+    s.ingest(_ev("o2", "still observing", kind="fact",
+                 record_id="r1", op="block"), _meta(
+                     authority=AuthEnum.OBSERVATION))
+    rec = s.state().record("r1")
+    assert rec is not None and rec.status == "blocked"
+    assert rec.payload_digest == sha256_text("still observing")
+    assert rec.payload_digest != obs_digest
+
+
+def test_developer_authority_never_renders_as_system() -> None:
+    """DEVELOPER is its own wire role — like the renderer's
+    ``_authority_render``, never silently promoted to ``system``."""
+    s = _session()
+    d = s.ingest(_ev("e1", "developer guidance text",
+                     kind="goal", record_id="d1"),
+                 _meta(authority=AuthEnum.DEVELOPER))
+    assert d.committed
+    msg = s._recent_messages[-1]  # type: ignore[attr-defined]
+    assert msg.role == "developer"
+    assert msg.parts[0].authority == "developer"
+    proj = d.projection
+    assert proj is not None
+    dev_msgs = [m for m in proj.messages if m.role == "developer"]
+    assert dev_msgs
+    assert any("developer guidance text" in m.text for m in dev_msgs)
+    assert not any(
+        m.role == "system" and "developer guidance text" in m.text
+        for m in proj.messages)
+
+
+# ------------------------------------------------- token counting / fallback
+
+
+class _FlakyTokenizer:
+    """Fails on real text but answers an empty probe exactly — the old
+    receipt path minted every count 'exact' off that probe while real
+    counts silently degraded to zero."""
+
+    source = "flaky"
+
+    def count(self, text: str) -> TokenCount:
+        if text:
+            raise RuntimeError("tokenizer unavailable")
+        return TokenCount(value=0, exact=True, source="flaky")
+
+
+class _ExactHostTokenizer:
+    """Deterministic exact counts standing in for a host counter."""
+
+    source = "host_counter"
+
+    def count(self, text: str) -> TokenCount:
+        return TokenCount(
+            value=max(1, len(text) // 8), exact=True,
+            source="host_counter")
+
+
+class _InflatingTokenizer:
+    """Exact counts the test can inflate AFTER a projection is cached —
+    proves the fallback re-counts the cached view instead of trusting
+    the count it was served under."""
+
+    source = "host_counter"
+
+    def __init__(self) -> None:
+        self.factor = 1
+
+    def count(self, text: str) -> TokenCount:
+        return TokenCount(
+            value=max(1, len(text) * self.factor), exact=True,
+            source="host_counter")
+
+
+def test_failing_tokenizer_never_reports_exact_or_zero() -> None:
+    """A tokenizer that raises on real text must not mint exact or zero
+    counts: every message falls back to the estimator, the whole
+    projection is recounted as ``estimate:v1``/inexact, and an over-
+    budget step still declines."""
+    s = _session(
+        policy=_policy(budget_tokens=1), tokenizer=_FlakyTokenizer())
+    s.ingest(_ev("e1", "content that renders well past one token"), _meta())
+    d = s.step()
+    assert d.reject_reason == "budget_exceeded"
+    assert d.projection is None
+    count = d.receipt.tokens_after
+    assert count.exact is False
+    assert count.source == "estimate:v1"
+    assert count.value > 0
+
+
+def test_exact_host_counts_propagate_through_receipts() -> None:
+    """Valid exact counts keep their provenance end-to-end: the ingest
+    receipt and both sides of a step receipt report the host counter's
+    own source and exactness, summed over the real projected messages."""
+    tok = _ExactHostTokenizer()
+    s = _session(tokenizer=tok)
+    d_ingest = s.ingest(_ev("e1", "seed content for counting"), _meta())
+    assert d_ingest.committed
+    ingest_proj = d_ingest.projection
+    assert ingest_proj is not None
+    expected = sum(
+        tok.count(m.text).value for m in ingest_proj.messages)
+    after = d_ingest.receipt.tokens_after
+    assert after.exact is True
+    assert after.source == "host_counter"
+    assert after.value == expected
+    d1 = s.step()
+    assert d1.projection is not None
+    after1 = d1.receipt.tokens_after
+    assert after1.exact is True and after1.source == "host_counter"
+    assert after1.value == sum(
+        tok.count(m.text).value for m in d1.projection.messages)
+    d2 = s.step()
+    assert d2.projection is not None
+    before2 = d2.receipt.tokens_before
+    assert before2.exact is True and before2.source == "host_counter"
+    # tokens_before counts the PREVIOUS projection — the one step one
+    # cached and served — not a re-count of the new render.
+    assert before2.value == sum(
+        tok.count(m.text).value for m in d1.projection.messages)
+
+
+def test_fallback_refuses_overbudget_cached_and_original() -> None:
+    """Both fallback gates bind: an inflated recount of the CACHED
+    projection refuses it, and the original-input render — system
+    prompt, notes and history included — refuses too, ending in the
+    normal ``functional_fallback_failed`` with no projection."""
+    tok = _InflatingTokenizer()
+    s = _session(
+        policy=_policy(budget_tokens=2_000),
+        tokenizer=tok, system_prompt="SYSTEM RULES " * 20)
+    s.ingest(_ev("e1", "seed"), _meta())
+    assert s.step().projection is not None  # caches a fitting projection
+    tok.factor = 100  # every text now counts 100x
+    # no fresh input: the cached projection itself is recounted and
+    # refused — the original-input path below is never reached here
+    d_cached = s.step(_inject_functional_failure=True)
+    assert d_cached.reject_reason == "functional_fallback_failed"
+    assert d_cached.projection is None
+    d = s.step(original_input="fallback request",
+               _inject_functional_failure=True)
+    assert d.reject_reason == "functional_fallback_failed"
+    assert d.projection is None
+    assert d.degraded is True
+
+
+def test_fallback_respects_wire_fit_predicate() -> None:
+    """The caller's wire-fit predicate gates BOTH fallback paths: a
+    cached projection and a freshly rendered original are each refused
+    when the predicate says the result could never be served."""
+    s = _session()
+    s.ingest(_ev("e1", "content for the projection"), _meta())
+    assert s.step().projection is not None
+    d = s.step(_inject_functional_failure=True,
+               projection_fits=lambda _projection: False)
+    assert d.reject_reason == "functional_fallback_failed"
+    assert d.projection is None
+    d2 = s.step(original_input="retry this",
+                _inject_functional_failure=True,
+                projection_fits=lambda _projection: False)
+    assert d2.reject_reason == "functional_fallback_failed"
+    assert d2.projection is None
+    # the normal path still refuses up-front under the same predicate
+    d3 = s.step(projection_fits=lambda _projection: False)
+    assert d3.reject_reason == "projection_too_large"
+    assert d3.projection is None
+
+
+def test_fallback_never_reserves_prior_step_transient() -> None:
+    """A cached projection carrying a ``tameru.step_result`` message was
+    rendered for a DIFFERENT input — a later functional failure must not
+    re-serve it; only a fresh transient-free cache may be served."""
+    s = _session()
+    s.ingest(_ev("e1", "seed the session"), _meta())
+    lossy = s.step(lossy_compress=True,
+                   original_input="please compress this input for me")
+    assert lossy.projection is not None
+    assert any(
+        part.meta("tameru.step_result") == "1"
+        for m in lossy.projection.messages for part in m.parts)
+    d = s.step(_inject_functional_failure=True)
+    assert d.reject_reason == "functional_fallback_failed"
+    assert d.projection is None
+    # a fresh plain step re-caches a transient-free projection
+    assert s.step().projection is not None
+    d2 = s.step(_inject_functional_failure=True)
+    assert d2.reject_reason == "functional_fallback_cached"
+    assert d2.projection is not None
+
+
+def test_fallback_original_renders_full_view_and_serves() -> None:
+    """When policy drifts the cached view is refused and the CURRENT
+    original input is rendered through the full projection — pins, notes
+    and history retained — screened, marked ``tameru.step_result`` and
+    served only while the whole view fits the budget."""
+    s = _session(system_prompt="You are Tameru. ")
+    s.ingest(_ev("e1", "seed"), _meta())
+    assert s.step().projection is not None
+    # drift the policy so the cached projection is refused
+    s._policy = _policy(budget_tokens=500)
+    d = s.step(original_input="retry the original request",
+               _inject_functional_failure=True)
+    assert d.reject_reason == "functional_fallback_original"
+    assert d.projection is not None
+    assert d.degraded is True
+    marked = [p for m in d.projection.messages for p in m.parts
+              if p.meta("tameru.step_result") == "1"]
+    assert marked
+    assert marked[0].text == "retry the original request"
+    # not an empty-context render: session content is still present
+    assert any("seed" in m.text for m in d.projection.messages)
+
+
+def test_fallback_never_serves_cache_over_fresh_input() -> None:
+    """A caller supplying fresh ``original_input`` must NEVER get the
+    cached projection back — even with zero policy drift and a clean
+    cache the fallback renders the NEW input, pins retained."""
+    s = _session()
+    s.ingest(_ev("e1", "seed"), _meta())
+    s.ingest(_ev("pin", "pinned rule", pinned=True), _meta())
+    assert s.step().projection is not None  # caches a clean projection
+    d = s.step(original_input="brand new request",
+               _inject_functional_failure=True)
+    assert d.reject_reason == "functional_fallback_original"
+    assert d.projection is not None
+    marked = [p for m in d.projection.messages for p in m.parts
+              if p.meta("tameru.step_result") == "1"]
+    assert marked and marked[0].text == "brand new request"
+    # the existing pin still renders alongside the fresh input
+    assert any("pinned rule" in m.text for m in d.projection.messages)
+
+
+def test_fallback_original_alone_overbudget_fails_empty() -> None:
+    """With fresh input the cached path is skipped entirely; an original
+    render that cannot fit both budgets ends in the plain failure — no
+    partial or stale projection is ever served."""
+    tok = _InflatingTokenizer()
+    s = _session(policy=_policy(budget_tokens=2_000), tokenizer=tok)
+    s.ingest(_ev("e1", "seed"), _meta())
+    assert s.step().projection is not None
+    tok.factor = 100
+    d = s.step(original_input="new ask", _inject_functional_failure=True)
+    assert d.reject_reason == "functional_fallback_failed"
+    assert d.projection is None
+    assert d.degraded is True
+
+
+def test_projection_count_recounts_on_dishonest_provenance() -> None:
+    """Per-message sources that disagree, fall outside the receipt
+    vocabulary, or call ``estimate:v1`` exact all force the whole-
+    projection estimator recount — a receipt never mixes or mislabels
+    token provenance."""
+    class _Mixed:
+        source = "host_counter"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def count(self, text: str) -> TokenCount:
+            self.n += 1
+            return TokenCount(
+                2, True, "tokenizer" if self.n % 2 else "host_counter")
+
+    class _Unknown:
+        source = "magic"
+
+        def count(self, text: str) -> TokenCount:
+            return TokenCount(2, True, "magic")
+
+    class _ExactEstimate:
+        source = "estimate:v1"
+
+        def count(self, text: str) -> TokenCount:
+            return TokenCount(2, True, "estimate:v1")  # never exact
+
+    class _UnhashableSource:
+        source = "host_counter"
+
+        def count(self, text: str) -> TokenCount:
+            # an unhashable source must fall back BEFORE the projection
+            # total builds its source set — never crash a receipt
+            return TokenCount(2, True, [])  # type: ignore[arg-type]
+
+    class _HugeValue:
+        source = "host_counter"
+
+        def count(self, text: str) -> TokenCount:
+            return TokenCount(1 << 70, True, "host_counter")
+
+    for tok in (_Mixed(), _Unknown(), _ExactEstimate(),
+                _UnhashableSource(), _HugeValue()):
+        s = _session(tokenizer=tok)
+        s.ingest(_ev("e1", "seed"), _meta())
+        d = s.ingest(_ev("e2", "more"), _meta())
+        count = d.receipt.tokens_after
+        assert count.source == "estimate:v1", tok
+        assert count.exact is False
+        assert count.value > 0
+        # the recount is the honest built-in estimate over the real
+        # projected messages — never the tokenizer's bogus magnitude
+        proj = d.projection
+        assert proj is not None
+        expected = sum(
+            DEFAULT_TOKENIZER.count(m.text).value
+            for m in proj.messages)
+        assert count.value == expected
+
+
+# ------------------------------------------------------ semantic review
+
+
+def _semantic_session(**kw: object) -> ContextSession:
+    kw.setdefault("policy", _policy(semantic_enabled=True))
+    return _session(**kw)
+
+
+def test_semantic_review_requires_policy_flag() -> None:
+    """A callback under ``semantic_enabled=False`` is declined before
+    any call — no state change, no payload write, callback never run."""
+    calls: list[tuple[str, V5Budget]] = []
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls.append((text, budget))
+        return V5Response(True, 0)
+
+    s = _session()  # default policy: semantic_enabled False
+    d = s.ingest(_ev("e1", "proposal text"), _meta(),
+                 semantic_review=review)
+    assert d.reject_reason == "semantic_disabled"
+    assert not d.committed
+    assert "semantic_disabled" in d.receipt.reason_codes
+    assert calls == []
+    assert s.state().records == ()
+
+
+def test_semantic_review_accept_commits_and_receipts_cost() -> None:
+    """An accepting verdict commits normally; the callback saw ONLY the
+    screened proposal text plus a real V5Budget, and the v5 cost lands
+    on the receipt as metric stamps."""
+    seen: list[tuple[str, V5Budget]] = []
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        seen.append((text, budget))
+        return V5Response(True, 4)
+
+    s = _semantic_session()
+    d = s.ingest(_ev("e1", "a reviewed proposal"), _meta(),
+                 semantic_review=review)
+    assert d.committed and d.reject_reason is None
+    assert len(seen) == 1
+    text, budget = seen[0]
+    assert text == "a reviewed proposal"
+    assert isinstance(budget, V5Budget)
+    codes = d.receipt.reason_codes
+    assert "committed" in codes
+    assert "v5:attempts=1" in codes
+    assert "v5:tokens=4" in codes
+    assert "v5:llm_calls=1" in codes
+
+
+def test_semantic_review_reject_maps_to_closed_reason() -> None:
+    """A host verdict vetoes the ingest; arbitrary callback reason text
+    never reaches the receipt — only the closed ``semantic_rejected`` —
+    while the real v5 cost is still stamped."""
+    s = _semantic_session()
+    d = s.ingest(
+        _ev("e1", "bad proposal"), _meta(),
+        semantic_review=lambda t, b: V5Response(
+            False, 2, reason="raw host detail: billing account 42"))
+    assert not d.committed
+    assert d.reject_reason == "semantic_rejected"
+    assert d.security_reject is False
+    codes = d.receipt.reason_codes
+    assert "semantic_rejected" in codes
+    assert "v5:attempts=1" in codes
+    assert "v5:tokens=2" in codes
+    assert not any("billing" in c or "account" in c for c in codes)
+    assert s.state().records == ()
+
+
+def test_semantic_review_malformed_retry_spends_cumulative_budget() -> None:
+    """Malformed verdict envelopes retry inside ``max_attempts``; each
+    retry sees only the REMAINING token budget and measured spend
+    accumulates across the chain before ``v5_malformed`` rejects."""
+    seen_budgets: list[int] = []
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        seen_budgets.append(budget.max_tokens)
+        # wrong schema but a REAL token measurement — it still spends
+        return V5Response(True, 3, schema="tameru.other/9")
+
+    s = _semantic_session()
+    d = s.ingest(
+        _ev("e1", "flaky proposal"), _meta(),
+        semantic_review=review,
+        semantic_budget=V5Budget(max_attempts=3, max_tokens=10,
+                                 timeout_ms=5_000))
+    assert not d.committed
+    assert d.reject_reason == "v5_malformed"
+    assert seen_budgets == [10, 7, 4]  # cumulative spend: 3 then 6
+    codes = d.receipt.reason_codes
+    assert "v5:attempts=3" in codes
+    assert "v5:tokens=9" in codes
+    assert "v5:llm_calls=3" in codes
+
+
+def test_semantic_review_corrected_retry_same_id_succeeds() -> None:
+    """A semantic rejection writes nothing — the same event id carrying
+    corrected text is a fresh proposal, never a source-key conflict."""
+    verdicts = iter([V5Response(False, 1), V5Response(True, 1)])
+    s = _semantic_session()
+    d1 = s.ingest(_ev("e1", "first bad wording"), _meta(),
+                  semantic_review=lambda t, b: next(verdicts))
+    assert d1.reject_reason == "semantic_rejected"
+    d2 = s.ingest(_ev("e1", "corrected wording"), _meta(),
+                  semantic_review=lambda t, b: next(verdicts))
+    assert d2.committed
+    assert len(s.state().records) == 1
+
+
+def test_semantic_review_never_called_on_replay() -> None:
+    """A dedup replay does not change state — the review point is never
+    reached and the callback does not run twice."""
+    calls = {"n": 0}
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    s = _semantic_session()
+    assert s.ingest(_ev("e1", "same text"), _meta(),
+                    semantic_review=review).committed
+    d2 = s.ingest(_ev("e1", "same text"), _meta(),
+                  semantic_review=review)
+    assert d2.committed and d2.acted is False
+    assert "replayed" in d2.receipt.reason_codes
+    assert calls["n"] == 1
+
+
+def test_semantic_review_denied_without_live_rights() -> None:
+    """Review re-checks live read plus commit/blob_write/lease — a
+    caller missing the read right is refused BEFORE the callback can
+    spend host review budget."""
+    calls = {"n": 0}
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    s = _semantic_session()
+    no_read = _auth(rights=[r for r in ALL_RIGHTS if r != "read"])
+    d = s.ingest(_ev("e1", "x"), _meta(), auth_context=no_read,
+                 semantic_review=review)
+    assert d.reject_reason == "unauthorised"
+    assert d.security_reject is True
+    assert calls["n"] == 0
+    assert s.state().records == ()
+
+
+def test_semantic_review_never_runs_on_early_rejects() -> None:
+    """Deterministic and security rejects land before the review point:
+    a forged client auth and a pinned-record mutation never invoke the
+    callback."""
+    calls = {"n": 0}
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    s = _semantic_session()
+    forged = s.ingest(
+        _ev("e1", "x", client_auth_context=_auth("mallory")),
+        _meta(), semantic_review=review)
+    assert forged.reject_reason == "client_auth_context_forbidden"
+    s.ingest(_ev("pin", "protected text", pinned=True), _meta())
+    upd = s.ingest(
+        _ev("upd", "new text", op="update", record_id="pin"),
+        _meta(), semantic_review=review)
+    assert upd.reject_reason == "constraint_loss"
+    assert calls["n"] == 0
+
+
+def test_semantic_review_receives_screened_text_only() -> None:
+    """The callback argument is the C04-screened proposal — a credential
+    inside the text is redacted before review, never passed raw."""
+    seen: list[str] = []
+    s = _semantic_session()
+    d = s.ingest(
+        _ev("e1", f"deploy with api_key={_FAKE_KEY} now"), _meta(),
+        semantic_review=lambda t, b: (
+            seen.append(t), V5Response(True, 0))[1])
+    assert d.committed
+    assert len(seen) == 1
+    assert _FAKE_KEY not in seen[0]
+    assert "[tameru:redacted]" in seen[0]
+    assert "deploy with" in seen[0]
+
+
+def test_semantic_review_malformed_budget_never_dispatches() -> None:
+    """A malformed ``V5Budget`` rejects at the gate — the callback is
+    never invoked and nothing is written."""
+    calls = {"n": 0}
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    bad_budgets = [
+        V5Budget(max_attempts=0),
+        V5Budget(max_attempts=-2),
+        V5Budget(timeout_ms=-1),
+        V5Budget(max_tokens=-1),
+        V5Budget(max_tokens=1 << 70),
+        V5Budget(max_attempts=True),  # type: ignore[arg-type]
+    ]
+    for bad in bad_budgets:
+        s = _semantic_session()
+        d = s.ingest(_ev("e1", "x"), _meta(),
+                     semantic_review=review, semantic_budget=bad)
+        assert d.reject_reason == "v5_malformed", bad
+        assert not d.committed
+    assert calls["n"] == 0
+
+
+def test_semantic_review_unavailable_when_runner_busy(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A saturated V5 runner pool rejects ``v5_unavailable`` — a
+    functional reject with zero dispatched attempts and no v5 cost
+    stamps, nothing written."""
+    import tameru.verification.gates as v5_gates
+    monkeypatch.setattr(
+        v5_gates, "_V5_SLOTS", threading.BoundedSemaphore(0))
+    calls = {"n": 0}
+
+    def review(text: str, budget: V5Budget) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    s = _semantic_session()
+    d = s.ingest(_ev("e1", "x"), _meta(), semantic_review=review)
+    assert d.reject_reason == "v5_unavailable"
+    assert not d.committed
+    assert calls["n"] == 0
+    codes = d.receipt.reason_codes
+    assert "v5_unavailable" in codes
+    assert not any(c.startswith("v5:") for c in codes)
 
 
 # ------------------------------------------------------------ api surface

@@ -290,3 +290,79 @@ async fn cross_tenant_eviction_under_global_cap() {
 
     pool.shutdown().await;
 }
+
+#[tokio::test]
+async fn rehydrate_replays_logged_step_without_reply_cap() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let session_config = serde_json::json!({
+        "tenant": "t1", "branch": "main", "session_id": "sess-replay",
+        "principal": "alice",
+        "rights": ["read", "blob_write", "commit", "lease",
+                   "journal", "restore", "write"],
+        "epoch": 1,
+        "policy": {
+            "strategy": "extract", "budget_tokens": 2_000_000,
+            "pin_count": 0, "policy_epoch": 1,
+            "workspace_fingerprint": "",
+        },
+    });
+    let identity = SessionIdentity::new("t1", "main", "sess-replay", &session_config);
+    // A step logged BEFORE the reply cap existed: its projection can
+    // never fit the live wire budget, but replay must still re-pin the
+    // evidence and receipt — only live traffic is refused.
+    let original = "😀".repeat(174_000);
+    let step_obj = serde_json::json!({
+        "id": "hist-step", "op": "step", "protocol": 4,
+        "event_kind": "optional", "cache_state": "unknown",
+        "lossy_compress": true, "original_input": original, "query": "x",
+    });
+    let committed = vec![CommittedOp {
+        kind: OpKind::Step,
+        revision: 0,
+        // genesis head digest for a still-empty durable log
+        state_digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            .to_string(),
+        session_config: session_config.clone(),
+        frame: serde_json::to_vec(&step_obj).unwrap(),
+        // matches run_worker._SCREEN_VERSION — a bump refuses replay of
+        // old screens by design, and this test must move with it
+        screen_version: Some(1),
+    }];
+    // Live frame after rehydration: receipts prove the replayed step
+    // receipted on the real worker boundary.
+    let receipts_frame = serde_json::to_vec(&serde_json::json!({
+        "id": "rcpt", "op": "receipts", "protocol": 4,
+    }))
+    .unwrap();
+    let reply = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            &committed,
+        )
+        .await
+        .expect("receipts after rehydrate");
+    let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v["receipts"].as_array().is_some_and(|r| !r.is_empty()),
+        "{v}"
+    );
+
+    // The identical step sent LIVE is refused by the reply cap.
+    let live_frame = serde_json::to_vec(&step_obj).unwrap();
+    let reply = pool
+        .call_scoped_session("t1", &identity, &live_frame, &session_config, &committed)
+        .await
+        .expect("live oversize step reply");
+    let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["error"], "projection_too_large", "{v}");
+    pool.shutdown().await;
+}

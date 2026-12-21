@@ -245,6 +245,10 @@ def _pin_patterns(value: Any) -> list[str]:
             text = item["literal"]
             if not text or len(text) > MAX_PIN_CHARS:
                 raise ProtocolError("bad_pin_patterns")
+            # raw-length bound only: the ESCAPED form may exceed
+            # MAX_PIN_CHARS — the engine's compile_pin_patterns then fails
+            # the call open (unsafe_pin_patterns), the historic v2/v3
+            # behaviour the stricter v4 envelope rejects on the wire.
             out.append(re.escape(text))
             continue
         if not isinstance(item, str) or not item or len(item) > MAX_PIN_CHARS or regex_risk(item):

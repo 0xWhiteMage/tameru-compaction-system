@@ -39,6 +39,7 @@ from ..foundation.version import ENGINE_VERSION
 from ..model.validate import ValidationFailure, load_schema, validate
 from .schema import (
     ALL_FIELDS,
+    MAX_PIN_CHARS,
     MAX_PIN_PATTERNS,
     PROTOCOL_VERSION,
     ProtocolError,
@@ -256,7 +257,13 @@ def _pin_line_list(value: Any, code: str) -> list[str]:
         if not isinstance(item, str) or not item \
                 or len(item) > _MAX_PIN_LINE_CHARS:
             raise ProtocolError(code)
-        out.append(clean_text(item)[0])
+        cleaned = clean_text(item)[0]
+        # pins compile as escaped regex literals bounded by MAX_PIN_CHARS —
+        # reject what the engine could never use instead of letting the
+        # call fail open with unsafe_pin_patterns.
+        if len(re.escape(cleaned)) > MAX_PIN_CHARS:
+            raise ProtocolError(code)
+        out.append(cleaned)
     return out
 
 
@@ -283,6 +290,11 @@ def _validate_v4_compress(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
     kwargs = validate_request(v3_part)
     pins = list(kwargs.get("pin_patterns") or [])
+    # v4 is stricter than the legacy fail-open path: a pin whose compiled
+    # form exceeds the engine's pattern bound is a wire rejection here,
+    # not an unsafe_pin_patterns no-op downstream.
+    if any(len(pattern) > MAX_PIN_CHARS for pattern in pins):
+        raise ProtocolError("bad_pin_patterns")
     if len(pins) + len(pinned) + len(protected) > MAX_PIN_PATTERNS:
         raise ProtocolError(
             "invalid_pinned_lines" if pinned else "invalid_protected_errors")

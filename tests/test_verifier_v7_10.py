@@ -72,8 +72,14 @@ def test_full_11_gate_pipeline_passes_and_commits() -> None:
     assert out.passed
     assert [g.gate for g in out.gates] == PRODUCTION_ORDER
     assert all(g.passed for g in out.gates)
+    # auth-only context: V5/V8/V9/V10 had nothing to check — they are
+    # recorded not_applicable and never stamped as passed checks
+    for gate in ("V5", "V8", "V9", "V10"):
+        g = next(x for x in out.gates if x.gate == gate)
+        assert g.reason == "not_applicable", gate
     req = to_commit(prep, out, correlation_id="c1", auth_context_digest="cd" * 32)
-    assert req["gates_passed"] == PRODUCTION_ORDER
+    assert req["gates_passed"] == [
+        "V0", "V1", "V2", "V3", "V4", "V6", "V7"]
     assert req["schema"] == "tameru.commit-request/1"
 
 
@@ -92,7 +98,8 @@ def test_trigger_inputs_each_switch_pipeline() -> None:
     for kw in (
         {"v5_hook": lambda p, b: V5Response(True, 0)},
         {"auth_context": _auth()},
-        {"resource_budget": ResourceBudget()},
+        {"resource_budget": ResourceBudget(),
+         "resource_usage": ResourceUsage()},
         {"disclosure": DisclosureCheck("local", frozenset({"local"}))},
         {"provenance": ProvenanceCheck()},
         {"production_gates": True},
@@ -146,6 +153,7 @@ def test_v5_malformed_returns() -> None:
         V5Response(True, -1),
         V5Response(True, "many"),          # type: ignore[arg-type]
         V5Response("yes", 5),              # type: ignore[arg-type]
+        V5Response(True, 1 << 70),         # past the measurement ceiling
     ]
     for ret in bad_returns:
         out = verify(_v5_prep(lambda p, b, r=ret: r))
@@ -161,20 +169,52 @@ def test_v5_token_budget_exceeded() -> None:
     assert "v5_budget_exceeded" in out.reason_codes
 
 
-def test_v5_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    import tameru.verification.gates as gates_mod
-
-    # Deterministic stepped monotonic clock (immune to Windows 15.6 ms tick granularity):
-    # deadline = 100.0 + 0.001, pre-call check = 100.0, post-call check = 100.050.
-    ticks = iter((100.0, 100.0, 100.050))
-    monkeypatch.setattr(gates_mod.time, "monotonic", lambda: next(ticks))
+def test_v5_timeout_bounds_verify_return() -> None:
+    """A hook that blocks far past its deadline cannot hold verify open:
+    the runner returns v5_timeout at the deadline while the orphaned
+    daemon thread is left for the host to reap."""
+    import time as _time
 
     def slow(p: Any, b: Any) -> V5Response:
+        _time.sleep(5)
         return V5Response(True, 1)
 
-    out = verify(_v5_prep(slow, V5Budget(timeout_ms=1)))
+    start = _time.monotonic()
+    out = verify(_v5_prep(slow, V5Budget(timeout_ms=50, max_attempts=1)))
+    elapsed = _time.monotonic() - start
     assert not out.passed and out.rejecting_gate == "V5"
     assert "v5_timeout" in out.reason_codes
+    assert elapsed < 2.0  # nowhere near the hook's 5s block
+
+
+def test_v5_malformed_timeout_budget_fails_closed() -> None:
+    """NaN, infinite, platform-out-of-range and wrong-type timeout
+    budgets are malformed input: ``verify`` must return a total
+    GateResult (``v5_malformed``) without invoking the hook — these
+    values once reached ``thread.join`` and raised instead."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    bad_timeouts: list[Any] = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**20,                # finite, far past join's time_t range
+        3_000_000_000,         # finite ms count past the accepted bound
+        "nan",                 # parses to NaN through float()
+        "soon",                # wrong type float() rejects
+        None,
+        object(),
+    ]
+    for bad in bad_timeouts:
+        calls["n"] = 0
+        out = verify(_v5_prep(hook, V5Budget(timeout_ms=bad)))
+        assert not out.passed and out.rejecting_gate == "V5", bad
+        assert "v5_malformed" in out.reason_codes, bad
+        assert calls["n"] == 0, bad  # the hook was never invoked
 
 
 def test_v5_attempts_are_bounded_and_counted() -> None:
@@ -206,6 +246,95 @@ def test_v5_clean_reject_returns_immediately() -> None:
     assert "semantic_rejected" in out.reason_codes
 
 
+def test_v5_budget_must_be_well_formed() -> None:
+    """Non-V5Budget objects and wrong-typed/out-of-range fields are
+    malformed input — never coerced into a real budget, and the hook
+    is never invoked."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 0)
+
+    bad_budgets: list[Any] = [
+        "not-a-budget",
+        V5Budget(max_attempts=0),
+        V5Budget(max_attempts=-1),
+        V5Budget(max_attempts=1.5),
+        V5Budget(max_attempts=True),
+        V5Budget(timeout_ms=-1),
+        V5Budget(timeout_ms=1.5),
+        V5Budget(max_tokens=-1),
+        V5Budget(max_tokens=1 << 70),
+        V5Budget(max_tokens=2.5),
+    ]
+    for bad in bad_budgets:
+        calls["n"] = 0
+        out = verify(_v5_prep(hook, bad))
+        assert not out.passed and out.rejecting_gate == "V5", bad
+        assert "v5_malformed" in out.reason_codes, bad
+        assert calls["n"] == 0, bad
+
+
+def test_v5_attempts_clamp_preserved() -> None:
+    """``max_attempts`` above the cap still clamps to 3 — only
+    non-positive or non-int values are malformed."""
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        raise RuntimeError("always fails")
+
+    out = verify(_v5_prep(hook, V5Budget(max_attempts=99)))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert calls["n"] == 3  # clamped to _MAX_V5_ATTEMPTS
+    assert "semantic_verification_failed" in out.reason_codes
+
+
+def test_v5_unavailable_when_runner_slots_busy(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """All runner slots occupied → ``v5_unavailable`` functional reject
+    with ZERO dispatched attempts — the hook never ran and no cost is
+    fabricated."""
+    import threading
+
+    import tameru.verification.gates as v5_gates
+
+    monkeypatch.setattr(
+        v5_gates, "_V5_SLOTS", threading.BoundedSemaphore(0))
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 1)
+
+    prep = _v5_prep(hook)
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_unavailable" in out.reason_codes
+    assert calls["n"] == 0
+    assert out.v5_attempts == 0 and out.v5_tokens_used == 0
+    assert out.v5_llm_calls == 0
+    assert out.v5_codes() == ()
+
+
+def test_v5_codes_helper_matches_receipt_stamps() -> None:
+    """``VerificationOutcome.v5_codes`` is the single source of the
+    ``v5:`` receipt stamps — populated after a real hook run, empty
+    when V5 never measured anything."""
+    prep = _v5_prep(lambda p, b: V5Response(True, 7))
+    out = verify(prep)
+    assert out.v5_codes() == (
+        "v5:attempts=1", "v5:tokens=7", "v5:llm_calls=1")
+    receipt = build_receipt(
+        prep, out, correlation_id="c", input_digest="aa" * 32,
+        output_digest="bb" * 32)
+    for code in out.v5_codes():
+        assert code in receipt.reason_codes
+    plain = verify(prepare(_delta(), auth_context=_auth()))
+    assert plain.v5_codes() == ()
+
+
 def test_v5_failures_all_receiptable() -> None:
     for hook in (
         lambda p, b: (_ for _ in ()).throw(RuntimeError("x")),
@@ -234,12 +363,13 @@ def test_v7_requires_auth_under_production_gates() -> None:
 
 def test_v7_missing_auth_passes_when_pipeline_incidental() -> None:
     # a v5 hook alone triggers the pipeline but supplies no auth context —
-    # V7 has nothing to check and passes (production_gates stays False)
+    # V7 has nothing to check and is not_applicable (production_gates
+    # stays False)
     out = verify(prepare(
         _delta(), v5_hook=lambda p, b: V5Response(True, 0)))
     assert out.passed
     v7 = next(g for g in out.gates if g.gate == "V7")
-    assert v7.passed
+    assert v7.passed and v7.reason == "not_applicable"
 
 
 def test_v7_revoked_principal() -> None:
@@ -291,7 +421,8 @@ def test_v8_bounds_each_fail_closed() -> None:
     # resource_usage alone is not a pipeline trigger — the budget must be
     # present for V8 to have bounds to enforce
     cases = [
-        ({"resource_budget": ResourceBudget(max_ops=0)}, "op_limit_exceeded"),
+        ({"resource_budget": ResourceBudget(max_ops=0),
+          "resource_usage": ResourceUsage()}, "op_limit_exceeded"),
         ({"resource_budget": ResourceBudget(),
           "resource_usage": ResourceUsage(payload_bytes=2 * 1024 * 1024)},
          "payload_limit_exceeded"),
@@ -393,6 +524,179 @@ def test_v10_matching_provenance_passes() -> None:
     assert out.passed
 
 
+# ------------------------------------------- missing vs not-applicable (F1)
+
+
+def test_declared_budget_without_usage_fails_closed() -> None:
+    """A resource budget with no measurement is missing context — a
+    security failure, never a silent pass."""
+    out = verify(_prep(resource_budget=ResourceBudget()))
+    assert not out.passed and out.rejecting_gate == "V8"
+    assert "resource_unmeasured" in out.reason_codes
+    assert out.security_reject is True
+
+
+def test_full_context_stamps_every_gate() -> None:
+    """When every service-held input is supplied, all eleven gates are
+    genuinely checked and all eleven land in gates_passed."""
+    prep = _prep(
+        v5_hook=lambda p, b: V5Response(True, 3),
+        resource_budget=ResourceBudget(),
+        resource_usage=ResourceUsage(payload_bytes=10),
+        disclosure=DisclosureCheck("local", frozenset({"local"})),
+        provenance=ProvenanceCheck())
+    out = verify(prep)
+    assert out.passed
+    assert all(g.reason == "ok" for g in out.gates)
+    req = to_commit(prep, out, correlation_id="c", auth_context_digest="dd" * 32)
+    assert req["gates_passed"] == PRODUCTION_ORDER
+
+
+# ------------------------------------------------- V5 cumulative budget
+
+
+def test_v5_token_budget_is_cumulative_across_retries() -> None:
+    """Each retry sees only the remaining budget; measured tokens carry
+    forward even when the verdict envelope was malformed."""
+    seen: list[int] = []
+
+    def hook(p: Any, b: Any) -> V5Response:
+        seen.append(b.max_tokens)
+        # malformed schema, but the token measurement is real and counts
+        return V5Response(True, 6, schema="tameru.other/9")
+
+    out = verify(_v5_prep(
+        hook, V5Budget(max_attempts=3, max_tokens=10)))
+    assert seen == [10, 4]  # second attempt got only what remained
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_budget_exceeded" in out.reason_codes
+    v5 = next(g for g in out.gates if g.gate == "V5")
+    metrics = dict(v5.metrics)
+    assert metrics["attempts"] == 2
+    assert metrics["tokens"] == 12  # 6 + 6 — nothing hidden
+    assert metrics["llm_calls"] == 2
+
+
+def test_v5_over_budget_stops_immediately() -> None:
+    calls = {"n": 0}
+
+    def hook(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        return V5Response(True, 50)
+
+    out = verify(_v5_prep(hook, V5Budget(max_attempts=3, max_tokens=10)))
+    assert calls["n"] == 1  # overrun is not retried
+    assert not out.passed
+    assert "v5_budget_exceeded" in out.reason_codes
+
+
+def test_v5_zero_token_budget_accepts_zero_token_verdict() -> None:
+    """max_tokens=0 is a real budget, not a pre-emptive rejection: the
+    hook still runs, and a verdict measuring zero tokens satisfies it."""
+    seen: list[int] = []
+
+    def free(p: Any, b: Any) -> V5Response:
+        seen.append(b.max_tokens)
+        return V5Response(True, 0)
+
+    out = verify(_v5_prep(free, V5Budget(max_tokens=0)))
+    assert out.passed and out.rejecting_gate is None
+    assert seen == [0]  # the hook ran with the zero remaining budget
+    v5 = next(g for g in out.gates if g.gate == "V5")
+    assert v5.passed and v5.reason == "ok"
+
+
+def test_v5_zero_token_budget_still_rejects_positive_use() -> None:
+    """Under a zero-token budget any positive measured use exceeds the
+    cap and fails closed — the hook ran, the spend did not fit."""
+    out = verify(_v5_prep(
+        lambda p, b: V5Response(True, 1), V5Budget(max_tokens=0)))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_budget_exceeded" in out.reason_codes
+
+
+def test_v5_rejected_not_applicable_reaches_outcome_and_receipt() -> None:
+    """A V5 hook that ran and rejected with reason='not_applicable' is a
+    real rejection: the reason must reach reason_codes and the receipt,
+    not be filtered like a gate that never ran."""
+    prep = _v5_prep(
+        lambda p, b: V5Response(False, 0, reason="not_applicable"))
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "not_applicable" in out.reason_codes
+    receipt = build_receipt(
+        prep, out, correlation_id="c", input_digest="77" * 32,
+        output_digest="88" * 32)
+    assert "not_applicable" in receipt.reason_codes
+    validate(receipt.to_dict(), load_schema("receipt/2"))
+
+
+def test_v5_success_accounts_attempts_tokens_and_calls() -> None:
+    calls = {"n": 0}
+
+    def flaky(p: Any, b: Any) -> V5Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient")
+        return V5Response(True, 7)
+
+    prep = _v5_prep(flaky, V5Budget(max_attempts=2, max_tokens=10))
+    out = verify(prep)
+    assert out.passed
+    assert out.v5_attempts == 2
+    assert out.v5_tokens_used == 7
+    assert out.v5_llm_calls == 2
+    receipt = build_receipt(
+        prep, out, correlation_id="c", input_digest="55" * 32,
+        output_digest="66" * 32)
+    assert "v5:attempts=2" in receipt.reason_codes
+    assert "v5:tokens=7" in receipt.reason_codes
+    assert "v5:llm_calls=2" in receipt.reason_codes
+    validate(receipt.to_dict(), load_schema("receipt/2"))
+
+
+# ------------------------------------------- malformed resource inputs
+
+
+@pytest.mark.parametrize("bad", [
+    -1, 1.5, True, "10", None, 1 << 70,
+])
+def test_v8_malformed_measurements_fail_closed(bad: Any) -> None:
+    for field in ("max_ops", "max_payload_bytes", "max_session_bytes",
+                  "max_rate_per_min"):
+        budget = ResourceBudget(**{field: bad})  # type: ignore[arg-type]
+        out = verify(_prep(
+            resource_budget=budget, resource_usage=ResourceUsage()))
+        assert not out.passed and out.rejecting_gate == "V8", (field, bad)
+        assert "resource_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    for field in ("payload_bytes", "session_bytes", "recent_ops_per_min"):
+        usage = ResourceUsage(**{field: bad})  # type: ignore[arg-type]
+        out = verify(_prep(
+            resource_budget=ResourceBudget(), resource_usage=usage))
+        assert not out.passed and out.rejecting_gate == "V8", (field, bad)
+        assert "resource_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+
+def test_v8_boundary_values_accepted() -> None:
+    """Zero and exactly-at-limit measurements are legitimate, not
+    malformed — only strict violations reject."""
+    out = verify(_prep(
+        resource_budget=ResourceBudget(
+            max_ops=0, max_payload_bytes=0, max_session_bytes=0,
+            max_rate_per_min=0),
+        resource_usage=ResourceUsage()))
+    # zeros everywhere: op count 1 > max_ops 0 rejects, but as a bound
+    # violation — never as a malformed measurement
+    assert not out.passed and out.rejecting_gate == "V8"
+    assert "op_limit_exceeded" in out.reason_codes
+    out = verify(_prep(
+        resource_budget=ResourceBudget(max_ops=1),
+        resource_usage=ResourceUsage(payload_bytes=0)))
+    assert out.passed
+
+
 # ------------------------------------------------------- classification
 
 
@@ -421,7 +725,9 @@ def test_build_receipt_stamps_gates_and_policy() -> None:
         prep, out, correlation_id="corr-1", input_digest="11" * 32,
         output_digest="22" * 32, tokens_before=10, tokens_after=4)
     assert receipt.veto is False
-    assert "gates:V0,V1,V2,V3,V4,V5,V6,V7,V8,V9,V10" in receipt.reason_codes
+    # only gates that actually ran and passed are stamped — V5/V8/V9/V10
+    # had no check context here and are not_applicable, not passed
+    assert "gates:V0,V1,V2,V3,V4,V6,V7" in receipt.reason_codes
     assert "policy:" + ("f" * 64)[:16] in receipt.reason_codes
     validate(receipt.to_dict(), load_schema("receipt/2"))
 
@@ -435,8 +741,9 @@ def test_build_receipt_security_veto_and_partial_gates() -> None:
         output_digest="44" * 32)
     assert receipt.veto is True
     assert "missing_right" in receipt.reason_codes
-    # gates that ran and passed before V7 rejected: V0..V6
-    assert "gates:V0,V1,V2,V3,V4,V5,V6" in receipt.reason_codes
+    # gates that ran and passed before V7 rejected: V0..V4 and V6 —
+    # V5 had no hook (not_applicable) and is never stamped as passed
+    assert "gates:V0,V1,V2,V3,V4,V6" in receipt.reason_codes
 
 
 def test_to_commit_binds_policy_digest() -> None:

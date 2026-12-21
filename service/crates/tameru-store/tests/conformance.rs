@@ -1,5 +1,16 @@
 use tameru_store::conformance::run_all;
 
+/// Both vector copies are compiled in — drift fails the test, never skips.
+#[test]
+fn storage_vectors_match_python_canonical() {
+    let expected = include_bytes!("../../../../src/tameru/storage/conformance/vectors.json");
+    let actual = include_bytes!("conformance/storage_vectors.json");
+    assert!(
+        actual.as_slice() == expected.as_slice(),
+        "storage vector copies differ"
+    );
+}
+
 #[test]
 fn c12_vectors_all_pass() {
     let results = run_all();

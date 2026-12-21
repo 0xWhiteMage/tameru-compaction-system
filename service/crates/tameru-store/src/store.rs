@@ -12,7 +12,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tameru_wire::{canonical_bytes, sha256_bytes, sha256_canonical};
 
@@ -39,7 +38,6 @@ pub struct SqliteStore {
     max_open_exports: i64,
     revoked: Mutex<BTreeSet<String>>,
     min_auth_epoch: Mutex<BTreeMap<String, i64>>,
-    handle_seq: AtomicU64,
     fail_next_at: Mutex<Option<FailPoint>>,
 }
 
@@ -119,13 +117,17 @@ CREATE INDEX IF NOT EXISTS commit_refs_ref ON commit_refs(ref_id);
 CREATE TABLE IF NOT EXISTS snapshots(
   snapshot_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL,
   tenant TEXT, branch TEXT NOT NULL, revision INTEGER NOT NULL,
-  pinned_refs TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
+  pinned_refs TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
+  opener TEXT
 );
 CREATE TABLE IF NOT EXISTS exports(
   export_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL,
   tenant TEXT, branch TEXT NOT NULL, revision INTEGER NOT NULL,
   entries TEXT NOT NULL, pinned_refs TEXT NOT NULL,
   closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS handle_counters(
+  name TEXT PRIMARY KEY, value INTEGER NOT NULL
 );
 "#;
 
@@ -214,7 +216,6 @@ impl SqliteStore {
             max_open_exports,
             revoked: Mutex::new(BTreeSet::new()),
             min_auth_epoch: Mutex::new(BTreeMap::new()),
-            handle_seq: AtomicU64::new(0),
             fail_next_at: Mutex::new(None),
         })
     }
@@ -233,7 +234,6 @@ impl SqliteStore {
             max_open_exports: 4,
             revoked: Mutex::new(BTreeSet::new()),
             min_auth_epoch: Mutex::new(BTreeMap::new()),
-            handle_seq: AtomicU64::new(0),
             fail_next_at: Mutex::new(None),
         })
     }
@@ -253,7 +253,6 @@ impl SqliteStore {
             max_open_exports: self.max_open_exports,
             revoked: Mutex::new(self.revoked.lock().unwrap().clone()),
             min_auth_epoch: Mutex::new(self.min_auth_epoch.lock().unwrap().clone()),
-            handle_seq: AtomicU64::new(self.handle_seq.load(Ordering::SeqCst)),
             fail_next_at: Mutex::new(None),
         })
     }
@@ -316,7 +315,62 @@ impl SqliteStore {
                 }
             }
         }
+        // `snapshots.opener` (the read-right close contract, Python #235):
+        // NULL on pre-existing rows means "writer-only", matching the
+        // Python store's legacy behaviour.
+        let snap_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(snapshots)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !snap_cols.iter().any(|n| n == "opener") {
+            conn.execute("ALTER TABLE snapshots ADD COLUMN opener TEXT", [])?;
+        }
+        // The handle-id sequence is durable: one shared counter for
+        // snapshot and export ids so a reopen can never re-issue an id a
+        // previous process lifetime already used. Seeded ONCE from the
+        // highest numeric suffix across both tables — scope ids may
+        // contain colons, so the suffix is whatever follows the LAST
+        // colon; afterwards the row exists and no scan ever runs again.
+        let seeded: bool = conn.query_row(
+            "SELECT COUNT(*) FROM handle_counters WHERE name='next'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if !seeded {
+            let mut max_seq: i64 = 0;
+            let mut stmt = conn.prepare(
+                "SELECT snapshot_id AS hid FROM snapshots
+                 UNION ALL SELECT export_id AS hid FROM exports",
+            )?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if let Some((_, suffix)) = id.rsplit_once(':') {
+                    if let Ok(n) = suffix.parse::<i64>() {
+                        max_seq = max_seq.max(n);
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO handle_counters(name, value)
+                 VALUES('next', ?1)",
+                params![max_seq],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Atomic next handle sequence — one SQLite statement shared by
+    /// snapshot and export ids; survives reopen because it lives in the
+    /// database, not the process.
+    fn next_handle_seq(conn: &Connection) -> Result<i64, StoreError> {
+        let seq: i64 = conn.query_row(
+            "INSERT INTO handle_counters(name, value) VALUES('next', 1)
+             ON CONFLICT(name) DO UPDATE SET value = value + 1
+             RETURNING value",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
     }
 
     // -------------------------------------------------------- test hooks
@@ -1758,19 +1812,20 @@ impl SqliteStore {
         }
         let now = self.now();
         let pinned = self.live_blob_refs(&conn, &scope, now)?;
-        let seq = self.handle_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = Self::next_handle_seq(&conn)?;
         let snap_id = format!("snap:{}:{}", scope.scope_id, seq);
         conn.execute(
             "INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch,
-                                   revision, pinned_refs, closed)
-             VALUES(?1,?2,?3,?4,?5,?6,0)",
+                                   revision, pinned_refs, closed, opener)
+             VALUES(?1,?2,?3,?4,?5,?6,0,?7)",
             params![
                 snap_id,
                 scope.scope_id,
                 scope.tenant,
                 scope.branch,
                 scope.journal_seq,
-                serde_json::to_string(&pinned.iter().collect::<Vec<_>>())?
+                serde_json::to_string(&pinned.iter().collect::<Vec<_>>())?,
+                auth.principal
             ],
         )?;
         Ok(SnapshotHandle {
@@ -1787,8 +1842,8 @@ impl SqliteStore {
         self.check_caller(auth).map_err(StoreError::Rejected)?;
         let row = conn
             .query_row(
-                "SELECT scope_id, tenant, branch, closed FROM snapshots
-             WHERE snapshot_id=?1",
+                "SELECT scope_id, tenant, branch, closed, opener
+                 FROM snapshots WHERE snapshot_id=?1",
                 params![snapshot_id],
                 |r| {
                     Ok((
@@ -1796,11 +1851,12 @@ impl SqliteStore {
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((sid, tenant, branch, closed)) = row else {
+        let Some((sid, tenant, branch, closed, opener)) = row else {
             return rej(Rejected::detail("malformed", "unknown_snapshot"));
         };
         let scope = ScopeRow {
@@ -1814,8 +1870,20 @@ impl SqliteStore {
             lease_expires: None,
             lease_counter: 0,
         };
-        // Closing unpins evidence — a mutation gated on `write`, not `read`.
-        self.check_auth(auth, &scope, Some("write"))
+        // Closing unpins evidence — a mutation. ``write`` closes any
+        // handle; the opener's own ``read`` right closes only the
+        // snapshot it opened (NULL opener = pre-#235 row = writer only),
+        // so an abandoned read snapshot cannot pin quota forever.
+        // check_auth keeps the revocation/epoch/scope fences either way.
+        let right = if !auth.permits("write")
+            && opener.as_deref() == Some(auth.principal.as_str())
+            && auth.permits("read")
+        {
+            "read"
+        } else {
+            "write"
+        };
+        self.check_auth(auth, &scope, Some(right))
             .map_err(StoreError::Rejected)?;
         if closed != 0 {
             return Ok(false);
@@ -2004,7 +2072,7 @@ impl SqliteStore {
             }
             entries.push((rec.checkpoint.clone(), live));
         }
-        let seq = self.handle_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = Self::next_handle_seq(&conn)?;
         let export_id = format!("exp:{}:{}", scope.scope_id, seq);
         let entries_json = serde_json::to_string(
             &entries
@@ -2662,6 +2730,198 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(legacy, 0, "legacy blob_refs must be dropped");
+        }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tameru-store-{tag}-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn principal_auth(principal: &str, rights: &[&str]) -> AuthContext {
+        AuthContext {
+            principal: principal.to_string(),
+            rights: rights.iter().map(|s| s.to_string()).collect(),
+            branch: "main".to_string(),
+            epoch: 1,
+            tenant: Some("t1".to_string()),
+        }
+    }
+
+    /// Handle ids come from a durable counter, not a process-local
+    /// sequence: ids minted before a reopen must never be re-issued by
+    /// the next process lifetime (the old `handle_seq` reset to 0 and
+    /// `snap:`/`exp:` collided with rows already in the tables).
+    #[test]
+    fn handle_ids_stay_unique_across_reopen() {
+        let path = temp_db("handles");
+        let a = full_auth();
+        let s = scope();
+        let (snap1, exp1) = {
+            let store = SqliteStore::open(&path).unwrap();
+            let snap = store.snapshot(&a, &s).unwrap();
+            let exp = store.begin_export(&a, &s).unwrap();
+            (snap.snapshot_id, exp)
+        };
+        let (snap2, exp2) = {
+            let store = SqliteStore::open(&path).unwrap();
+            // the pre-restart opener closes its own snapshot with its
+            // read right alone; a repeated close reports already-closed.
+            let reader = principal_auth("p1", &["read"]);
+            assert!(store.close_snapshot(&reader, &snap1).unwrap());
+            assert!(!store.close_snapshot(&reader, &snap1).unwrap());
+            let snap = store.snapshot(&a, &s).unwrap();
+            let exp = store.begin_export(&a, &s).unwrap();
+            (snap.snapshot_id, exp)
+        };
+        let ids = [&snap1, &exp1, &snap2, &exp2];
+        let unique: BTreeSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), 4, "handle ids repeated: {ids:?}");
+        assert_ne!(snap1, snap2);
+        assert_ne!(exp1, exp2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The #235 close contract: the opener's own ``read`` right closes
+    /// its snapshot, a DIFFERENT read-only principal cannot, and any
+    /// ``write`` holder can — including on a legacy NULL-opener row,
+    /// which only a writer may close.
+    #[test]
+    fn snapshot_close_owner_reader_writer_and_legacy() {
+        let store = SqliteStore::open_memory().unwrap();
+        let s = scope();
+        let opener = principal_auth("reader", &["read"]);
+        let other_reader = principal_auth("other", &["read"]);
+        let writer = principal_auth("writer", &["write"]);
+
+        let snap = store.snapshot(&opener, &s).unwrap();
+        // a read-only non-opener is refused — missing the write right
+        match store.close_snapshot(&other_reader, &snap.snapshot_id) {
+            Err(StoreError::Rejected(r)) => {
+                assert_eq!(r.reason, "unauthorised");
+                assert_eq!(r.missing_right, Some("write"));
+            }
+            other => panic!("wrong reader must be denied, got {other:?}"),
+        }
+        // the opener closes its own snapshot with read alone
+        assert!(store.close_snapshot(&opener, &snap.snapshot_id).unwrap());
+        // idempotent: already closed reports false, not an error
+        assert!(!store.close_snapshot(&opener, &snap.snapshot_id).unwrap());
+
+        // a writer closes any handle — opener or not
+        let snap2 = store.snapshot(&opener, &s).unwrap();
+        assert!(store.close_snapshot(&writer, &snap2.snapshot_id).unwrap());
+
+        // legacy row: opener NULL (pre-#235 schema data) — writer only
+        let legacy_id = format!("snap:{}:legacy", s.scope_id());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch,
+                                       revision, pinned_refs, closed, opener)
+                 VALUES(?1,?2,?3,?4,0,'[]',0,NULL)",
+                params![legacy_id, s.scope_id(), Some("t1".to_string()), "main"],
+            )
+            .unwrap();
+        }
+        match store.close_snapshot(&opener, &legacy_id) {
+            Err(StoreError::Rejected(r)) => {
+                assert_eq!(r.reason, "unauthorised");
+                assert_eq!(r.missing_right, Some("write"));
+            }
+            other => panic!("NULL-opener row must refuse a reader, got {other:?}"),
+        }
+        assert!(store.close_snapshot(&writer, &legacy_id).unwrap());
+    }
+
+    /// A database written before `opener`/`handle_counters` existed:
+    /// migrate adds the column (NULL = writer-only legacy rows) and seeds
+    /// the durable counter ABOVE the highest existing numeric suffix —
+    /// scope ids may contain colons, so only the part after the LAST
+    /// colon is the sequence.
+    #[test]
+    fn migrate_adds_opener_and_seeds_handle_counter() {
+        let path = temp_db("legacy-schema");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dedup(
+                   scope_id TEXT NOT NULL, session TEXT NOT NULL,
+                   branch TEXT NOT NULL, idem TEXT NOT NULL,
+                   committed TEXT NOT NULL, created_at REAL NOT NULL,
+                   journal_seq INTEGER NOT NULL, revision INTEGER NOT NULL,
+                   branch_head TEXT NOT NULL,
+                   PRIMARY KEY(scope_id, session, branch, idem));
+                 CREATE TABLE snapshots(
+                   snapshot_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL,
+                   tenant TEXT, branch TEXT NOT NULL,
+                   revision INTEGER NOT NULL,
+                   pinned_refs TEXT NOT NULL,
+                   closed INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE exports(
+                   export_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL,
+                   tenant TEXT, branch TEXT NOT NULL,
+                   revision INTEGER NOT NULL, entries TEXT NOT NULL,
+                   pinned_refs TEXT NOT NULL,
+                   closed INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch,
+                                       revision, pinned_refs)
+                   VALUES('snap:old:41','old','t1','main',1,'[]');
+                 INSERT INTO exports(export_id, scope_id, tenant, branch,
+                                     revision, entries, pinned_refs)
+                   VALUES('exp:old:57','old','t1','main',1,'[]','[]');",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            let cols: Vec<String> = conn
+                .prepare("PRAGMA table_info(snapshots)")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(cols.iter().any(|c| c == "opener"));
+            // the pre-existing rows read back with NULL opener —
+            // writer-only, exactly like the Python legacy contract.
+            let opener: Option<String> = conn
+                .query_row(
+                    "SELECT opener FROM snapshots WHERE snapshot_id='snap:old:41'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(opener, None);
+            let seeded: i64 = conn
+                .query_row(
+                    "SELECT value FROM handle_counters WHERE name='next'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(seeded, 57, "counter seeds at max existing suffix");
+        }
+        // new handles continue ABOVE every legacy id — no PK collision.
+        let a = full_auth();
+        let s = scope();
+        let snap = store.snapshot(&a, &s).unwrap();
+        let exp = store.begin_export(&a, &s).unwrap();
+        for id in [&snap.snapshot_id, &exp] {
+            let suffix = id.rsplit_once(':').unwrap().1;
+            assert!(
+                suffix.parse::<i64>().unwrap() > 57,
+                "{id} must exceed every legacy handle suffix"
+            );
         }
         drop(store);
         let _ = std::fs::remove_file(&path);

@@ -214,6 +214,86 @@ def test_tool_pairing_and_multimodal_passthrough() -> None:
     assert "tool_call" in kinds and "tool_result" in kinds
 
 
+def test_unpaired_tool_text_omitted_from_projection() -> None:
+    """A tool turn holding standalone text has no honest wire form — the
+    strictest mapper requires exactly one result part — so the projection
+    omits it. Omitting is safe here precisely because nothing paired: no
+    call loses its result."""
+    stray = Message("tool", (Part.text_part(
+        "extra note", provenance="tool_output", authority="tool"),))
+    proj = render(_checkpoint(), EvidenceView(), _env(stray), _target())
+    assert all(m.role != "tool" for m in proj.messages)
+
+
+def test_paired_mixed_tool_message_declines_projection() -> None:
+    """A tool turn holding a paired result PLUS other parts cannot be
+    represented on any wire — omitting it would strand the call, so the
+    projection declines instead of emitting an abandoned call."""
+    call = Message("assistant", (Part(
+        kind="tool_call", text='{"fn":"ls"}', provenance="model_generated",
+        authority="assistant", call_id="c1"),))
+    mixed = Message("tool", (
+        Part(kind="tool_result", text="out", provenance="tool_output",
+             authority="tool", call_id="c1"),
+        Part.text_part("extra note", provenance="tool_output",
+                       authority="tool"),
+    ))
+    with pytest.raises(ValueError, match="paired tool result"):
+        render(_checkpoint(), EvidenceView(), _env(call, mixed), _target())
+    # the paired single-result form remains representable
+    clean = Message("tool", (Part(
+        kind="tool_result", text="out", provenance="tool_output",
+        authority="tool", call_id="c1"),))
+    proj2 = render(_checkpoint(), EvidenceView(), _env(call, clean),
+                   _target())
+    assert any(m.role == "tool" for m in proj2.messages)
+
+
+def test_grouped_tool_results_render_for_openai_responses() -> None:
+    """Parallel results grouped in one tool turn are Responses' native
+    wire shape — one ``function_call_output`` item per part — so the
+    projection keeps them instead of applying Chat Completions' rule."""
+    from tameru.transcript.mappers import openai_responses
+
+    calls = Message("assistant", tuple(
+        Part(kind="tool_call", text=f'{{"fn":"f{i}"}}',
+             provenance="model_generated", authority="assistant",
+             call_id=f"c{i}") for i in (1, 2)))
+    grouped = Message("tool", tuple(
+        Part(kind="tool_result", text=f"out{i}",
+             provenance="tool_output", authority="tool", call_id=f"c{i}")
+        for i in (1, 2)))
+    env = _env(calls, grouped, provider="openai-responses")
+    proj = render(_checkpoint(), EvidenceView(), env,
+                  _target(provider="openai-responses"))
+    tool_msgs = [m for m in proj.messages if m.role == "tool"]
+    assert len(tool_msgs) == 1
+    assert [p.call_id for p in tool_msgs[0].parts] == ["c1", "c2"]
+    wire = openai_responses.to_wire(Envelope(
+        messages=proj.messages, provider="openai-responses"))
+    outputs = [i for i in wire if i.get("type") == "function_call_output"]
+    assert [i["call_id"] for i in outputs] == ["c1", "c2"]
+    assert [i["output"] for i in outputs] == ["out1", "out2"]
+
+
+def test_grouped_tool_results_decline_for_openai_chat() -> None:
+    """Chat Completions carries exactly one result per tool message, so
+    the same grouped turn has no honest wire form — the projection
+    declines rather than emit calls whose results never arrive."""
+    calls = Message("assistant", tuple(
+        Part(kind="tool_call", text=f'{{"fn":"f{i}"}}',
+             provenance="model_generated", authority="assistant",
+             call_id=f"c{i}") for i in (1, 2)))
+    grouped = Message("tool", tuple(
+        Part(kind="tool_result", text=f"out{i}",
+             provenance="tool_output", authority="tool", call_id=f"c{i}")
+        for i in (1, 2)))
+    env = _env(calls, grouped, provider="openai-chat")
+    with pytest.raises(ValueError, match="paired tool result"):
+        render(_checkpoint(), EvidenceView(), env,
+               _target(provider="openai-chat"))
+
+
 def test_orphan_tool_result_rejected() -> None:
     orphan = Message("tool", (Part(
         kind="tool_result", text="x", provenance="tool_output",

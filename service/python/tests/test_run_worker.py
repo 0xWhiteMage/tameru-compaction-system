@@ -35,6 +35,8 @@ def make_worker(**attrs):
     w._encode_raw_json_frame = lambda obj: (
         json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
     w._v4 = None
+    w._replay_remaining = 0
+    w._replay_budget = None
     w._auth_can_write = False
     w._protocol_error = ValueError
     for k, v in attrs.items():
@@ -316,6 +318,126 @@ class TestResetAndCompress(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "v3-path"):
             worker._compress({"protocol": "4", "query": "x"}, "r1")
         self.assertEqual(seen, ["v3"])
+
+
+class TestReplayCount(unittest.TestCase):
+    """``reset.replay_count`` bounds how many replayable session ops
+    re-run durable history: they re-pin evidence and receipts but skip
+    the live wire-fit reply cap — pre-upgrade oversized steps must
+    still reproduce."""
+
+    def _cfg(self):
+        return {
+            "tenant": "t1", "branch": "main", "session_id": "sess-r",
+            "principal": "alice",
+            "rights": ["read", "blob_write", "commit", "lease",
+                       "journal", "restore", "write"],
+            "epoch": 1,
+            "policy": {"strategy": "extract", "budget_tokens": 2_000_000,
+                       "pin_count": 0, "policy_epoch": 1,
+                       "workspace_fingerprint": ""},
+        }
+
+    def _step_req(self, req_id):
+        return {"id": req_id, "op": "step", "protocol": 4,
+                "event_kind": "optional", "cache_state": "unknown",
+                "lossy_compress": True,
+                "original_input": "\U0001f600" * 174_000,
+                "query": "x"}
+
+    def test_replay_step_bypasses_wire_cap_then_live_refused(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        reply = worker._reset(
+            {"session_config": self._cfg(), "replay_count": 1}, "r0")
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(worker._replay_remaining, 1)
+        # the historical oversized step replays: evidence pinned and
+        # receipted, but no projection serialization and no replay frame
+        reply = worker.handle(self._step_req("s1"))
+        self.assertTrue(reply["ok"], reply)
+        self.assertNotIn("projection", reply)
+        self.assertNotIn("_replay_frame", reply)
+        self.assertNotIn("handle", reply)
+        self.assertEqual(worker._replay_remaining, 0)
+        session = worker._v4._session
+        pins_after_replay = len(session._blob_refs)
+        self.assertGreaterEqual(pins_after_replay, 1)
+        receipts = worker.handle({"id": "rc", "op": "receipts",
+                                  "protocol": 4})
+        self.assertTrue(receipts["ok"], receipts)
+        self.assertTrue(receipts["receipts"])
+        # the IDENTICAL step as live traffic hits the wire cap
+        live = worker.handle(self._step_req("s2"))
+        self.assertFalse(live["ok"])
+        self.assertEqual(live["error"], "projection_too_large")
+        self.assertEqual(len(session._blob_refs), pins_after_replay)
+
+    def test_reset_clears_residual_and_rejects_bad_counts(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        cfg = self._cfg()
+        worker._reset({"session_config": cfg, "replay_count": 2}, "r0")
+        self.assertEqual(worker._replay_remaining, 2)
+        # a reset without replay_count zeroes any residual count
+        worker._reset({"session_config": cfg}, "r1")
+        self.assertEqual(worker._replay_remaining, 0)
+        for bad in (-1, 1.5, True, "2"):
+            reply = worker._reset(
+                {"session_config": cfg, "replay_count": bad}, "r2")
+            self.assertFalse(reply["ok"], bad)
+            self.assertEqual(reply["error"], "invalid_request")
+            self.assertEqual(worker._replay_remaining, 0)
+
+    def test_replay_step_wire_field_rejected(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        worker._reset({"session_config": self._cfg()}, "r0")
+        reply = worker.handle({
+            "id": "s", "op": "step", "protocol": 4,
+            "event_kind": "optional", "cache_state": "unknown",
+            "replay_step": True})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error"], "unknown_field")
+
+    def test_replay_budget_follows_recorded_commit_budget(self):
+        """A logged lossy step re-runs under the budget its op was
+        committed with — carried on ``set_auth`` — not the deployment's
+        current (tighter) live budget."""
+        worker = run_worker.Worker(ENGINE_SRC)
+        cfg = self._cfg()
+        cfg["policy"]["budget_tokens"] = 1  # live budget
+        worker._reset({"session_config": cfg, "replay_count": 2}, "r0")
+        auth_req = {
+            "principal": "alice", "rights": cfg["rights"], "epoch": 1,
+            "branch": "main", "tenant": "t1", "budget_tokens": 10000}
+        reply = worker._set_auth(auth_req, "a1")
+        self.assertTrue(reply["ok"], reply)
+        session = worker._v4._session
+        step = {"id": "s1", "op": "step", "protocol": 4,
+                "event_kind": "optional", "cache_state": "unknown",
+                "lossy_compress": True,
+                "original_input": "compress me please " * 50,
+                "query": "compress"}
+        # first replayed op runs under the recorded 10000 budget: the
+        # input fits, pins evidence, and the live policy is untouched
+        reply = worker.handle(step)
+        self.assertTrue(reply["ok"], reply)
+        self.assertNotIn("projection", reply)
+        self.assertNotIn("handle", reply)
+        self.assertGreaterEqual(len(session._blob_refs), 1)
+        self.assertEqual(session.policy.budget_tokens, 1)
+        # second replayed op recorded under budget 1: the SAME input now
+        # genuinely exceeds it and must reject — proving the swap ran
+        worker._set_auth({**auth_req, "budget_tokens": 1}, "a2")
+        reply = worker.handle({**step, "id": "s2"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["reject_reason"], "budget_exceeded")
+        self.assertNotIn("handle", reply)
+        # malformed budgets are refused before any side effect
+        for bad in (True, -1, "1"):
+            reply = worker._set_auth(
+                {**auth_req, "budget_tokens": bad}, "a3")
+            self.assertFalse(reply["ok"], bad)
+            self.assertEqual(reply["error"], "invalid_request")
+        self.assertEqual(worker._replay_budget, 1)
 
 
 if __name__ == "__main__":

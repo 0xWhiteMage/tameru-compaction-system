@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import secrets
+from dataclasses import replace
 from typing import Any, Mapping
 
 from ..core.pipeline import cache_stats, compress_context
@@ -62,6 +63,9 @@ from .v4 import (
     PROTOCOL_V4_VERSION,
     V4_COMPRESS_EXTRA_FIELDS,
     V4_OPS,
+    _MAX_FRAME_BYTES,
+    _MAX_IMPORT_RECORDS,
+    _MAX_IMPORT_REFS,
     capabilities_response,
     decode_raw_json_frame,
     encode_raw_json_frame,
@@ -72,6 +76,11 @@ _V4_ONLY_OPS = V4_OPS - {"compress", "plan", "stats"}
 _HANDLE_PREFIX = "v4h1"
 _MAX_PROJECTION_MESSAGES = 1024
 _MAX_PROJECTION_TEXT_CHARS = 1_048_576
+# ``ensure_ascii`` expands one char to a 12-byte surrogate pair, so the
+# char cap alone cannot keep the reply inside the frame codec — bound the
+# accumulated wire bytes too, with headroom for the reply envelope.
+_MAX_PROJECTION_WIRE_BYTES = _MAX_FRAME_BYTES - 16 * 1024
+_STEP_RESULT_META = "tameru.step_result"
 
 
 def _error(req_id: Any, code: str) -> dict[str, Any]:
@@ -182,8 +191,65 @@ def _line_dict(line: LabelledLine) -> dict[str, Any]:
     }
 
 
-def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
-    return {
+def _message_wire_size(message: Any) -> tuple[dict[str, Any], int, int]:
+    """``(doc, text_chars, wire_bytes)`` for one message — the single
+    wire-size source ``_projection_dict`` and the step-fit predicate
+    share, so they can never disagree about what fits."""
+    doc = _message_doc(message)
+    size = sum(len(p["text"] or "") for p in doc["parts"])
+    doc_bytes = len(json.dumps(
+        doc, ensure_ascii=True, separators=(",", ":")))
+    return doc, size, doc_bytes
+
+
+def _projection_required(projection: Projection) -> frozenset[int]:
+    """Message indices a step reply may never drop: the transient
+    ``tameru.step_result`` plus every NON-history message — the stable
+    prefix (system/tools/pins/snapshot notes) and the sparse-notes tail —
+    located through ``layout_map`` boundaries. Only history-window
+    messages are droppable; silently cutting authoritative state would
+    let a step "succeed" while withholding protected instructions."""
+    required = {
+        i for i, message in enumerate(projection.messages)
+        if any(part.meta(_STEP_RESULT_META) == "1"
+               for part in message.parts)}
+    for section in projection.layout_map:
+        if section.name != "history_window":
+            required.update(
+                range(section.start_message, section.end_message))
+    return frozenset(required)
+
+
+def _projection_transient_fits(projection: Projection) -> bool:
+    """The required-message budget ``_projection_dict`` enforces on a
+    step reply, as a predicate the session can run BEFORE it pins the
+    original or caches the projection — a step whose result cannot be
+    served must not consume storage quota. Only the required set (the
+    transient step result plus every non-history message) counts
+    against the caps; older history may always be truncated."""
+    required = _projection_required(projection)
+    count = chars = wire_bytes = 0
+    for i, message in enumerate(projection.messages):
+        if i not in required:
+            continue
+        _doc, size, doc_bytes = _message_wire_size(message)
+        count += 1
+        chars += size
+        wire_bytes += doc_bytes
+    return (count <= _MAX_PROJECTION_MESSAGES
+            and chars <= _MAX_PROJECTION_TEXT_CHARS
+            and wire_bytes <= _MAX_PROJECTION_WIRE_BYTES)
+
+
+def _decision_reply(
+    req_id: Any, decision: SessionDecision, *, for_step: bool = False
+) -> dict[str, Any]:
+    if decision.reject_reason == "projection_too_large":
+        # the session refused before pinning/caching: same closed error
+        # the post-hoc ``_projection_dict`` check used to produce, minus
+        # the storage side effects.
+        return _error(req_id, "projection_too_large")
+    reply: dict[str, Any] = {
         "id": req_id,
         "ok": True,
         "committed": decision.committed,
@@ -196,6 +262,21 @@ def _decision_reply(req_id: Any, decision: SessionDecision) -> dict[str, Any]:
         "unsealed": decision.unsealed,
         "security_reject": decision.security_reject,
     }
+    if decision.projection is not None:
+        # a step's rendered result (e.g. lossy-compressed input) exists only
+        # on the decision — without this the compacted text never reaches
+        # the wire. ``_projection_dict`` budgets that transient result
+        # ahead of older history and returns ``None`` when even it cannot
+        # fit; the reply then fails open instead of handing back a
+        # success that contains only history. ``for_step`` extends the
+        # protected set to every non-history message so a step can never
+        # silently drop pins or state notes to fit the wire.
+        projected = _projection_dict(
+            decision.projection, for_step=for_step)
+        if projected is None:
+            return _error(req_id, "projection_too_large")
+        reply["projection"] = projected
+    return reply
 
 
 def _v4_marked(request: Mapping[str, Any]) -> bool:
@@ -204,28 +285,67 @@ def _v4_marked(request: Mapping[str, Any]) -> bool:
     )
 
 
-def _projection_dict(projection: Projection) -> dict[str, Any]:
+def _projection_dict(
+    projection: Projection, *, for_step: bool = False
+) -> dict[str, Any] | None:
     """Bounded wire form of the committed projection.
 
     Messages serialize through the renderer's canonical ``_message_doc``
     (opaque parts contribute digests, never blobs). The reply is capped at
-    ``_MAX_PROJECTION_MESSAGES`` messages and ``_MAX_PROJECTION_TEXT_CHARS``
-    of part text; ``truncated`` marks an incomplete prefix while ``digest``
-    still names the FULL projection, so a caller can never mistake a cut
-    context for the whole one.
+    ``_MAX_PROJECTION_MESSAGES`` messages, ``_MAX_PROJECTION_TEXT_CHARS``
+    of part text and ``_MAX_PROJECTION_WIRE_BYTES`` of ASCII-escaped wire
+    bytes; ``truncated`` marks an incomplete in-order selection while
+    ``digest`` still names the FULL projection, so a caller can never
+    mistake a cut context for the whole one.
+
+    Required messages — the transient step result, and on a step reply
+    (``for_step``) every non-history message too — are budgeted FIRST,
+    independently of older history: they are the payload the reply
+    exists to carry and the protected state it must not silently drop.
+    When even they exceed a cap the function returns ``None`` and the
+    caller fails open rather than report success on a history-only
+    reply. Ordinary projections keep the historic transient-only rule so
+    an oversized committed message still reports ``truncated`` instead
+    of erroring after the commit already landed.
     """
+    if for_step:
+        required = _projection_required(projection)
+    else:
+        required = frozenset(
+            i for i, message in enumerate(projection.messages)
+            if any(part.meta(_STEP_RESULT_META) == "1"
+                   for part in message.parts))
+    entries: list[tuple[dict[str, Any], int, int, bool]] = []
+    req_count = req_chars = req_bytes = 0
+    for i, message in enumerate(projection.messages):
+        doc, size, doc_bytes = _message_wire_size(message)
+        keep = i in required
+        entries.append((doc, size, doc_bytes, keep))
+        if keep:
+            req_count += 1
+            req_chars += size
+            req_bytes += doc_bytes
+    if (req_count > _MAX_PROJECTION_MESSAGES
+            or req_chars > _MAX_PROJECTION_TEXT_CHARS
+            or req_bytes > _MAX_PROJECTION_WIRE_BYTES):
+        return None
     messages: list[dict[str, Any]] = []
-    chars = 0
+    count = req_count
+    chars = req_chars
+    wire_bytes = req_bytes
     truncated = False
-    for message in projection.messages:
-        doc = _message_doc(message)
-        size = sum(len(p["text"] or "") for p in doc["parts"])
-        if len(messages) >= _MAX_PROJECTION_MESSAGES \
-                or chars + size > _MAX_PROJECTION_TEXT_CHARS:
+    for doc, size, doc_bytes, keep in entries:
+        if keep or (
+                count < _MAX_PROJECTION_MESSAGES
+                and chars + size <= _MAX_PROJECTION_TEXT_CHARS
+                and wire_bytes + doc_bytes <= _MAX_PROJECTION_WIRE_BYTES):
+            messages.append(doc)
+            if not keep:
+                count += 1
+                chars += size
+                wire_bytes += doc_bytes
+        else:
             truncated = True
-            break
-        messages.append(doc)
-        chars += size
     return {
         "messages": messages,
         "truncated": truncated,
@@ -299,7 +419,11 @@ class WorkerV4:
             return _error(req_id, "internal_error")
 
     def _handle_v4(
-        self, request: Mapping[str, Any], req_id: Any
+        self,
+        request: Mapping[str, Any],
+        req_id: Any,
+        *,
+        replay_step: bool = False,
     ) -> dict[str, Any]:
         validated = validate_v4_request(request)
         op = validated["op"]
@@ -319,14 +443,35 @@ class WorkerV4:
                 lossy_compress=params["lossy_compress"],
                 original_input=params["original_input"],
                 query=params["query"],
+                projection_fits=(None if replay_step
+                                 else _projection_transient_fits),
             )
-            return _decision_reply(req_id, decision)
+            if replay_step:
+                # Durable-log replay: re-pin evidence and receipt without
+                # re-serializing a projection the reply cap would now
+                # refuse — and never mint a handle for replayed content.
+                return _decision_reply(
+                    req_id, replace(decision, projection=None),
+                    for_step=True)
+            reply = _decision_reply(req_id, decision, for_step=True)
+            if (reply.get("ok") is True
+                    and decision.reject_reason is None
+                    and decision.blob_ref is not None):
+                # a served lossy step pinned its screened original — hand
+                # back an opaque restore handle, never the raw ref
+                reply["handle"] = self._mint_handle(decision.blob_ref)
+            return reply
         if op == "restore":
             return self._v4_restore(req_id, params, auth)
         if op == "export_manifest":
             result = self._session.export_manifest(auth)
             if isinstance(result, Rejected):
                 return _error(req_id, result.reason)
+            # one size contract: never hand back a successful export the
+            # import validator would reject — oversized bundles fail here.
+            if (len(result["records"]) > _MAX_IMPORT_RECORDS
+                    or len(result["refs"]) > _MAX_IMPORT_REFS):
+                return _error(req_id, "manifest_too_large")
             return {"id": req_id, "ok": True, "bundle": result}
         if op == "import_manifest":
             decision = self._session.import_manifest(
@@ -360,12 +505,11 @@ class WorkerV4:
             err = self._session.check_read_auth(auth, "read")
             if err is not None:
                 return _error(req_id, err.reason or "unauthorised")
-            return {
-                "id": req_id,
-                "ok": True,
-                "projection": _projection_dict(
-                    self._session.render_committed()),
-            }
+            projected = _projection_dict(
+                self._session.render_committed())
+            if projected is None:
+                return _error(req_id, "projection_too_large")
+            return {"id": req_id, "ok": True, "projection": projected}
         # plan/stats are unreachable here (routing keeps them on v3) but
         # validate_v4_request supports them — stay consistent if reached.
         return self._v3.handle_request(request)
@@ -507,4 +651,15 @@ class WorkerV4:
             reply: dict[str, Any] = {"id": None, "ok": False, "error": exc.code}
         else:
             reply = self.handle_request(request)
-        return encode_raw_json_frame(reply)
+        frame = encode_raw_json_frame(reply)
+        if len(frame) > _MAX_FRAME_BYTES:
+            # a successful reply must never exceed the frame the decoder
+            # enforces — fail closed with an honest error instead. The id
+            # echo is bounded too: an unvalidated request id must not make
+            # the error frame itself undecodable.
+            rid = reply.get("id")
+            reply = _error(
+                rid if isinstance(rid, str) and len(rid) <= 1024 else None,
+                "reply_too_large")
+            frame = encode_raw_json_frame(reply)
+        return frame

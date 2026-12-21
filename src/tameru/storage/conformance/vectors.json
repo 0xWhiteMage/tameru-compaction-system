@@ -204,7 +204,7 @@
         {"op": "snapshot", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "snap", "expect": {"type": "snapshot_handle"}},
         {"op": "heads", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "heads", "branches": []}},
         {"op": "usage", "auth": "member", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "usage", "bytes_used": 0, "blob_count": 0, "checkpoint_count": 0, "open_snapshots": 1}},
-        {"op": "close_snapshot", "auth": "member", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
+        {"op": "close_snapshot", "auth": "member", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "bool", "value": true}},
         {"op": "snapshot", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}},
         {"op": "heads", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}},
         {"op": "usage", "auth": "foreign", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "unauthorised"}}
@@ -326,6 +326,49 @@
         {"op": "snapshot", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "quota_exceeded"}},
         {"op": "close_snapshot", "auth": "w", "snapshot_id": "$s1.snapshot_id", "expect": {"type": "bool", "value": true}},
         {"op": "snapshot", "auth": "w", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "s3", "expect": {"type": "snapshot_handle"}}
+      ]
+    },
+    {
+      "id": "snapshot-close-ownership",
+      "profiles": ["volatile", "durable_fenced"],
+      "store": {"max_open_snapshots": 1},
+      "principals": {
+        "r1": {"principal": "reader-one", "rights": ["read"], "branch": "main", "tenant": null, "epoch": 1},
+        "r2": {"principal": "reader-two", "rights": ["read"], "branch": "main", "tenant": null, "epoch": 1},
+        "z": {"principal": "zero", "rights": [], "branch": "main", "tenant": null, "epoch": 1},
+        "w": {"principal": "writer", "rights": ["write"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "snapshot", "auth": "r1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "s1", "expect": {"type": "snapshot_handle"}},
+        {"op": "snapshot", "auth": "r2", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "rejected", "reason": "quota_exceeded"}},
+        {"op": "close_snapshot", "auth": "r2", "snapshot_id": "$s1.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
+        {"op": "close_snapshot", "auth": "z", "snapshot_id": "$s1.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
+        {"op": "close_snapshot", "auth": "r1", "snapshot_id": "$s1.snapshot_id", "expect": {"type": "bool", "value": true}},
+        {"op": "close_snapshot", "auth": "r1", "snapshot_id": "$s1.snapshot_id", "expect": {"type": "bool", "value": false}},
+        {"op": "snapshot", "auth": "r1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "s2", "expect": {"type": "snapshot_handle"}},
+        {"op": "close_snapshot", "auth": "w", "snapshot_id": "$s2.snapshot_id", "expect": {"type": "bool", "value": true}}
+      ]
+    },
+    {
+      "id": "snapshot-close-releases-pins",
+      "profiles": ["volatile", "durable_fenced"],
+      "principals": {
+        "a": {"principal": "admin", "rights": ["commit", "blob_write", "lease", "retention_apply", "gc"], "branch": "main", "tenant": null, "epoch": 1},
+        "r1": {"principal": "reader-one", "rights": ["read"], "branch": "main", "tenant": null, "epoch": 1},
+        "r2": {"principal": "reader-two", "rights": ["read"], "branch": "main", "tenant": null, "epoch": 1}
+      },
+      "steps": [
+        {"op": "apply_retention", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "policy": {"default_ttl_seconds": 10.0, "dedup_window_seconds": 60.0, "dedup_window_revisions": 16, "grace_window_seconds": 0.1, "policy_epoch": 2}, "expect": {"type": "retention", "policy_epoch": 2}},
+        {"op": "acquire_lease", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "lease", "expect": {"type": "lease"}},
+        {"op": "put_blob", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "data": "pin-me", "save": "b1", "expect": {"type": "blob"}},
+        {"op": "commit", "auth": "a", "request": {"commit_id": "c1", "idempotency_key": "k1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "branch": "main", "parent_revision": null, "parent_digest": null, "checkpoint": {"checkpoint_id": "cp1", "branch": "main", "state_digest": "sha256:cp1", "created_seq": 1, "record_count": 1}, "lease_epoch": "$lease.epoch", "policy_epoch": 2, "referenced_blobs": ["$b1.ref_id"]}, "expect": {"type": "committed", "revision": 1}},
+        {"op": "snapshot", "auth": "r1", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "save": "snap", "expect": {"type": "snapshot_handle"}},
+        {"op": "advance_clock", "seconds": 20.0, "expect": {"type": "ok"}},
+        {"op": "gc", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 1}},
+        {"op": "close_snapshot", "auth": "r2", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "rejected", "reason": "unauthorised", "missing_right": "write"}},
+        {"op": "gc", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 0, "retained_roots": 1}},
+        {"op": "close_snapshot", "auth": "r1", "snapshot_id": "$snap.snapshot_id", "expect": {"type": "bool", "value": true}},
+        {"op": "gc", "auth": "a", "scope": {"tenant": null, "branch": "main", "session": "s1"}, "expect": {"type": "gc_report", "reclaimed_blobs": 1, "retained_roots": 0}}
       ]
     },
     {
