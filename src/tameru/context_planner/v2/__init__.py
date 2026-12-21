@@ -51,6 +51,7 @@ from .select import EVENT_KINDS as EVENT_KINDS
 from .select import STOCK_STATES as STOCK_STATES
 from .select import CandidateAction as CandidateAction
 from .select import DecisionContext as DecisionContext
+from .select import HostTransaction as HostTransaction
 from .select import PlannerDecision as PlannerDecision
 from .select import comparator_for as comparator_for
 from .select import joint_suffix_charge as joint_suffix_charge

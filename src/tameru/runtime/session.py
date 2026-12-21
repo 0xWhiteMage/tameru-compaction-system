@@ -26,10 +26,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..context_planner.v2.cache import reusable_prefix
-from ..context_planner.v2.cost import CLOUD_CACHED, MICRO
+from ..context_planner.v2.cost import CLOUD_CACHED, MICRO, CostProfile
 from ..context_planner.v2.select import (
     CandidateAction,
     DecisionContext,
+    PlannerDecision,
     select,
 )
 from ..core.pipeline import compress_context
@@ -206,6 +207,7 @@ class SessionDecision:
     unsealed: bool = False
     security_reject: bool = False
     blob_ref: str | None = None
+    planner: PlannerDecision | None = None
 
 
 # Rejection reasons that are security rejects, never functional degradation.
@@ -1067,6 +1069,7 @@ class ContextSession:
         original_input: str | None = None,
         query: str = "",
         projection_fits: Callable[[Projection], bool] | None = None,
+        cost_profile: CostProfile = CLOUD_CACHED,
         _inject_functional_failure: bool = False,
     ) -> SessionDecision:
         """One planner step: render → diff → select → decide.
@@ -1080,8 +1083,11 @@ class ContextSession:
         the original is pinned or the result cached, so a step whose
         result could never be served leaves no storage side effects. The
         in-process API stays independent of wire limits by leaving it
-        ``None``.
+        ``None``. ``cost_profile`` prices the planner transaction; the
+        default ``CLOUD_CACHED`` is unchanged for every existing caller.
         """
+        if not isinstance(cost_profile, CostProfile):
+            raise ValueError("cost_profile must be a CostProfile")
         auth = auth_context if auth_context is not None else self._auth
         with self._mutation_lock:
             try:
@@ -1091,7 +1097,8 @@ class ContextSession:
                     auth, event_kind=event_kind, cache_state=cache_state,
                     lossy_compress=lossy_compress,
                     original_input=original_input, query=query,
-                    projection_fits=projection_fits)
+                    projection_fits=projection_fits,
+                    cost_profile=cost_profile)
             except RuntimeError:
                 # _FunctionalFailure subclasses RuntimeError — one catch.
                 return self._functional_fallback(
@@ -1108,6 +1115,7 @@ class ContextSession:
         original_input: str | None,
         query: str,
         projection_fits: Callable[[Projection], bool] | None,
+        cost_profile: CostProfile,
     ) -> SessionDecision:
         cid = f"step:{len(self._receipts)}"
         input_digest = sha256_text(original_input or "")
@@ -1246,7 +1254,7 @@ class ContextSession:
         candidates = ((self._prepared_candidate,)
                       if self._prepared_candidate is not None else ())
         decision = select(
-            candidates, ctx, CLOUD_CACHED,
+            candidates, ctx, cost_profile,
             reused_tokens=reuse.eligible_tokens)
 
         acted = decision.acted
@@ -1273,7 +1281,7 @@ class ContextSession:
         return SessionDecision(
             committed=False, acted=acted, revision=self._state.revision,
             receipt=receipt, projection=projection, unsealed=self._unsealed,
-            blob_ref=original_ref)
+            blob_ref=original_ref, planner=decision)
 
     def _prepare_candidate(self) -> CandidateAction | None:
         """The one candidate this session knows: consolidate sparse notes

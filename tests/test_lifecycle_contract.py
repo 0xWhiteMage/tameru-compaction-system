@@ -10,12 +10,15 @@ known digest reconciles through the C10 AD-10 funnel.
 """
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from tameru.api import (
     ContextSession,
     HostAdoptionReport,
     HostCapabilities,
+    HostTransaction,
     IngestEvent,
     LIFECYCLE_EVENTS,
     LifecycleAdapter,
@@ -489,3 +492,655 @@ def test_adapter_and_report_construction_validation() -> None:
         generation_id=2).config_digest()
     assert _generation().config_digest() != _generation(
         model="model-b").config_digest()
+
+
+# ------------------------------------------- host transaction planning (opt-in)
+
+
+def _digest(seed: str) -> str:
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _txn(
+    action: str,
+    rendered: int,
+    *,
+    verified: int = 0,
+    rebuild: int = 0,
+    resident: int = 0,
+    overhead: int = 0,
+    avoided: int = 0,
+    seed: str | None = None,
+) -> HostTransaction:
+    return HostTransaction(
+        action=action,
+        content_digest=_digest(seed if seed is not None else action),
+        rendered_tokens=rendered,
+        verified_prefix_tokens=verified,
+        rebuild_tokens=rebuild,
+        resident_bytes=resident,
+        overhead_utok=overhead,
+        avoided_work_utok=avoided)
+
+
+def _plan_adapter(
+    session: ContextSession | None = None,
+    *,
+    capabilities: HostCapabilities | None = None,
+) -> LifecycleAdapter:
+    caps = capabilities if capabilities is not None else HostCapabilities(
+        supported_observations=frozenset({"cache_state"}))
+    return _adapter(session, capabilities=caps)
+
+
+def _cache_caps() -> HostCapabilities:
+    return HostCapabilities(supported_observations=frozenset({"cache_state"}))
+
+
+def _stock_caps() -> HostCapabilities:
+    return HostCapabilities(
+        supported_observations=frozenset({"cache_state"}),
+        supported_operations=frozenset({"stock_action"}))
+
+
+def _rev(session: ContextSession) -> int:
+    return session.state().revision
+
+
+def _warm_pair() -> tuple[HostTransaction, HostTransaction]:
+    # keep_now baseline: 100 rendered tokens, all verified-prefix warm —
+    # cloud_cached reads them at 10% so keeping costs 10M utok; the
+    # 40-token compact re-renders uncached at 40M utok and loses.
+    return (
+        _txn("keep_now", 100, verified=100),
+        _txn("compact", 40),
+    )
+
+
+def test_optional_warm_keep_beats_compact_on_cloud() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    before_rev, before_receipts = _rev(session), len(session.receipts())
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.accepted is True and outcome.reason == "ok"
+    assert outcome.session_decision is None
+    assert outcome.transaction is baseline
+    assert outcome.proposal_digest is None
+    assert adapter.pending_proposals == frozenset()
+    record = outcome.decision_record
+    assert record is not None
+    assert record.comparator == "keep_now"
+    assert record.reason_code == "keep_now"
+    assert record.cache_state == "warm"
+    assert record.budget_current == 100
+    assert record.budget_target == 200_000
+    assert (record.candidates_considered, record.candidates_chosen,
+            record.candidates_rejected) == (1, 0, 1)
+    assert record.acted is False
+    assert record.adoption_status == "applied"
+    assert_content_free(record.to_dict())
+    # pure proposal: no state, receipt or pending mutation
+    assert _rev(session) == before_rev
+    assert len(session.receipts()) == before_receipts
+
+
+def test_cold_cache_chooses_compact_and_registers_proposal() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="cold", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.accepted is True and outcome.reason == "ok"
+    assert outcome.transaction is compact
+    assert outcome.proposal_digest is not None
+    assert outcome.proposal_digest in adapter.pending_proposals
+    record = outcome.decision_record
+    assert record is not None
+    assert record.comparator == "keep_now"
+    assert record.reason_code == "compact"
+    assert record.cache_state == "cold"
+    assert (record.candidates_considered, record.candidates_chosen,
+            record.candidates_rejected) == (1, 1, 0)
+    assert record.acted is True
+    assert record.adoption_status == "adoption_unknown"
+    assert record.budget_target == 200_000
+    # the host plan binds revision+action for reconcile
+    receipt = adapter.reconcile_adoption(_report(
+        outcome.proposal_digest, 1, (CandidateOutcome(
+            candidate_id="compact", furthest_stage="host_applied",
+            reason_code="applied", host_confirmed=True),),
+        committed_revision=_rev(session)))
+    assert receipt.realised_count() == 1
+    assert receipt.reconciliation == "applied"
+    assert outcome.proposal_digest not in adapter.pending_proposals
+
+
+def test_unsupported_cache_observation_gets_no_credit() -> None:
+    session = _session()
+    _prime(session)
+    # no cache_state capability: a claimed warm is degraded to unknown,
+    # so the verified prefix earns nothing and compact wins
+    adapter = _adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.transaction is compact
+    assert outcome.decision_record is not None
+    assert outcome.decision_record.cache_state == "unknown"
+    assert outcome.decision_record.reason_code == "compact"
+
+
+def test_estimated_provenance_gets_no_cache_credit() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="estimated",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.transaction is compact
+    assert outcome.decision_record is not None
+    assert outcome.decision_record.cache_state == "unknown"
+
+
+def test_invalidation_event_forces_cold_over_claimed_warm() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("cache_cold_or_prefix_invalidated", "ev-1",
+               provenance="observed", cache_state="warm",
+               committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.transaction is compact
+    assert outcome.decision_record is not None
+    assert outcome.decision_record.cache_state == "cold"
+
+
+def test_local_single_stream_warm_still_chooses_compact() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact),
+        cost_profile="local_single_stream")
+    # local cached reads cost half price — 50M keep vs 40M compact
+    assert outcome.transaction is compact
+    assert outcome.decision_record is not None
+    assert outcome.decision_record.reason_code == "compact"
+
+
+def test_overhead_tie_stays_keep() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    # compact rendered=10 -> 10M utok == baseline's 10M warm keep: the
+    # winner must be strictly cheaper, so the tie keeps the baseline
+    baseline = _txn("keep_now", 100, verified=100)
+    compact = _txn("compact", 10)
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.transaction is baseline
+    assert outcome.proposal_digest is None
+
+
+def test_negative_net_candidate_wins_via_avoided_work() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    compact = _txn("compact", 40, avoided=50_000_000)
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    # 40M cost - 50M avoided = -10M net, strictly below the 10M keep
+    assert outcome.transaction is compact
+    assert outcome.proposal_digest is not None
+    assert outcome.decision_record is not None
+    assert outcome.decision_record.reason_code == "compact"
+
+
+def test_restore_requires_restore_right() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    restore = _txn("restore", 40, avoided=50_000_000, seed="restore-1")
+    no_restore = mint_auth(
+        "alice",
+        [r for r in STORAGE_RIGHTS if r != "restore"],
+        branch="main")
+    denied = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=no_restore, transactions=(baseline, restore))
+    # the restore candidate is never priced: keep wins, nothing pending
+    assert denied.transaction is baseline
+    assert denied.proposal_digest is None
+    assert denied.decision_record is not None
+    assert (denied.decision_record.candidates_considered,
+            denied.decision_record.candidates_chosen,
+            denied.decision_record.candidates_rejected) == (1, 0, 1)
+    # with the right the same transaction wins
+    granted = adapter.handle_event(
+        _event("request_preparation", "ev-2", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, restore))
+    assert granted.transaction is restore
+    assert granted.proposal_digest is not None
+
+
+def test_update_requires_commit_right() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    update = _txn("update", 40, avoided=50_000_000, seed="update-1")
+    no_commit = mint_auth(
+        "alice",
+        [r for r in STORAGE_RIGHTS if r != "commit"],
+        branch="main")
+    denied = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=no_commit, transactions=(baseline, update))
+    assert denied.transaction is baseline
+    assert denied.proposal_digest is None
+    granted = adapter.handle_event(
+        _event("request_preparation", "ev-2", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, update))
+    assert granted.transaction is update
+    assert granted.proposal_digest is not None
+
+
+def test_over_limit_candidate_is_never_selected() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    # cheaper than keep on every axis but rendered beyond the 200k policy
+    # budget: no score justifies a prompt the budget cannot carry
+    oversized = _txn("compact", 200_001, avoided=500_000_000, seed="big-1")
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, oversized))
+    assert outcome.transaction is baseline
+    assert outcome.proposal_digest is None
+    record = outcome.decision_record
+    assert record is not None
+    assert (record.candidates_considered, record.candidates_chosen,
+            record.candidates_rejected) == (1, 0, 1)
+
+
+def test_capacity_and_reserve_bound_the_limit() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    # capacity 150 - reserve 100 = 50 < baseline rendered 100 -> infeasible
+    tight = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact),
+        capacity_tokens=150, output_reserve=100)
+    assert tight.accepted is False
+    assert tight.reason == "infeasible_comparator"
+    assert tight.transaction is None
+    # capacity 150 alone still fits the 100-token baseline
+    fits = adapter.handle_event(
+        _event("request_preparation", "ev-2", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact),
+        capacity_tokens=150)
+    assert fits.accepted is True
+    # policy budget itself is the ceiling: a session capped at 50 tokens
+    # cannot host a 100-token baseline even with huge capacity
+    small = ContextSession(
+        MemoryStore(), _auth(),
+        PolicySnapshot(strategy="extract", budget_tokens=50, pin_count=0),
+        session_id="sess-small")
+    small_adapter = _plan_adapter(small)
+    over_policy = small_adapter.handle_event(
+        _event("request_preparation", "ev-3", provenance="observed",
+               cache_state="warm", committed_revision=_rev(small)),
+        auth_context=_auth(), transactions=(baseline, compact),
+        capacity_tokens=1_000_000)
+    assert over_policy.accepted is False
+    assert over_policy.reason == "infeasible_comparator"
+
+
+def test_budget_target_is_preferred_never_a_hard_cap() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="cold", committed_revision=_rev(session),
+               budget_target=1),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.accepted is True
+    assert outcome.transaction is compact
+    record = outcome.decision_record
+    assert record is not None and record.budget_target == 1
+
+
+def test_forced_baseline_follows_stock_capability() -> None:
+    session = _session()
+    _prime(session)
+    # stock disabled: the feasible forced baseline is actual_host_fallback
+    adapter = _plan_adapter(session)
+    fallback = _txn("actual_host_fallback", 100, verified=100)
+    compact = _txn("compact", 40)
+    cold = dict(provenance="observed", cache_state="cold",
+                committed_revision=_rev(session))
+    ok = adapter.handle_event(
+        _event("host_forced_action", "ev-1", **cold),
+        auth_context=_auth(), transactions=(fallback, compact))
+    assert ok.accepted is True
+    assert ok.decision_record is not None
+    assert ok.decision_record.comparator == "actual_host_fallback"
+    assert ok.decision_record.event_kind == "forced"
+    # stock enabled: comparator is stock_action, so the fallback-labelled
+    # baseline no longer matches and the plan is infeasible
+    stocked = _plan_adapter(session, capabilities=_stock_caps())
+    mismatched = stocked.handle_event(
+        _event("host_forced_action", "ev-2", **{**cold,
+               "committed_revision": _rev(session)}),
+        auth_context=_auth(), transactions=(fallback, compact))
+    assert mismatched.accepted is False
+    assert mismatched.reason == "infeasible_comparator"
+    stock_base = _txn("stock_action", 100, verified=100, seed="stock")
+    matched = stocked.handle_event(
+        _event("host_forced_action", "ev-3", **{**cold,
+               "committed_revision": _rev(session)}),
+        auth_context=_auth(), transactions=(stock_base, compact))
+    assert matched.accepted is True
+    assert matched.transaction is compact
+    assert matched.decision_record is not None
+    assert matched.decision_record.comparator == "stock_action"
+
+
+def test_optional_baseline_must_be_keep_now() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(),
+        transactions=(_txn("compact", 40), _txn("restore", 30, seed="r")))
+    assert outcome.accepted is False
+    assert outcome.reason == "infeasible_comparator"
+
+
+def test_plan_refusals_security_and_stale_revision() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    kw = dict(provenance="observed", cache_state="warm")
+    # no auth at all -> argument error before any state check
+    with pytest.raises(ValueError, match="auth_context"):
+        adapter.handle_event(
+            _event("request_preparation", "ev-1",
+                   committed_revision=_rev(session), **kw),
+            transactions=(baseline, compact))
+    # auth without the read right -> security_rejected outcome
+    no_read = mint_auth(
+        "alice", [r for r in STORAGE_RIGHTS if r != "read"],
+        branch="main")
+    denied = adapter.handle_event(
+        _event("request_preparation", "ev-2",
+               committed_revision=_rev(session), **kw),
+        auth_context=no_read, transactions=(baseline, compact))
+    assert denied.accepted is False
+    assert denied.reason == "security_rejected"
+    assert denied.transaction is None
+    # revision the host never saw -> stale_revision
+    stale = adapter.handle_event(
+        _event("request_preparation", "ev-3",
+               committed_revision=_rev(session) + 7, **kw),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert stale.accepted is False
+    assert stale.reason == "stale_revision"
+    assert adapter.pending_proposals == frozenset()
+
+
+def test_plan_argument_validation() -> None:
+    adapter = _plan_adapter(_session())
+    baseline, compact = _warm_pair()
+    ev = _event("request_preparation", committed_revision=0)
+    auth = _auth()
+    with pytest.raises(ValueError, match="cost_profile"):
+        adapter.handle_event(ev, auth_context=auth,
+                             transactions=(baseline, compact),
+                             cost_profile="bogus")
+    with pytest.raises(ValueError, match="transactions"):
+        adapter.handle_event(ev, auth_context=auth,
+                             transactions=[baseline, compact])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="transactions"):
+        adapter.handle_event(
+            ev, auth_context=auth,
+            transactions=tuple(_txn("compact", 40, seed=f"c{i}")
+                               for i in range(65)))
+    with pytest.raises(ValueError, match="transactions"):
+        adapter.handle_event(
+            ev, auth_context=auth,
+            transactions=(baseline, object()))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate"):
+        adapter.handle_event(
+            ev, auth_context=auth,
+            transactions=(baseline, _txn("compact", 40),
+                          _txn("compact", 40)))
+    with pytest.raises(ValueError, match="comparator action"):
+        adapter.handle_event(
+            ev, auth_context=auth,
+            transactions=(baseline, _txn("keep_now", 40, seed="k2")))
+    with pytest.raises(ValueError, match="session_end"):
+        adapter.handle_event(
+            _event("session_end", "ev-end", committed_revision=0),
+            auth_context=auth, transactions=(baseline, compact))
+    with pytest.raises(ValueError, match="model_switch"):
+        adapter.handle_event(
+            _event("model_switch", "ev-sw", committed_revision=0),
+            auth_context=auth, transactions=(baseline, compact))
+    with pytest.raises(ValueError, match="capacity_tokens"):
+        adapter.handle_event(ev, transactions=(baseline, compact),
+                             capacity_tokens=-1, auth_context=auth)
+    with pytest.raises(ValueError, match="output_reserve"):
+        adapter.handle_event(ev, transactions=(baseline, compact),
+                             output_reserve=-1, auth_context=auth)
+    with pytest.raises(ValueError, match="require transactions"):
+        adapter.handle_event(ev, auth_context=auth, capacity_tokens=10)
+    with pytest.raises(ValueError, match="require transactions"):
+        adapter.handle_event(ev, auth_context=auth, output_reserve=10)
+
+
+def test_plan_digest_scoped_and_order_stable() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    first = _txn("compact", 40, seed="c1")
+    second = _txn("restore", 30, avoided=60_000_000, seed="r1")
+    kw = dict(provenance="observed", cache_state="cold",
+              committed_revision=_rev(session))
+    # restore (30M-60M=-30M) beats compact (40M): order of the tail does
+    # not change the deterministic winner or the digest
+    o1 = adapter.handle_event(
+        _event("request_preparation", "ev-1", **kw),
+        auth_context=_auth(), transactions=(baseline, first, second))
+    o2 = adapter.handle_event(
+        _event("request_preparation", "ev-2", **{**kw,
+               "committed_revision": _rev(session)}),
+        auth_context=_auth(), transactions=(baseline, second, first))
+    # restore (30M-60M=-30M) beats compact (40M): tail order does not
+    # change the deterministic winner; a different event id binds a
+    # different digest
+    assert o1.transaction is second and o2.transaction is second
+    assert o1.proposal_digest != o2.proposal_digest
+    # the same event with reordered tail reproduces the identical digest
+    o1b = adapter.handle_event(
+        _event("request_preparation", "ev-1", **{**kw,
+               "committed_revision": _rev(session)}),
+        auth_context=_auth(), transactions=(baseline, second, first))
+    assert o1b.proposal_digest == o1.proposal_digest
+    # same event content under a different session scope -> different
+    # digest (scope.session is bound into the payload)
+    other = ContextSession(
+        MemoryStore(), _auth(), _policy(), session_id="sess-other")
+    _prime(other)
+    other_adapter = _plan_adapter(other)
+    o3 = other_adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="cold", committed_revision=_rev(other)),
+        auth_context=_auth(), transactions=(baseline, first, second))
+    assert o3.proposal_digest is not None
+    assert o3.proposal_digest != o1.proposal_digest
+
+
+def test_host_plan_reconcile_guards() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    compact = _txn("compact", 40)
+    kw = dict(provenance="observed", cache_state="cold",
+              committed_revision=_rev(session))
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", **kw),
+        auth_context=_auth(), transactions=(baseline, compact))
+    digest = outcome.proposal_digest or ""
+    rev = _rev(session)
+
+    def report(**over: object) -> HostAdoptionReport:
+        base: dict[str, object] = {
+            "proposal_digest": digest,
+            "committed_revision": rev,
+            "generation_id": 1,
+            "candidate_outcomes": (CandidateOutcome(
+                candidate_id="compact", furthest_stage="host_applied",
+                reason_code="applied", host_confirmed=True),),
+        }
+        base.update(over)
+        return HostAdoptionReport(**base)  # type: ignore[arg-type]
+
+    # wrong report revision -> rejected before consuming
+    with pytest.raises(ValueError, match="does not match"):
+        adapter.reconcile_adoption(report(committed_revision=rev + 1))
+    assert digest in adapter.pending_proposals
+    # != 1 candidate -> malformed host input, rejected before consuming
+    with pytest.raises(ValueError, match="malformed"):
+        adapter.reconcile_adoption(report(candidate_outcomes=()))
+    with pytest.raises(ValueError, match="malformed"):
+        adapter.reconcile_adoption(report(candidate_outcomes=(
+            CandidateOutcome("compact", "host_applied", "applied",
+                             host_confirmed=True),
+            CandidateOutcome("compact", "rejected", "denied"),)))
+    # mismatched candidate id -> malformed
+    with pytest.raises(ValueError, match="malformed"):
+        adapter.reconcile_adoption(report(candidate_outcomes=(
+            CandidateOutcome("restore", "host_applied", "applied",
+                             host_confirmed=True),)))
+    # int host_confirmed is not a real bool -> malformed (no host_applied
+    # from an int)
+    with pytest.raises(ValueError, match="malformed"):
+        adapter.reconcile_adoption(report(candidate_outcomes=(
+            CandidateOutcome("compact", "host_applied", "applied",
+                             host_confirmed=1),)))  # type: ignore[arg-type]
+    # a session revision that moved since the proposal -> rejected
+    session.ingest(_ev("late", "later note"), _meta())
+    with pytest.raises(ValueError, match="does not match"):
+        adapter.reconcile_adoption(report(committed_revision=rev))
+    # the failed reconciles never consumed the proposal; roll the session
+    # back is impossible, so a fresh plan at the new revision proves the
+    # old digest is still pending but bound to the stale revision
+    assert digest in adapter.pending_proposals
+    # a correct report at the ORIGINAL revision still fails the session
+    # check; the proposal stays pending until session_end clears it
+    end = adapter.handle_event(_event("session_end", "ev-end",
+                                      committed_revision=_rev(session)))
+    assert end.accepted is True
+    assert adapter.pending_proposals == frozenset()
+
+
+def test_host_plan_reconcile_success_and_replay() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    compact = _txn("compact", 40)
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="cold", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    digest = outcome.proposal_digest or ""
+    report = HostAdoptionReport(
+        proposal_digest=digest,
+        committed_revision=_rev(session),
+        generation_id=1,
+        candidate_outcomes=(CandidateOutcome(
+            candidate_id="compact", furthest_stage="host_applied",
+            reason_code="applied", host_confirmed=True),))
+    receipt = adapter.reconcile_adoption(report)
+    assert receipt.realised_count() == 1
+    assert receipt.reconciliation == "applied"
+    # replayed adoption of the consumed digest is rejected
+    with pytest.raises(ValueError, match="unknown or invalidated"):
+        adapter.reconcile_adoption(report)
+
+
+def test_single_baseline_transaction_records_keep() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="warm", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline,))
+    assert outcome.accepted is True
+    assert outcome.transaction is baseline
+    assert outcome.proposal_digest is None
+    record = outcome.decision_record
+    assert record is not None
+    assert (record.candidates_considered, record.candidates_chosen,
+            record.candidates_rejected) == (0, 0, 0)
+    assert record.reason_code == "keep_now"
+
+
+def test_plan_mutates_no_session_state_or_receipts() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline = _txn("keep_now", 100, verified=100)
+    compact = _txn("compact", 40)
+    rev, receipts = _rev(session), len(session.receipts())
+    adapter.handle_event(
+        _event("request_preparation", "ev-1", provenance="observed",
+               cache_state="cold", committed_revision=rev),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert _rev(session) == rev
+    assert len(session.receipts()) == receipts
+    assert session.state().branch == "main"

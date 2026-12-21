@@ -27,6 +27,7 @@ from tameru.api import (
     TrustedIngestMeta,
     reset_process_state,
 )
+from tameru.context_planner.v2 import MICRO, PROFILES, CostProfile
 from tameru.core.tokenizer import DEFAULT_TOKENIZER
 from tameru.foundation.digest import sha256_canonical, sha256_text
 from tameru.model.authority import Authority as AuthEnum
@@ -173,6 +174,51 @@ def test_step_consolidates_then_settles() -> None:
     assert sparse.start_message == sparse.end_message
     second = s.step()
     assert second.acted is False  # nothing left to consolidate
+
+
+def test_step_cost_profile_kwarg_and_planner_decision() -> None:
+    # default stays cloud_cached; an explicit profile reprices the step —
+    # identical sessions so both steps see the same candidate
+    s_default = _session()
+    s_default.ingest(_ev("e1", "task one " * 10), _meta())
+    s_default.ingest(_ev("e2", "task two " * 10), _meta())
+    default = s_default.step()
+    assert default.planner is not None
+    assert default.planner.comparator == "keep_now"
+    s_contested = _session()
+    s_contested.ingest(_ev("e1", "task one " * 10), _meta())
+    s_contested.ingest(_ev("e2", "task two " * 10), _meta())
+    contested = s_contested.step(cost_profile=PROFILES["local_concurrent"])
+    assert contested.planner is not None
+    assert contested.planner.cost_utok > default.planner.cost_utok
+    # a non-CostProfile is refused before any mutation
+    before = len(s_default.receipts())
+    with pytest.raises(ValueError, match="cost_profile"):
+        s_default.step(cost_profile="cloud_cached")  # type: ignore[arg-type]
+    assert len(s_default.receipts()) == before
+    # rejected steps carry no planner decision
+    tiny = _session(policy=_policy(budget_tokens=1))
+    tiny.ingest(_ev("e1", "task one " * 10), _meta())
+    denied = tiny.step()
+    assert denied.reject_reason == "budget_exceeded"
+    assert denied.planner is None
+
+
+def test_step_rejected_sparse_count_under_high_suffix_price() -> None:
+    # a custom profile whose suffix rebuild costs more than the
+    # consolidation utility can repay: the candidate is evaluated,
+    # rejected, and the accounting is still reported
+    pricey = CostProfile(
+        name="pricey", uncached_token=MICRO, cached_read_token=MICRO // 10,
+        suffix_rebuild_token=MICRO * 1_000)
+    s = _session()
+    s.ingest(_ev("e1", "task one " * 10), _meta())
+    s.ingest(_ev("e2", "task two " * 10), _meta())
+    d = s.step(cost_profile=pricey)
+    assert d.acted is False and d.planner is not None
+    assert d.planner.rejected_count == 1 and d.planner.chosen == ()
+    assert d.planner.net_utok < 0
+    assert d.receipt.reason_codes[0] == "keep-now"
 
 
 def test_restore_rescreens_as_observation() -> None:

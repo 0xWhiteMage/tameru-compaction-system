@@ -15,10 +15,11 @@ ONCE (union, not independent sum), rejected candidates earn zero credit.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable
 
-from .cost import CostProfile
+from .cost import CostProfile, transaction_cost
 
 EVENT_KINDS = ("optional", "forced")
 STOCK_STATES = ("enabled", "disabled", "stale_trigger")
@@ -58,6 +59,68 @@ class PlannerDecision:
     utility_utok: int
     net_utok: int
     acted: bool
+
+
+@dataclass(frozen=True)
+class HostTransaction:
+    """One WHOLE mutually-exclusive pre-screened, host-verified rendered
+    transaction over one request — never a per-item delta.
+
+    ``verified_prefix_tokens`` is host-confirmed matching complete blocks
+    AFTER the edit (no inferred hits); ``rebuild_tokens`` is the union of
+    suffix work replacing — not adding to — uncached prefill on those
+    tokens; ``overhead_utok`` prices generation, verification, rework and
+    risk; ``avoided_work_utok`` credits work avoided, excluding input
+    costs already priced. No raw host strings: identity is the content
+    digest only.
+    """
+
+    action: str
+    content_digest: str
+    rendered_tokens: int
+    verified_prefix_tokens: int = 0
+    rebuild_tokens: int = 0
+    resident_bytes: int = 0
+    overhead_utok: int = 0
+    avoided_work_utok: int = 0
+
+    def __post_init__(self) -> None:
+        if self.action not in (*COMPARATORS, "compact", "restore", "update"):
+            raise ValueError(f"unknown host transaction action: {self.action!r}")
+        if not isinstance(self.content_digest, str) \
+                or re.fullmatch(r"[0-9a-f]{64}", self.content_digest) is None:
+            raise ValueError("content_digest must be 64 lowercase hex chars")
+        for name in ("rendered_tokens", "verified_prefix_tokens",
+                     "rebuild_tokens", "resident_bytes", "overhead_utok",
+                     "avoided_work_utok"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 0 <= value <= (1 << 62):
+                raise ValueError(f"{name} must be an int in 0..2**62")
+        if self.verified_prefix_tokens + self.rebuild_tokens \
+                > self.rendered_tokens:
+            raise ValueError(
+                "verified_prefix_tokens + rebuild_tokens exceeds "
+                "rendered_tokens")
+
+    def net_cost(self, profile: CostProfile, cache_state: str) -> int:
+        """µtok cost of this transaction under ``profile``/``cache_state``.
+
+        Only ``warm``/``partial`` cache earns verified-prefix reuse;
+        ``cold``, ``unknown`` and anything else reprocess it. Verified
+        prefix and rebuild regions never overlap, so nothing is priced
+        twice.
+        """
+        reuse = (self.verified_prefix_tokens
+                 if cache_state in ("warm", "partial") else 0)
+        return (transaction_cost(
+            profile=profile, reused_tokens=reuse,
+            reprocessed_tokens=(
+                self.rendered_tokens - reuse - self.rebuild_tokens),
+            suffix_rebuilt_tokens=self.rebuild_tokens,
+            resident_payload_bytes=self.resident_bytes,
+            cache_state=cache_state)
+            + self.overhead_utok - self.avoided_work_utok)
 
 
 def comparator_for(ctx: DecisionContext) -> str:
@@ -114,8 +177,14 @@ def select(
     suffix = joint_suffix_charge(positions, ctx.total_tokens)
     cost = 0
     if positive:
-        reprocessed = suffix
-        cost = cost_profile.uncached_cost(reprocessed) + cost_profile.cached_cost(reused_tokens)
+        # the suffix is reconstruction work — priced at the profile's
+        # suffix rate, not as fresh prefill; reused prefix earns the
+        # cached-read price only under warm/partial cache — cold and
+        # unknown re-read at full price.
+        reused = (cost_profile.cached_cost(reused_tokens)
+                  if ctx.cache_state in ("warm", "partial")
+                  else cost_profile.uncached_cost(reused_tokens))
+        cost = cost_profile.suffix_cost(suffix) + reused
     utility = sum(c.utility_utok for c in positive)
     net = utility - cost
     acted = bool(positive) and net > 0
