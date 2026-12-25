@@ -279,6 +279,13 @@ _TOKEN_SOURCES = frozenset({
 _DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
 
 
+def _payload_bytes(text: str) -> bytes:
+    """UTF-8 bytes of payload text; ``surrogatepass`` encodes lone
+    surrogates so any Unicode text round-trips through storage instead
+    of raising ``UnicodeEncodeError``."""
+    return text.encode("utf-8", "surrogatepass")
+
+
 def _stored_payload_text(data: bytes) -> str:
     """Decode stored payload bytes back to text.
 
@@ -820,7 +827,7 @@ class ContextSession:
         #    event source key, or leave a dangling blob reference after
         #    verification rejects. The screened payload itself is only
         #    persisted after every gate below has passed.
-        payload_bytes = len(screened.encode("utf-8"))
+        payload_bytes = len(_payload_bytes(screened))
         resource_budget = ResourceBudget()
         if payload_bytes > resource_budget.max_payload_bytes:
             return self._reject_decision(
@@ -972,7 +979,7 @@ class ContextSession:
         #    history/message effects — report it without a new commit.
         blob = self._store_call(
             "put_blob",
-            auth, self._scope, screened.encode("utf-8"),
+            auth, self._scope, _payload_bytes(screened),
             BlobPolicy(
                 source_key=self._scoped_key(
                     "blob", "ingest", event.event_id)))
@@ -1334,7 +1341,7 @@ class ContextSession:
             screened_original = lossy[1]
             original = self._store_call(
                 "put_blob",
-                auth, self._scope, screened_original.encode("utf-8"),
+                auth, self._scope, _payload_bytes(screened_original),
                 BlobPolicy(
                     pinned=True,
                     source_key=self._scoped_key(
@@ -1626,7 +1633,7 @@ class ContextSession:
         if isinstance(data, Rejected):
             return data
         labelled = tuple(label_lines(
-            data.decode("utf-8", errors="replace").splitlines(),
+            _stored_payload_text(data).splitlines(),
             source_authority="observation"))
         return data, labelled
 
@@ -1925,8 +1932,7 @@ class ContextSession:
                     and data_digest != ref_digest):
                 return fail("foreign_scope_import", manifest_id)
             if data_digest in needed_digests:
-                payload_texts[data_digest] = data.decode(
-                    "utf-8", errors="replace")
+                payload_texts[data_digest] = _stored_payload_text(data)
             resolved_refs.append(ref_id)
 
         # 5. workspace match — bound to the receiver's configured policy

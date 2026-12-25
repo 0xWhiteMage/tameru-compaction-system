@@ -550,6 +550,19 @@ def test_payload_text_keeps_explicit_fffd_replacement() -> None:
     assert reply["ok"] is True and reply["committed"] is True
 
 
+def test_wire_surrogate_payload_stores_fffd_bytes() -> None:
+    """The wire contract normalises lone surrogates to U+FFFD before the
+    session sees them: the stored blob is the replacement character's
+    UTF-8, and restore returns exactly those bytes. The in-process
+    ``surrogatepass`` storage path is a host-side affordance only."""
+    w = _worker()
+    reply = w.handle_request(_ingest_req("p2", "bad\ud800char"))
+    assert reply["ok"] is True and reply["committed"] is True
+    r = w.handle_request(_v4("restore", handle=reply["handle"]))
+    assert r["ok"] is True
+    assert base64.b64decode(r["data_b64"]) == "bad\ufffdchar".encode("utf-8")
+
+
 # ------------------------------------------------------------- wire bounds
 
 

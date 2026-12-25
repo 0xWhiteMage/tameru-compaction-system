@@ -353,6 +353,46 @@ def test_restore_requires_restore_right() -> None:
     assert revoked.reason == "unauthorised"
 
 
+def test_lone_surrogate_payload_round_trips() -> None:
+    """Lone surrogates are valid Unicode text: ingest and
+    ``step(original_input=...)`` store them as WTF-8 (``surrogatepass``),
+    restore decodes them back, and export→import preserves the payload
+    bytes and text. The digest stays distinct from the U+FFFD spelling."""
+    store = MemoryStore()
+    s = _session(store=store)
+    text = "lead \ud800 mid \udfff tail"
+    d = s.ingest(_ev("e1", text), _meta())
+    assert d.committed is True
+    assert s.render_committed() is not None
+    # the step path shares the same payload encode — pre-fix this
+    # raised UnicodeEncodeError out of sha256_text/put_blob
+    s.step(original_input="step \ud800 input", query="q")
+    # payload bytes are the surrogatepass encoding — stored, never
+    # replaced and never a UnicodeEncodeError
+    expected = text.encode("utf-8", "surrogatepass")
+    assert s.state().records[0].payload_digest == sha256_text(text)
+    assert sha256_text("x\ud800") != sha256_text("x\ufffd")
+    bundle = _roundtrip_bundle(s, _auth())
+    payload_digest = s.state().records[0].payload_digest
+    ref = next(r["ref_id"] for r in bundle["refs"]
+               if r["digest"] == payload_digest)
+    restored = s.restore(ref)
+    assert isinstance(restored, tuple)
+    data, labelled = restored
+    assert data == expected
+    assert any("\ud800" in line.text for line in labelled)
+    # export → import into a fresh session object on the same store
+    # preserves the payload bytes and the decoded text
+    s2 = _session(store=store)
+    d2 = s2.import_manifest(_auth(), bundle)
+    assert d2.committed is True
+    assert s2.render_committed() is not None
+    imported_texts = [
+        t for t in s2._record_texts.values()  # type: ignore[attr-defined]
+        if "\ud800" in t]
+    assert imported_texts == [text]
+
+
 # ------------------------------------------------------- security negatives
 
 

@@ -478,5 +478,55 @@ class TestIngestAuthority(unittest.TestCase):
             self.assertEqual(reply["error"], "invalid_request")
 
 
+class TestSurrogateReplayFrame(unittest.TestCase):
+    """A durable replay frame may carry lone-surrogate escapes:
+    ``_encode_replay_frame`` keeps them as ``\\uXXXX``, the raw-frame
+    decoder restores them, and the engine's payload cleaning commits
+    the identical U+FFFD text on live and replay — never an
+    ``internal_error``, never a divergent state digest."""
+
+    def _cfg(self):
+        return {
+            "tenant": "t1", "branch": "main", "session_id": "sess-sur",
+            "principal": "alice",
+            "rights": ["read", "blob_write", "commit", "lease",
+                       "journal", "restore", "write"],
+            "epoch": 1,
+            "policy": {"strategy": "extract", "budget_tokens": 200_000,
+                       "pin_count": 0, "policy_epoch": 1,
+                       "workspace_fingerprint": ""},
+        }
+
+    def test_replay_frame_with_surrogate_round_trips(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        cfg = self._cfg()
+        reply = worker._reset({"session_config": cfg}, "r0")
+        self.assertTrue(reply["ok"], reply)
+        req = {"id": "e1", "op": "ingest", "protocol": 4,
+               "event_id": "e1", "role": "user", "kind": "fact",
+               "text": "payload \ud800 tail"}
+        reply = worker.handle(req)
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["committed"])
+        frame = reply.get("_replay_frame")
+        self.assertIsInstance(frame, str)
+        self.assertIn("\\ud800", frame)
+        # the service plane stores `frame` and replays it verbatim on a
+        # fresh worker: decode restores the surrogate, the engine cleans
+        # it to U+FFFD and commits the identical state
+        worker2 = run_worker.Worker(ENGINE_SRC)
+        reply2 = worker2._reset(
+            {"session_config": cfg, "replay_count": 1}, "r0")
+        self.assertTrue(reply2["ok"], reply2)
+        decoded = worker2._decode_raw_json_frame(frame.encode("utf-8"))
+        self.assertEqual(decoded["text"], "payload \ud800 tail")
+        replayed = worker2.handle(decoded)
+        self.assertTrue(replayed["ok"], replayed)
+        self.assertTrue(replayed["committed"])
+        self.assertEqual(replayed["state_digest"], reply["state_digest"])
+        self.assertEqual(replayed["revision"], reply["revision"])
+        self.assertEqual(worker2._replay_remaining, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
