@@ -40,3 +40,26 @@ def test_degenerate_exact_horizon():
 def test_quantile_edges():
     assert H.quantile(1) == 2       # any positive mass starts at the bottom
     assert H.quantile(1000) == 16   # full cumulative reaches the tail
+
+
+def test_outcome_members_must_be_real_ints():
+    for bad in (
+        ((True, 1000),),          # bool is not an int here
+        ((4, False),),
+        (("4", 1000),),
+        ((4.0, 1000),),
+        (((4, 500),),),           # not a pair
+        ((4, 500, 1),),
+    ):
+        with pytest.raises(ValueError):
+            RemainingTurns(outcomes=bad)
+
+
+def test_outcome_turns_must_be_strictly_ascending():
+    for bad in (
+        ((4, 500), (4, 500)),     # duplicate turns
+        ((8, 500), (4, 500)),     # descending
+        ((0, 250), (0, 250), (4, 500)),
+    ):
+        with pytest.raises(ValueError):
+            RemainingTurns(outcomes=bad)

@@ -270,6 +270,7 @@ class LifecycleAdapter:
         cost_profile: str = "cloud_cached",
         capacity_tokens: int | None = None,
         output_reserve: int = 0,
+        horizon: _v2.RemainingTurns | None = None,
     ) -> LifecycleOutcome:
         """Route one lifecycle event through the shared decision contract.
 
@@ -279,7 +280,10 @@ class LifecycleAdapter:
         security gate → proposal registration → content-free decision
         record. ``transactions`` is the opt-in host-planning branch: the
         host supplies whole pre-screened rendered transactions and gets a
-        proposal back — the engine never executes them.
+        proposal back — the engine never executes them. ``horizon`` is a
+        ``RemainingTurns`` distribution over the turns still to come; it
+        is only meaningful on the transaction-planning branch and prices
+        every candidate over ``conservative_reads()`` future reads.
         """
         profile = _v2.PROFILES.get(cost_profile)
         if profile is None:
@@ -298,6 +302,11 @@ class LifecycleAdapter:
                 and (capacity_tokens is not None or output_reserve):
             raise ValueError(
                 "capacity_tokens/output_reserve require transactions")
+        if horizon is not None:
+            if not isinstance(horizon, _v2.RemainingTurns):
+                raise ValueError("horizon must be a RemainingTurns")
+            if not transactions:
+                raise ValueError("horizon requires transactions")
         if transactions:
             if auth_context is None:
                 raise ValueError(
@@ -354,7 +363,7 @@ class LifecycleAdapter:
             return self._plan_transactions(
                 event, auth_context, transactions, profile,
                 effective_cache_state, step_event_kind,
-                capacity_tokens, output_reserve)
+                capacity_tokens, output_reserve, horizon)
 
         decision = self._session.step(
             event_kind=step_event_kind,
@@ -485,6 +494,7 @@ class LifecycleAdapter:
         step_event_kind: str,
         capacity_tokens: int | None,
         output_reserve: int,
+        horizon: _v2.RemainingTurns | None,
     ) -> LifecycleOutcome:
         """Opt-in host transaction planning — a proposal, never execution.
 
@@ -531,8 +541,12 @@ class LifecycleAdapter:
             # silently authorise a loss-making comparator
             return self._outcome(False, "infeasible_comparator")
 
+        # turns still to come after this request, priced identically
+        # for the baseline and every candidate
+        future_reads = (
+            horizon.conservative_reads() if horizon is not None else 0)
         winner = baseline
-        best = baseline.net_cost(profile, cache)
+        best = baseline.net_cost(profile, cache, future_reads=future_reads)
         for candidate in sorted(
                 transactions[1:],
                 key=lambda c: (c.action, c.content_digest)):
@@ -546,7 +560,8 @@ class LifecycleAdapter:
             if candidate.action == "update" \
                     and not auth_context.permits("commit"):
                 continue
-            cost = candidate.net_cost(profile, cache)
+            cost = candidate.net_cost(
+                profile, cache, future_reads=future_reads)
             if cost < best:
                 winner, best = candidate, cost
 
@@ -563,7 +578,7 @@ class LifecycleAdapter:
             chosen, rejected = 1, considered - 1
             reason_code = winner.action
             scope = self._session.scope
-            proposal_digest = sha256_canonical({
+            digest_fields: dict[str, object] = {
                 "event_id": event.event_id,
                 "scope": {
                     "session": scope.session,
@@ -580,7 +595,13 @@ class LifecycleAdapter:
                 "content_digest": winner.content_digest,
                 "limit": limit,
                 "economics": asdict(winner),
-            })
+            }
+            if horizon is not None:
+                # horizon-priced plans name their read count so two
+                # horizons can never alias one proposal digest; without
+                # a horizon the digest stays byte-identical to before
+                digest_fields["future_reads"] = future_reads
+            proposal_digest = sha256_canonical(digest_fields)
             self._pending_proposals[proposal_digest] = (
                 event.committed_revision, winner.action)
             acted = True
