@@ -386,16 +386,6 @@ def test_full_session_op_parity() -> None:
         "schema"] == "tameru.context-manifest/1"
     assert all(r["kind"] != "permission_ref" for r in export["bundle"]["records"])
 
-    # a fresh session on the same store cannot claim the committed head —
-    # the fenced commit refuses it as stale_parent (fail closed, receipted)
-    session2 = ContextSession(
-        store, _auth(), RuntimePolicy("extract", 200_000, 0),
-        session_id="sess-v4-parity-2")
-    w2 = WorkerV4(session2, _auth())
-    stale = w2.handle_request(_v4("import_manifest", bundle=export["bundle"]))
-    assert stale["ok"] is True and stale["committed"] is False
-    assert stale["reject_reason"] == "stale_parent"
-
     # the exporting session itself imports the bundle (the P1-05 semantic)
     imp = w.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert imp["ok"] is True and imp["committed"] is True
@@ -407,6 +397,19 @@ def test_full_session_op_parity() -> None:
     replay = w.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert replay["committed"] is False
     assert replay["reject_reason"] == "manifest_replay"
+
+    # a fresh pristine session on the same store now meets the moved
+    # head: the exported checkpoint is no longer the branch head, so the
+    # fenced commit still refuses it as stale_parent (fail closed,
+    # receipted) — a pristine receiver whose head DOES still match the
+    # manifest completes the import through the public API instead.
+    session2 = ContextSession(
+        store, _auth(), RuntimePolicy("extract", 200_000, 0),
+        session_id="sess-v4-parity-2")
+    w2 = WorkerV4(session2, _auth())
+    stale = w2.handle_request(_v4("import_manifest", bundle=export["bundle"]))
+    assert stale["ok"] is True and stale["committed"] is False
+    assert stale["reject_reason"] == "stale_parent"
 
 
 def test_ingest_reply_withholds_projection_without_read() -> None:
@@ -1077,3 +1080,14 @@ def test_negotiate_protocol_schema_validates_reply() -> None:
     with pytest.raises(ProtocolError) as e:
         negotiate_protocol(lambda _p: ["not", "a", "mapping"])
     assert e.value.code == "negotiation_failed"
+
+
+def test_projection_reply_reports_omitted_count() -> None:
+    """The wire projection carries the omission count — observation
+    content with no wire form is counted, never silently dropped."""
+    session = _session()
+    w = _worker(session=session)  # default trusted_meta = OBSERVATION
+    w.handle_request(_ingest_req("o1", "observation text"))
+    reply = w.handle_request(_v4("projection"))
+    assert reply["ok"] is True
+    assert reply["projection"]["omitted"] == 1
