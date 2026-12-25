@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..foundation.digest import sha256_canonical
 from ..intent.state import STATE_KINDS
 from ..model.authority import Authority
 from ..model.records import AuthContext
@@ -504,8 +505,19 @@ class ContextToolHandler:
             return self._respond(
                 "rejected", "context.update_intent", "malformed_arguments")
         state = self._session.state()
+        # Deterministic idempotency key: a fresh handler on the same
+        # session must mint the SAME id for the SAME intent (dedup,
+        # never a silent lost update) and a DIFFERENT id for different
+        # content (never a false source-key conflict).
+        intent_digest = sha256_canonical({
+            "op": op,
+            "target_id": target_id,
+            "kind": kind,
+            "content": content,
+            "evidence_refs": list(evidence),
+        })
         event = IngestEvent(
-            event_id=f"ctx-tool-{self.turns_counted}",
+            event_id=f"ctx-tool-{state.revision}-{intent_digest[:32]}",
             role="assistant",
             text=content,
             kind=kind,
@@ -523,14 +535,19 @@ class ContextToolHandler:
         decision = self._session.ingest(
             event, meta, auth_context=auth_context)
         if decision.committed:
+            data: dict[str, Any] = {
+                "revision": decision.revision,
+                "authority": "model_proposal",
+            }
+            if not decision.acted:
+                # Idempotent replay of an already-recorded intent:
+                # committed but nothing new was written — say so.
+                data["acted"] = False
             return self._respond(
                 "accepted",
                 "context.update_intent",
                 "ok",
-                data={
-                    "revision": decision.revision,
-                    "authority": "model_proposal",
-                },
+                data=data,
             )
         reason = (decision.reject_reason or "").replace("-", "_")
         if decision.security_reject or reason in _AUTHORITY_REJECT_REASONS:

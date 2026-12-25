@@ -9,6 +9,8 @@ can never exceed ``model_proposal`` authority. Pins are queued as
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 import tameru.api as api
@@ -25,6 +27,7 @@ from tameru.api import (
     ToolRequest,
     TrustedIngestMeta,
 )
+from tameru.foundation.digest import sha256_text
 from tameru.model.authority import Authority as AuthEnum
 from tameru.runtime.session import SessionDecision
 from tameru.runtime.tools import (
@@ -538,6 +541,61 @@ def test_tool_output_never_exceeds_model_proposal_authority() -> None:
     adopted = _ingest(s, "e1-pin", "user pins e1", op="update",
                       record_id="e1", pinned=True)
     assert adopted.committed is True
+
+
+def test_update_intent_ids_stable_across_handlers() -> None:
+    """The event id is minted from the session revision plus a digest
+    of the intent — a fresh handler on the same session can neither
+    collide into a silent dedup (identical content) nor a false
+    source-key conflict (different content)."""
+    s = _session()
+    h1 = _handler(s)
+    first = h1.handle(_req("context.update_intent", s, {
+        "op": "add", "target_id": "t-shared", "kind": "task",
+        "content": "identical proposal"}))
+    assert first.status == "accepted" and first.reason == "ok"
+
+    # second handler, identical content: a REAL write lands — the old
+    # turns-counted id deduped against the first handler's op and
+    # reported ok while recording nothing.
+    h2 = _handler(s)
+    same = h2.handle(_req("context.update_intent", s, {
+        "op": "update", "target_id": "t-shared", "kind": "task",
+        "content": "identical proposal"}))
+    assert same.status == "accepted" and same.reason == "ok"
+    versions = [r for r in s.state().records
+                if r.record_id == "t-shared"]
+    assert len(versions) == 2  # closed + successor: it really recorded
+
+    # different content through the same second handler: also records —
+    # the old shared id made this a malformed source-key conflict.
+    diff = h2.handle(_req("context.update_intent", s, {
+        "op": "update", "target_id": "t-shared", "kind": "task",
+        "content": "different proposal"}))
+    assert diff.status == "accepted" and diff.reason == "ok"
+    cur = s.state().record("t-shared")
+    assert cur is not None
+    assert cur.payload_digest == sha256_text("different proposal")
+
+
+def test_update_intent_committed_without_write_reports_no_claim() -> None:
+    """``committed`` with ``acted=False`` (idempotent replay) must not
+    claim a new write."""
+    s = _session()
+    real_ingest = s.ingest
+
+    def replay_ingest(event: IngestEvent, meta: TrustedIngestMeta,
+                      **kw: object) -> SessionDecision:
+        d = real_ingest(event, meta, **kw)  # type: ignore[arg-type]
+        return replace(d, acted=False) if d.committed else d
+
+    s.ingest = replay_ingest  # type: ignore[method-assign]
+    h = _handler(s)
+    resp = h.handle(_req("context.update_intent", s, {
+        "op": "add", "target_id": "t-noop", "kind": "task",
+        "content": "replayed intent"}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+    assert resp.data["acted"] is False
 
 
 # ------------------------------------------------- gates: scope/revision
