@@ -334,6 +334,52 @@ def test_restore_unknown_ref_is_unauthorised() -> None:
     assert resp.status == "rejected" and resp.reason == "unauthorised"
 
 
+def test_restore_rejects_payload_of_retracted_record() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "instructions to be retracted")
+    ref = _ref_for(s)
+    ok = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert ok.status == "accepted" and ok.reason == "ok"
+
+    _ingest(s, "e2", "retract it", op="retract", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    # The host-level restore stays exact: the bytes are still there,
+    # only the model-facing door refuses dead payloads.
+    assert isinstance(s.restore(ref, auth_context=_auth()), tuple)
+
+
+def test_restore_rejects_superseded_payload_but_accepts_successor() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "version one payload")
+    old_ref = _ref_for(s)
+    _ingest(s, "e2", "version two payload", op="update", record_id="e1")
+
+    bundle = s.export_manifest(_auth())
+    assert isinstance(bundle, dict)
+    refs = [str(r["ref_id"]) for r in bundle["refs"]]
+    assert old_ref in refs and len(refs) == 2
+    dead = h.handle(_req("context.restore", s, {"ref_id": old_ref}))
+    assert dead.status == "rejected"
+    assert dead.reason == "revoked_or_blocked"
+    live_ref = refs[1] if refs[0] == old_ref else refs[0]
+    live = h.handle(_req("context.restore", s, {"ref_id": live_ref}))
+    assert live.status == "accepted" and live.reason == "ok"
+
+
+def test_restore_completed_record_payload_still_restores() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "finish me later")
+    ref = _ref_for(s)
+    _ingest(s, "e2", "mark done", op="complete", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+
+
 # ------------------------------------------------------------------- pin
 
 

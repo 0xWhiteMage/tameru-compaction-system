@@ -54,8 +54,6 @@ _UPDATE_OPS = (
 
 _PROPOSE_ACTIONS = ("compact", "keep")
 
-_DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
-
 # Session reject reasons are hyphenated on the wire; normalise to the
 # underscored tool vocabulary before matching the authority class.
 _AUTHORITY_REJECT_REASONS = frozenset({
@@ -364,15 +362,12 @@ class ContextToolHandler:
         if ref_id in self._blocked_refs:
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
-        # Only CURRENT records count: closed interval versions keep their
-        # old status, so checking all records would never see a revocation.
-        referencing = [
-            r for r in self._session.state().records
-            if r.current and ref_id in r.evidence
-        ]
-        if referencing and all(
-            r.status in _DEAD_STATUSES for r in referencing
-        ):
+        # Dead payloads stay unrestorable through the model-facing door:
+        # the session's shared exclusion set covers refs tied by digest
+        # to a dead record version (retracted/replaced instructions) and
+        # refs cited as evidence only by dead current records. The
+        # host-level ``ContextSession.restore`` stays exact.
+        if ref_id in self._session._dead_payload_refs():
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
         result = self._session.restore(
