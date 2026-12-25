@@ -2071,3 +2071,152 @@ def test_api_surface_and_reset() -> None:
     assert not hasattr(api, "mint_auth")
     assert not hasattr(api, "tests")
     assert not hasattr(api, "support")
+
+
+# ------------------------------------------------------- storage faults
+
+
+class _FaultyStore(MemoryStore):
+    """A storage adapter whose configured method raises — the
+    OSError/TimeoutError class a real backend produces, never a
+    port-level ``Rejected``."""
+
+    def __init__(self, fault: str) -> None:
+        super().__init__()
+        self._fault = fault
+
+    def _raise_if_fault(self, name: str) -> None:
+        if self._fault == name:
+            raise OSError("simulated storage fault")
+
+    def heads(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("heads")
+        return super().heads(*args, **kwargs)  # type: ignore[arg-type]
+
+    def put_blob(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("put_blob")
+        return super().put_blob(*args, **kwargs)  # type: ignore[arg-type]
+
+    def acquire_lease(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("acquire_lease")
+        return super().acquire_lease(*args, **kwargs)  # type: ignore[arg-type]
+
+    def commit(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("commit")
+        return super().commit(*args, **kwargs)  # type: ignore[arg-type]
+
+    def read_range(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("read_range")
+        return super().read_range(*args, **kwargs)  # type: ignore[arg-type]
+
+    def begin_export(self, *args: object, **kwargs: object) -> object:
+        self._raise_if_fault("begin_export")
+        return super().begin_export(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _AmbiguousCommitStore(MemoryStore):
+    """The commit lands durably, THEN the call raises — the ambiguous
+    outcome a retry must resolve through idempotent dedup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = False
+
+    def commit(self, *args: object, **kwargs: object) -> object:
+        out = super().commit(*args, **kwargs)  # type: ignore[arg-type]
+        if self.armed:
+            self.armed = False
+            if not isinstance(out, StoreRejected):
+                raise OSError("post-commit fault")
+        return out
+
+
+def test_storage_fault_never_escapes_step() -> None:
+    """A ``heads`` fault surfaces as ``storage_unavailable`` — a
+    non-security reject with no projection and no exception."""
+    s = _session(store=_FaultyStore("heads"))
+    d = s.step(auth_context=_auth())
+    assert d.committed is False
+    assert d.projection is None
+    assert d.reject_reason == "storage_unavailable"
+    assert d.security_reject is False
+    assert d.receipt.reason_codes[:2] == (
+        "storage_unavailable", "step_denied")
+    assert d.receipt.veto is False
+    assert "simulated storage fault" not in repr(d.receipt.to_dict())
+
+
+def test_storage_fault_never_escapes_ingest_put_blob() -> None:
+    """A ``put_blob`` fault rejects the ingest as
+    ``storage_unavailable`` — nothing advances, nothing escapes."""
+    s = _session(store=_FaultyStore("put_blob"))
+    d = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d.committed is False
+    assert d.reject_reason == "storage_unavailable"
+    assert d.security_reject is False
+    assert s.state().revision == 0
+    assert "simulated storage fault" not in repr(d.receipt.to_dict())
+
+
+def test_storage_fault_never_escapes_ingest_commit() -> None:
+    """A ``commit`` fault rejects the ingest as
+    ``storage_unavailable`` — the session stays unadvanced."""
+    s = _session(store=_FaultyStore("commit"))
+    d = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d.committed is False
+    assert d.reject_reason == "storage_unavailable"
+    assert d.security_reject is False
+    assert s.state().revision == 0
+
+
+def test_storage_fault_heads_withholds_ingest_projection() -> None:
+    """``heads`` faulting AFTER a landed commit: the write stands but
+    the projection is withheld — authority cannot be verified."""
+    s = _session(store=_FaultyStore("heads"))
+    d = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d.committed is True
+    assert d.projection is None
+    assert s.state().revision == 1
+
+
+def test_storage_fault_never_escapes_restore_and_export() -> None:
+    """``read_range``/``begin_export`` faults surface as
+    ``storage_unavailable`` Rejected values, not exceptions."""
+    s = _session(store=_FaultyStore("read_range"))
+    d = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d.committed is True and d.blob_ref is not None
+    out = s.restore(d.blob_ref, auth_context=_auth())
+    assert isinstance(out, StoreRejected)
+    assert out.reason == "storage_unavailable"
+
+    s2 = _session(store=_FaultyStore("begin_export"))
+    out2 = s2.export_manifest(_auth())
+    assert isinstance(out2, StoreRejected)
+    assert out2.reason == "storage_unavailable"
+
+
+def test_ambiguous_commit_retries_via_dedup() -> None:
+    """A commit that durably lands and THEN raises leaves the session
+    unadvanced; the same event retried commits exactly once through
+    idempotent dedup."""
+    store = _AmbiguousCommitStore()
+    s = _session(store=store)
+    store.armed = True
+    d1 = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d1.committed is False
+    assert d1.reject_reason == "storage_unavailable"
+    assert d1.security_reject is False
+    assert s.state().revision == 0
+    # the durable commit DID land — the session simply never saw it
+    heads = store.heads(_auth(), s.scope)
+    assert not isinstance(heads, StoreRejected)
+    assert "main" in heads
+
+    d2 = s.ingest(_ev("e1", "payload"), _meta(), auth_context=_auth())
+    assert d2.committed is True
+    assert d2.acted is True
+    assert s.state().revision == 1
+    # exactly one journal entry exists for the whole operation
+    page = store.journal(_auth(), s.scope, since=0, page_limit=100)
+    assert not isinstance(page, StoreRejected)
+    assert len(page.entries) == 1

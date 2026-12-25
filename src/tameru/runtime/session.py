@@ -403,7 +403,7 @@ class ContextSession:
         if (auth.tenant != self._scope.tenant
                 or auth.branch != self._scope.branch):
             return Rejected("unauthorised")
-        probe = self._storage.heads(auth, self._scope)
+        probe = self._store_call("heads", auth, self._scope)
         if isinstance(probe, Rejected):
             # ``heads`` fences caller/epoch/scope before its own data right;
             # a ``missing_right`` rejection therefore means fencing passed
@@ -536,7 +536,8 @@ class ContextSession:
         if not auth.permits("blob_write"):
             return
         try:
-            self._storage.put_blob(
+            self._store_call(
+                "put_blob",
                 auth, self._scope,
                 canonical_bytes(receipt.to_dict()),
                 BlobPolicy(
@@ -587,7 +588,7 @@ class ContextSession:
         """Live caller/epoch/scope fencing — ``heads`` runs the store's
         authorisation check with no extra right, so revocation, epoch
         regress and foreign scope still refuse before anything is served."""
-        probe = self._storage.heads(auth, self._scope)
+        probe = self._store_call("heads", auth, self._scope)
         return probe if isinstance(probe, Rejected) else None
 
     def _check_read_auth(self, auth: AuthContext) -> Rejected | None:
@@ -596,6 +597,18 @@ class ContextSession:
         if not auth.permits("read"):
             return Rejected("unauthorised", missing_right="read")
         return self._storage_probe(auth)
+
+    def _store_call(self, op: str, *args: Any, **kwargs: Any) -> Any:
+        """Invoke one ``StoragePort`` method; a raising adapter is a
+        storage fault surfaced as ``Rejected("storage_unavailable")`` —
+        never an escaping exception and never payload or exception
+        text in the result. The reason is minted at this runtime
+        boundary; it is deliberately NOT part of the port's closed
+        reject vocabulary."""
+        try:
+            return getattr(self._storage, op)(*args, **kwargs)
+        except Exception:
+            return Rejected("storage_unavailable")
 
     def _evidence_view(self) -> EvidenceView:
         pinned: list[PinnedItem] = []
@@ -852,12 +865,18 @@ class ContextSession:
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
                     reason="semantic_disabled")
-            if self._check_read_auth(auth) is not None or not all(
-                    auth.permits(r)
-                    for r in ("commit", "blob_write", "lease")):
+            read_err = self._check_read_auth(auth)
+            if (read_err is not None
+                    or not all(auth.permits(r)
+                               for r in ("commit", "blob_write", "lease"))):
+                storage_fault = (
+                    read_err is not None
+                    and read_err.reason == "storage_unavailable")
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
-                    reason="unauthorised", security=True)
+                    reason=("storage_unavailable" if storage_fault
+                            else "unauthorised"),
+                    security=not storage_fault)
             hook = semantic_review
 
             def review(
@@ -891,7 +910,8 @@ class ContextSession:
         #    is a no-op: re-committing would regress the write fence to
         #    the replayed revision and duplicate the event's
         #    history/message effects — report it without a new commit.
-        blob = self._storage.put_blob(
+        blob = self._store_call(
+            "put_blob",
             auth, self._scope, screened.encode("utf-8"),
             BlobPolicy(
                 source_key=self._scoped_key(
@@ -918,7 +938,8 @@ class ContextSession:
             if read_err is not None:
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
-                    reason=read_err.reason, security=True,
+                    reason=read_err.reason,
+                    security=read_err.reason != "storage_unavailable",
                     extra_codes=((read_err.missing_right,)
                                  if read_err.missing_right else ()))
             projection = self._render_current()
@@ -1017,7 +1038,7 @@ class ContextSession:
     ) -> Committed | Rejected:
         """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
         caller advances ``self._state`` only on ``Committed``."""
-        lease = self._storage.acquire_lease(auth, self._scope)
+        lease = self._store_call("acquire_lease", auth, self._scope)
         if isinstance(lease, Rejected):
             return lease
         state_digest = _state_digest(state)
@@ -1044,17 +1065,18 @@ class ContextSession:
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
             referenced_blobs=referenced_blobs)
-        committed = self._storage.commit(auth, req)
+        committed: Committed | Rejected = self._store_call(
+            "commit", auth, req)
         if isinstance(committed, Rejected) \
                 and committed.reason == "stale_policy":
             # retention advanced beneath the session: re-read the live
             # epoch fence and retry once — a second stale_policy is a
             # genuine reject, not a refreshable race.
-            pol = self._storage.retention_policy(auth, self._scope)
+            pol = self._store_call("retention_policy", auth, self._scope)
             if not isinstance(pol, Rejected):
                 self._retention_epoch = pol.policy_epoch
                 req = replace(req, policy_epoch=self._retention_epoch)
-                committed = self._storage.commit(auth, req)
+                committed = self._store_call("commit", auth, req)
         return committed
 
     # ---------------------------------------------------------------- step
@@ -1125,17 +1147,23 @@ class ContextSession:
         # projection — the same gate the functional fallback applies.
         read_err = self._check_read_auth(auth)
         if read_err is not None:
+            # a storage fault is NOT a security reject: authority could
+            # not be verified, so nothing is served — but the receipt
+            # names the fault and carries no veto.
+            storage_fault = read_err.reason == "storage_unavailable"
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
                 tokens_before=0, tokens_after=0,
-                reason_codes=("unauthorised", "step_denied"), veto=True)
+                reason_codes=(read_err.reason, "step_denied"),
+                veto=not storage_fault)
             self._persist_receipt(auth, receipt)
             return SessionDecision(
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
-                projection=None, reject_reason="unauthorised",
-                unsealed=self._unsealed, security_reject=True)
+                projection=None, reject_reason=read_err.reason,
+                unsealed=self._unsealed,
+                security_reject=not storage_fault)
 
         # stable-mode recoverability: lossy compaction is refused fail-open
         # when any evidence ref it could drop does not resolve — or when the
@@ -1213,7 +1241,8 @@ class ContextSession:
         # cannot be written the lossy result is refused fail-open.
         if lossy is not None:
             screened_original = lossy[1]
-            original = self._storage.put_blob(
+            original = self._store_call(
+                "put_blob",
                 auth, self._scope, screened_original.encode("utf-8"),
                 BlobPolicy(
                     pinned=True,
@@ -1333,7 +1362,7 @@ class ContextSession:
         refs = {ev for r in self._state.records for ev in r.evidence}
         refs |= set(self._blob_refs)
         for ref in refs:
-            res = self._storage.read_range(auth, ref, 0, 1)
+            res = self._store_call("read_range", auth, ref, 0, 1)
             if isinstance(res, Rejected):
                 return None
         labelled = label_lines(text.splitlines(), source_authority="user")
@@ -1385,19 +1414,20 @@ class ContextSession:
         input_digest = sha256_text(original_input or "")
         read_err = self._check_read_auth(auth)
         if read_err is not None:
+            storage_fault = read_err.reason == "storage_unavailable"
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
                 tokens_before=0, tokens_after=0,
-                reason_codes=("unauthorised", "functional_fallback_denied"),
-                veto=True)
+                reason_codes=(read_err.reason, "functional_fallback_denied"),
+                veto=not storage_fault)
             self._persist_receipt(auth, receipt)
             return SessionDecision(
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
-                projection=None, reject_reason="unauthorised",
+                projection=None, reject_reason=read_err.reason,
                 degraded=True, unsealed=self._unsealed,
-                security_reject=True)
+                security_reject=not storage_fault)
 
         policy_ok = (
             self._policy.digest() == self._last_valid_policy_digest
@@ -1486,7 +1516,7 @@ class ContextSession:
         # protected blob bytes are read; storage authz stays as depth.
         if not auth.permits("restore"):
             return Rejected("unauthorised", missing_right="restore")
-        data = self._storage.read_range(auth, ref_id, start, end)
+        data = self._store_call("read_range", auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
         labelled = tuple(label_lines(
@@ -1515,7 +1545,7 @@ class ContextSession:
     def _export_locked(
         self, auth_context: AuthContext
     ) -> dict[str, Any] | Rejected:
-        export_id = self._storage.begin_export(auth_context, self._scope)
+        export_id = self._store_call("begin_export", auth_context, self._scope)
         if isinstance(export_id, Rejected):
             return export_id
         refs: list[dict[str, str]] = []
@@ -1523,8 +1553,8 @@ class ContextSession:
         cursor = 0
         try:
             while True:
-                page = self._storage.read_export_page(
-                    auth_context, export_id, cursor)
+                page = self._store_call(
+                    "read_export_page", auth_context, export_id, cursor)
                 if isinstance(page, Rejected):
                     return page
                 for br in page.blob_refs:
@@ -1535,7 +1565,9 @@ class ContextSession:
                     break
                 cursor = page.next_cursor
         finally:
-            self._storage.close_export(auth_context, export_id)
+            # ``_store_call`` converts adapter faults to Rejected — a
+            # failing close can never mask the export's own outcome.
+            self._store_call("close_export", auth_context, export_id)
 
         handoff = materialise_handoff(self._state)
         head = self._head
@@ -1683,10 +1715,13 @@ class ContextSession:
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
             if not isinstance(ref_id, str) or not ref_id:
                 return fail("foreign_scope_import", manifest_id)
-            data = self._storage.read_range(auth, ref_id)
+            data = self._store_call("read_range", auth, ref_id)
             if isinstance(data, Rejected):
                 # unknown to this store or bound to a foreign scope —
-                # either way it does not belong to the destination.
+                # either way it does not belong to the destination. A
+                # storage fault is reported honestly, not as scope.
+                if data.reason == "storage_unavailable":
+                    return fail("storage_unavailable", manifest_id)
                 return fail(
                     "unauthorised" if data.reason == "unauthorised"
                     else "foreign_scope_import", manifest_id)
