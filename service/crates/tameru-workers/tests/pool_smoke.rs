@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 use tameru_workers::{
-    compute_bundle_digest, CommittedOp, OpKind, Pool, SessionIdentity, WorkerConfig,
+    compute_bundle_digest, CommittedOp, OpKind, Pool, SessionIdentity, SessionTip, WorkerConfig,
 };
 
 fn repo_root() -> PathBuf {
@@ -268,7 +268,8 @@ async fn rehydrate_replays_logged_step_without_reply_cap() {
             &identity,
             &receipts_frame,
             &session_config,
-            &committed,
+            None,
+            || Ok(committed.clone()),
         )
         .await
         .expect("receipts after rehydrate");
@@ -282,11 +283,161 @@ async fn rehydrate_replays_logged_step_without_reply_cap() {
     // The identical step sent LIVE is refused by the reply cap.
     let live_frame = serde_json::to_vec(&step_obj).unwrap();
     let reply = pool
-        .call_scoped_session("t1", &identity, &live_frame, &session_config, &committed)
+        .call_scoped_session("t1", &identity, &live_frame, &session_config, None, || {
+            Ok(committed.clone())
+        })
         .await
         .expect("live oversize step reply");
     let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(v["error"], "projection_too_large", "{v}");
+    pool.shutdown().await;
+}
+
+/// Shared fixture: one committed step op + the tip a `svc-oplog/3`
+/// head checkpoint would report for it (count 1, genesis head digest).
+fn warm_fixture() -> (
+    serde_json::Value,
+    SessionIdentity,
+    Vec<CommittedOp>,
+    SessionTip,
+) {
+    let session_config = serde_json::json!({
+        "tenant": "t1", "branch": "main", "session_id": "sess-warm",
+        "principal": "alice",
+        "rights": ["read", "blob_write", "commit", "lease",
+                   "journal", "restore", "write"],
+        "epoch": 1,
+        "policy": {
+            "strategy": "extract", "budget_tokens": 2_000_000,
+            "pin_count": 0, "policy_epoch": 1,
+            "workspace_fingerprint": "",
+        },
+    });
+    let identity = SessionIdentity::new("t1", "main", "sess-warm", &session_config);
+    let genesis = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let committed = vec![CommittedOp {
+        kind: OpKind::Step,
+        revision: 0,
+        state_digest: genesis.to_string(),
+        session_config: session_config.clone(),
+        frame: serde_json::to_vec(&serde_json::json!({
+            "id": "hist-step", "op": "step", "protocol": 4,
+            "event_kind": "optional", "cache_state": "unknown",
+            "lossy_compress": true, "original_input": "warm probe",
+            "query": "x",
+        }))
+        .unwrap(),
+    }];
+    let tip = SessionTip {
+        count: 1,
+        state_digest: genesis.to_string(),
+        revision: 0,
+    };
+    (session_config, identity, committed, tip)
+}
+
+#[tokio::test]
+async fn warm_call_never_loads_oplog() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let (session_config, identity, committed, tip) = warm_fixture();
+    let receipts_frame = serde_json::to_vec(&serde_json::json!({
+        "id": "rcpt", "op": "receipts", "protocol": 4,
+    }))
+    .unwrap();
+
+    // Cold call: worker unbound → loader runs, chain replays, tip
+    // verifies against the loaded head.
+    let reply = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            Some(&tip),
+            || Ok(committed.clone()),
+        )
+        .await
+        .expect("cold call");
+    assert!(String::from_utf8_lossy(&reply).contains("\"ok\":true"));
+
+    // Warm call: binding already matches the tip — the loader MUST NOT
+    // run. It returns Err so any invocation fails the call loudly.
+    let reply = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            Some(&tip),
+            || -> Result<Vec<CommittedOp>, String> {
+                Err("oplog must not load on a warm call".to_string())
+            },
+        )
+        .await
+        .expect("warm call");
+    assert!(String::from_utf8_lossy(&reply).contains("\"ok\":true"));
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn oplog_tip_mismatch_and_load_failure_fail_closed() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let (session_config, identity, committed, _tip) = warm_fixture();
+    let receipts_frame = serde_json::to_vec(&serde_json::json!({
+        "id": "rcpt", "op": "receipts", "protocol": 4,
+    }))
+    .unwrap();
+
+    // Tip claims two ops / a different head digest than the loaded log
+    // reproduces → fail closed, never rehydrate an unknown head.
+    let bad_tip = SessionTip {
+        count: 2,
+        state_digest: "00".repeat(32),
+        revision: 0,
+    };
+    let err = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            Some(&bad_tip),
+            || Ok(committed.clone()),
+        )
+        .await
+        .expect_err("tip mismatch must fail closed");
+    assert!(
+        matches!(err, tameru_workers::PoolError::ProtocolViolation(_)),
+        "{err:?}"
+    );
+
+    // A loader failure on the cold path is LogUnavailable, not a
+    // silent empty rehydrate.
+    let err = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            None,
+            || -> Result<Vec<CommittedOp>, String> { Err("store down".to_string()) },
+        )
+        .await
+        .expect_err("load failure must fail closed");
+    assert!(
+        matches!(err, tameru_workers::PoolError::LogUnavailable),
+        "{err:?}"
+    );
+
     pool.shutdown().await;
 }

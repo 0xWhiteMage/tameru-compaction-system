@@ -152,9 +152,7 @@ impl TokenRegistry {
                 return Err(AuthError::PrincipalMalformed("epoch".into()));
             }
             if !INGEST_AUTHORITIES.contains(&spec.ingest_authority.as_str()) {
-                return Err(AuthError::PrincipalMalformed(
-                    "ingest_authority".into(),
-                ));
+                return Err(AuthError::PrincipalMalformed("ingest_authority".into()));
             }
             let rights: BTreeSet<String> = if spec.rights.is_empty() {
                 STORAGE_RIGHTS.iter().map(|s| s.to_string()).collect()
@@ -340,10 +338,9 @@ mod tests {
             assert_eq!(p.ingest_authority, good);
         }
         // Absent field deserialises to the observation ceiling.
-        let specs: Vec<PrincipalSpec> = serde_json::from_str(
-            r#"[{"token":"t1","principal":"p","branch":"b","epoch":1}]"#,
-        )
-        .unwrap();
+        let specs: Vec<PrincipalSpec> =
+            serde_json::from_str(r#"[{"token":"t1","principal":"p","branch":"b","epoch":1}]"#)
+                .unwrap();
         assert_eq!(specs[0].ingest_authority, "observation");
         let reg = TokenRegistry::from_specs(&specs).unwrap();
         assert_eq!(

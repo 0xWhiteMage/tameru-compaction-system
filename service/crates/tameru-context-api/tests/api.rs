@@ -2037,11 +2037,11 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
     assert!(!joined.contains("TOOL-OUTPUT-BETA"), "{v}");
     assert!(
         messages.iter().any(|m| m["role"] == "user"
-            && m["parts"].as_array().is_some_and(|ps| ps.iter().any(
-                |p| p["text"]
+            && m["parts"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["text"]
                     .as_str()
-                    .is_some_and(|t| t.contains("USER-INSTRUCTION-ALPHA"))
-            ))),
+                    .is_some_and(|t| t.contains("USER-INSTRUCTION-ALPHA"))))),
         "{v}"
     );
     assert_eq!(proj["omitted"], 1, "{v}");
@@ -2103,10 +2103,7 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v1b}");
     assert_eq!(v1b["ok"], true, "{v1b}");
-    let digest_late = v1b["projection"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let digest_late = v1b["projection"]["digest"].as_str().unwrap().to_string();
 
     // A fresh pool over the same store replays the MIXED-ceiling log:
     // each op re-runs under the ceiling it was committed with (set_auth
@@ -2126,10 +2123,7 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{st2}");
-    assert_eq!(
-        st2["state"]["revision"], st["state"]["revision"],
-        "{st2}"
-    );
+    assert_eq!(st2["state"]["revision"], st["state"]["revision"], "{st2}");
     let records2 = &st2["state"]["records"];
     assert_eq!(auth_of(records2, "e-user"), "user", "{st2}");
     assert_eq!(auth_of(records2, "e-tool"), "tool", "{st2}");
