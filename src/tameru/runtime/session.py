@@ -78,6 +78,7 @@ from ..projection import (
 from ..storage.port import (
     BlobPolicy,
     Committed,
+    JournalPage,
     Rejected,
     ScopeKey,
     StoragePort,
@@ -1026,6 +1027,29 @@ class ContextSession:
             projection=served, unsealed=self._unsealed,
             blob_ref=blob.ref_id)
 
+    def _store_head_revision(
+        self, auth: AuthContext, branch: str, state_digest: str
+    ) -> int | None:
+        """The store-assigned revision of a branch head, proven through
+        the public journal — ``None`` when the port cannot show it
+        (missing ``journal`` right, faulting adapter, compacted away).
+        A commit's ``checkpoint_digest`` is unique per revision, so at
+        most one journal entry matches."""
+        since = 0
+        while True:
+            page: JournalPage | Rejected = self._store_call(
+                "journal", auth, self._scope, since=since,
+                page_limit=512)
+            if isinstance(page, Rejected):
+                return None
+            for entry in page.entries:
+                if (entry.branch == branch
+                        and entry.checkpoint_digest == state_digest):
+                    return entry.revision
+            if page.next_since is None:
+                return None
+            since = page.next_since
+
     def _commit_state(
         self,
         auth: AuthContext,
@@ -1035,20 +1059,28 @@ class ContextSession:
         referenced_blobs: tuple[str, ...],
         correlation_id: str,
         input_digest: str,
+        parent: tuple[Checkpoint, int] | None = None,
     ) -> Committed | Rejected:
         """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
-        caller advances ``self._state`` only on ``Committed``."""
+        caller advances ``self._state`` only on ``Committed``.
+
+        ``parent`` overrides the CAS parent for this one commit — a
+        pristine receiver completing a hand-off onto a head it does not
+        own yet. Session fields are never mutated from it."""
         lease = self._store_call("acquire_lease", auth, self._scope)
         if isinstance(lease, Rejected):
             return lease
+        parent_head = self._head if parent is None else parent[0]
+        parent_revision = (
+            self._commit_revision if parent is None else parent[1])
         state_digest = _state_digest(state)
         checkpoint = Checkpoint(
             checkpoint_id=f"ckpt-{state_digest[:40]}",
             branch=state.branch, state_digest=state_digest,
             created_seq=state.revision,
             record_count=sum(1 for r in state.records if r.current),
-            parent=(self._head.checkpoint_id
-                    if self._head is not None else None))
+            parent=(parent_head.checkpoint_id
+                    if parent_head is not None else None))
         payload_digest = sha256_bytes(canonical_bytes(checkpoint.to_dict()))
         # Idempotency is namespaced by session AND hashed over the full
         # operation id: the same caller key in two sessions is two distinct
@@ -1059,9 +1091,9 @@ class ContextSession:
                 f"commit-{sha256_text(ns_key + state_digest)[:40]}"),
             idempotency_key=ns_key, scope=self._scope,
             branch=state.branch,
-            parent_revision=self._commit_revision,
-            parent_digest=(self._head.state_digest
-                           if self._head is not None else None),
+            parent_revision=parent_revision,
+            parent_digest=(parent_head.state_digest
+                           if parent_head is not None else None),
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
             referenced_blobs=referenced_blobs)
@@ -1822,11 +1854,33 @@ class ContextSession:
             revoked_permissions=self._state.revoked_permissions,
             gc_roots=self._state.gc_roots)
 
+        # A pristine receiver on the same store can complete the
+        # hand-off through the public API: when the branch head IS the
+        # exported checkpoint it becomes this commit's CAS parent —
+        # proven through ``heads`` + ``journal``, never by poking
+        # session state. A moved head or missing rights keeps the
+        # honest ``stale_parent``.
+        cas_parent: tuple[Checkpoint, int] | None = None
+        if (self._head is None and self._commit_revision is None
+                and self._state.revision == 0):
+            heads_map = self._store_call("heads", auth, self._scope)
+            if not isinstance(heads_map, Rejected):
+                head_cp = heads_map.get(self._state.branch)
+                if (head_cp is not None
+                        and head_cp.checkpoint_id
+                        == manifest.get("checkpoint")
+                        and head_cp.state_digest
+                        == manifest.get("state_digest")):
+                    head_rev = self._store_head_revision(
+                        auth, self._state.branch, head_cp.state_digest)
+                    if head_rev is not None:
+                        cas_parent = (head_cp, head_rev)
+
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"import:{manifest_id}",
             referenced_blobs=tuple(resolved_refs),
             correlation_id=f"import:{manifest_id[:96]}",
-            input_digest=sha256_text(manifest_id))
+            input_digest=sha256_text(manifest_id), parent=cas_parent)
         if isinstance(committed, Rejected):
             return fail(committed.reason, manifest_id)
 
