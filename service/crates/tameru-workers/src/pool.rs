@@ -892,7 +892,26 @@ impl Pool {
                 Ok(reply)
             }
             Err(e) => {
-                self.kill_slot(slot, &digest).await;
+                // The op-log load and the tip check run before the
+                // first byte reaches the worker, so exactly those
+                // failures leave it untouched: the slot returns to the
+                // pool and no poison strike is recorded — a transient
+                // store blip must not kill a healthy worker or refuse
+                // the caller's payload. Every later failure may have
+                // sent bytes, so it keeps kill_slot.
+                let pre_send = matches!(&e, PoolError::LogUnavailable)
+                    || matches!(
+                        &e,
+                        PoolError::ProtocolViolation(m)
+                            if m.as_str() == "oplog_tip_mismatch"
+                    );
+                if pre_send {
+                    let mut st = self.state.lock().unwrap();
+                    st.workers.push(slot);
+                    self.free_notify.notify_one();
+                } else {
+                    self.kill_slot(slot, &digest).await;
+                }
                 Err(e)
             }
         }

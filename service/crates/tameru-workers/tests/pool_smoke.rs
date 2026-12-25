@@ -441,3 +441,92 @@ async fn oplog_tip_mismatch_and_load_failure_fail_closed() {
 
     pool.shutdown().await;
 }
+
+#[tokio::test]
+async fn pre_send_failures_return_slot_without_poison() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let mut cfg = config();
+    cfg.poison_kills = 2;
+    let pool = Pool::new(cfg).expect("pool");
+    let (session_config, identity, committed, _tip) = warm_fixture();
+    let receipts_frame = serde_json::to_vec(&serde_json::json!({
+        "id": "rcpt", "op": "receipts", "protocol": 4,
+    }))
+    .unwrap();
+
+    // The op-log load and the tip check run before the first byte
+    // reaches the worker: failing them poison_kills+1 times must NOT
+    // kill the worker or accrue poison strikes against the payload.
+    for _ in 0..3 {
+        let err = pool
+            .call_scoped_session(
+                "t1",
+                &identity,
+                &receipts_frame,
+                &session_config,
+                None,
+                || -> Result<Vec<CommittedOp>, String> { Err("store down".to_string()) },
+            )
+            .await
+            .expect_err("load failure must fail closed");
+        assert!(
+            matches!(err, tameru_workers::PoolError::LogUnavailable),
+            "{err:?}"
+        );
+    }
+    let bad_tip = SessionTip {
+        count: 2,
+        state_digest: "00".repeat(32),
+        revision: 0,
+    };
+    for _ in 0..3 {
+        let err = pool
+            .call_scoped_session(
+                "t1",
+                &identity,
+                &receipts_frame,
+                &session_config,
+                Some(&bad_tip),
+                || Ok(committed.clone()),
+            )
+            .await
+            .expect_err("tip mismatch must fail closed");
+        assert!(
+            matches!(err, tameru_workers::PoolError::ProtocolViolation(_)),
+            "{err:?}"
+        );
+    }
+    assert_eq!(
+        pool.poison_entries(),
+        0,
+        "pre-send failures record no poison"
+    );
+    let spawns = pool.spawn_times().len();
+    assert_eq!(spawns, 1, "one worker spawned, none killed");
+
+    // The store recovers: the SAME payload is served, still by the
+    // same single worker.
+    let reply = pool
+        .call_scoped_session(
+            "t1",
+            &identity,
+            &receipts_frame,
+            &session_config,
+            None,
+            || Ok(committed.clone()),
+        )
+        .await
+        .expect("recovered loader serves the payload");
+    assert!(String::from_utf8_lossy(&reply).contains("\"ok\":true"));
+    assert_eq!(
+        pool.spawn_times().len(),
+        spawns,
+        "no respawn after recovery"
+    );
+    assert_eq!(pool.poison_entries(), 0);
+
+    pool.shutdown().await;
+}
