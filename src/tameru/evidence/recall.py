@@ -13,8 +13,8 @@ Scanning is bounded to 16 MiB newest-first.
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -36,6 +36,21 @@ _CJK_RANGES = (
     (0x20000, 0x2FA1F),  # CJK unified ideographs extension B and later
 )
 _JOINERS = frozenset("._:/-")
+_JOINER_CHARS = "._:/-"
+
+# One linear pass over normalized text reproduces ``_terms``' token
+# boundaries: a CJK run, or a maximal run of word/joiner characters.
+# ``\w`` is exactly ``str.isalnum`` plus ``_`` in CPython's ``re``, so
+# the lookahead excludes ``_`` and the CJK ranges to leave
+# ``isalnum() and not _is_cjk()`` — ``_is_word`` — unchanged.
+_CJK_CLASS = (
+    "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\uac00-\ud7af\U00020000-\U0002fa1f")
+_TOKEN_RE = re.compile(
+    rf"(?P<cjk>[{_CJK_CLASS}]+)"
+    rf"|(?P<tok>(?:(?![_{_CJK_CLASS}])\w|[._:/-])+)")
+_JOINER_RE = re.compile(r"[._:/-]")
+_JOINER_SPLIT_RE = re.compile(r"[._:/-]+")
 
 
 @dataclass(frozen=True)
@@ -65,18 +80,9 @@ def _is_word(ch: str) -> bool:
 
 
 def _split_joiners(token: str) -> list[str]:
-    parts: list[str] = []
-    cur: list[str] = []
-    for ch in token:
-        if ch in _JOINERS:
-            if cur:
-                parts.append("".join(cur))
-                cur = []
-        else:
-            cur.append(ch)
-    if cur:
-        parts.append("".join(cur))
-    return parts
+    # Splitting on joiner runs and dropping empties yields the same
+    # non-empty non-joiner runs as a per-character scan.
+    return [p for p in _JOINER_SPLIT_RE.split(token) if p]
 
 
 def _terms(text: str) -> list[str]:
@@ -114,10 +120,51 @@ def _terms(text: str) -> list[str]:
     return terms
 
 
-def _term_counts(text: str) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    counts.update(_terms(text))
-    return counts
+def _window_stats(
+    text: str,
+    qset: frozenset[str],
+    cjk_terms: bool,
+) -> tuple[int, dict[str, int]]:
+    """``(term_count, {query_term: tf})`` for one window's text.
+
+    Emits exactly the multiset ``_terms`` would — whole word tokens,
+    their joiner-separated parts and CJK singles/bigrams — but only
+    query terms are materialised; every other term contributes just to
+    the length count. ``cjk_terms`` is false when no query term can
+    match a CJK emission, letting CJK runs skip string building.
+    """
+    text = unicodedata.normalize("NFKC", text).casefold()
+    dl = 0
+    tf: dict[str, int] = {}
+    for m in _TOKEN_RE.finditer(text):
+        if m.lastgroup == "cjk":
+            run = m.group()
+            n = len(run)
+            dl += 1 if n == 1 else n - 1
+            if cjk_terms:
+                emitted: tuple[str, ...]
+                if n == 1:
+                    emitted = (run,)
+                else:
+                    emitted = tuple(
+                        run[k] + run[k + 1] for k in range(n - 1))
+                for term in emitted:
+                    if term in qset:
+                        tf[term] = tf.get(term, 0) + 1
+            continue
+        token = m.group()
+        if not token.strip(_JOINER_CHARS):
+            continue  # joiner-only run emits no terms
+        dl += 1
+        if token in qset:
+            tf[token] = tf.get(token, 0) + 1
+        if _JOINER_RE.search(token) is not None:
+            parts = _split_joiners(token)
+            dl += len(parts)
+            for part in parts:
+                if part in qset:
+                    tf[part] = tf.get(part, 0) + 1
+    return dl, tf
 
 
 def _byte_len(s: str) -> int:
@@ -218,22 +265,25 @@ def rank_spans(
         return RecallRanking(spans=(), scanned_bytes=scanned,
                              truncated=truncated)
 
-    window_counts = [_term_counts(w[4]) for w in candidates]
+    qset = frozenset(qterms)
+    cjk_terms = any(_is_cjk(t[0]) for t in qset)
+    stats = [_window_stats(w[4], qset, cjk_terms) for w in candidates]
     df: dict[str, int] = {}
-    for wc in window_counts:
-        for term in wc:
-            df[term] = df.get(term, 0) + 1
-    lengths = [sum(wc.values()) for wc in window_counts]
+    for _dl, tfmap in stats:
+        for term in qterms:
+            if tfmap.get(term):
+                df[term] = df.get(term, 0) + 1
+    lengths = [dl for dl, _tf in stats]
     n_windows = len(candidates)
     avgdl = sum(lengths) / n_windows
 
     scored: list[tuple[int, int, int, int, str]] = []
-    for (idx, start, end, ref_id, _wt), wc, dl in zip(
-            candidates, window_counts, lengths):
+    for (idx, start, end, ref_id, _wt), (dl, tfmap) in zip(
+            candidates, stats):
         total = 0.0
         norm = dl / avgdl if avgdl else 0.0
         for term in qterms:
-            tf = wc.get(term, 0)
+            tf = tfmap.get(term, 0)
             if not tf:
                 continue
             d = df[term]
