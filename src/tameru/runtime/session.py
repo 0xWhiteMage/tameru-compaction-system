@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..context_planner.v2.cache import reusable_prefix
-from ..context_planner.v2.cost import CLOUD_CACHED, MICRO, CostProfile
+from ..context_planner.v2.cost import CLOUD_CACHED, CostProfile
 from ..context_planner.v2.select import (
     CandidateAction,
     DecisionContext,
@@ -253,6 +253,11 @@ _UNTRUSTED_ROLES = ("tool", "tool_output")
 
 _MAX_HISTORY_MESSAGES = 512
 _IMPORT_ID_CAP = 16
+
+# sparse state notes are re-sent on every rendered read until a
+# consolidation rewrite folds them into the stable prefix; the candidate
+# prices that re-send over this many future turns.
+_CONSOLIDATION_HORIZON_TURNS = 8
 
 # Authorities the projection can render as standalone state notes — mirrors
 # ``projection.render._authority_render``: content below ``user`` has no
@@ -652,7 +657,9 @@ class ContextSession:
         except Exception:
             return Rejected("storage_unavailable")
 
-    def _evidence_view(self) -> EvidenceView:
+    def _evidence_view(
+        self, consolidated_revision: int | None = None
+    ) -> EvidenceView:
         pinned: list[PinnedItem] = []
         notes: list[StateNote] = []
         for r in self._state.records:
@@ -686,10 +693,13 @@ class ContextSession:
                 summary=summary, revision=rev, authority=r.authority,
                 evidence_refs=r.evidence))
         pinned.sort(key=lambda p: p.record_id)
+        boundary = (self._consolidated_revision
+                    if consolidated_revision is None
+                    else consolidated_revision)
         snapshot = tuple(
-            n for n in notes if n.revision <= self._consolidated_revision)
+            n for n in notes if n.revision <= boundary)
         sparse = tuple(
-            n for n in notes if n.revision > self._consolidated_revision)
+            n for n in notes if n.revision > boundary)
         return EvidenceView(
             pinned=tuple(pinned), active_snapshot=snapshot,
             sparse_notes=sparse)
@@ -701,21 +711,29 @@ class ContextSession:
             provider=self._target.provider)
 
     def _render_current(
-        self, extra: tuple[Message, ...] = ()
+        self,
+        extra: tuple[Message, ...] = (),
+        *,
+        consolidated_revision: int | None = None,
     ) -> Projection:
+        boundary = (self._consolidated_revision
+                    if consolidated_revision is None
+                    else consolidated_revision)
         target = RenderTarget(
             provider=self._target.provider, model=self._target.model,
             chat_template_id=self._target.chat_template_id,
             tokenizer_id=self._target.tokenizer_id,
             cache_block_size=self._target.cache_block_size,
-            consolidated_revision=self._consolidated_revision)
+            consolidated_revision=boundary)
         checkpoint = self._head if self._head is not None else Checkpoint(
             checkpoint_id="ckpt-genesis", branch=self._state.branch,
             state_digest=_state_digest(self._state),
             created_seq=self._state.revision,
             record_count=sum(1 for r in self._state.records if r.current))
         return render_projection(
-            checkpoint, self._evidence_view(), self._envelope(extra),
+            checkpoint,
+            self._evidence_view(consolidated_revision=consolidated_revision),
+            self._envelope(extra),
             target, system_prompt=self._system_prompt,
             tool_schemas=self._tool_schemas)
 
@@ -1269,10 +1287,10 @@ class ContextSession:
         fingerprint = (
             self._state.revision, auth.epoch, self._policy.digest(),
             self._policy.policy_epoch, self._policy.workspace_fingerprint,
-            self._consolidated_revision)
+            self._consolidated_revision, cost_profile)
         if self._prepared_fingerprint != fingerprint:
             self._prepared_fingerprint = fingerprint
-            self._prepared_candidate = self._prepare_candidate()
+            self._prepared_candidate = self._prepare_candidate(cost_profile)
 
         prev_projection = self._last_valid_projection
         projection = self._render_current(extra)
@@ -1387,7 +1405,9 @@ class ContextSession:
             receipt=receipt, projection=projection, unsealed=self._unsealed,
             blob_ref=original_ref, planner=decision)
 
-    def _prepare_candidate(self) -> CandidateAction | None:
+    def _prepare_candidate(
+        self, cost_profile: CostProfile
+    ) -> CandidateAction | None:
         """The one candidate this session knows: consolidate sparse notes
         into the stable prefix when any exist past the snapshot boundary."""
         view = self._evidence_view()
@@ -1397,24 +1417,35 @@ class ContextSession:
             self._token_count(n.summary).value for n in view.sparse_notes)
         if sparse_tokens <= 0:
             return None
-        # utility = sparse tokens re-sent every turn over an 8-turn horizon,
-        # priced in micro-token-equivalents like the cost profile
+        # utility = sparse tokens re-sent every turn over an 8-turn
+        # horizon, priced at the uncached-minus-cached read spread —
+        # consolidation only pays while future reads still cost the
+        # difference folding the notes removes.
         return CandidateAction(
-            position=self._sparse_start_token(),
+            position=self._consolidation_position(),
             kind="consolidate-state-notes",
-            utility_utok=sparse_tokens * MICRO * 8)
+            utility_utok=(
+                sparse_tokens * _CONSOLIDATION_HORIZON_TURNS
+                * max(0, cost_profile.uncached_token
+                      - cost_profile.cached_read_token)))
 
-    def _sparse_start_token(self) -> int:
-        projection = self._render_current()
-        sparse = next(
-            (s for s in projection.layout_map
-             if s.name == "sparse_state_notes"), None)
-        if sparse is None or sparse.start_message >= len(projection.messages):
-            return sum(self._token_count(m.text).value
-                       for m in projection.messages)
+    def _consolidation_position(self) -> int:
+        """Token offset where a consolidation first diverges: the leading
+        run of messages byte-identical between the current render and the
+        render with every sparse note already folded into the snapshot.
+        Consolidation inserts into the stable prefix, so everything after
+        the insertion point — not just the sparse tail — is rebuilt."""
+        current = self._render_current()
+        consolidated = self._render_current(
+            consolidated_revision=self._state.revision)
+        same = 0
+        for before, after in zip(current.messages, consolidated.messages):
+            if before != after:
+                break
+            same += 1
         return sum(
             self._token_count(m.text).value
-            for m in projection.messages[:sparse.start_message])
+            for m in current.messages[:same])
 
     def _lossy_compress(
         self, auth: AuthContext, text: str, query: str
