@@ -17,6 +17,13 @@ use std::net::SocketAddr;
 use tameru_store::types::{AuthContext, STORAGE_RIGHTS};
 use thiserror::Error;
 
+/// Closed ``ingest_authority`` ceiling vocabulary: the operator-granted
+/// maximum authority wire ingest content may claim. ``user`` means that
+/// caller's ``role="user"`` text is treated as the user's own
+/// instructions — grant it only to callers you would trust with the
+/// user's voice. ``system``/``developer`` are never grantable.
+pub const INGEST_AUTHORITIES: [&str; 3] = ["observation", "assistant", "user"];
+
 /// One authenticated caller identity.
 #[derive(Debug, Clone)]
 pub struct Principal {
@@ -25,6 +32,9 @@ pub struct Principal {
     pub branch: String,
     pub rights: BTreeSet<String>,
     pub epoch: i64,
+    /// Operator-granted ingest ceiling (`observation` default) — carried
+    /// into the worker's session_config and every `set_auth` rebind.
+    pub ingest_authority: String,
 }
 
 /// Declarative principal spec (token file / CLI). `token` is consumed at
@@ -44,6 +54,9 @@ pub struct PrincipalSpec {
     pub rights: Vec<String>,
     #[serde(default = "default_epoch")]
     pub epoch: i64,
+    /// Ingest authority ceiling; absent = `observation`.
+    #[serde(default = "default_ingest_authority")]
+    pub ingest_authority: String,
 }
 
 // `token` is a credential: Debug must never print it.
@@ -56,6 +69,7 @@ impl std::fmt::Debug for PrincipalSpec {
             .field("branch", &self.branch)
             .field("rights", &self.rights)
             .field("epoch", &self.epoch)
+            .field("ingest_authority", &self.ingest_authority)
             .finish()
     }
 }
@@ -68,6 +82,9 @@ fn default_branch() -> String {
 }
 fn default_epoch() -> i64 {
     1
+}
+fn default_ingest_authority() -> String {
+    "observation".to_string()
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -134,6 +151,11 @@ impl TokenRegistry {
             if spec.epoch < 1 {
                 return Err(AuthError::PrincipalMalformed("epoch".into()));
             }
+            if !INGEST_AUTHORITIES.contains(&spec.ingest_authority.as_str()) {
+                return Err(AuthError::PrincipalMalformed(
+                    "ingest_authority".into(),
+                ));
+            }
             let rights: BTreeSet<String> = if spec.rights.is_empty() {
                 STORAGE_RIGHTS.iter().map(|s| s.to_string()).collect()
             } else {
@@ -153,6 +175,7 @@ impl TokenRegistry {
                 branch: spec.branch.clone(),
                 rights,
                 epoch: spec.epoch,
+                ingest_authority: spec.ingest_authority.clone(),
             };
             if entries.insert(digest, principal).is_some() {
                 return Err(AuthError::PrincipalMalformed("duplicate_token".into()));
@@ -170,6 +193,7 @@ impl TokenRegistry {
             branch: default_branch(),
             rights: Vec::new(),
             epoch: default_epoch(),
+            ingest_authority: default_ingest_authority(),
         }])
     }
 
@@ -259,6 +283,7 @@ mod tests {
             branch: "b".into(),
             rights: vec!["root".into()],
             epoch: 1,
+            ingest_authority: "observation".into(),
         };
         assert!(matches!(
             TokenRegistry::from_specs(&[bad]),
@@ -283,7 +308,50 @@ mod tests {
             branch: "b".into(),
             rights: vec!["read".into()],
             epoch: 1,
+            ingest_authority: "observation".into(),
         }
+    }
+
+    #[test]
+    fn ingest_authority_is_closed_and_never_elevated() {
+        // The ceiling vocabulary is exactly observation/assistant/user —
+        // system and developer can never be granted through a spec.
+        for bad in [
+            "system",
+            "developer",
+            "tool",
+            "user_pin",
+            "observation_untrusted",
+            "USER",
+            "",
+        ] {
+            let mut s = spec_with("tok");
+            s.ingest_authority = bad.into();
+            assert!(matches!(
+                TokenRegistry::from_specs(&[s]),
+                Err(AuthError::PrincipalMalformed(_))
+            ));
+        }
+        for good in INGEST_AUTHORITIES {
+            let mut s = spec_with("tok");
+            s.ingest_authority = good.into();
+            let reg = TokenRegistry::from_specs(&[s]).expect("spec");
+            let p = reg.authenticate(Some("Bearer tok")).unwrap();
+            assert_eq!(p.ingest_authority, good);
+        }
+        // Absent field deserialises to the observation ceiling.
+        let specs: Vec<PrincipalSpec> = serde_json::from_str(
+            r#"[{"token":"t1","principal":"p","branch":"b","epoch":1}]"#,
+        )
+        .unwrap();
+        assert_eq!(specs[0].ingest_authority, "observation");
+        let reg = TokenRegistry::from_specs(&specs).unwrap();
+        assert_eq!(
+            reg.authenticate(Some("Bearer t1"))
+                .unwrap()
+                .ingest_authority,
+            "observation"
+        );
     }
 
     #[test]

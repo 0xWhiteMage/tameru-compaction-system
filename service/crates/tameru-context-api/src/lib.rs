@@ -419,6 +419,9 @@ fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
         "principal": p.name,
         "rights": p.rights.iter().collect::<Vec<_>>(),
         "epoch": p.epoch,
+        // Operator-granted ingest ceiling — the worker screens every
+        // wire ingest under it (a wire role can only lower it further).
+        "ingest_authority": p.ingest_authority,
         "handle_key_hex": handle_key_hex,
         "policy": {
             "strategy": st.defaults.strategy,

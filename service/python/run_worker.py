@@ -70,6 +70,14 @@ _MAX_RIGHT_CHARS = 64
 _MAX_ID_CHARS = 256
 _MAX_POLICY_STRATEGY_CHARS = 64
 
+# ``ingest_authority`` ceiling vocabulary: the operator-granted maximum
+# authority wire ingest content may claim. ``user`` means that caller's
+# ``role="user"`` text is treated as the user's own instructions — grant
+# it only to callers you would trust with the user's voice. Anything
+# else (including ``system``/``developer``) is refused: the ceiling can
+# never exceed what the engine's role map can express.
+_INGEST_AUTHORITIES = frozenset({"observation", "assistant", "user"})
+
 
 def bundle_digest(engine_src: str) -> str:
     """Deterministic SHA-256 over the engine tree: every ``.py``/``.json``
@@ -161,6 +169,10 @@ def _parse_session_config(raw) -> dict | None:
             or any(c not in "0123456789abcdefABCDEF"
                    for c in handle_key_hex)):
         return None
+    ingest_authority = raw.get("ingest_authority", "observation")
+    if (not isinstance(ingest_authority, str)
+            or ingest_authority not in _INGEST_AUTHORITIES):
+        return None
     return {
         "tenant": tenant,
         "branch": branch,
@@ -168,6 +180,7 @@ def _parse_session_config(raw) -> dict | None:
         "principal": principal,
         "rights": sorted(set(rights)),
         "epoch": epoch,
+        "ingest_authority": ingest_authority,
         "policy": {
             "strategy": strategy,
             "budget_tokens": budget,
@@ -227,6 +240,11 @@ class Worker:
         self._ScopeKey = ScopeKey
         self._TrustedIngestMeta = TrustedIngestMeta
         self._Authority = Authority
+        self._ingest_auth_map = {
+            "observation": Authority.OBSERVATION,
+            "assistant": Authority.ASSISTANT,
+            "user": Authority.USER,
+        }
         self._bundle_digest = bundle_digest(engine_src)
         self._python_version = platform.python_version()
         self._unidata_version = unicodedata.unidata_version
@@ -337,9 +355,10 @@ class Worker:
 
     def _build_session(self, cfg: dict) -> None:
         """(Re)build the engine ContextSession + WorkerV4 from a validated
-        host-minted session_config. Ingest content is always screened at
-        the OBSERVATION ceiling — the worker can never launder client
-        text into a higher authority by omission."""
+        host-minted session_config. Ingest content is screened under the
+        operator-granted ``ingest_authority`` ceiling (default OBSERVATION)
+        — the worker can never launder client text into a higher authority
+        by omission, and a wire role can only lower it further."""
         policy = self._PolicySnapshot(
             strategy=cfg["policy"]["strategy"],
             budget_tokens=cfg["policy"]["budget_tokens"],
@@ -361,7 +380,7 @@ class Worker:
             self._MemoryStore(), auth, policy,
             session_id=cfg["session_id"], scope=scope)
         meta = self._TrustedIngestMeta(
-            source_authority=self._Authority.OBSERVATION,
+            source_authority=self._ingest_auth_map[cfg["ingest_authority"]],
             branch=cfg["branch"],
             tenant=cfg["tenant"],
         )
@@ -647,6 +666,10 @@ class Worker:
                 and (type(budget) is not int
                      or not 0 <= budget < (1 << 64))):
             return _error(req_id, "invalid_request")
+        ingest_authority = req.get("ingest_authority", "observation")
+        if (not isinstance(ingest_authority, str)
+                or ingest_authority not in _INGEST_AUTHORITIES):
+            return _error(req_id, "invalid_request")
         scope = self._v4._session._scope
         if branch != scope.branch or tenant != scope.tenant:
             return _error(req_id, "invalid_request")
@@ -659,6 +682,12 @@ class Worker:
         )
         self._v4._auth = auth
         self._v4._session._auth = auth
+        # The ingest ceiling is part of the caller's committed identity:
+        # rebind the worker's trusted_meta so replayed and live ingests
+        # run under the ceiling this op was committed with.
+        self._v4._trusted_meta = replace(
+            self._v4._trusted_meta,
+            source_authority=self._ingest_auth_map[ingest_authority])
         self._auth_can_write = any(
             r in ("blob_write", "commit") for r in rights)
         # Only a live replay window may carry a budget — outside it the

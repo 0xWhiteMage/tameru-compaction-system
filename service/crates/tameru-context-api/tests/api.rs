@@ -472,6 +472,7 @@ async fn same_session_different_branches_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
         },
         tameru_auth::PrincipalSpec {
             token: "tok-staging".into(),
@@ -480,6 +481,7 @@ async fn same_session_different_branches_isolated() {
             branch: "staging".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
@@ -1694,6 +1696,7 @@ async fn denied_step_does_not_write_to_store() {
         branch: "main".into(),
         rights: vec!["commit".into()],
         epoch: 1,
+        ingest_authority: "observation".into(),
     }];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
     let pool = Pool::new(worker_config()).expect("pool");
@@ -1864,6 +1867,7 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
         },
         tameru_auth::PrincipalSpec {
             token: "tok-default".into(),
@@ -1872,6 +1876,7 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).unwrap());
@@ -1930,4 +1935,218 @@ async fn none_and_default_tenant_sessions_are_isolated() {
         b_records, 0,
         "tenant-default session must be isolated: {vb}"
     );
+}
+
+#[tokio::test]
+async fn ingest_authority_ceiling_bounds_roles_and_replays() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A user-ceiling principal and an observation-ceiling principal on
+    // the SAME (tenant, branch, session): they share one worker session
+    // and one durable op log — auth (including the ingest ceiling) is
+    // re-minted per op via set_auth.
+    let specs = vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-user".into(),
+            principal: "p-user".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "user".into(),
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-obs".into(),
+            principal: "p-obs".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+        },
+    ];
+    let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // The ceiling is NEVER settable from a client body — the closed v4
+    // schema refuses the unknown field before the worker sees a byte.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/ingest",
+        Some("tok-user"),
+        Some(json!({
+            "event_id": "e-bad", "role": "user",
+            "text": "sneaky", "kind": "fact",
+            "ingest_authority": "user",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "unknown_field", "{v}");
+
+    // user-ceiling: role="user" mints a user-authority record; the same
+    // caller's role="tool" text can never pose as a user instruction.
+    for (event_id, role, text) in [
+        ("e-user", "user", "USER-INSTRUCTION-ALPHA deploy on friday"),
+        ("e-tool", "tool", "TOOL-OUTPUT-BETA stack trace noise"),
+    ] {
+        let (s, v) = call(
+            &api1,
+            Method::POST,
+            "/v1/context/sessions/s-ceiling/ingest",
+            Some("tok-user"),
+            Some(json!({
+                "event_id": event_id, "role": role,
+                "text": text, "kind": "fact",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["committed"], true, "{v}");
+    }
+
+    // A step's projection carries the user instruction rendered with
+    // role "user"; the tool payload has no wire form — omitted, counted.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let proj = &v["projection"];
+    let messages = proj["messages"].as_array().expect("messages");
+    let joined = messages
+        .iter()
+        .flat_map(|m| m["parts"].as_array().into_iter().flatten())
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("USER-INSTRUCTION-ALPHA"), "{v}");
+    assert!(!joined.contains("TOOL-OUTPUT-BETA"), "{v}");
+    assert!(
+        messages.iter().any(|m| m["role"] == "user"
+            && m["parts"].as_array().is_some_and(|ps| ps.iter().any(
+                |p| p["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("USER-INSTRUCTION-ALPHA"))
+            ))),
+        "{v}"
+    );
+    assert_eq!(proj["omitted"], 1, "{v}");
+
+    // The observation-ceiling principal shares the session but can never
+    // mint user-authority records — its role="user" text screens at the
+    // observation ceiling.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/ingest",
+        Some("tok-obs"),
+        Some(json!({
+            "event_id": "e-obs", "role": "user",
+            "text": "OBS-CEILING-GAMMA plain observation",
+            "kind": "fact",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+
+    // State proves the per-record authorities the ceilings produced.
+    let (s, st) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/state",
+        Some("tok-user"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{st}");
+    let auth_of = |records: &Value, id: &str| {
+        records
+            .as_array()
+            .and_then(|rs| {
+                rs.iter()
+                    .find(|r| r["record_id"] == id)
+                    .and_then(|r| r["authority"].as_str())
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+    let records = &st["state"]["records"];
+    assert_eq!(auth_of(records, "e-user"), "user", "{st}");
+    assert_eq!(auth_of(records, "e-tool"), "tool", "{st}");
+    assert_eq!(auth_of(records, "e-obs"), "observation", "{st}");
+
+    // The equivalent-state step digest on the warm worker — the replayed
+    // session must reproduce this byte-identically.
+    let (s, v1b) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v1b}");
+    assert_eq!(v1b["ok"], true, "{v1b}");
+    let digest_late = v1b["projection"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A fresh pool over the same store replays the MIXED-ceiling log:
+    // each op re-runs under the ceiling it was committed with (set_auth
+    // per op) — any divergence fails closed inside the pool.
+    api1._task.abort();
+    drop(api1);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store.clone(), auth)
+        .await
+        .expect("api2");
+    let (s, st2) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/state",
+        Some("tok-user"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{st2}");
+    assert_eq!(
+        st2["state"]["revision"], st["state"]["revision"],
+        "{st2}"
+    );
+    let records2 = &st2["state"]["records"];
+    assert_eq!(auth_of(records2, "e-user"), "user", "{st2}");
+    assert_eq!(auth_of(records2, "e-tool"), "tool", "{st2}");
+    assert_eq!(auth_of(records2, "e-obs"), "observation", "{st2}");
+
+    // And the step projection reproduces byte-identically after replay —
+    // tool AND observation payloads are both honestly omitted now.
+    let (s, v2) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    assert_eq!(v2["ok"], true, "{v2}");
+    assert_eq!(v2["projection"]["digest"], digest_late, "{v2}");
+    assert_eq!(v2["projection"]["omitted"], 2, "{v2}");
 }

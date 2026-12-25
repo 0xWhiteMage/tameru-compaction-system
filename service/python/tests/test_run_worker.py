@@ -376,5 +376,107 @@ class TestReplayCount(unittest.TestCase):
         self.assertEqual(worker._replay_budget, 1)
 
 
+class TestIngestAuthority(unittest.TestCase):
+    """``ingest_authority`` is an operator-granted ceiling carried on
+    ``session_config``/``set_auth`` — never settable from a client body —
+    capping the authority wire ingest content may claim."""
+
+    def _cfg(self, **over):
+        cfg = {
+            "tenant": "t1", "branch": "main", "session_id": "sess-ia",
+            "principal": "alice",
+            "rights": ["read", "blob_write", "commit", "lease",
+                       "journal", "restore", "write"],
+            "epoch": 1,
+            "policy": {"strategy": "extract", "budget_tokens": 200_000,
+                       "pin_count": 0, "policy_epoch": 1,
+                       "workspace_fingerprint": ""},
+        }
+        cfg.update(over)
+        return cfg
+
+    def _ingest(self, worker, req_id, role, text="payload"):
+        return worker.handle({
+            "id": req_id, "op": "ingest", "protocol": 4,
+            "event_id": req_id, "role": role, "text": text,
+            "kind": "fact"})
+
+    def _records(self, worker):
+        return {r.record_id: r
+                for r in worker._v4._session.state().records}
+
+    def test_parse_session_config_ingest_authority(self):
+        for good in ("observation", "assistant", "user"):
+            parsed = run_worker._parse_session_config(
+                self._cfg(ingest_authority=good))
+            self.assertIsNotNone(parsed, good)
+            self.assertEqual(parsed["ingest_authority"], good)
+        # absent defaults to the observation ceiling
+        parsed = run_worker._parse_session_config(self._cfg())
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["ingest_authority"], "observation")
+        # everything else is invalid — the ceiling can never reach
+        # system/developer or an unknown spelling
+        for bad in ("system", "developer", "tool", "observation_untrusted",
+                    "USER", "", 1, None, True):
+            self.assertIsNone(
+                run_worker._parse_session_config(
+                    self._cfg(ingest_authority=bad)), bad)
+
+    def test_session_config_ceiling_bounds_wire_roles(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        reply = worker._reset(
+            {"session_config": self._cfg(ingest_authority="user")}, "r0")
+        self.assertTrue(reply["ok"], reply)
+        for role in ("user", "assistant", "tool", "system"):
+            r = self._ingest(worker, f"e-{role}", role)
+            self.assertTrue(r["ok"], r)
+        records = self._records(worker)
+        self.assertEqual(records["e-user"].authority, "user")
+        self.assertEqual(records["e-assistant"].authority, "assistant")
+        self.assertEqual(records["e-tool"].authority, "tool")
+        # a stronger-claimed role is capped by the user ceiling
+        self.assertEqual(records["e-system"].authority, "user")
+
+    def test_default_ceiling_is_observation(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        reply = worker._reset({"session_config": self._cfg()}, "r0")
+        self.assertTrue(reply["ok"], reply)
+        r = self._ingest(worker, "e1", "user")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self._records(worker)["e1"].authority,
+                         "observation")
+
+    def test_set_auth_rebinds_ingest_ceiling(self):
+        worker = run_worker.Worker(ENGINE_SRC)
+        cfg = self._cfg(ingest_authority="user")
+        reply = worker._reset({"session_config": cfg}, "r0")
+        self.assertTrue(reply["ok"], reply)
+        auth_req = {
+            "principal": "alice", "rights": cfg["rights"], "epoch": 1,
+            "branch": "main", "tenant": "t1",
+            "ingest_authority": "observation"}
+        reply = worker._set_auth(auth_req, "a1")
+        self.assertTrue(reply["ok"], reply)
+        r = self._ingest(worker, "e1", "user")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self._records(worker)["e1"].authority,
+                         "observation")
+        # an absent ceiling also means observation
+        worker._set_auth(
+            {k: v for k, v in auth_req.items()
+             if k != "ingest_authority"}, "a2")
+        r = self._ingest(worker, "e2", "user")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self._records(worker)["e2"].authority,
+                         "observation")
+        # invalid ceilings are refused before any side effect
+        for bad in ("system", "developer", "tool", "", 1, None):
+            reply = worker._set_auth(
+                {**auth_req, "ingest_authority": bad}, "a3")
+            self.assertFalse(reply["ok"], bad)
+            self.assertEqual(reply["error"], "invalid_request")
+
+
 if __name__ == "__main__":
     unittest.main()

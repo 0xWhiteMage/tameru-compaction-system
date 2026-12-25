@@ -234,6 +234,9 @@ struct AuthTriple {
     /// switch budgets, so it rides `set_auth` like the rest of the
     /// triple instead of needing a per-op control message.
     budget_tokens: Option<u64>,
+    /// Operator-granted ingest ceiling this op was committed under —
+    /// replay re-runs each logged op under the ceiling it recorded.
+    ingest_authority: String,
 }
 
 /// Durable session identity for `call_scoped_session`: the worker-side
@@ -972,6 +975,7 @@ impl Pool {
             "branch": auth.branch,
             "tenant": auth.tenant,
             "budget_tokens": auth.budget_tokens,
+            "ingest_authority": auth.ingest_authority,
         })
         .to_string()
         .into_bytes()
@@ -1578,6 +1582,19 @@ fn auth_triple(config: &Value) -> Option<AuthTriple> {
             .get("policy")
             .and_then(|p| p.get("budget_tokens"))
             .and_then(Value::as_u64),
+        // Log entries written before the ceiling existed carry no field
+        // — they replay under the observation ceiling, the only ceiling
+        // those commits could have run under. A present-but-unknown
+        // value is malformed durable data: fail closed.
+        ingest_authority: match config.get("ingest_authority") {
+            None => "observation".to_string(),
+            Some(v) => v
+                .as_str()
+                .filter(|s| {
+                    matches!(*s, "observation" | "assistant" | "user")
+                })
+                .map(str::to_string)?,
+        },
     })
 }
 

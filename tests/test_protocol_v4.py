@@ -1091,3 +1091,67 @@ def test_projection_reply_reports_omitted_count() -> None:
     reply = w.handle_request(_v4("projection"))
     assert reply["ok"] is True
     assert reply["projection"]["omitted"] == 1
+
+
+def test_ingest_role_only_lowers_the_host_ceiling() -> None:
+    """The wire ``role`` is a ceiling, never a grant: the effective source
+    authority is the WEAKER of the host-minted ceiling and the role's own
+    level. Under a USER ceiling a ``tool``-roled payload must not pose as
+    a user instruction, and no role can exceed the ceiling."""
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    cases = {
+        "system": "user",        # the ceiling caps the stronger role
+        "developer": "user",
+        "user": "user",
+        "assistant": "assistant",
+        "tool": "tool",
+        "function": "tool",
+        "unlisted_role": "observation",
+        "user_pin": "observation",  # the wire can never mint the pin
+    }
+    for role in cases:
+        reply = w.handle_request(_ingest_req(
+            f"d-{role}", f"payload for {role}", role=role))
+        assert reply["ok"] is True and reply["committed"] is True, reply
+    records = {r.record_id: r for r in session.state().records}
+    for role, expected in cases.items():
+        assert records[f"d-{role}"].authority == expected, role
+
+    # The lowered authority is what the projection honestly renders:
+    # the user instruction appears with role ``user`` while the tool
+    # payload has no wire form and is counted as omitted.
+    w.handle_request(_ingest_req("d-user2", "the real user instruction",
+                                 role="user"))
+    w.handle_request(_ingest_req("d-tool2", "tool output text",
+                                 role="tool"))
+    reply = w.handle_request(_v4("projection"))
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    roles = {m["role"] for m in proj["messages"]}
+    assert "the real user instruction" in joined
+    assert "tool output text" not in joined
+    assert "user" in roles
+    assert proj["omitted"] >= 1
+
+
+def test_ingest_role_never_raises_the_default_observation_ceiling() -> None:
+    """With the default OBSERVATION trusted_meta every role — however
+    privileged it claims to be — still screens at OBSERVATION."""
+    session = _session()
+    w = _worker(session=session)
+    for role in ("system", "developer", "user", "user_pin",
+                 "assistant", "tool", "function", "root"):
+        reply = w.handle_request(_ingest_req(
+            f"o-{role}", f"payload for {role}", role=role))
+        assert reply["ok"] is True and reply["committed"] is True, reply
+    records = {r.record_id: r for r in session.state().records}
+    for role in ("system", "developer", "user", "user_pin",
+                 "assistant", "tool", "function", "root"):
+        assert records[f"o-{role}"].authority == "observation", role

@@ -74,6 +74,18 @@ from .v4 import (
 
 _V4_ONLY_OPS = V4_OPS - {"compress", "plan", "stats"}
 _HANDLE_PREFIX = "v4h1"
+
+# Wire ingest roles → the authority that role's text may claim at most.
+# The role is a ceiling, never a grant: anything outside this closed map
+# — including ``user_pin`` — screens at OBSERVATION.
+_INGEST_ROLE_AUTHORITIES = {
+    "system": Authority.SYSTEM,
+    "developer": Authority.DEVELOPER,
+    "user": Authority.USER,
+    "assistant": Authority.ASSISTANT,
+    "tool": Authority.TOOL,
+    "function": Authority.TOOL,
+}
 _MAX_PROJECTION_MESSAGES = 1024
 _MAX_PROJECTION_TEXT_CHARS = 1_048_576
 # ``ensure_ascii`` expands one char to a 12-byte surrogate pair, so the
@@ -566,8 +578,21 @@ class WorkerV4:
             pinned=params["pinned"],
             evidence_refs=tuple(params["evidence_refs"]),
         )
+        # The wire role is a ceiling, never a grant: the effective source
+        # authority is the WEAKER of the host-minted ceiling and the
+        # role's own level — a role can only lower what the operator
+        # allowed, so a ``tool``-roled payload can never pose as a user
+        # instruction under a user-level ceiling.
+        role_authority = _INGEST_ROLE_AUTHORITIES.get(
+            event.role, Authority.OBSERVATION)
+        effective = max(
+            self._trusted_meta.source_authority, role_authority)
+        meta = (self._trusted_meta
+                if effective == self._trusted_meta.source_authority
+                else replace(self._trusted_meta,
+                             source_authority=effective))
         decision = self._session.ingest(
-            event, self._trusted_meta, auth_context=auth
+            event, meta, auth_context=auth
         )
         reply = _decision_reply(req_id, decision)
         if decision.committed:
