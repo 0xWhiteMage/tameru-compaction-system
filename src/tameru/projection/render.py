@@ -175,10 +175,29 @@ def _authority_render(authority: str) -> tuple[str, str]:
         "provider role — decline rather than promote to user")
 
 
+def _escape_record_id(record_id: str) -> str:
+    """Neutralise a model-supplied record id inside a ``|``-delimited
+    note line: control characters, every ``str.splitlines`` break and
+    the field separator itself become ``\\xNN``/``\\uNNNN`` escapes, so
+    an id can never inject extra lines or shift fields. Ordinary ids
+    pass through byte-identical."""
+    out: list[str] = []
+    for ch in record_id:
+        code = ord(ch)
+        if ch == "|" or code < 0x20 or 0x7F <= code <= 0x9F \
+                or code in (0x2028, 0x2029):
+            out.append(
+                f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _note_line(note: StateNote) -> str:
     return "|".join((
-        note.record_id, note.kind, note.status, f"r{note.revision}",
-        note.summary, ",".join(note.evidence_refs), note.authority))
+        _escape_record_id(note.record_id), note.kind, note.status,
+        f"r{note.revision}", note.summary,
+        ",".join(note.evidence_refs), note.authority))
 
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
