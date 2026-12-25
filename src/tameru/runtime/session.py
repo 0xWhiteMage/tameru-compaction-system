@@ -1334,7 +1334,9 @@ class ContextSession:
             tokens_before=tokens_before, tokens_after=projection_count,
             reason_codes=(
                 ("planner-act",) if acted else ("keep-now",))
-            + (change.reason,),
+            + (change.reason,)
+            + ((f"omitted:{len(projection.omitted)}",)
+               if projection.omitted else ()),
             selected=(original_ref,) if original_ref is not None else ())
         self._persist_receipt(auth, receipt)
         self._last_valid_projection = projection

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..evidence.references import EvidenceRef
-from ..foundation.digest import sha256_canonical
+from ..foundation.digest import sha256_canonical, sha256_text
 from ..model.authority import Authority
 from ..model.records import Checkpoint
 from ..transcript import envelope as _envelope
@@ -136,6 +136,10 @@ class Projection:
     checkpoint_id: str
     branch: str
     consolidated_revision: int
+    # sha256_text of each history message the projection could not
+    # represent, in envelope order — omissions are evidence, never
+    # silent, and never part of ``digest``.
+    omitted: tuple[str, ...] = ()
 
 
 def _system_text(text: str) -> _envelope.Message:
@@ -347,6 +351,9 @@ def render(
     stable_tuple = tuple(stable)
 
     history_list = list(_validated_history(recent_turns, target))
+    omitted = tuple(
+        sha256_text(m.text) for m in recent_turns.messages
+        if not _wire_representable(m, target.provider))
     history_list.extend(
         _snippet_message(s) for s in evidence_view.snippets)
     history_tuple = tuple(history_list)
@@ -390,4 +397,4 @@ def render(
         messages=messages, digest=digest, layout_map=tuple(layout_map),
         prefix_inputs=prefix_inputs, target=target,
         checkpoint_id=checkpoint.checkpoint_id, branch=checkpoint.branch,
-        consolidated_revision=consolidated)
+        consolidated_revision=consolidated, omitted=omitted)

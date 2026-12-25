@@ -353,6 +353,7 @@ def _projection_dict(
         "checkpoint_id": projection.checkpoint_id,
         "branch": projection.branch,
         "consolidated_revision": projection.consolidated_revision,
+        "omitted": len(projection.omitted),
     }
 
 

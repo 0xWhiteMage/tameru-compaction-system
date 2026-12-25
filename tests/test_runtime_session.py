@@ -2220,3 +2220,20 @@ def test_ambiguous_commit_retries_via_dedup() -> None:
     page = store.journal(_auth(), s.scope, since=0, page_limit=100)
     assert not isinstance(page, StoreRejected)
     assert len(page.entries) == 1
+
+
+def test_step_receipt_reports_omitted_history_count() -> None:
+    """OBSERVATION ingest lands as tool-role history with no wire form —
+    the step receipt names the omission; ingest receipts stay silent."""
+    s = _session()
+    d_ingest = s.ingest(
+        _ev("e1", "observation payload"),
+        _meta(authority=AuthEnum.OBSERVATION), auth_context=_auth())
+    assert d_ingest.committed is True
+    assert not any(
+        c.startswith("omitted:") for c in d_ingest.receipt.reason_codes)
+
+    d = s.step(auth_context=_auth())
+    assert d.projection is not None
+    assert len(d.projection.omitted) == 1
+    assert "omitted:1" in d.receipt.reason_codes
