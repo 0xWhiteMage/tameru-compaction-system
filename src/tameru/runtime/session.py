@@ -35,6 +35,7 @@ from ..context_planner.v2.select import (
 )
 from ..core.pipeline import compress_context
 from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
+from ..evidence.recall import rank_spans
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
@@ -211,6 +212,28 @@ class SessionDecision:
     planner: PlannerDecision | None = None
 
 
+@dataclass(frozen=True)
+class RecallHit:
+    """One recall result: a byte span of a stored payload plus its
+    re-screened lines (always labelled ``observation``-sourced)."""
+
+    ref_id: str
+    start: int
+    end: int
+    score: int
+    lines: tuple[LabelledLine, ...]
+
+
+@dataclass(frozen=True)
+class RecallOutcome:
+    """The read-only result of ``ContextSession.recall``."""
+
+    hits: tuple[RecallHit, ...]
+    scanned_refs: int
+    skipped_refs: int
+    truncated: bool
+
+
 # Rejection reasons that are security rejects, never functional degradation.
 _SECURITY_REJECT_REASONS = frozenset({
     "authority-insufficient", "pin-requires-user-authority",
@@ -244,6 +267,24 @@ _NOTE_AUTHORITIES = frozenset({
 # into an honest receipt total.
 _TOKEN_SOURCES = frozenset({
     "estimate:v1", "tokenizer", "provider_usage_field", "host_counter"})
+
+# Record statuses whose content must never resurface through restore or
+# recall: a retracted, invalidated or superseded record's payload is dead
+# unless a live current record still claims the same digest.
+_DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
+
+
+def _stored_payload_text(data: bytes) -> str:
+    """Decode stored payload bytes back to text.
+
+    ``surrogatepass`` round-trips lone surrogates written by ingest;
+    bytes that are not valid UTF-8 even under that mapping fall back to
+    replacement characters so labelling never raises.
+    """
+    try:
+        return data.decode("utf-8", errors="surrogatepass")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
 
 
 def _record_dict(r: IntentRecord) -> dict[str, Any]:
@@ -1557,6 +1598,95 @@ class ContextSession:
             data.decode("utf-8", errors="replace").splitlines(),
             source_authority="observation"))
         return data, labelled
+
+    def _dead_payload_refs(self) -> frozenset[str]:
+        """Blob refs whose content is dead: payloads tied by digest to a
+        record version that no live current record still claims, plus
+        refs cited as evidence only by dead current records. Restoring
+        or recalling these would resurrect retracted or replaced
+        instructions."""
+        live_digests: set[str] = set()
+        dead_digests: set[str] = set()
+        for r in self._state.records:
+            digest = r.payload_digest
+            if not digest:
+                continue
+            if r.current and r.status not in _DEAD_STATUSES:
+                live_digests.add(digest)
+            else:
+                dead_digests.add(digest)
+        tied_dead = dead_digests - live_digests
+        out = {
+            ref_id for ref_id, digest in self._blob_refs.items()
+            if digest in tied_dead
+        }
+        citing: dict[str, list[bool]] = {}
+        for r in self._state.records:
+            if not r.current:
+                continue
+            is_dead = r.status in _DEAD_STATUSES
+            for ref_id in r.evidence:
+                citing.setdefault(ref_id, []).append(is_dead)
+        for ref_id, flags in citing.items():
+            if flags and all(flags):
+                out.add(ref_id)
+        return frozenset(out)
+
+    def recall(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        max_bytes: int = 16_384,
+        exclude_refs: frozenset[str] = frozenset(),
+        auth_context: AuthContext | None = None,
+    ) -> RecallOutcome | Rejected:
+        """Deterministic question-driven recall over this session's
+        stored payloads. Read-only: no receipts, no state change, and
+        every returned line is re-screened as ``observation``-sourced."""
+        auth = auth_context if auth_context is not None else self._auth
+        if not auth.permits("restore"):
+            return Rejected("unauthorised", missing_right="restore")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
+                or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive int")
+        dead = self._dead_payload_refs()
+        docs: list[tuple[str, bytes]] = []
+        scanned_refs = 0
+        skipped_refs = 0
+        for ref_id, _digest in list(self._blob_refs.items()):
+            if ref_id in exclude_refs or ref_id in dead:
+                continue
+            data = self._store_call("read_range", auth, ref_id)
+            if isinstance(data, Rejected):
+                if data.reason in ("unauthorised", "storage_unavailable"):
+                    return data
+                skipped_refs += 1
+                continue
+            docs.append((ref_id, data))
+            scanned_refs += 1
+        ranking = rank_spans(docs, query, limit=limit)
+        by_ref = {ref_id: data for ref_id, data in docs}
+        hits: list[RecallHit] = []
+        total = 0
+        dropped = False
+        for span in ranking.spans:
+            size = span.end - span.start
+            if total + size > max_bytes:
+                dropped = True
+                break
+            total += size
+            text = _stored_payload_text(
+                by_ref[span.ref_id][span.start:span.end])
+            hits.append(RecallHit(
+                ref_id=span.ref_id, start=span.start, end=span.end,
+                score=span.score,
+                lines=tuple(label_lines(
+                    text.splitlines(), source_authority="observation"))))
+        return RecallOutcome(
+            hits=tuple(hits), scanned_refs=scanned_refs,
+            skipped_refs=skipped_refs,
+            truncated=ranking.truncated or dropped)
 
     # -------------------------------------------------------------- export
 

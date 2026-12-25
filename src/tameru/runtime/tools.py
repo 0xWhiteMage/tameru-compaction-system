@@ -23,6 +23,7 @@ TOOL_NAMES = (
     "context.inspect",
     "context.propose",
     "context.restore",
+    "context.recall",
     "context.pin",
     "context.update_intent",
 )
@@ -67,6 +68,7 @@ _ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "context.inspect": frozenset(),
     "context.propose": frozenset({"action"}),
     "context.restore": frozenset({"ref_id", "start", "end"}),
+    "context.recall": frozenset({"query", "limit"}),
     "context.pin": frozenset({"target_id", "reason"}),
     "context.update_intent": frozenset(
         {"op", "target_id", "kind", "content", "evidence_refs"}),
@@ -256,6 +258,8 @@ class ContextToolHandler:
             return self._propose(args, auth_context=auth_context)
         if tool == "context.restore":
             return self._restore(args, auth_context=auth_context)
+        if tool == "context.recall":
+            return self._recall(args, auth_context=auth_context)
         if tool == "context.pin":
             return self._pin(args)
         return self._update_intent(args, auth_context=auth_context)
@@ -396,6 +400,53 @@ class ContextToolHandler:
                 "quarantined_lines": sum(
                     1 for line in labelled if line.quarantined),
                 "lines": [line.text for line in labelled],
+            },
+        )
+
+    def _recall(
+        self,
+        args: dict[str, Any],
+        *,
+        auth_context: AuthContext | None,
+    ) -> ToolResponse:
+        query = args.get("query")
+        limit = args.get("limit", 5)
+        if (
+            not isinstance(query, str)
+            or not query
+            or len(query) > self._budget.max_payload_chars
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 20
+        ):
+            return self._respond(
+                "rejected", "context.recall", "malformed_arguments")
+        outcome = self._session.recall(
+            query,
+            limit=limit,
+            max_bytes=self._budget.max_restore_bytes,
+            exclude_refs=frozenset(self._blocked_refs),
+            auth_context=auth_context)
+        if isinstance(outcome, Rejected):
+            return self._respond(
+                "rejected", "context.recall", "unauthorised")
+        return self._respond(
+            "accepted",
+            "context.recall",
+            "ok",
+            data={
+                "hits": [
+                    {
+                        "ref_id": hit.ref_id,
+                        "start": hit.start,
+                        "end": hit.end,
+                        "lines": [line.text for line in hit.lines],
+                        "quarantined_lines": sum(
+                            1 for line in hit.lines if line.quarantined),
+                    }
+                    for hit in outcome.hits
+                ],
+                "truncated": outcome.truncated,
             },
         )
 
