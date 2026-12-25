@@ -21,6 +21,7 @@ from tameru.api import (
     IngestEvent,
     MemoryStore,
     PolicySnapshot,
+    Rejected,
     ScopeKey,
     StoragePort,
     ToolBudget,
@@ -381,6 +382,74 @@ def test_restore_completed_record_payload_still_restores() -> None:
     _ingest(s, "e2", "mark done", op="complete", record_id="e1")
     resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
     assert resp.status == "accepted" and resp.reason == "ok"
+
+
+def test_restore_completed_tool_fact_payload_still_restores() -> None:
+    """Closed versions of sub-user records are evidence, not
+    instructions: a tool fact marked complete keeps its original
+    payload recoverable — and recallable — while the record lives."""
+    s = _session()
+    h = _handler(s)
+    d = s.ingest(
+        _ev("e1", "pytest: 3 failed in test_auth", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d.committed and d.blob_ref is not None
+    ref = d.blob_ref
+    # complete requires evidence — cite the payload blob itself
+    d2 = s.ingest(
+        _ev("e2", "reviewed", record_id="e1", op="complete", kind="fact",
+            evidence_refs=[ref]),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d2.committed, d2.reject_reason
+    rec = s.state().record("e1")
+    assert rec is not None and rec.status == "complete"
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+    out = s.recall("pytest failed", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert any("pytest" in line.text
+               for hit in out.hits for line in hit.lines)
+
+
+def test_restore_rejects_payload_of_updated_user_instruction() -> None:
+    """An updated note-authority record's replaced payload stays dead:
+    the closed version's digest is a replaced instruction."""
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "original instruction text")
+    old_ref = _ref_for(s)
+    _ingest(s, "e2", "replacement instruction text",
+            op="update", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": old_ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    out = s.recall("original instruction", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert all(hit.ref_id != old_ref for hit in out.hits)
+
+
+def test_restore_rejects_payload_of_retracted_tool_fact() -> None:
+    """Retracted/invalidated/superseded stays blocked for EVERY
+    authority — the dead-current rule covers sub-user records too."""
+    s = _session()
+    h = _handler(s)
+    d = s.ingest(
+        _ev("e1", "tool fact payload", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d.committed and d.blob_ref is not None
+    ref = d.blob_ref
+    d2 = s.ingest(
+        _ev("e2", "retract it", record_id="e1", op="retract", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d2.committed, d2.reject_reason
+    rec = s.state().record("e1")
+    assert rec is not None and rec.status == "retracted"
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    out = s.recall("tool fact", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert all(hit.ref_id != ref for hit in out.hits)
 
 
 # ------------------------------------------------------------------- pin

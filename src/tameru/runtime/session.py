@@ -1639,19 +1639,28 @@ class ContextSession:
 
     def _dead_payload_refs(self) -> frozenset[str]:
         """Blob refs whose content is dead: payloads tied by digest to a
-        record version that no live current record still claims, plus
-        refs cited as evidence only by dead current records. Restoring
-        or recalling these would resurrect retracted or replaced
-        instructions."""
+        replaced instruction — a closed version of a note-authority
+        record — or to any version of a record whose current version is
+        dead, plus refs cited as evidence only by dead current records.
+        Restoring or recalling these would resurrect retracted or
+        replaced instructions; closed versions of sub-user records are
+        evidence, not instructions, and stay recoverable while their
+        record lives."""
         live_digests: set[str] = set()
         dead_digests: set[str] = set()
+        current_status = {
+            r.record_id: r.status for r in self._state.records if r.current}
         for r in self._state.records:
             digest = r.payload_digest
             if not digest:
                 continue
-            if r.current and r.status not in _DEAD_STATUSES:
-                live_digests.add(digest)
-            else:
+            if r.current:
+                if r.status in _DEAD_STATUSES:
+                    dead_digests.add(digest)
+                else:
+                    live_digests.add(digest)
+            elif (r.authority in _NOTE_AUTHORITIES
+                    or current_status.get(r.record_id) in _DEAD_STATUSES):
                 dead_digests.add(digest)
         tied_dead = dead_digests - live_digests
         out = {
