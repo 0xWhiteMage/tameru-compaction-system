@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..evidence.recall import MAX_QUERY_CHARS
 from ..foundation.digest import sha256_canonical
 from ..intent.state import STATE_KINDS
 from ..model.authority import Authority
@@ -411,6 +412,7 @@ class ContextToolHandler:
             not isinstance(query, str)
             or not query
             or len(query) > self._budget.max_payload_chars
+            or len(query) > MAX_QUERY_CHARS
             or isinstance(limit, bool)
             or not isinstance(limit, int)
             or not 1 <= limit <= 20

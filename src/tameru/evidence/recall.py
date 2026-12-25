@@ -189,9 +189,10 @@ def rank_spans(
     if isinstance(limit, bool) or not isinstance(limit, int) \
             or not 1 <= limit <= MAX_LIMIT:
         raise ValueError("limit must be an int in 1..20")
-    qcounts = _term_counts(query)
-    if len(qcounts) > MAX_QUERY_TERMS:
-        raise ValueError("query exceeds 64 distinct terms")
+    # A caller-supplied query may carry more than MAX_QUERY_TERMS
+    # distinct terms: score only the first ones in query order instead
+    # of raising — rank_spans never rejects caller text.
+    qterms = sorted(list(dict.fromkeys(_terms(query)))[:MAX_QUERY_TERMS])
 
     docs = list(documents)
     scanned = 0
@@ -213,7 +214,7 @@ def rank_spans(
             seen_windows.add(key)
             candidates.append((idx, start, end, ref_id, wtext))
 
-    if not candidates or not qcounts:
+    if not candidates or not qterms:
         return RecallRanking(spans=(), scanned_bytes=scanned,
                              truncated=truncated)
 
@@ -225,7 +226,6 @@ def rank_spans(
     lengths = [sum(wc.values()) for wc in window_counts]
     n_windows = len(candidates)
     avgdl = sum(lengths) / n_windows
-    qterms = sorted(qcounts)
 
     scored: list[tuple[int, int, int, int, str]] = []
     for (idx, start, end, ref_id, _wt), wc, dl in zip(

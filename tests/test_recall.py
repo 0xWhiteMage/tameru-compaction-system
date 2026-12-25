@@ -164,9 +164,19 @@ def test_rank_spans_validation() -> None:
         rank_spans(docs, "x" * 2001)
     with pytest.raises(ValueError):
         rank_spans(docs, 123)  # type: ignore[arg-type]
+    # >64 distinct terms no longer raises: only the first 64 in query
+    # order are scored, so a doc matching solely the 65th term scores 0.
     many_terms = " ".join(f"term{i}" for i in range(65))
-    with pytest.raises(ValueError):
-        rank_spans(docs, many_terms)
+    capped_docs = [
+        ("ref-in", b"term0 alpha\n"),
+        ("ref-out", b"term64 beta\n"),
+        ("ref-none", b"gamma delta\n"),
+    ]
+    ranking = rank_spans(capped_docs, many_terms, limit=5)
+    refs = {s.ref_id for s in ranking.spans}
+    assert "ref-in" in refs
+    assert "ref-out" not in refs
+    assert "ref-none" not in refs
 
 
 def test_rank_spans_scan_cap_truncates_newest_first(
@@ -391,21 +401,40 @@ def test_tool_context_recall_accepted() -> None:
 def test_tool_context_recall_malformed_arguments() -> None:
     s = _session()
     _ingest(s, "e1", "content\n")
-    h = ContextToolHandler(s)
     rev = s.state().revision
     for args in (
         {},
         {"query": ""},
         {"query": 42},
+        {"query": "x" * 2001},
         {"query": "x" * 9000},
         {"query": "ok", "limit": 0},
         {"query": "ok", "limit": 21},
         {"query": "ok", "limit": True},
         {"query": "ok", "bogus": 1},
     ):
+        # fresh handler per case: rejected dispatches still consume the
+        # per-revision call quota
+        h = ContextToolHandler(s)
         resp = h.handle(_tool_req("context.recall", rev, args))
         assert resp.status == "rejected", args
         assert resp.reason == "malformed_arguments", args
+
+
+def test_tool_context_recall_many_terms_never_raises() -> None:
+    """A model query with >64 distinct terms or near the char bound is
+    served, not an exception: the ranker scores the first 64 terms in
+    query order and the tool bounds length at MAX_QUERY_CHARS."""
+    s = _session()
+    _ingest(s, "e1", "deploy token rotates monthly\n")
+    h = ContextToolHandler(s)
+    rev = s.state().revision
+    # matching terms lead so they survive the 64-term cap
+    many = "deploy token " + " ".join(f"term{i}" for i in range(200))
+    resp = h.handle(_tool_req("context.recall", rev, {"query": many}))
+    assert resp.status == "accepted"
+    assert resp.reason == "ok"
+    assert resp.data["hits"]
 
 
 def test_tool_context_recall_blocked_and_budget() -> None:
