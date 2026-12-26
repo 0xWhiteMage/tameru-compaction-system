@@ -399,6 +399,11 @@ class ContextSession:
         self._imported_manifest_ids: set[str] = set()
         self._untrusted_only_refs: set[str] = set()
         self._blob_refs: dict[str, str] = {}
+        # Verified manifest payload refs (ref_id -> digest) whose records
+        # imported live: recall reads them, but they stay OUT of
+        # ``_blob_refs`` so evidence validity never launders import
+        # authority into trusted citations.
+        self._imported_payload_refs: dict[str, str] = {}
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1128,28 +1133,34 @@ class ContextSession:
         referenced_blobs: tuple[str, ...],
         correlation_id: str,
         input_digest: str,
-        parent: tuple[Checkpoint, int] | None = None,
+        parent: tuple[str | None, str | None, int] | None = None,
     ) -> Committed | Rejected:
         """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
         caller advances ``self._state`` only on ``Committed``.
 
-        ``parent`` overrides the CAS parent for this one commit — a
-        pristine receiver completing a hand-off onto a head it does not
-        own yet. Session fields are never mutated from it."""
+        ``parent`` overrides the CAS parent for this one commit as
+        ``(checkpoint_id, state_digest, revision)`` — a pristine receiver
+        completing a hand-off onto a head it does not own yet, proven
+        through ``heads`` + ``journal``. Session fields are never mutated
+        from it."""
         lease = self._store_call("acquire_lease", auth, self._scope)
         if isinstance(lease, Rejected):
             return lease
-        parent_head = self._head if parent is None else parent[0]
-        parent_revision = (
-            self._commit_revision if parent is None else parent[1])
+        if parent is None:
+            parent_id = (
+                self._head.checkpoint_id if self._head is not None else None)
+            parent_state_digest = (
+                self._head.state_digest if self._head is not None else None)
+            parent_revision = self._commit_revision
+        else:
+            parent_id, parent_state_digest, parent_revision = parent
         state_digest = _state_digest(state)
         checkpoint = Checkpoint(
             checkpoint_id=f"ckpt-{state_digest[:40]}",
             branch=state.branch, state_digest=state_digest,
             created_seq=state.revision,
             record_count=sum(1 for r in state.records if r.current),
-            parent=(parent_head.checkpoint_id
-                    if parent_head is not None else None))
+            parent=parent_id)
         payload_digest = sha256_bytes(canonical_bytes(checkpoint.to_dict()))
         # Idempotency is namespaced by session AND hashed over the full
         # operation id: the same caller key in two sessions is two distinct
@@ -1161,8 +1172,7 @@ class ContextSession:
             idempotency_key=ns_key, scope=self._scope,
             branch=state.branch,
             parent_revision=parent_revision,
-            parent_digest=(parent_head.state_digest
-                           if parent_head is not None else None),
+            parent_digest=parent_state_digest,
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
             referenced_blobs=referenced_blobs)
@@ -1667,7 +1677,8 @@ class ContextSession:
                 dead_digests.add(digest)
         tied_dead = dead_digests - live_digests
         out = {
-            ref_id for ref_id, digest in self._blob_refs.items()
+            ref_id for ref_id, digest in (
+                self._blob_refs | self._imported_payload_refs).items()
             if digest in tied_dead
         }
         citing: dict[str, list[bool]] = {}
@@ -1707,7 +1718,8 @@ class ContextSession:
         docs: list[tuple[str, bytes]] = []
         scanned_refs = 0
         skipped_refs = 0
-        for ref_id, _digest in list(self._blob_refs.items()):
+        payload_refs = self._blob_refs | self._imported_payload_refs
+        for ref_id, _digest in payload_refs.items():
             if ref_id in exclude_refs or ref_id in dead:
                 continue
             data = self._store_call("read_range", auth, ref_id)
@@ -1928,6 +1940,10 @@ class ContextSession:
             and isinstance(rec.get("payload_digest"), str)
             and rec["payload_digest"]}
         payload_texts: dict[str, str] = {}
+        # ref_id -> verified content digest for manifest blobs that carry
+        # a record payload — candidates for recall registration after the
+        # commit lands; unrelated manifest blobs never qualify.
+        payload_refs: dict[str, str] = {}
         for ref in raw_refs:
             ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
@@ -1949,6 +1965,7 @@ class ContextSession:
                 return fail("foreign_scope_import", manifest_id)
             if data_digest in needed_digests:
                 payload_texts[data_digest] = _stored_payload_text(data)
+                payload_refs[ref_id] = data_digest
             resolved_refs.append(ref_id)
 
         # 5. workspace match — bound to the receiver's configured policy
@@ -2045,7 +2062,7 @@ class ContextSession:
         # proven through ``heads`` + ``journal``, never by poking
         # session state. A moved head or missing rights keeps the
         # honest ``stale_parent``.
-        cas_parent: tuple[Checkpoint, int] | None = None
+        cas_parent: tuple[str | None, str | None, int] | None = None
         if (self._head is None and self._commit_revision is None
                 and self._state.revision == 0):
             heads_map = self._store_call("heads", auth, self._scope)
@@ -2059,7 +2076,25 @@ class ContextSession:
                     head_rev = self._store_head_revision(
                         auth, self._state.branch, head_cp.state_digest)
                     if head_rev is not None:
-                        cas_parent = (head_cp, head_rev)
+                        cas_parent = (
+                            head_cp.checkpoint_id,
+                            head_cp.state_digest, head_rev)
+                elif (head_cp is not None
+                        and head_cp.state_digest
+                        == _state_digest(next_state)
+                        and head_cp.parent == manifest.get("checkpoint")):
+                    # The head IS this exact import already landed —
+                    # the first attempt committed but its ack was lost.
+                    # Rebuild the ORIGINAL cas parent from the manifest
+                    # so the store's idempotent dedup returns the first
+                    # ``Committed``; any other head stays ``stale_parent``.
+                    orig_rev = self._store_head_revision(
+                        auth, self._state.branch,
+                        str(manifest.get("state_digest")))
+                    if orig_rev is not None:
+                        cas_parent = (
+                            str(manifest.get("checkpoint")),
+                            str(manifest.get("state_digest")), orig_rev)
 
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"import:{manifest_id}",
@@ -2075,6 +2110,18 @@ class ContextSession:
         self._quarantined_imported_pins.update(quarantined)
         self._imported_manifest_ids.add(manifest_id)
         self._untrusted_only_refs.update(untrusted_evidence)
+        # Register recall visibility for payload refs whose record
+        # arrived LIVE: the pre-downgrade status decides — a donor's
+        # retracted/replaced instruction must never become recallable
+        # here. Closed (non-current) versions never import at all, so
+        # they cannot qualify either. ``_blob_refs`` stays untouched:
+        # these refs are observation text, never citable evidence.
+        live_payloads = {
+            rec.payload_digest for rec in imported
+            if orig_statuses.get(rec.record_id, "") not in _DEAD_STATUSES}
+        for ref_id, digest in payload_refs.items():
+            if digest in live_payloads:
+                self._imported_payload_refs[ref_id] = digest
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text

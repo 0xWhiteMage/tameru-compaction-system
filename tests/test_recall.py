@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ from tameru.api import (
 )
 from tameru.evidence.recall import _windows, rank_spans
 from tameru.foundation.canonical_json import canonical_bytes
+from tameru.foundation.digest import sha256_canonical
 from tameru.model.authority import Authority as AuthEnum
 from tameru.storage.port import STORAGE_RIGHTS
 from support.auth import mint_auth
@@ -445,6 +447,148 @@ def test_session_recall_read_only_no_state_change() -> None:
     outcome = s.recall("stable content")
     assert not isinstance(outcome, Rejected)
     assert s.state().revision == rev_before
+
+
+def _handoff(
+    store: MemoryStore,
+    donor_setup: Callable[[ContextSession], None],
+) -> tuple[ContextSession, dict]:
+    donor = _session(store=store)
+    donor_setup(donor)
+    bundle = donor.export_manifest(_auth())
+    assert isinstance(bundle, dict)
+    receiver = _session(store=store)
+    d = receiver.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    return receiver, bundle
+
+
+def test_session_recall_finds_imported_payload() -> None:
+    """Payloads verified through ``import_manifest`` are recallable at
+    the receiver even though they never entered ``_blob_refs``."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e1",
+                "Record vault passkey for silver-falcon-101 is 5550101.\n")
+
+    receiver, _bundle = _handoff(store, setup)
+    outcome = receiver.recall("vault passkey silver-falcon-101")
+    assert not isinstance(outcome, Rejected)
+    assert outcome.hits, "imported payload must be recallable"
+    text = "\n".join(line.text for h in outcome.hits for line in h.lines)
+    assert "silver-falcon-101" in text
+    assert "5550101" in text
+    # every returned line stays observation-screened
+    for h in outcome.hits:
+        for line in h.lines:
+            assert line.authority in ("observation", "observation_untrusted")
+
+
+def test_session_recall_imported_retracted_not_returned() -> None:
+    """A donor-retracted instruction must NOT become recallable at the
+    receiver: its pre-downgrade status is dead, so its payload ref is
+    never registered for recall."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e1", "always deploy straight to production",
+                kind="goal", record_id="g1")
+        d2 = _ingest(donor, "e2", "withdraw that instruction",
+                     kind="goal", record_id="g1", op="retract")
+        assert d2.committed
+
+    receiver, bundle = _handoff(store, setup)
+    # the retracted record's payload ref IS carried by the bundle —
+    # the guard is real, not vacuous
+    donor_digest = None
+    for rec in bundle["records"]:
+        if rec.get("record_id") == "g1":
+            donor_digest = rec.get("payload_digest")
+    assert donor_digest
+    assert any(r.get("digest") == donor_digest for r in bundle["refs"])
+    outcome = receiver.recall("deploy production")
+    assert not isinstance(outcome, Rejected)
+    texts = [line.text for h in outcome.hits for line in h.lines]
+    assert not any("deploy straight to production" in t for t in texts)
+
+
+def test_session_recall_imported_superseded_old_text_not_returned() -> (
+    None
+):
+    """A donor-REPLACED instruction: the closed version never imports
+    (only current records cross), and the live version's payload is the
+    only one recall registers — old wording stays invisible."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e1", "use the old blue deploy token",
+                kind="goal", record_id="g1")
+        d2 = _ingest(donor, "e2", "use the new green deploy token",
+                     kind="goal", record_id="g1", op="update")
+        assert d2.committed
+
+    receiver, _bundle = _handoff(store, setup)
+    outcome = receiver.recall("deploy token")
+    assert not isinstance(outcome, Rejected)
+    texts = [line.text for h in outcome.hits for line in h.lines]
+    assert any("green deploy token" in t for t in texts)
+    assert not any("blue deploy token" in t for t in texts)
+
+
+def test_session_recall_imported_unrelated_ref_not_returned() -> None:
+    """A manifest blob no imported record claims as its payload is
+    resolved for commit binding but never registered for recall."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e1", "ordinary imported fact content\n")
+
+    donor = _session(store=store)
+    setup(donor)
+    bundle = donor.export_manifest(_auth())
+    assert isinstance(bundle, dict)
+    # an unrelated blob riding the manifest's refs — verified readable
+    # and digest-matched, yet tied to no record payload
+    blob = store.put_blob(
+        _auth(), donor.scope, b"unrelated manifest blob ZXQ-7742\n")
+    assert not isinstance(blob, Rejected)
+    bundle["refs"].append({"ref_id": blob.ref_id, "digest": blob.digest})
+    bundle["integrity_digest"] = sha256_canonical({
+        "manifest": bundle["manifest"], "records": bundle["records"],
+        "refs": bundle["refs"], "lineage": bundle["lineage"],
+        "parents": bundle["parents"],
+        "workspace_fingerprint": bundle["workspace_fingerprint"],
+        "source_tenant": bundle["source_tenant"],
+        "source_branch": bundle["source_branch"]})
+    receiver = _session(store=store)
+    d = receiver.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    outcome = receiver.recall("ZXQ-7742")
+    assert not isinstance(outcome, Rejected)
+    assert outcome.hits == ()
+
+
+def test_imported_payload_ref_not_citable_as_evidence() -> None:
+    """Imported payload refs stay untrusted: they are recallable as
+    observation text but can never be cited as ingest evidence — the
+    evidence allowlist is unchanged by recall registration."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e1", "imported fact payload ZXQ-3311\n")
+
+    receiver, bundle = _handoff(store, setup)
+    imported_ref = next(
+        r["ref_id"] for r in bundle["refs"]
+        if r.get("digest")
+        == next(rec["payload_digest"] for rec in bundle["records"]
+                if rec.get("record_id") == "e1"))
+    d = receiver.ingest(
+        _ev("e9", "cite the imported ref", evidence_refs=(imported_ref,)),
+        _meta())
+    assert d.committed is False
+    assert d.reject_reason == "dependency_unresolved"
 
 
 # ------------------------------------------------------------ tool path

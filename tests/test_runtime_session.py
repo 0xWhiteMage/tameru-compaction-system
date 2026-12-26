@@ -2371,6 +2371,92 @@ def test_ambiguous_commit_retries_via_dedup() -> None:
     assert len(page.entries) == 1
 
 
+def _exported_bundle(store: MemoryStore) -> dict:
+    donor = _session(store=store)
+    donor.ingest(_ev("e1", "exported hand-off payload"), _meta())
+    bundle = _roundtrip_bundle(donor, _auth())
+    return bundle
+
+
+def test_import_ambiguous_commit_retries_via_dedup() -> None:
+    """A pristine hand-off commit that lands but loses its ack leaves
+    the branch head on the import itself: the retry must rebuild the
+    ORIGINAL cas parent from the manifest so the store dedups onto the
+    first ``Committed`` instead of answering ``idempotency_conflict``
+    for a changed fingerprint."""
+    store = _AmbiguousCommitStore()
+    bundle = _exported_bundle(store)
+    receiver = _session(store=store)
+    store.armed = True
+    d1 = receiver.import_manifest(_auth(), bundle)
+    assert d1.committed is False
+    assert d1.reject_reason == "storage_unavailable"
+    assert receiver.state().revision == 0
+    # the import commit DID land — the head is the receiver's own import
+    heads = store.heads(_auth(), receiver.scope)
+    assert not isinstance(heads, StoreRejected)
+    assert "main" in heads
+
+    d2 = receiver.import_manifest(_auth(), bundle)
+    assert d2.committed is True
+    assert d2.acted is True
+    assert receiver.state().revision == 1
+    # exactly one journal entry carries the import's state digest —
+    # dedup returned the original commit, nothing was written twice
+    page = store.journal(_auth(), receiver.scope, since=0, page_limit=100)
+    assert not isinstance(page, StoreRejected)
+    import_digest = d2.receipt.output_digest
+    landed = [e for e in page.entries
+              if e.checkpoint_digest == import_digest]
+    assert len(landed) == 1
+
+
+def test_import_retry_dedup_onto_fresh_pristine_receiver() -> None:
+    """A brand-new pristine session importing the same bundle after an
+    ambiguous land proves the same head-is-my-import case and dedups
+    onto the original ``Committed``."""
+    store = _AmbiguousCommitStore()
+    bundle = _exported_bundle(store)
+    first = _session(store=store)
+    store.armed = True
+    d1 = first.import_manifest(_auth(), bundle)
+    assert d1.committed is False
+    assert d1.reject_reason == "storage_unavailable"
+
+    second = _session(store=store)
+    d2 = second.import_manifest(_auth(), bundle)
+    assert d2.committed is True
+    assert d2.acted is True
+    assert second.state().revision == 1
+    assert any(r.authority == "observation_untrusted"
+               for r in second.state().records)
+
+
+def test_import_retry_stale_parent_when_head_moved() -> None:
+    """When a different commit moved the head after the ambiguous land,
+    no proven parent exists: the import fails closed with
+    ``stale_parent`` rather than adopting a stranger's head."""
+    store = _AmbiguousCommitStore()
+    bundle = _exported_bundle(store)
+    receiver = _session(store=store)
+    store.armed = True
+    assert receiver.import_manifest(_auth(), bundle).committed is False
+    assert receiver.import_manifest(_auth(), bundle).committed is True
+    # a different commit moves the branch head past the import
+    moved = receiver.ingest(_ev("e2", "post-import write"), _meta())
+    assert moved.committed is True
+    # a never-before-seen manifest (new idempotency key) cannot prove a
+    # parent — the moved head stays an honest stale_parent
+    other = dict(bundle)
+    other["manifest"] = dict(bundle["manifest"])
+    other["manifest"]["manifest_id"] = "manifest-moved-head-probe"
+    _redigest(other)
+    late = _session(store=store)
+    d = late.import_manifest(_auth(), other)
+    assert d.committed is False
+    assert d.reject_reason == "stale_parent"
+
+
 def test_step_receipt_reports_omitted_history_count() -> None:
     """OBSERVATION ingest lands as tool-role history with no wire form —
     the step receipt names the omission; ingest receipts stay silent."""
