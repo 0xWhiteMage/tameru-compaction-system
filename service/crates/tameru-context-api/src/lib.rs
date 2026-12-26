@@ -367,10 +367,17 @@ async fn session_op(
     if reply_json.get("ok").and_then(|x| x.as_bool()) == Some(true) {
         // The worker's `_replay_frame` is service-internal (durable op
         // log material) — strip it before ANY response leaves.
-        let replay_frame = reply_json
-            .as_object_mut()
-            .and_then(|o| o.remove("_replay_frame"))
-            .and_then(|v| v.as_str().map(str::to_string));
+        // `_screen_version` binds the op to the secret screen that
+        // screened the frame; it is recorded on the op-log node so
+        // rehydration can refuse frames a different screen wrote.
+        let (replay_frame, screen_version) = match reply_json.as_object_mut() {
+            Some(o) => (
+                o.remove("_replay_frame")
+                    .and_then(|v| v.as_str().map(str::to_string)),
+                o.remove("_screen_version").and_then(|v| v.as_u64()),
+            ),
+            None => (None, None),
+        };
         if DECISION_OPS.contains(&op.as_str()) {
             // Fail closed on durable-write failure: the worker's warm
             // binding now mismatches the store head, so the next call
@@ -382,6 +389,7 @@ async fn session_op(
                 &session,
                 &reply_json,
                 replay_frame.as_deref(),
+                screen_version,
                 &config,
                 &log,
             ) {
@@ -699,6 +707,7 @@ fn oplog_entry_to_op(st: &ApiState, auth: &AuthContext, e: &Value) -> Result<Com
         state_digest,
         session_config,
         frame,
+        screen_version: e.get("screen").and_then(|x| x.as_u64()),
     })
 }
 
@@ -729,6 +738,7 @@ fn persist_session_op(
     session: &str,
     reply: &Value,
     replay_frame: Option<&str>,
+    screen_version: Option<u64>,
     config: &Value,
     log: &SessionLog,
 ) -> Result<(), (StatusCode, &'static str)> {
@@ -818,6 +828,7 @@ fn persist_session_op(
             "state_digest": state_digest,
             "session_config": stored_config,
             "frame_ref": frame_ref.ref_id,
+            "screen": screen_version,
         },
     });
     let node_bytes = serde_json::to_vec(&node_value)
