@@ -35,7 +35,7 @@ from ..context_planner.v2.select import (
 )
 from ..core.pipeline import compress_context
 from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
-from ..evidence.recall import rank_spans
+from ..evidence.recall import SCAN_CAP_BYTES, rank_spans
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
@@ -1718,18 +1718,38 @@ class ContextSession:
         docs: list[tuple[str, bytes]] = []
         scanned_refs = 0
         skipped_refs = 0
+        scan_truncated = False
         payload_refs = self._blob_refs | self._imported_payload_refs
-        for ref_id, _digest in payload_refs.items():
+        scanned = 0
+        # Read newest-first — the same order rank_spans scans — under
+        # the same byte cap, so the cap stops reads at the document it
+        # would stop scoring instead of fetching every blob first.
+        for ref_id, _digest in reversed(list(payload_refs.items())):
             if ref_id in exclude_refs or ref_id in dead:
                 continue
-            data = self._store_call("read_range", auth, ref_id)
+            remaining = SCAN_CAP_BYTES - scanned
+            data = self._store_call(
+                "read_range", auth, ref_id, 0, remaining + 1)
             if isinstance(data, Rejected):
-                if data.reason in ("unauthorised", "storage_unavailable"):
-                    return data
-                skipped_refs += 1
-                continue
+                if data.detail == "bad_range":
+                    # end beyond the blob's size: the whole document
+                    # fits the remaining budget — read it in full.
+                    data = self._store_call("read_range", auth, ref_id)
+                if isinstance(data, Rejected):
+                    if data.reason in ("unauthorised", "storage_unavailable"):
+                        return data
+                    skipped_refs += 1
+                    continue
+            if len(data) > remaining:
+                # Larger than the remaining scan budget — the same
+                # stop rule rank_spans applies: older payloads stay
+                # unread.
+                scan_truncated = True
+                break
             docs.append((ref_id, data))
+            scanned += len(data)
             scanned_refs += 1
+        docs.reverse()
         ranking = rank_spans(docs, query, limit=limit)
         by_ref = {ref_id: data for ref_id, data in docs}
         hits: list[RecallHit] = []
@@ -1751,7 +1771,7 @@ class ContextSession:
         return RecallOutcome(
             hits=tuple(hits), scanned_refs=scanned_refs,
             skipped_refs=skipped_refs,
-            truncated=ranking.truncated or dropped,
+            truncated=scan_truncated or ranking.truncated or dropped,
             unmatched_terms=ranking.unmatched_terms)
 
     # -------------------------------------------------------------- export

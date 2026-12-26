@@ -198,6 +198,22 @@ def test_rank_spans_scan_cap_truncates_newest_first(
     assert ranking.spans[0].ref_id == "ref-new"
 
 
+def test_rank_spans_tiny_positive_scores_not_dropped() -> None:
+    # A term once in each of 1,000 equal windows scores ~0.0005 BM25 —
+    # positive but below one milli-unit. Every window must still rank,
+    # newest document first.
+    docs = [
+        (f"ref-{i:04d}",
+         f"w{i:04d} alpha beta gamma delta epsilon zeta\ntermx marker\n"
+         .encode())
+        for i in range(1000)
+    ]
+    ranking = rank_spans(docs, "termx", limit=5)
+    assert [s.ref_id for s in ranking.spans] == [
+        f"ref-{i:04d}" for i in range(999, 994, -1)]
+    assert all(s.score >= 1 for s in ranking.spans)
+
+
 def test_rank_spans_deterministic_across_hash_seeds() -> None:
     """Identical input must give identical spans under any PYTHONHASHSEED."""
     docs_repr = repr([
@@ -324,6 +340,83 @@ def test_session_recall_finds_payload() -> None:
     assert outcome.scanned_refs == len(refs) + 1
     assert outcome.skipped_refs == 0
     assert outcome.truncated is False
+
+
+class _ReadCountingStore:
+    """StoragePort wrapper recording every ``read_range`` call."""
+
+    def __init__(self, inner: StoragePort) -> None:
+        self._inner = inner
+        self.range_reads: list[tuple[str, int, int | None]] = []
+
+    def read_range(
+        self,
+        auth: AuthContext,
+        ref: str,
+        start: int = 0,
+        end: int | None = None,
+        **kwargs: object,
+    ) -> bytes | Rejected:
+        self.range_reads.append((ref, start, end))
+        return self._inner.read_range(auth, ref, start, end, **kwargs)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+def test_session_recall_reads_only_payloads_within_scan_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inner = MemoryStore()
+    store = _ReadCountingStore(inner)
+    s = _session(store=store)
+    refs = []
+    for i in range(8):
+        d = _ingest(
+            s, f"ev-cap-{i}",
+            f"capcheck sharedterm filler alpha beta {i:02d}\n")
+        assert d.committed
+        refs.append(d.blob_ref)
+    assert len(refs) == 8
+    # The cap fits exactly the three newest payloads; the fourth-newest
+    # exceeds the remaining budget, so it and everything older must
+    # stay unread — the same set rank_spans would scan.
+    sizes = []
+    for ref in refs:
+        data = inner.read_range(_auth(), ref)
+        assert isinstance(data, bytes)
+        sizes.append(len(data))
+    cap = sum(sizes[-3:])
+    monkeypatch.setattr("tameru.evidence.recall.SCAN_CAP_BYTES", cap)
+    monkeypatch.setattr("tameru.runtime.session.SCAN_CAP_BYTES", cap)
+    store.range_reads.clear()
+    outcome = s.recall("sharedterm capcheck")
+    assert not isinstance(outcome, Rejected)
+    assert outcome.truncated is True
+    assert outcome.scanned_refs == 3
+    read_refs = [r for r, _start, _end in store.range_reads]
+    # the three fitted docs plus ONE bounded probe of the first
+    # too-big doc; everything older is never touched
+    assert set(read_refs) == set(refs[-4:])
+    assert refs[3] not in read_refs and refs[0] not in read_refs
+    # the probe asked for remaining+1 == 1 byte and stopped there
+    probe = [e for r, _s, e in store.range_reads if r == refs[-4]]
+    assert probe == [1]
+    # bounded reads: at most remaining+1 bytes per call, with a full
+    # read only after the store's bad_range reply
+    assert all(e is None or e <= cap + 1
+               for _r, _start, e in store.range_reads)
+    # hits identical to reading everything, then letting rank_spans cap
+    all_docs = []
+    for ref in refs:
+        data = inner.read_range(_auth(), ref)
+        assert isinstance(data, bytes)
+        all_docs.append((ref, data))
+    expected = rank_spans(all_docs, "sharedterm capcheck", limit=5)
+    got = [(h.ref_id, h.start, h.end, h.score) for h in outcome.hits]
+    want = [(sp.ref_id, sp.start, sp.end, sp.score)
+            for sp in expected.spans]
+    assert got == want
 
 
 def test_session_recall_japanese() -> None:

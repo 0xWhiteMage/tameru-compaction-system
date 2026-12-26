@@ -296,8 +296,10 @@ def rank_spans(
             idf = math.log(1.0 + (n_windows - d + 0.5) / (d + 0.5))
             denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * norm)
             total += idf * (tf * (BM25_K1 + 1.0)) / denom
-        milli = int(round(total * 1000))
-        if milli > 0:
+        if total > 0.0:
+            # A positive score rounding below one milli-unit still
+            # ranks — clamp to 1 instead of dropping the hit.
+            milli = max(1, int(round(total * 1000)))
             scored.append((milli, idx, start, end, ref_id))
 
     scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
