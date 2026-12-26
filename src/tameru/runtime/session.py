@@ -1492,7 +1492,10 @@ class ContextSession:
         refs |= set(self._blob_refs)
         for ref in refs:
             res = self._store_call("read_range", auth, ref, 0, 1)
-            if isinstance(res, Rejected):
+            # ``bad_range`` on this probe means the blob exists, is
+            # authorised and untombstoned but holds zero bytes — an
+            # empty pinned original is still resolvable evidence.
+            if isinstance(res, Rejected) and res.detail != "bad_range":
                 return None
         labelled = label_lines(text.splitlines(), source_authority="user")
         if lossy_transform_permitted(labelled):

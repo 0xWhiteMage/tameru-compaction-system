@@ -638,6 +638,58 @@ def test_lossy_compress_runs_when_refs_resolve() -> None:
     assert d.receipt.selected  # positive control: original preserved
 
 
+def test_lossy_compress_after_empty_original() -> None:
+    """An empty pinned original is a zero-byte blob: the evidence probe
+    must read ``bad_range`` on its 1-byte range as "exists and empty",
+    not unresolvable — otherwise every later lossy step refuses."""
+    s = _session()
+    s.ingest(_ev("e1", "stable content " * 20), _meta())
+    d0 = s.step(lossy_compress=True, original_input="", query="x")
+    assert d0.reject_reason != "lossy_refused_fail_open"
+    original = "\n".join(
+        f"2024-01-0{(i % 9) + 1} INFO worker-{i:02d} heartbeat ok retry=0"
+        for i in range(50))
+    d1 = s.step(lossy_compress=True, original_input=original,
+                query="heartbeat")
+    assert d1.reject_reason != "lossy_refused_fail_open"
+    assert d1.projection is not None
+    step_msgs = [
+        m for m in d1.projection.messages
+        if any(p.meta("tameru.step_result") == "1" for p in m.parts)]
+    assert step_msgs, "lossy step must render its compressed result"
+    assert len(step_msgs[0].text) < len(original)
+    assert d1.receipt.selected
+    restored = s.restore(d1.receipt.selected[0])
+    assert isinstance(restored, tuple)
+    assert restored[0] == original.encode("utf-8")
+
+
+def test_lossy_compress_empty_original_still_refuses_dead_ref() -> None:
+    """Tolerating the empty blob's ``bad_range`` must not mask a
+    genuinely unresolvable evidence ref: the fail-open refusal stays."""
+    store = MemoryStore()
+    s = _session(store=store)
+    s.ingest(_ev("e1", "payload with evidence"), _meta())
+    d0 = s.step(lossy_compress=True, original_input="", query="x")
+    assert d0.reject_reason != "lossy_refused_fail_open"
+    blob = store.put_blob(
+        _auth(), ScopeKey(tenant=None, branch="main"),
+        b"evidence bytes", BlobPolicy(ttl_seconds=0))
+    assert not isinstance(blob, StoreRejected)
+    bundle = s.export_manifest(_auth())
+    assert isinstance(bundle, dict)
+    bundle["refs"].append({"ref_id": blob.ref_id, "digest": blob.digest})
+    bundle["records"][0]["evidence"] = [blob.ref_id]
+    _redigest(bundle)
+    assert s.import_manifest(_auth(), bundle).committed is True
+    gc = store.gc(_auth(), ScopeKey(tenant=None, branch="main"))
+    assert not isinstance(gc, StoreRejected)
+    d = s.step(lossy_compress=True, original_input="compress me please")
+    assert d.committed is False
+    assert d.reject_reason == "lossy_refused_fail_open"
+    assert "evidence_unresolvable_fail_open" in d.receipt.reason_codes
+
+
 # --------------------------------------------------------- receipt totality
 
 
