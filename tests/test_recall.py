@@ -684,6 +684,65 @@ def test_imported_payload_ref_not_citable_as_evidence() -> None:
     assert d.reject_reason == "dependency_unresolved"
 
 
+def test_session_recall_orders_refs_by_arrival_across_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recall's newest-first scan follows actual registration time, not
+    ref provenance: a payload ingested AFTER an import is the newer
+    document — it wins score ties and reaches the scan cap first —
+    while a later import is newer than earlier locals."""
+    store = MemoryStore()
+
+    def setup(donor: ContextSession) -> None:
+        _ingest(donor, "e-imp", "sharedterm oldobs alpha beta gamma")
+
+    receiver, _bundle = _handoff(store, setup)
+    loc = _ingest(receiver, "e-loc", "sharedterm newobs alpha beta gamma")
+    assert loc.committed
+    # equal-length, equal-score payloads: only arrival order breaks the
+    # tie, and the local ingest landed after the import.
+    outcome = receiver.recall("sharedterm", limit=1)
+    assert not isinstance(outcome, Rejected)
+    assert outcome.hits
+    top = "\n".join(l.text for h in outcome.hits for l in h.lines)
+    assert "newobs" in top
+    assert "oldobs" not in top
+
+    # the same ordering under a scan cap that fits exactly one
+    # payload: the newer local doc is read, the import stays unread.
+    assert loc.blob_ref is not None
+    data = store.read_range(_auth(), loc.blob_ref)
+    assert isinstance(data, bytes)
+    cap = len(data)
+    monkeypatch.setattr("tameru.evidence.recall.SCAN_CAP_BYTES", cap)
+    monkeypatch.setattr("tameru.runtime.session.SCAN_CAP_BYTES", cap)
+    outcome = receiver.recall("sharedterm", limit=1)
+    assert not isinstance(outcome, Rejected)
+    assert outcome.truncated is True
+    assert outcome.scanned_refs == 1
+    top = "\n".join(l.text for h in outcome.hits for l in h.lines)
+    assert "newobs" in top
+    assert "oldobs" not in top
+
+    # reverse arrival order: local ingest first, import second — the
+    # import is the newer document and wins the tie.
+    store2 = MemoryStore()
+    donor2 = _session(store=store2)
+    _ingest(donor2, "e-imp2", "sharedterm oldobs alpha beta gamma")
+    bundle2 = donor2.export_manifest(_auth())
+    assert isinstance(bundle2, dict)
+    receiver2 = _session(store=store2)
+    _ingest(receiver2, "e-loc2", "sharedterm newobs alpha beta gamma")
+    d2 = receiver2.import_manifest(_auth(), bundle2)
+    assert d2.committed is True
+    outcome2 = receiver2.recall("sharedterm", limit=1)
+    assert not isinstance(outcome2, Rejected)
+    assert outcome2.hits
+    top2 = "\n".join(l.text for h in outcome2.hits for l in h.lines)
+    assert "oldobs" in top2
+    assert "newobs" not in top2
+
+
 # ------------------------------------------------------------ tool path
 
 

@@ -398,11 +398,13 @@ class ContextSession:
         self._imported_manifest_ids: set[str] = set()
         self._untrusted_only_refs: set[str] = set()
         self._blob_refs: dict[str, str] = {}
-        # Verified manifest payload refs (ref_id -> digest) whose records
-        # imported live: recall reads them, but they stay OUT of
-        # ``_blob_refs`` so evidence validity never launders import
-        # authority into trusted citations.
-        self._imported_payload_refs: dict[str, str] = {}
+        # Insertion-ordered recall candidates (ref_id -> digest) in
+        # actual registration order — local ingest/step blobs AND
+        # verified manifest payload refs, so recall's newest-first
+        # scan honours real arrival time across the import boundary.
+        # Imported refs stay OUT of ``_blob_refs`` so evidence validity
+        # never launders import authority into trusted citations.
+        self._recall_refs: dict[str, str] = {}
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1044,6 +1046,7 @@ class ContextSession:
         #    citable session evidence only now that the commit holding
         #    it has landed.
         self._blob_refs[blob.ref_id] = blob.digest
+        self._recall_refs.setdefault(blob.ref_id, blob.digest)
         self._state = next_state
         self._head = committed.checkpoint
         self._commit_revision = committed.revision
@@ -1372,6 +1375,7 @@ class ContextSession:
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
             self._blob_refs[original.ref_id] = original.digest
+            self._recall_refs.setdefault(original.ref_id, original.digest)
             original_ref = original.ref_id
 
         # diff + reusable prefix + joint select — no provider token streams
@@ -1677,7 +1681,7 @@ class ContextSession:
         tied_dead = dead_digests - live_digests
         out = {
             ref_id for ref_id, digest in (
-                self._blob_refs | self._imported_payload_refs).items()
+                self._recall_refs).items()
             if digest in tied_dead
         }
         citing: dict[str, list[bool]] = {}
@@ -1718,7 +1722,7 @@ class ContextSession:
         scanned_refs = 0
         skipped_refs = 0
         scan_truncated = False
-        payload_refs = self._blob_refs | self._imported_payload_refs
+        payload_refs = self._recall_refs
         scanned = 0
         # Read newest-first — the same order rank_spans scans — under
         # the same byte cap, so the cap stops reads at the document it
@@ -2130,17 +2134,20 @@ class ContextSession:
         self._imported_manifest_ids.add(manifest_id)
         self._untrusted_only_refs.update(untrusted_evidence)
         # Register recall visibility for every verified payload ref an
-        # imported record claims: dead statuses now survive the
-        # downgrade, so ``_dead_payload_refs`` excludes a donor's
-        # withdrawn payload at every hop — registration needs no
-        # live-status filter, and digests only closed bundle versions
-        # claim never qualify. ``_blob_refs`` stays untouched: these
-        # refs are observation text, never citable evidence.
-        imported_digests = {
-            rec.payload_digest for rec in imported if rec.payload_digest}
+        # imported record claims, in BUNDLE RECORD order — manifest ref
+        # order follows export paging, not arrival semantics. Dead
+        # statuses now survive the downgrade, so ``_dead_payload_refs``
+        # excludes a donor's withdrawn payload at every hop —
+        # registration needs no live-status filter, and digests only
+        # closed bundle versions claim never qualify. ``_blob_refs``
+        # stays untouched: these refs are observation text, never
+        # citable evidence.
+        refs_by_digest: dict[str, list[str]] = {}
         for ref_id, digest in payload_refs.items():
-            if digest in imported_digests:
-                self._imported_payload_refs[ref_id] = digest
+            refs_by_digest.setdefault(digest, []).append(ref_id)
+        for rec in imported:
+            for ref_id in refs_by_digest.get(rec.payload_digest, ()):
+                self._recall_refs.setdefault(ref_id, rec.payload_digest)
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text
