@@ -76,7 +76,8 @@ principal specs — the per-caller identity every session op runs under:
     "branch": "main",
     "rights": ["read", "commit", "blob_write", "lease", "journal", "restore", "write"],
     "epoch": 1,
-    "ingest_authority": "observation"
+    "ingest_authority": "observation",
+    "provider_access": false
   }
 ]
 ```
@@ -92,6 +93,16 @@ tool-level; grant `user` only to callers you would trust with the
 user's voice. The honest default: with `observation` every ingest
 screens at observation authority, which has no wire form — the session
 projection renders an empty context until a ceiling is granted.
+
+`provider_access` (default `false`) grants a token-file principal
+permission to spend the operator's configured provider key through the
+`/v1/chat/completions`, `/v1/responses` and `/v1/messages` gateway
+routes — any valid bearer token alone is not enough, and storage
+`rights` (including an empty list meaning all rights) never imply it.
+Token files written before this field existed need
+`"provider_access": true` added for callers that should reach the
+gateway; `--auth-token` keeps access because it configures exactly one
+caller together with the upstream key.
 
 ### Endpoints
 

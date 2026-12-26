@@ -473,6 +473,7 @@ async fn same_session_different_branches_isolated() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         },
         tameru_auth::PrincipalSpec {
             token: "tok-staging".into(),
@@ -482,6 +483,7 @@ async fn same_session_different_branches_isolated() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
@@ -1697,6 +1699,7 @@ async fn denied_step_does_not_write_to_store() {
         rights: vec!["commit".into()],
         epoch: 1,
         ingest_authority: "observation".into(),
+        provider_access: false,
     }];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
     let pool = Pool::new(worker_config()).expect("pool");
@@ -1868,6 +1871,7 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         },
         tameru_auth::PrincipalSpec {
             token: "tok-default".into(),
@@ -1877,6 +1881,7 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).unwrap());
@@ -1956,6 +1961,7 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "user".into(),
+            provider_access: false,
         },
         tameru_auth::PrincipalSpec {
             token: "tok-obs".into(),
@@ -1965,6 +1971,7 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
             rights: vec![],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));

@@ -35,6 +35,8 @@ pub struct Principal {
     /// Operator-granted ingest ceiling (`observation` default) — carried
     /// into the worker's session_config and every `set_auth` rebind.
     pub ingest_authority: String,
+    /// Operator grant for the provider gateway; storage rights never imply it.
+    pub provider_access: bool,
 }
 
 /// Declarative principal spec (token file / CLI). `token` is consumed at
@@ -57,6 +59,10 @@ pub struct PrincipalSpec {
     /// Ingest authority ceiling; absent = `observation`.
     #[serde(default = "default_ingest_authority")]
     pub ingest_authority: String,
+    /// Gateway provider-key spend grant; absent = false — empty `rights`
+    /// (= all storage rights) never implies it.
+    #[serde(default)]
+    pub provider_access: bool,
 }
 
 // `token` is a credential: Debug must never print it.
@@ -70,6 +76,7 @@ impl std::fmt::Debug for PrincipalSpec {
             .field("rights", &self.rights)
             .field("epoch", &self.epoch)
             .field("ingest_authority", &self.ingest_authority)
+            .field("provider_access", &self.provider_access)
             .finish()
     }
 }
@@ -174,6 +181,7 @@ impl TokenRegistry {
                 rights,
                 epoch: spec.epoch,
                 ingest_authority: spec.ingest_authority.clone(),
+                provider_access: spec.provider_access,
             };
             if entries.insert(digest, principal).is_some() {
                 return Err(AuthError::PrincipalMalformed("duplicate_token".into()));
@@ -192,6 +200,8 @@ impl TokenRegistry {
             rights: Vec::new(),
             epoch: default_epoch(),
             ingest_authority: default_ingest_authority(),
+            // One operator-configured caller sharing the upstream key.
+            provider_access: true,
         }])
     }
 
@@ -282,6 +292,7 @@ mod tests {
             rights: vec!["root".into()],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         };
         assert!(matches!(
             TokenRegistry::from_specs(&[bad]),
@@ -307,6 +318,7 @@ mod tests {
             rights: vec!["read".into()],
             epoch: 1,
             ingest_authority: "observation".into(),
+            provider_access: false,
         }
     }
 
@@ -348,6 +360,44 @@ mod tests {
                 .unwrap()
                 .ingest_authority,
             "observation"
+        );
+    }
+
+    #[test]
+    fn provider_access_is_an_explicit_grant() {
+        // Absent field -> false, even though empty rights means ALL
+        // storage rights — the gateway grant is a separate vocabulary.
+        let specs: Vec<PrincipalSpec> =
+            serde_json::from_str(r#"[{"token":"t1","principal":"p","branch":"b","epoch":1}]"#)
+                .unwrap();
+        let reg = TokenRegistry::from_specs(&specs).unwrap();
+        assert!(!reg.authenticate(Some("Bearer t1")).unwrap().provider_access);
+
+        // Listing every storage right explicitly still does not grant it.
+        let mut s = spec_with("tok-all");
+        s.rights = STORAGE_RIGHTS.iter().map(|r| r.to_string()).collect();
+        let reg = TokenRegistry::from_specs(&[s]).unwrap();
+        assert!(
+            !reg.authenticate(Some("Bearer tok-all"))
+                .unwrap()
+                .provider_access
+        );
+
+        // Explicit true survives the round trip.
+        let specs: Vec<PrincipalSpec> = serde_json::from_str(
+            r#"[{"token":"t2","principal":"p","branch":"b","epoch":1,"provider_access":true}]"#,
+        )
+        .unwrap();
+        let reg = TokenRegistry::from_specs(&specs).unwrap();
+        assert!(reg.authenticate(Some("Bearer t2")).unwrap().provider_access);
+
+        // single_token: one operator-configured caller sharing the
+        // upstream key keeps gateway access.
+        let reg = TokenRegistry::single_token("tok").unwrap();
+        assert!(
+            reg.authenticate(Some("Bearer tok"))
+                .unwrap()
+                .provider_access
         );
     }
 
