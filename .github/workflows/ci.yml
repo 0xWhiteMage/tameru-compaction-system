@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q
+      - run: python -m pytest -q -n auto --dist worksteal
 
   host-restrictions:
     name: host restrictions (docs/HOST-RESTRICTIONS.md)
