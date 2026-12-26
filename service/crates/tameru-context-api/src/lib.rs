@@ -523,11 +523,24 @@ struct SessionHead {
     head_revision: Option<i64>,
     head_digest: Option<String>,
     /// Warm-binding tip derived from the head checkpoint
-    /// (`created_seq`/`state_digest`/head revision) — `None` for
-    /// legacy/non-oplog heads, which always take the full-load path.
+    /// (`created_seq`/`state_digest`/head revision) — `Some(count 0)`
+    /// for a confirmed-absent head, `None` for legacy/non-oplog heads,
+    /// which always take the full-load path.
     tip: Option<SessionTip>,
     /// Durable ops the head reflects (checkpoint `created_seq`).
     op_count: usize,
+}
+
+/// Tip for a confirmed-absent head — zero durable ops, empty digest.
+/// The pool's warm check accepts `count == 0` against an untouched
+/// worker binding, so in-memory session state (step receipts) survives
+/// until the first durable commit lands.
+fn absent_tip() -> SessionTip {
+    SessionTip {
+        count: 0,
+        state_digest: String::new(),
+        revision: 0,
+    }
 }
 
 impl SessionHead {
@@ -576,15 +589,22 @@ fn mirror_scope(p: &Principal, mirror_branch: &str, session: &str) -> ScopeKey {
 /// can verify a warm worker against `tip` without reading a single
 /// node; the chain itself loads lazily via `load_session_ops`. Returns
 /// `Err` on any store failure — callers fail closed rather than
-/// rehydrate an unknown head. A scope that does not exist yet yields
-/// an empty head WITHOUT allocating the scope row.
+/// rehydrate an unknown head. A confirmed-absent head (scope missing,
+/// or no head on the mirror branch) yields a `count == 0` tip WITHOUT
+/// allocating the scope row, so the pool warm-binds the empty session
+/// instead of rehydrating away in-memory state like step receipts.
 fn load_session_head(st: &ApiState, p: &Principal, session: &str) -> Result<SessionHead, String> {
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
     match st.store.scope_exists(&scope) {
         Ok(true) => {}
-        Ok(false) => return Ok(SessionHead::empty()),
+        Ok(false) => {
+            return Ok(SessionHead {
+                tip: Some(absent_tip()),
+                ..SessionHead::empty()
+            })
+        }
         Err(e) => return Err(e.to_string()),
     }
     let heads = st.store.heads(&auth, &scope).map_err(|e| e.to_string())?;
@@ -603,6 +623,11 @@ fn load_session_head(st: &ApiState, p: &Principal, session: &str) -> Result<Sess
         head_digest,
         ..SessionHead::empty()
     };
+    // A scope with no head on the mirror branch is the same
+    // confirmed-absent case as a missing scope.
+    if head_cp.is_none() {
+        head.tip = Some(absent_tip());
+    }
     if let Some(cp) = &head_cp {
         if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
             // checkpoint_id = "oplog:<ref_id>:s<seq>"; ref_id is the

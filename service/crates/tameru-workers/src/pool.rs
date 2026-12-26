@@ -302,8 +302,10 @@ pub struct CommittedOp {
 /// and last state digest the store head reflects, derived from the head
 /// checkpoint (`created_seq`/`state_digest`) plus the store-assigned
 /// head revision — everything the warm-binding check needs WITHOUT
-/// walking the op-log chain. A `None` tip (legacy/non-oplog head, or no
-/// head yet) always takes the full-load path.
+/// walking the op-log chain. A `None` tip (legacy/non-oplog head)
+/// always takes the full-load path; a confirmed-absent head arrives as
+/// `count == 0` with an empty digest and warm-binds an untouched
+/// worker.
 #[derive(Debug, Clone)]
 pub struct SessionTip {
     /// Durable ops the head reflects (checkpoint `created_seq`).
@@ -822,9 +824,13 @@ impl Pool {
             // The durable head digest a non-committing step records:
             // the tip's on the warm path (the log was never loaded),
             // else the loaded log's last op — identical by the tip
-            // check, and the only source on legacy heads.
+            // check, and the only source on legacy heads. A
+            // confirmed-absent head (count 0) carries an empty digest:
+            // filter it so a persistable step still stamps the genesis
+            // fallback rather than "".
             let want_hydrated = tip
                 .map(|t| t.state_digest.clone())
+                .filter(|d| !d.is_empty())
                 .or_else(|| committed.last().map(|o| o.state_digest.clone()));
             // Re-mint auth when the caller's triple differs from what the
             // worker last ran under (different principal, rights or epoch

@@ -1242,6 +1242,207 @@ async fn step_receipt_ids_preserved_across_recovery() {
     assert_eq!(ids, vec![rcpt1.as_str(), rcpt2.as_str()], "{v}");
 }
 
+fn read_journal_specs() -> Vec<tameru_auth::PrincipalSpec> {
+    vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-ro".into(),
+            principal: "p-ro".into(),
+            tenant: Some("acme".into()),
+            branch: "main".into(),
+            rights: vec!["read".into(), "journal".into()],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-rw".into(),
+            principal: "p-rw".into(),
+            tenant: Some("acme".into()),
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn fresh_session_step_receipts_survive_until_first_commit() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("fresh-rcpt");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    // A read+journal principal can mint step receipts but can never
+    // commit a durable op — the session head stays absent until a
+    // writer first lands one.
+    let auth = Arc::new(TokenRegistry::from_specs(&read_journal_specs()).expect("specs"));
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/step",
+        Some("tok-ro"),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "ro note",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let rcpt = v["receipt_id"].as_str().expect("receipt_id").to_string();
+
+    // The confirmed-absent head must warm-bind the empty session:
+    // rehydrating here would wipe the receipt the step just minted.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/receipts",
+        Some("tok-ro"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .filter_map(|r| r["receipt_id"].as_str())
+        .collect();
+    assert!(ids.contains(&rcpt.as_str()), "{v}");
+
+    // The first durable op commits the head; replay after a forced
+    // worker restart must still reconstruct the committed state.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/ingest",
+        Some("tok-rw"),
+        Some(ingest_body("ev-fresh-1", "first durable fact")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    api1._task.abort();
+    drop(api1);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/state",
+        Some("tok-rw"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["state"]["revision"], 1, "{v}");
+    assert_eq!(
+        v["state"]["records"].as_array().expect("records").len(),
+        1,
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_non_oplog_head_still_takes_cold_path() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("legacy-head");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let auth = Arc::new(TokenRegistry::from_specs(&read_journal_specs()).expect("specs"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let api = build_api_with(pool, store.clone(), auth.clone())
+        .await
+        .expect("api");
+
+    // Plant a pre-oplog-lineage head directly on the mirror scope: the
+    // checkpoint id lacks the "oplog:" prefix, so the tip stays None
+    // and every call must still rehydrate.
+    let principal = auth.authenticate(Some("Bearer tok-rw")).expect("principal");
+    let mut auth_ctx = auth.auth_context(&principal);
+    let mirror_branch = tameru_context_api::mirror_branch_name("main", "s-legacy");
+    auth_ctx.branch = mirror_branch.clone();
+    let scope = tameru_store::types::ScopeKey {
+        tenant: Some("acme".to_string()),
+        branch: mirror_branch.clone(),
+        session: "s-legacy".to_string(),
+    };
+    let lease = store.acquire_lease(&auth_ctx, &scope, 60.0).expect("lease");
+    let cp = tameru_store::types::Checkpoint {
+        checkpoint_id: "legacy-head-1".to_string(),
+        branch: mirror_branch.clone(),
+        state_digest: "ab".repeat(32),
+        created_seq: 0,
+        record_count: 0,
+        parent: None,
+        authority_floor: None,
+    };
+    let req = tameru_store::types::StoreCommitRequest {
+        commit_id: "c-legacy-1".to_string(),
+        idempotency_key: "k-legacy-1".to_string(),
+        scope: scope.clone(),
+        branch: mirror_branch,
+        parent_revision: None,
+        parent_digest: None,
+        checkpoint: cp.clone(),
+        payload_digest: cp.payload_digest(),
+        lease_epoch: lease.epoch,
+        policy_epoch: 1,
+        referenced_blobs: vec![],
+        is_fork: false,
+        fork_parent_branch: None,
+        merged_branches: vec![],
+    };
+    store.commit(&auth_ctx, &req).expect("legacy commit");
+
+    // The step's receipt lives only in worker memory; the legacy head
+    // keeps the tip None, so /receipts must rehydrate and come back
+    // empty — the cold path is preserved for non-oplog heads.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-legacy/step",
+        Some("tok-ro"),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "legacy note",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rcpt = v["receipt_id"].as_str().expect("receipt_id").to_string();
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-legacy/receipts",
+        Some("tok-ro"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let receipts = v["receipts"].as_array().expect("receipts");
+    assert!(
+        !receipts
+            .iter()
+            .any(|r| r["receipt_id"].as_str() == Some(rcpt.as_str())),
+        "{v}"
+    );
+}
+
 #[tokio::test]
 async fn pre_screened_redaction_bounds_and_receipt_digest_parity() {
     let Some(_src) = engine_src() else {
