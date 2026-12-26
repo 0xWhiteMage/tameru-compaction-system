@@ -213,6 +213,9 @@ struct WorkerSlot {
     /// worker's in-memory store currently reflects, and the last auth
     /// triple minted into it (for `set_auth` diffing).
     session_tag: Option<SessionBinding>,
+    /// Secret-screen version the hello handshake advertised
+    /// (`None` = worker predates screen versioning).
+    screen_version: Option<u64>,
     stderr_tail: Arc<Mutex<String>>,
     temp_dir: PathBuf,
 }
@@ -296,6 +299,12 @@ pub struct CommittedOp {
     pub session_config: Value,
     /// Raw v4 request frame bytes (surrogate-safe — never decoded).
     pub frame: Vec<u8>,
+    /// Secret-screen version the writing worker applied to the frame's
+    /// redactable fields (`None` = written before screen versioning).
+    /// Replay re-screens stored frames, so an op whose screen differs
+    /// from the replaying worker's can never reproduce its recorded
+    /// digest — rehydration refuses it explicitly.
+    pub screen_version: Option<u64>,
 }
 
 /// Cheap durable-head binding for `call_scoped_session`: the op count
@@ -811,6 +820,26 @@ impl Pool {
                 }
                 ops
             };
+            // Replay frames are bound to the secret screen that wrote
+            // them: every frame is re-screened before the engine runs,
+            // so an op written under a different screen can never
+            // reproduce its recorded digest. Refuse up front with an
+            // explicit reason — sessions persisted before a screen
+            // change must be restarted, not silently diverge mid-log as
+            // `replay_diverged`. The check runs before any frame reaches
+            // the worker, so the slot goes back to the pool untouched:
+            // killing it would burn healthy capacity and record a
+            // poison strike for a payload it never saw. On the warm
+            // path the op log is not loaded and `committed` is empty —
+            // the binding already proved these ops replayed under this
+            // worker's screen, so the predicate can only fire when
+            // rehydration is needed.
+            if committed
+                .iter()
+                .any(|op| !replay_screen_compatible(op.screen_version, slot.screen_version))
+            {
+                return Err(PoolError::ProtocolViolation("replay_screen_version".into()));
+            }
             if !warm {
                 pool.rehydrate(
                     &mut slot,
@@ -898,18 +927,21 @@ impl Pool {
                 Ok(reply)
             }
             Err(e) => {
-                // The op-log load and the tip check run before the
-                // first byte reaches the worker, so exactly those
-                // failures leave it untouched: the slot returns to the
-                // pool and no poison strike is recorded — a transient
-                // store blip must not kill a healthy worker or refuse
-                // the caller's payload. Every later failure may have
-                // sent bytes, so it keeps kill_slot.
+                // The op-log load, the tip check and the screen-version
+                // gate all run before the first byte reaches the
+                // worker, so exactly those failures leave it untouched:
+                // the slot returns to the pool and no poison strike is
+                // recorded — a transient store blip or a session written
+                // under a different secret screen must not kill a
+                // healthy worker or refuse the caller's payload. Every
+                // later failure may have sent bytes, so it keeps
+                // kill_slot.
                 let pre_send = matches!(&e, PoolError::LogUnavailable)
                     || matches!(
                         &e,
                         PoolError::ProtocolViolation(m)
                             if m.as_str() == "oplog_tip_mismatch"
+                                || m.as_str() == "replay_screen_version"
                     );
                 if pre_send {
                     let mut st = self.state.lock().unwrap();
@@ -936,6 +968,9 @@ impl Pool {
         committed: &[CommittedOp],
         want_revision: Option<i64>,
     ) -> Result<(), PoolError> {
+        // The screen-compatibility gate runs in the caller before this
+        // slot is touched — reaching here means every committed op can
+        // reproduce its recorded digest under this worker's screen.
         let reset_reply = self
             .roundtrip_internal(
                 slot,
@@ -1445,6 +1480,7 @@ impl Pool {
             stdout: BufReader::new(stdout),
             job,
             session_tag: None,
+            screen_version: None,
             stderr_tail,
             temp_dir: temp,
         };
@@ -1497,6 +1533,9 @@ impl Pool {
                 tail_of(&slot)
             )));
         }
+        slot.screen_version = serde_json::from_slice::<Value>(&reply)
+            .ok()
+            .and_then(|v| v.get("screen_version").and_then(|x| x.as_u64()));
 
         {
             let mut st = self.state.lock().unwrap();
@@ -1820,6 +1859,16 @@ fn check_reply_envelope(
     Ok(())
 }
 
+/// Whether a durable op may replay under the worker's screen: the op's
+/// recorded screen must equal the version the worker advertised at
+/// hello. `None` means pre-versioning on that side — only equal
+/// versions (including both-legacy) are compatible. A mismatch is a
+/// hard incompatibility: replay re-screens the stored frame, so the
+/// recorded digest is unreachable and the session must be restarted.
+fn replay_screen_compatible(op_screen: Option<u64>, worker_screen: Option<u64>) -> bool {
+    op_screen == worker_screen
+}
+
 fn verify_identity(
     reply: &[u8],
     expected: &ExpectedIdentity,
@@ -1894,6 +1943,20 @@ mod tests {
             temp_root: dir,
             ..WorkerConfig::default()
         }
+    }
+
+    #[test]
+    fn replay_screen_version_gate() {
+        // Same screen on both sides replays; any mismatch — including a
+        // pre-versioning (`None`) op under a versioned worker, the
+        // upgrade path this PR introduces — is a hard incompatibility
+        // refused as `replay_screen_version` before any frame replays.
+        assert!(replay_screen_compatible(Some(1), Some(1)));
+        assert!(replay_screen_compatible(Some(2), Some(2)));
+        assert!(replay_screen_compatible(None, None));
+        assert!(!replay_screen_compatible(None, Some(1)));
+        assert!(!replay_screen_compatible(Some(1), None));
+        assert!(!replay_screen_compatible(Some(1), Some(2)));
     }
 
     #[test]
