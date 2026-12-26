@@ -114,19 +114,29 @@ impl Default for WorkerConfig {
 #[derive(Debug)]
 pub enum PoolError {
     Config(String),
-    BundleMismatch { expected: String, actual: String },
+    BundleMismatch {
+        expected: String,
+        actual: String,
+    },
     Handshake(String),
     SpawnFailed(String),
     AtCapacity,
     QueueFull,
     AcquireTimeout,
-    OversizeRequest { size: usize },
-    OversizeResponse { size: usize },
+    OversizeRequest {
+        size: usize,
+    },
+    OversizeResponse {
+        size: usize,
+    },
     InvalidRequest(&'static str),
     WorkerDied(String),
     WorkerTimeout,
     PoisonRefused,
     ProtocolViolation(String),
+    /// The durable op log could not be loaded — fail closed, the caller
+    /// maps it to a store-unavailable response.
+    LogUnavailable,
     Io(String),
 }
 
@@ -147,6 +157,7 @@ impl std::fmt::Display for PoolError {
             Self::WorkerTimeout => write!(f, "worker_timeout"),
             Self::PoisonRefused => write!(f, "poison_refused"),
             Self::ProtocolViolation(m) => write!(f, "protocol_violation:{m}"),
+            Self::LogUnavailable => write!(f, "log_unavailable"),
             Self::Io(m) => write!(f, "io:{m}"),
         }
     }
@@ -234,6 +245,9 @@ struct AuthTriple {
     /// switch budgets, so it rides `set_auth` like the rest of the
     /// triple instead of needing a per-op control message.
     budget_tokens: Option<u64>,
+    /// Operator-granted ingest ceiling this op was committed under —
+    /// replay re-runs each logged op under the ceiling it recorded.
+    ingest_authority: String,
 }
 
 /// Durable session identity for `call_scoped_session`: the worker-side
@@ -282,6 +296,24 @@ pub struct CommittedOp {
     pub session_config: Value,
     /// Raw v4 request frame bytes (surrogate-safe — never decoded).
     pub frame: Vec<u8>,
+}
+
+/// Cheap durable-head binding for `call_scoped_session`: the op count
+/// and last state digest the store head reflects, derived from the head
+/// checkpoint (`created_seq`/`state_digest`) plus the store-assigned
+/// head revision — everything the warm-binding check needs WITHOUT
+/// walking the op-log chain. A `None` tip (legacy/non-oplog head)
+/// always takes the full-load path; a confirmed-absent head arrives as
+/// `count == 0` with an empty digest and warm-binds an untouched
+/// worker.
+#[derive(Debug, Clone)]
+pub struct SessionTip {
+    /// Durable ops the head reflects (checkpoint `created_seq`).
+    pub count: usize,
+    /// Last op's recorded state digest (checkpoint `state_digest`).
+    pub state_digest: String,
+    /// Store-assigned head revision (CAS sequence).
+    pub revision: i64,
 }
 
 pub struct Pool {
@@ -645,19 +677,22 @@ impl Pool {
     /// independent binding. `identity` covers `(tenant, branch, session,
     /// policy)` — NOT the caller's principal — so same-scope principals
     /// share one worker-side `ContextSession`; auth is re-minted per
-    /// call via the internal `set_auth` op. `committed` is the durable
-    /// op log (oldest first) the service layer loaded from its store:
+    /// call via the internal `set_auth` op. `tip` is the cheap
+    /// head-checkpoint binding ({count, state_digest, revision});
+    /// `load` fetches the durable op log (oldest first) and runs ONLY
     /// when the acquired worker is not already bound to this exact
-    /// session AND hydrated to the log's head digest, the worker is
-    /// reset and every committed frame is replayed on the same checked-
-    /// out slot before `frame` runs.
+    /// session hydrated to the tip — a warm call never walks the chain.
+    /// A `None` tip (legacy/non-oplog head) always loads. Whatever the
+    /// loader returns MUST reproduce the tip's count and last digest or
+    /// the call fails closed.
     pub async fn call_scoped_session(
         self: &Arc<Self>,
         tenant: &str,
         identity: &SessionIdentity,
         frame: &[u8],
         session_config: &Value,
-        committed: &[CommittedOp],
+        tip: Option<&SessionTip>,
+        load: impl FnOnce() -> Result<Vec<CommittedOp>, String>,
     ) -> Result<Vec<u8>, PoolError> {
         let permit = self.try_acquire_admission()?;
         self.call_scoped_session_admitted(
@@ -665,7 +700,8 @@ impl Pool {
             identity,
             frame,
             session_config,
-            committed,
+            tip,
+            load,
             &permit,
         )
         .await
@@ -673,13 +709,15 @@ impl Pool {
 
     /// `call_scoped_session` for a caller already holding an admission
     /// permit — never double-acquires `max_inflight`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_scoped_session_admitted(
         self: &Arc<Self>,
         tenant: &str,
         identity: &SessionIdentity,
         frame: &[u8],
         session_config: &Value,
-        committed: &[CommittedOp],
+        tip: Option<&SessionTip>,
+        load: impl FnOnce() -> Result<Vec<CommittedOp>, String>,
         _permit: &OwnedSemaphorePermit,
     ) -> Result<Vec<u8>, PoolError> {
         if frame.len() + 1 > self.cfg.max_request_bytes {
@@ -701,9 +739,6 @@ impl Pool {
             None => None,
         };
         let id_span = validated.member("id").map(|m| m.value_span);
-        let want_hydrated = committed.last().map(|o| o.state_digest.clone());
-        let want_revision = committed.last().map(|o| o.revision);
-        let want_count = committed.len();
 
         // Poison refusal: this exact payload already killed workers twice.
         let digest = sha256_bytes(frame);
@@ -722,8 +757,9 @@ impl Pool {
         let pool = self.clone();
         let result = Box::pin(async {
             // Fast path: worker already bound to this session AND its
-            // in-memory store reflects the durable log head — the only
-            // work left is re-minting auth for this caller.
+            // in-memory store reflects the durable head tip — the only
+            // work left is re-minting auth for this caller. The op log
+            // is NOT read on this path: the tip IS the durable head.
             let bound = slot
                 .session_tag
                 .as_ref()
@@ -740,17 +776,62 @@ impl Pool {
                 .unwrap_or(0);
             // Count AND digest must match: a step shares its head digest
             // with the commit before it, so digest alone cannot prove
-            // every op (and its pinned evidence) was replayed.
-            if !(bound && hydrated_count == want_count && hydrated == want_hydrated) {
+            // every op (and its pinned evidence) was replayed. A missing
+            // tip (legacy/non-oplog head) can never fast-path. An empty
+            // head (count 0) has no last-op digest — the worker's empty
+            // binding carries `None`, which is its match.
+            let warm = tip.is_some_and(|t| {
+                bound
+                    && hydrated_count == t.count
+                    && if t.count == 0 {
+                        hydrated.is_none()
+                    } else {
+                        hydrated.as_deref() == Some(t.state_digest.as_str())
+                    }
+            });
+            let committed: Vec<CommittedOp> = if warm {
+                Vec::new()
+            } else {
+                let ops = load().map_err(|e| {
+                    tracing::debug!(error = %e, "session_oplog_load_failed");
+                    PoolError::LogUnavailable
+                })?;
+                if let Some(t) = tip {
+                    // The head checkpoint is authoritative: the loaded
+                    // log MUST reproduce its op count and last digest —
+                    // anything else is a corrupt or divergent log, so
+                    // fail closed rather than rehydrate an unknown head.
+                    let tip_ok = ops.len() == t.count
+                        && (t.count == 0
+                            || ops.last().map(|o| o.state_digest.as_str())
+                                == Some(t.state_digest.as_str()));
+                    if !tip_ok {
+                        return Err(PoolError::ProtocolViolation("oplog_tip_mismatch".into()));
+                    }
+                }
+                ops
+            };
+            if !warm {
                 pool.rehydrate(
                     &mut slot,
                     identity,
                     session_config,
-                    committed,
-                    want_revision,
+                    &committed,
+                    committed.last().map(|o| o.revision),
                 )
                 .await?;
             }
+            // The durable head digest a non-committing step records:
+            // the tip's on the warm path (the log was never loaded),
+            // else the loaded log's last op — identical by the tip
+            // check, and the only source on legacy heads. A
+            // confirmed-absent head (count 0) carries an empty digest:
+            // filter it so a persistable step still stamps the genesis
+            // fallback rather than "".
+            let want_hydrated = tip
+                .map(|t| t.state_digest.clone())
+                .filter(|d| !d.is_empty())
+                .or_else(|| committed.last().map(|o| o.state_digest.clone()));
             // Re-mint auth when the caller's triple differs from what the
             // worker last ran under (different principal, rights or epoch
             // on the same session).
@@ -817,7 +898,26 @@ impl Pool {
                 Ok(reply)
             }
             Err(e) => {
-                self.kill_slot(slot, &digest).await;
+                // The op-log load and the tip check run before the
+                // first byte reaches the worker, so exactly those
+                // failures leave it untouched: the slot returns to the
+                // pool and no poison strike is recorded — a transient
+                // store blip must not kill a healthy worker or refuse
+                // the caller's payload. Every later failure may have
+                // sent bytes, so it keeps kill_slot.
+                let pre_send = matches!(&e, PoolError::LogUnavailable)
+                    || matches!(
+                        &e,
+                        PoolError::ProtocolViolation(m)
+                            if m.as_str() == "oplog_tip_mismatch"
+                    );
+                if pre_send {
+                    let mut st = self.state.lock().unwrap();
+                    st.workers.push(slot);
+                    self.free_notify.notify_one();
+                } else {
+                    self.kill_slot(slot, &digest).await;
+                }
                 Err(e)
             }
         }
@@ -972,6 +1072,7 @@ impl Pool {
             "branch": auth.branch,
             "tenant": auth.tenant,
             "budget_tokens": auth.budget_tokens,
+            "ingest_authority": auth.ingest_authority,
         })
         .to_string()
         .into_bytes()
@@ -1578,6 +1679,17 @@ fn auth_triple(config: &Value) -> Option<AuthTriple> {
             .get("policy")
             .and_then(|p| p.get("budget_tokens"))
             .and_then(Value::as_u64),
+        // Log entries written before the ceiling existed carry no field
+        // — they replay under the observation ceiling, the only ceiling
+        // those commits could have run under. A present-but-unknown
+        // value is malformed durable data: fail closed.
+        ingest_authority: match config.get("ingest_authority") {
+            None => "observation".to_string(),
+            Some(v) => v
+                .as_str()
+                .filter(|s| matches!(*s, "observation" | "assistant" | "user"))
+                .map(str::to_string)?,
+        },
     })
 }
 

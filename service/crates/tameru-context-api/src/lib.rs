@@ -55,7 +55,7 @@ use tameru_wire::{
     exceeds_json_depth, member_bytes, scan_object, sha256_bytes, validate_frame,
     MAX_V4_FRAME_BYTES, MAX_V4_JSON_DEPTH,
 };
-use tameru_workers::{CommittedOp, OpKind, Pool, PoolError, SessionIdentity};
+use tameru_workers::{CommittedOp, OpKind, Pool, PoolError, SessionIdentity, SessionTip};
 
 /// Session-op → v4 wire op. The request body is passed through as the
 /// v4 params object (closed-schema fields enforced by `validate_frame`).
@@ -335,13 +335,15 @@ async fn session_op(
             .clone()
     };
     let _guard = session_lock.lock().await;
-    // Durable op log: committed frames for rehydration + this commit's
-    // parentage. A store read failure fails closed — replaying an
-    // unknown head would silently diverge the session.
-    let log = match load_session_log(&st, &principal, &session) {
-        Ok(l) => l,
+    // Durable head: parentage + the pool's warm-binding tip, WITHOUT
+    // walking the op-log chain — the pool invokes the loader only when
+    // the acquired worker is not already bound to this head, so a warm
+    // call costs O(1) store reads. A store read failure fails closed —
+    // replaying an unknown head would silently diverge the session.
+    let head = match load_session_head(&st, &principal, &session) {
+        Ok(h) => h,
         Err(e) => {
-            tracing::debug!(error = %e, "session_log_load_failed");
+            tracing::debug!(error = %e, "session_head_load_failed");
             return err(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable");
         }
     };
@@ -352,7 +354,8 @@ async fn session_op(
             &identity,
             &frame_bytes,
             &config,
-            &log.entries,
+            head.tip.as_ref(),
+            || load_session_ops(&st, &principal, &session, &head),
             &admission,
         )
         .await
@@ -383,7 +386,7 @@ async fn session_op(
                 &reply_json,
                 replay_frame.as_deref(),
                 &config,
-                &log,
+                &head,
             ) {
                 return err(status, code);
             }
@@ -419,6 +422,9 @@ fn session_config(st: &ApiState, p: &Principal, session: &str) -> Value {
         "principal": p.name,
         "rights": p.rights.iter().collect::<Vec<_>>(),
         "epoch": p.epoch,
+        // Operator-granted ingest ceiling — the worker screens every
+        // wire ingest under it (a wire role can only lower it further).
+        "ingest_authority": p.ingest_authority,
         "handle_key_hex": handle_key_hex,
         "policy": {
             "strategy": st.defaults.strategy,
@@ -476,6 +482,7 @@ fn pool_error_response(e: &PoolError) -> Response {
         AcquireTimeout => (StatusCode::SERVICE_UNAVAILABLE, "acquire_timeout"),
         WorkerTimeout | WorkerDied(_) => (StatusCode::BAD_GATEWAY, "worker_failed"),
         ProtocolViolation(_) => (StatusCode::BAD_GATEWAY, "protocol_violation"),
+        LogUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"),
         Handshake(_) | SpawnFailed(_) | BundleMismatch { .. } | Config(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable")
         }
@@ -501,28 +508,50 @@ pub fn mirror_branch_name(branch: &str, session: &str) -> String {
     format!("svc-{}-{}-{}", prefix(branch), prefix(session), suffix)
 }
 
-/// The durable per-session op log as loaded from the CAS head.
-struct SessionLog {
-    /// Durable ops, oldest first — replayed to rehydrate.
-    entries: Vec<CommittedOp>,
-    /// Content address of the head op-log node (or legacy manifest) —
-    /// the next `svc-oplog/3` node links `prev` to it.
+/// Cheap durable-head view of a session mirror: the parentage fields
+/// the next commit needs plus the pool's warm-binding tip. Deliberately
+/// does NOT walk the op-log chain — `tip` is `Some` only for a
+/// well-formed `oplog:` head, and the pool loads the chain lazily only
+/// when the acquired worker is not already bound to that head.
+struct SessionHead {
+    /// Content address of the head op-log node — the next `svc-oplog/3`
+    /// node links `prev` to it.
     head_node_ref: Option<String>,
     /// Current mirror head checkpoint id (parent link for the next commit).
     head_checkpoint_id: Option<String>,
     /// Store-assigned head revision + state digest (CAS parent tuple).
     head_revision: Option<i64>,
     head_digest: Option<String>,
+    /// Warm-binding tip derived from the head checkpoint
+    /// (`created_seq`/`state_digest`/head revision) — `Some(count 0)`
+    /// for a confirmed-absent head, `None` for legacy/non-oplog heads,
+    /// which always take the full-load path.
+    tip: Option<SessionTip>,
+    /// Durable ops the head reflects (checkpoint `created_seq`).
+    op_count: usize,
 }
 
-impl SessionLog {
+/// Tip for a confirmed-absent head — zero durable ops, empty digest.
+/// The pool's warm check accepts `count == 0` against an untouched
+/// worker binding, so in-memory session state (step receipts) survives
+/// until the first durable commit lands.
+fn absent_tip() -> SessionTip {
+    SessionTip {
+        count: 0,
+        state_digest: String::new(),
+        revision: 0,
+    }
+}
+
+impl SessionHead {
     fn empty() -> Self {
         Self {
-            entries: Vec::new(),
             head_node_ref: None,
             head_checkpoint_id: None,
             head_revision: None,
             head_digest: None,
+            tip: None,
+            op_count: 0,
         }
     }
 }
@@ -553,18 +582,29 @@ fn mirror_scope(p: &Principal, mirror_branch: &str, session: &str) -> ScopeKey {
     }
 }
 
-/// Load the session's durable op log: mirror head → `oplog:` checkpoint
-/// → content-addressed manifest blob → per-op frame blobs. Returns
-/// `Err` on any store/parse failure — callers fail closed rather than
-/// rehydrate an unknown head. A scope that does not exist yet yields
-/// an empty log WITHOUT allocating the scope row.
-fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<SessionLog, String> {
+/// Load the session's durable head WITHOUT walking the op-log chain:
+/// mirror head checkpoint + store-assigned revision only. For a
+/// well-formed `oplog:` head the checkpoint's `created_seq`/
+/// `state_digest` ARE the durable op count and last digest, so the pool
+/// can verify a warm worker against `tip` without reading a single
+/// node; the chain itself loads lazily via `load_session_ops`. Returns
+/// `Err` on any store failure — callers fail closed rather than
+/// rehydrate an unknown head. A confirmed-absent head (scope missing,
+/// or no head on the mirror branch) yields a `count == 0` tip WITHOUT
+/// allocating the scope row, so the pool warm-binds the empty session
+/// instead of rehydrating away in-memory state like step receipts.
+fn load_session_head(st: &ApiState, p: &Principal, session: &str) -> Result<SessionHead, String> {
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
     match st.store.scope_exists(&scope) {
         Ok(true) => {}
-        Ok(false) => return Ok(SessionLog::empty()),
+        Ok(false) => {
+            return Ok(SessionHead {
+                tip: Some(absent_tip()),
+                ..SessionHead::empty()
+            })
+        }
         Err(e) => return Err(e.to_string()),
     }
     let heads = st.store.heads(&auth, &scope).map_err(|e| e.to_string())?;
@@ -577,29 +617,58 @@ fn load_session_log(st: &ApiState, p: &Principal, session: &str) -> Result<Sessi
         .get(&mirror_branch)
         .map(|(r, d)| (Some(*r), Some(d.clone())))
         .unwrap_or((None, None));
-    let mut entries = Vec::new();
-    let mut head_node_ref = None;
+    let mut head = SessionHead {
+        head_checkpoint_id: head_cp.as_ref().map(|c| c.checkpoint_id.clone()),
+        head_revision,
+        head_digest,
+        ..SessionHead::empty()
+    };
+    // A scope with no head on the mirror branch is the same
+    // confirmed-absent case as a missing scope.
+    if head_cp.is_none() {
+        head.tip = Some(absent_tip());
+    }
     if let Some(cp) = &head_cp {
         if let Some(rest) = cp.checkpoint_id.strip_prefix("oplog:") {
             // checkpoint_id = "oplog:<ref_id>:s<seq>"; ref_id is the
             // 64-hex content address before the last ':'.
             let ref_id = rest.rsplit(':').nth(1).unwrap_or("");
             if is_hex64(ref_id) {
-                entries = load_oplog_chain(st, &auth, ref_id)?;
-                head_node_ref = Some(ref_id.to_string());
+                head.head_node_ref = Some(ref_id.to_string());
+                let count = cp.created_seq.max(0) as usize;
+                head.op_count = count;
+                head.tip = Some(SessionTip {
+                    count,
+                    state_digest: cp.state_digest.clone(),
+                    revision: head_revision.unwrap_or(0),
+                });
             }
         }
         // A head without an `oplog:` checkpoint (pre-oplog lineage or a
-        // foreign commit) yields an empty log — the next commit writes
-        // the first node and the lineage self-heals.
+        // foreign commit) yields no tip — the caller always takes the
+        // full-load path, finds an empty log, and the next commit
+        // writes the first node so the lineage self-heals.
     }
-    Ok(SessionLog {
-        entries,
-        head_node_ref,
-        head_checkpoint_id: head_cp.map(|c| c.checkpoint_id),
-        head_revision,
-        head_digest,
-    })
+    Ok(head)
+}
+
+/// Walk the durable op chain for a head loaded by `load_session_head` —
+/// invoked by the pool ONLY when the warm binding does not match the
+/// tip. A head without an `oplog:` node ref yields an empty log
+/// (legacy/foreign lineage self-heals on the next commit). `Err` on
+/// any store/parse failure — the pool fails closed.
+fn load_session_ops(
+    st: &ApiState,
+    p: &Principal,
+    session: &str,
+    head: &SessionHead,
+) -> Result<Vec<CommittedOp>, String> {
+    let Some(head_ref) = head.head_node_ref.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mirror_branch = mirror_branch_name(&p.branch, session);
+    let auth = mirror_auth_context(p, &mirror_branch);
+    load_oplog_chain(st, &auth, head_ref)
 }
 
 /// Walk the `svc-oplog/3` linked-node chain from the head ref back to
@@ -730,7 +799,7 @@ fn persist_session_op(
     reply: &Value,
     replay_frame: Option<&str>,
     config: &Value,
-    log: &SessionLog,
+    head: &SessionHead,
 ) -> Result<(), (StatusCode, &'static str)> {
     let ok = reply.get("ok").and_then(|x| x.as_bool()) == Some(true);
     let committed = reply.get("committed").and_then(|x| x.as_bool()) == Some(true);
@@ -757,8 +826,10 @@ fn persist_session_op(
         }
         (
             OpKind::Step,
-            log.head_revision.unwrap_or(0),
-            log.head_digest.clone().unwrap_or_else(|| sha256_bytes(b"")),
+            head.head_revision.unwrap_or(0),
+            head.head_digest
+                .clone()
+                .unwrap_or_else(|| sha256_bytes(b"")),
         )
     } else {
         return Ok(());
@@ -779,7 +850,7 @@ fn persist_session_op(
     let mirror_branch = mirror_branch_name(&p.branch, session);
     let auth = mirror_auth_context(p, &mirror_branch);
     let scope = mirror_scope(p, &mirror_branch, session);
-    let seq = (log.entries.len() + 1) as i64;
+    let seq = (head.op_count + 1) as i64;
 
     // Key material never enters the durable log.
     let mut stored_config = config.clone();
@@ -810,7 +881,7 @@ fn persist_session_op(
     //    previous head — the only per-op metadata ever written.
     let node_value = json!({
         "schema": "svc-oplog/3",
-        "prev": log.head_node_ref,
+        "prev": head.head_node_ref,
         "entry": {
             "seq": seq,
             "kind": if kind == OpKind::Commit { "commit" } else { "step" },
@@ -852,7 +923,7 @@ fn persist_session_op(
         state_digest: state_digest.clone(),
         created_seq: seq,
         record_count: 0,
-        parent: log.head_checkpoint_id.clone(),
+        parent: head.head_checkpoint_id.clone(),
         authority_floor: None,
     };
     let payload_digest = checkpoint.payload_digest();
@@ -871,8 +942,8 @@ fn persist_session_op(
             idempotency_key: idempotency_key.chars().take(256).collect(),
             scope: scope.clone(),
             branch: mirror_branch.clone(),
-            parent_revision: log.head_revision,
-            parent_digest: log.head_digest.clone(),
+            parent_revision: head.head_revision,
+            parent_digest: head.head_digest.clone(),
             checkpoint: checkpoint.clone(),
             payload_digest: payload_digest.clone(),
             lease_epoch,

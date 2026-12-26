@@ -1,0 +1,767 @@
+{
+  "schema": "tameru-comparison/2",
+  "tameru_version": "1.10.0",
+  "run_at_utc": "2026-12-26T13:35:15.374064+00:00",
+  "source_commit": "9c596bf55f490dd95cd4d182ec97904e64f5bcbd",
+  "runner_sha256": "a229bf8fe4a599159f7180a779ed7633ee58c372ac198417d42ab9de991f5688",
+  "corpus_sha256": "46c2c8bc9fe5795e363af54e673fd93712cc959457fc871c870c39df4c2d09d4",
+  "protocol": {
+    "common_cases": [
+      "lexical_distractor",
+      "multi_hop_chain",
+      "current_value",
+      "negation_override",
+      "no_marker_keeps_both",
+      "evidence_chain_holdout",
+      "git_log",
+      "npm_log",
+      "jp_musubi",
+      "zh_needle",
+      "ar_needle",
+      "travis_yaml",
+      "excluded_sample",
+      "grep_saturated_command",
+      "pytest_captured_blank_lines",
+      "numbered_source"
+    ],
+    "warmups_per_case": 1,
+    "timed_runs_per_case": 3,
+    "timing": "median wall time of complete calls; imports/model load and warmup excluded",
+    "savings": "arithmetic mean character savings per common answer case",
+    "tameru": {
+      "ccr": false,
+      "citations": true,
+      "strategy": "extract"
+    },
+    "lcc": {
+      "marker": false,
+      "max_workers": 1,
+      "other_options": "defaults"
+    },
+    "headroom": "Rust TextCrusher defaults; full Headroom router not tested",
+    "tfidf": "ASCII paragraph retrieval, first paragraph retained; full scoring timed",
+    "laya": {
+      "model": "convaiinnovations/laya-multilingual",
+      "revision": null,
+      "device": "cpu"
+    },
+    "retention": "worst required/forbidden string result across warmup and all timed outputs"
+  },
+  "environment": {
+    "python": "3.13.17",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "cpu_count": 16,
+    "packages": {
+      "pip": "26.2.2",
+      "tameru-compaction-system": "1.10.0"
+    },
+    "thread_settings": {
+      "OMP_NUM_THREADS": null,
+      "MKL_NUM_THREADS": null,
+      "RAYON_NUM_THREADS": null
+    }
+  },
+  "source_pins": {
+    "lcc": null,
+    "laya": null
+  },
+  "cases": [
+    {
+      "name": "lexical_distractor",
+      "input_chars": 5443,
+      "input_sha256": "979be043d647c95e37f0e22f3f78f38b9a5d9457ac296cebebc153063dfbb33c",
+      "query": "What is the backup host for the lunar warehouse?",
+      "gold": [
+        "DB-77-Z"
+      ],
+      "forbid": [
+        "glossary"
+      ],
+      "scope": "answer"
+    },
+    {
+      "name": "multi_hop_chain",
+      "input_chars": 5342,
+      "input_sha256": "0baa94e00523c72048ae1e6d27912f9179581b12c38752adea0da89c53114958",
+      "query": "Which database endpoint does Project Orion use?",
+      "gold": [
+        "DB-EU-7"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "current_value",
+      "input_chars": 1867,
+      "input_sha256": "5bd67f88499399a0a26cc10e0c5384c9a358604614846fd931117b0ddd68abeb",
+      "query": "What is the current payment timeout?",
+      "gold": [
+        "5 seconds"
+      ],
+      "forbid": [
+        "config: payment timeout is 30 seconds"
+      ],
+      "scope": "answer"
+    },
+    {
+      "name": "negation_override",
+      "input_chars": 1833,
+      "input_sha256": "4b9b34dbdd72acca9a952e288bcb3e6305a2c3e26abecf2d94bfd8a6546dbf08",
+      "query": "Is feature Falcon enabled now?",
+      "gold": [
+        "not enabled"
+      ],
+      "forbid": [
+        "runbook: feature Falcon is enabled"
+      ],
+      "scope": "answer"
+    },
+    {
+      "name": "no_marker_keeps_both",
+      "input_chars": 1842,
+      "input_sha256": "6aa273d37264a59670862a352edc643f4ec67540304b60e1dd5d7c4d5cbe2a9c",
+      "query": "What is the payment timeout?",
+      "gold": [
+        "30 seconds"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "evidence_chain_holdout",
+      "input_chars": 7128,
+      "input_sha256": "d44a10e2266d1ad6250a36356058d26dd5cd6114bb7b3aa08dae0d2d3f3fbb7b",
+      "query": "What checksum belongs to the current release alias?",
+      "gold": [
+        "SHA-ABC-991",
+        "RLS-884",
+        "Bluebird"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "git_log",
+      "input_chars": 8036,
+      "input_sha256": "817e959dea8f353bd5fcb0889a837fbebec39d0412cc10158e8333c3c79d44da",
+      "query": "which commit stopped deleted profiles coming back?",
+      "gold": [
+        "2038d4034d"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "npm_log",
+      "input_chars": 4593,
+      "input_sha256": "ebf29345f7950298b917e7fe669b862e425ddf6bc31133d65467c7905f157fb0",
+      "query": "which playwright version did npm exec request?",
+      "gold": [
+        "playwright@1.55.0"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "jp_musubi",
+      "input_chars": 8023,
+      "input_sha256": "aba86061f3b7dcb0bc540014c2aad920612641ad204aa18b007c2d123324b817",
+      "query": "Ideogram 4のDiTは何層ですか？",
+      "gold": [
+        "34層"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "zh_needle",
+      "input_chars": 561,
+      "input_sha256": "40278cd512ecc41ecdeda96dc9d426b816dd766b68c40879bcc7403bfb25fedd",
+      "query": "月面仓库的备份主机是哪一台？",
+      "gold": [
+        "DB-ZH-42"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "ar_needle",
+      "input_chars": 1139,
+      "input_sha256": "475f8378dbe4adafaf10d07665a9413c0cd021f28a733d898588b363e575b8f6",
+      "query": "ما هو مضيف النسخ الاحتياطي؟",
+      "gold": [
+        "DB-AR-77"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "travis_yaml",
+      "input_chars": 2691,
+      "input_sha256": "97c242b971c8f596bd269cd6a5d027902ba894aba6b53f80b2dde7cc228eff96",
+      "query": "what apt distro and compiler language is this travis job on?",
+      "gold": [
+        "dist: xenial",
+        "language: c"
+      ],
+      "forbid": [
+        "libenchant-dev"
+      ],
+      "scope": "answer"
+    },
+    {
+      "name": "large_doc_perf",
+      "input_chars": 502279,
+      "input_sha256": "9982fa972f49650df24c287a87f5513610aeffc648f460c5f9cb69f2be2f45b6",
+      "query": "which region completed stage 3?",
+      "gold": [],
+      "forbid": [],
+      "scope": "robustness"
+    },
+    {
+      "name": "empty_query_failopen",
+      "input_chars": 61832,
+      "input_sha256": "296cf42815e68e100ead3e88fbe118fca504c62f5d38dceab2492d1cf5a3161a",
+      "query": "",
+      "gold": [],
+      "forbid": [],
+      "scope": "robustness"
+    },
+    {
+      "name": "excluded_sample",
+      "input_chars": 1872,
+      "input_sha256": "c0c7288132b7eb0d9236770ceef5f9b1380c43a68c648b693894f1ca3895b89b",
+      "query": "what is the database host? use operational config only",
+      "gold": [
+        "DB-PROD-11"
+      ],
+      "forbid": [
+        "EXCLUDED-HOST"
+      ],
+      "scope": "answer"
+    },
+    {
+      "name": "grep_saturated_command",
+      "input_chars": 8342,
+      "input_sha256": "e32584c4b89dd89eb802dad2be39eba91d5950d066efb0487b94e417436ba99d",
+      "query": "rg -n InsufficientStock; where is InsufficientStock defined?",
+      "gold": [
+        "class InsufficientStock(RuntimeError):"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "pytest_captured_blank_lines",
+      "input_chars": 5070,
+      "input_sha256": "fc0b7447effb8984e219bc4c43a6781c68be73765ca002f655fec1e8d85b4171",
+      "query": "Why did test_order fail?",
+      "gold": [
+        "assert 'pending' == 'paid'",
+        "DB-PAY-17",
+        "WARNING app.order retry budget exhausted",
+        "FAILED tests/test_orders.py::test_order"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    },
+    {
+      "name": "numbered_source",
+      "input_chars": 16580,
+      "input_sha256": "4e4a1ed9d2556009465f45e7d9db11074458e3a2ed2c59c711420ec138f25df6",
+      "query": "what does handler_60 do?",
+      "gold": [
+        "def handler_60(request, context=None):",
+        "value = request.get('key_60', 60), context",
+        "return value[0] + 60",
+        "handler_60-done"
+      ],
+      "forbid": [],
+      "scope": "answer"
+    }
+  ],
+  "arms": {
+    "tameru": {
+      "status": "complete",
+      "results": {
+        "lexical_distractor": {
+          "status": "measured",
+          "output_chars": 175,
+          "output_sha256": "8d1bfa27ef72eebb1d2c8272ee0f33231151ba004b3f75e53703c4bb592df84f",
+          "savings_pct": 96.7849,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 10.5904,
+          "latency_samples_ms": [
+            10.5904,
+            10.2881,
+            10.8807
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "8d1bfa27ef72eebb1d2c8272ee0f33231151ba004b3f75e53703c4bb592df84f",
+            "8d1bfa27ef72eebb1d2c8272ee0f33231151ba004b3f75e53703c4bb592df84f",
+            "8d1bfa27ef72eebb1d2c8272ee0f33231151ba004b3f75e53703c4bb592df84f",
+            "8d1bfa27ef72eebb1d2c8272ee0f33231151ba004b3f75e53703c4bb592df84f"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "multi_hop_chain": {
+          "status": "measured",
+          "output_chars": 266,
+          "output_sha256": "b41992ac3d31acc0d0cc1a238c53a5bd92eefc7ca0269f3b3c7af487bf42ec49",
+          "savings_pct": 95.0206,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 4.9348,
+          "latency_samples_ms": [
+            4.9348,
+            4.9177,
+            5.1212
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "b41992ac3d31acc0d0cc1a238c53a5bd92eefc7ca0269f3b3c7af487bf42ec49",
+            "b41992ac3d31acc0d0cc1a238c53a5bd92eefc7ca0269f3b3c7af487bf42ec49",
+            "b41992ac3d31acc0d0cc1a238c53a5bd92eefc7ca0269f3b3c7af487bf42ec49",
+            "b41992ac3d31acc0d0cc1a238c53a5bd92eefc7ca0269f3b3c7af487bf42ec49"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "current_value": {
+          "status": "measured",
+          "output_chars": 166,
+          "output_sha256": "18e8db6145412403cb8877b5a57cd72c95ef54a051f5f37ed4349c98f4218714",
+          "savings_pct": 91.1087,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 6.1446,
+          "latency_samples_ms": [
+            6.3531,
+            6.1446,
+            5.9075
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "18e8db6145412403cb8877b5a57cd72c95ef54a051f5f37ed4349c98f4218714",
+            "18e8db6145412403cb8877b5a57cd72c95ef54a051f5f37ed4349c98f4218714",
+            "18e8db6145412403cb8877b5a57cd72c95ef54a051f5f37ed4349c98f4218714",
+            "18e8db6145412403cb8877b5a57cd72c95ef54a051f5f37ed4349c98f4218714"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "negation_override": {
+          "status": "measured",
+          "output_chars": 138,
+          "output_sha256": "d61d56863e6ed2c9e819ebb320b9d6977288c037f823baef697a1b6626c3bc97",
+          "savings_pct": 92.4714,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 6.0886,
+          "latency_samples_ms": [
+            5.9572,
+            6.413,
+            6.0886
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "d61d56863e6ed2c9e819ebb320b9d6977288c037f823baef697a1b6626c3bc97",
+            "d61d56863e6ed2c9e819ebb320b9d6977288c037f823baef697a1b6626c3bc97",
+            "d61d56863e6ed2c9e819ebb320b9d6977288c037f823baef697a1b6626c3bc97",
+            "d61d56863e6ed2c9e819ebb320b9d6977288c037f823baef697a1b6626c3bc97"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "no_marker_keeps_both": {
+          "status": "measured",
+          "output_chars": 195,
+          "output_sha256": "1945f77aeee84c4a0357aa43076785bf5571f096201c1ffd2e603039d2915019",
+          "savings_pct": 89.4137,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 4.0977,
+          "latency_samples_ms": [
+            4.9356,
+            4.0977,
+            4.0811
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "1945f77aeee84c4a0357aa43076785bf5571f096201c1ffd2e603039d2915019",
+            "1945f77aeee84c4a0357aa43076785bf5571f096201c1ffd2e603039d2915019",
+            "1945f77aeee84c4a0357aa43076785bf5571f096201c1ffd2e603039d2915019",
+            "1945f77aeee84c4a0357aa43076785bf5571f096201c1ffd2e603039d2915019"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "evidence_chain_holdout": {
+          "status": "measured",
+          "output_chars": 295,
+          "output_sha256": "68470e50d54298557b619dd257d1f872219b9785fbacb8d5f238cda1bb326d19",
+          "savings_pct": 95.8614,
+          "gold_kept": 3,
+          "gold_total": 3,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 5.3015,
+          "latency_samples_ms": [
+            5.3015,
+            5.1034,
+            5.5539
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "68470e50d54298557b619dd257d1f872219b9785fbacb8d5f238cda1bb326d19",
+            "68470e50d54298557b619dd257d1f872219b9785fbacb8d5f238cda1bb326d19",
+            "68470e50d54298557b619dd257d1f872219b9785fbacb8d5f238cda1bb326d19",
+            "68470e50d54298557b619dd257d1f872219b9785fbacb8d5f238cda1bb326d19"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "git_log": {
+          "status": "measured",
+          "output_chars": 1017,
+          "output_sha256": "b6990d987294f358439f913852d445e5614948ef756917a50eebcd89241a99a6",
+          "savings_pct": 87.3444,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 19.6043,
+          "latency_samples_ms": [
+            19.695,
+            19.43,
+            19.6043
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "b6990d987294f358439f913852d445e5614948ef756917a50eebcd89241a99a6",
+            "b6990d987294f358439f913852d445e5614948ef756917a50eebcd89241a99a6",
+            "b6990d987294f358439f913852d445e5614948ef756917a50eebcd89241a99a6",
+            "b6990d987294f358439f913852d445e5614948ef756917a50eebcd89241a99a6"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "npm_log": {
+          "status": "measured",
+          "output_chars": 3302,
+          "output_sha256": "f6e8bc403015f0e12c6b50d050df1c22b6fcda2a17f95bb678fe9c3f24aa90bc",
+          "savings_pct": 28.108,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 8.6147,
+          "latency_samples_ms": [
+            8.6147,
+            8.5093,
+            9.0473
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "f6e8bc403015f0e12c6b50d050df1c22b6fcda2a17f95bb678fe9c3f24aa90bc",
+            "f6e8bc403015f0e12c6b50d050df1c22b6fcda2a17f95bb678fe9c3f24aa90bc",
+            "f6e8bc403015f0e12c6b50d050df1c22b6fcda2a17f95bb678fe9c3f24aa90bc",
+            "f6e8bc403015f0e12c6b50d050df1c22b6fcda2a17f95bb678fe9c3f24aa90bc"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "jp_musubi": {
+          "status": "measured",
+          "output_chars": 5682,
+          "output_sha256": "52e2abd1e2e4097fcf02e3d8c1a0034c18b587a381a24e99bcf55aa95290267d",
+          "savings_pct": 29.1786,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 27.1457,
+          "latency_samples_ms": [
+            26.9339,
+            27.1457,
+            27.4674
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "52e2abd1e2e4097fcf02e3d8c1a0034c18b587a381a24e99bcf55aa95290267d",
+            "52e2abd1e2e4097fcf02e3d8c1a0034c18b587a381a24e99bcf55aa95290267d",
+            "52e2abd1e2e4097fcf02e3d8c1a0034c18b587a381a24e99bcf55aa95290267d",
+            "52e2abd1e2e4097fcf02e3d8c1a0034c18b587a381a24e99bcf55aa95290267d"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "zh_needle": {
+          "status": "measured",
+          "output_chars": 60,
+          "output_sha256": "045d8ba8ae00e952d267baae2bf05e0f311906feda060086c47040ef91389e07",
+          "savings_pct": 89.3048,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 6.2103,
+          "latency_samples_ms": [
+            6.2103,
+            6.7206,
+            6.1203
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "045d8ba8ae00e952d267baae2bf05e0f311906feda060086c47040ef91389e07",
+            "045d8ba8ae00e952d267baae2bf05e0f311906feda060086c47040ef91389e07",
+            "045d8ba8ae00e952d267baae2bf05e0f311906feda060086c47040ef91389e07",
+            "045d8ba8ae00e952d267baae2bf05e0f311906feda060086c47040ef91389e07"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "ar_needle": {
+          "status": "measured",
+          "output_chars": 125,
+          "output_sha256": "151e2287c9bb76477ee7a1bda886431b391cc2b7ae51d8038b830df6ccbae20e",
+          "savings_pct": 89.0255,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 8.5088,
+          "latency_samples_ms": [
+            8.4938,
+            9.4145,
+            8.5088
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "151e2287c9bb76477ee7a1bda886431b391cc2b7ae51d8038b830df6ccbae20e",
+            "151e2287c9bb76477ee7a1bda886431b391cc2b7ae51d8038b830df6ccbae20e",
+            "151e2287c9bb76477ee7a1bda886431b391cc2b7ae51d8038b830df6ccbae20e",
+            "151e2287c9bb76477ee7a1bda886431b391cc2b7ae51d8038b830df6ccbae20e"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "travis_yaml": {
+          "status": "measured",
+          "output_chars": 1395,
+          "output_sha256": "7f8b5a278fde0170cc41eaccb96c14fbfd5fd8be07a5e505624517f9ba159069",
+          "savings_pct": 48.1605,
+          "gold_kept": 2,
+          "gold_total": 2,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 17.2902,
+          "latency_samples_ms": [
+            17.2902,
+            18.1833,
+            17.1295
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "7f8b5a278fde0170cc41eaccb96c14fbfd5fd8be07a5e505624517f9ba159069",
+            "7f8b5a278fde0170cc41eaccb96c14fbfd5fd8be07a5e505624517f9ba159069",
+            "7f8b5a278fde0170cc41eaccb96c14fbfd5fd8be07a5e505624517f9ba159069",
+            "7f8b5a278fde0170cc41eaccb96c14fbfd5fd8be07a5e505624517f9ba159069"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "large_doc_perf": {
+          "status": "skipped",
+          "reason": "robustness/performance covered separately by release battery"
+        },
+        "empty_query_failopen": {
+          "status": "skipped",
+          "reason": "robustness/performance covered separately by release battery"
+        },
+        "excluded_sample": {
+          "status": "measured",
+          "output_chars": 232,
+          "output_sha256": "4cfaea577a5800a7ecd1beaf205c2df5f6a89740e0929f4eb724d9dafa27ba98",
+          "savings_pct": 87.6068,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 5.7925,
+          "latency_samples_ms": [
+            5.7925,
+            6.0588,
+            5.6125
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "4cfaea577a5800a7ecd1beaf205c2df5f6a89740e0929f4eb724d9dafa27ba98",
+            "4cfaea577a5800a7ecd1beaf205c2df5f6a89740e0929f4eb724d9dafa27ba98",
+            "4cfaea577a5800a7ecd1beaf205c2df5f6a89740e0929f4eb724d9dafa27ba98",
+            "4cfaea577a5800a7ecd1beaf205c2df5f6a89740e0929f4eb724d9dafa27ba98"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "grep_saturated_command": {
+          "status": "measured",
+          "output_chars": 1682,
+          "output_sha256": "8c0da00d3beec03718d26bb97cb5ab56e6984ede4be351246b20dd792be1bc43",
+          "savings_pct": 79.837,
+          "gold_kept": 1,
+          "gold_total": 1,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 9.7708,
+          "latency_samples_ms": [
+            10.4701,
+            9.5638,
+            9.7708
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "8c0da00d3beec03718d26bb97cb5ab56e6984ede4be351246b20dd792be1bc43",
+            "8c0da00d3beec03718d26bb97cb5ab56e6984ede4be351246b20dd792be1bc43",
+            "8c0da00d3beec03718d26bb97cb5ab56e6984ede4be351246b20dd792be1bc43",
+            "8c0da00d3beec03718d26bb97cb5ab56e6984ede4be351246b20dd792be1bc43"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "pytest_captured_blank_lines": {
+          "status": "measured",
+          "output_chars": 861,
+          "output_sha256": "77d8ed568a25c644aa70ad976748e4cfc2173bf9692cdf509bc406a42ee3aafd",
+          "savings_pct": 83.0178,
+          "gold_kept": 4,
+          "gold_total": 4,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 10.7561,
+          "latency_samples_ms": [
+            10.3659,
+            10.9402,
+            10.7561
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "77d8ed568a25c644aa70ad976748e4cfc2173bf9692cdf509bc406a42ee3aafd",
+            "77d8ed568a25c644aa70ad976748e4cfc2173bf9692cdf509bc406a42ee3aafd",
+            "77d8ed568a25c644aa70ad976748e4cfc2173bf9692cdf509bc406a42ee3aafd",
+            "77d8ed568a25c644aa70ad976748e4cfc2173bf9692cdf509bc406a42ee3aafd"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        },
+        "numbered_source": {
+          "status": "measured",
+          "output_chars": 246,
+          "output_sha256": "1d364001b5839611d08c6e9ea6023bd4e3212a2b0a4baf5fe26970e7479c64d5",
+          "savings_pct": 98.5163,
+          "gold_kept": 4,
+          "gold_total": 4,
+          "missing_gold": [],
+          "forbid_leaks": 0,
+          "leaked_forbid": [],
+          "latency_ms": 17.5825,
+          "latency_samples_ms": [
+            17.5825,
+            17.2969,
+            17.9101
+          ],
+          "deterministic": true,
+          "output_samples_sha256": [
+            "1d364001b5839611d08c6e9ea6023bd4e3212a2b0a4baf5fe26970e7479c64d5",
+            "1d364001b5839611d08c6e9ea6023bd4e3212a2b0a4baf5fe26970e7479c64d5",
+            "1d364001b5839611d08c6e9ea6023bd4e3212a2b0a4baf5fe26970e7479c64d5",
+            "1d364001b5839611d08c6e9ea6023bd4e3212a2b0a4baf5fe26970e7479c64d5"
+          ],
+          "returned_original": false,
+          "provider": "tameru-extract",
+          "fail_open": false
+        }
+      },
+      "common_summary": {
+        "cases": 16,
+        "gold_kept": 25,
+        "gold_total": 25,
+        "clean_cases": 16,
+        "forbid_leaks": 0,
+        "mean_character_savings_pct": 80.0475,
+        "median_wall_ms": 8.5617,
+        "deterministic": true
+      }
+    }
+  },
+  "execution_segments": [
+    {
+      "runner_sha256": "a229bf8fe4a599159f7180a779ed7633ee58c372ac198417d42ab9de991f5688",
+      "started_at_utc": "2026-12-26T13:35:15.374064+00:00",
+      "measured_cases": {
+        "tameru": [
+          "lexical_distractor",
+          "multi_hop_chain",
+          "current_value",
+          "negation_override",
+          "no_marker_keeps_both",
+          "evidence_chain_holdout",
+          "git_log",
+          "npm_log",
+          "jp_musubi",
+          "zh_needle",
+          "ar_needle",
+          "travis_yaml",
+          "excluded_sample",
+          "grep_saturated_command",
+          "pytest_captured_blank_lines",
+          "numbered_source"
+        ]
+      }
+    }
+  ]
+}

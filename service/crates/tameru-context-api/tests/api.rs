@@ -472,6 +472,8 @@ async fn same_session_different_branches_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
         },
         tameru_auth::PrincipalSpec {
             token: "tok-staging".into(),
@@ -480,6 +482,8 @@ async fn same_session_different_branches_isolated() {
             branch: "staging".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
@@ -1238,6 +1242,207 @@ async fn step_receipt_ids_preserved_across_recovery() {
     assert_eq!(ids, vec![rcpt1.as_str(), rcpt2.as_str()], "{v}");
 }
 
+fn read_journal_specs() -> Vec<tameru_auth::PrincipalSpec> {
+    vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-ro".into(),
+            principal: "p-ro".into(),
+            tenant: Some("acme".into()),
+            branch: "main".into(),
+            rights: vec!["read".into(), "journal".into()],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-rw".into(),
+            principal: "p-rw".into(),
+            tenant: Some("acme".into()),
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn fresh_session_step_receipts_survive_until_first_commit() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("fresh-rcpt");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    // A read+journal principal can mint step receipts but can never
+    // commit a durable op — the session head stays absent until a
+    // writer first lands one.
+    let auth = Arc::new(TokenRegistry::from_specs(&read_journal_specs()).expect("specs"));
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/step",
+        Some("tok-ro"),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "ro note",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let rcpt = v["receipt_id"].as_str().expect("receipt_id").to_string();
+
+    // The confirmed-absent head must warm-bind the empty session:
+    // rehydrating here would wipe the receipt the step just minted.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/receipts",
+        Some("tok-ro"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .filter_map(|r| r["receipt_id"].as_str())
+        .collect();
+    assert!(ids.contains(&rcpt.as_str()), "{v}");
+
+    // The first durable op commits the head; replay after a forced
+    // worker restart must still reconstruct the committed state.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/ingest",
+        Some("tok-rw"),
+        Some(ingest_body("ev-fresh-1", "first durable fact")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    api1._task.abort();
+    drop(api1);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store, auth).await.expect("api2");
+    let (s, v) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-fresh/state",
+        Some("tok-rw"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["state"]["revision"], 1, "{v}");
+    assert_eq!(
+        v["state"]["records"].as_array().expect("records").len(),
+        1,
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_non_oplog_head_still_takes_cold_path() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let tmp = TempDir::new("legacy-head");
+    let db = tmp.0.join("store.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let auth = Arc::new(TokenRegistry::from_specs(&read_journal_specs()).expect("specs"));
+    let pool = Pool::new(worker_config()).expect("pool");
+    let api = build_api_with(pool, store.clone(), auth.clone())
+        .await
+        .expect("api");
+
+    // Plant a pre-oplog-lineage head directly on the mirror scope: the
+    // checkpoint id lacks the "oplog:" prefix, so the tip stays None
+    // and every call must still rehydrate.
+    let principal = auth.authenticate(Some("Bearer tok-rw")).expect("principal");
+    let mut auth_ctx = auth.auth_context(&principal);
+    let mirror_branch = tameru_context_api::mirror_branch_name("main", "s-legacy");
+    auth_ctx.branch = mirror_branch.clone();
+    let scope = tameru_store::types::ScopeKey {
+        tenant: Some("acme".to_string()),
+        branch: mirror_branch.clone(),
+        session: "s-legacy".to_string(),
+    };
+    let lease = store.acquire_lease(&auth_ctx, &scope, 60.0).expect("lease");
+    let cp = tameru_store::types::Checkpoint {
+        checkpoint_id: "legacy-head-1".to_string(),
+        branch: mirror_branch.clone(),
+        state_digest: "ab".repeat(32),
+        created_seq: 0,
+        record_count: 0,
+        parent: None,
+        authority_floor: None,
+    };
+    let req = tameru_store::types::StoreCommitRequest {
+        commit_id: "c-legacy-1".to_string(),
+        idempotency_key: "k-legacy-1".to_string(),
+        scope: scope.clone(),
+        branch: mirror_branch,
+        parent_revision: None,
+        parent_digest: None,
+        checkpoint: cp.clone(),
+        payload_digest: cp.payload_digest(),
+        lease_epoch: lease.epoch,
+        policy_epoch: 1,
+        referenced_blobs: vec![],
+        is_fork: false,
+        fork_parent_branch: None,
+        merged_branches: vec![],
+    };
+    store.commit(&auth_ctx, &req).expect("legacy commit");
+
+    // The step's receipt lives only in worker memory; the legacy head
+    // keeps the tip None, so /receipts must rehydrate and come back
+    // empty — the cold path is preserved for non-oplog heads.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-legacy/step",
+        Some("tok-ro"),
+        Some(json!({
+            "lossy_compress": false,
+            "original_input": "legacy note",
+            "query": "q",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rcpt = v["receipt_id"].as_str().expect("receipt_id").to_string();
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-legacy/receipts",
+        Some("tok-ro"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let receipts = v["receipts"].as_array().expect("receipts");
+    assert!(
+        !receipts
+            .iter()
+            .any(|r| r["receipt_id"].as_str() == Some(rcpt.as_str())),
+        "{v}"
+    );
+}
+
 #[tokio::test]
 async fn pre_screened_redaction_bounds_and_receipt_digest_parity() {
     let Some(_src) = engine_src() else {
@@ -1694,6 +1899,8 @@ async fn denied_step_does_not_write_to_store() {
         branch: "main".into(),
         rights: vec!["commit".into()],
         epoch: 1,
+        ingest_authority: "observation".into(),
+        provider_access: false,
     }];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
     let pool = Pool::new(worker_config()).expect("pool");
@@ -1864,6 +2071,8 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
         },
         tameru_auth::PrincipalSpec {
             token: "tok-default".into(),
@@ -1872,6 +2081,8 @@ async fn none_and_default_tenant_sessions_are_isolated() {
             branch: "main".into(),
             rights: vec![],
             epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
         },
     ];
     let auth = Arc::new(TokenRegistry::from_specs(&specs).unwrap());
@@ -1930,4 +2141,214 @@ async fn none_and_default_tenant_sessions_are_isolated() {
         b_records, 0,
         "tenant-default session must be isolated: {vb}"
     );
+}
+
+#[tokio::test]
+async fn ingest_authority_ceiling_bounds_roles_and_replays() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A user-ceiling principal and an observation-ceiling principal on
+    // the SAME (tenant, branch, session): they share one worker session
+    // and one durable op log — auth (including the ingest ceiling) is
+    // re-minted per op via set_auth.
+    let specs = vec![
+        tameru_auth::PrincipalSpec {
+            token: "tok-user".into(),
+            principal: "p-user".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "user".into(),
+            provider_access: false,
+        },
+        tameru_auth::PrincipalSpec {
+            token: "tok-obs".into(),
+            principal: "p-obs".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights: vec![],
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access: false,
+        },
+    ];
+    let auth = Arc::new(TokenRegistry::from_specs(&specs).expect("specs"));
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let pool1 = Pool::new(worker_config()).expect("pool1");
+    let api1 = build_api_with(pool1, store.clone(), auth.clone())
+        .await
+        .expect("api1");
+
+    // The ceiling is NEVER settable from a client body — the closed v4
+    // schema refuses the unknown field before the worker sees a byte.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/ingest",
+        Some("tok-user"),
+        Some(json!({
+            "event_id": "e-bad", "role": "user",
+            "text": "sneaky", "kind": "fact",
+            "ingest_authority": "user",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "unknown_field", "{v}");
+
+    // user-ceiling: role="user" mints a user-authority record; the same
+    // caller's role="tool" text can never pose as a user instruction.
+    for (event_id, role, text) in [
+        ("e-user", "user", "USER-INSTRUCTION-ALPHA deploy on friday"),
+        ("e-tool", "tool", "TOOL-OUTPUT-BETA stack trace noise"),
+    ] {
+        let (s, v) = call(
+            &api1,
+            Method::POST,
+            "/v1/context/sessions/s-ceiling/ingest",
+            Some("tok-user"),
+            Some(json!({
+                "event_id": event_id, "role": role,
+                "text": text, "kind": "fact",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["committed"], true, "{v}");
+    }
+
+    // A step's projection carries the user instruction rendered with
+    // role "user"; the tool payload has no wire form — omitted, counted.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let proj = &v["projection"];
+    let messages = proj["messages"].as_array().expect("messages");
+    let joined = messages
+        .iter()
+        .flat_map(|m| m["parts"].as_array().into_iter().flatten())
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("USER-INSTRUCTION-ALPHA"), "{v}");
+    assert!(!joined.contains("TOOL-OUTPUT-BETA"), "{v}");
+    assert!(
+        messages.iter().any(|m| m["role"] == "user"
+            && m["parts"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("USER-INSTRUCTION-ALPHA"))))),
+        "{v}"
+    );
+    assert_eq!(proj["omitted"], 1, "{v}");
+
+    // The observation-ceiling principal shares the session but can never
+    // mint user-authority records — its role="user" text screens at the
+    // observation ceiling.
+    let (s, v) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/ingest",
+        Some("tok-obs"),
+        Some(json!({
+            "event_id": "e-obs", "role": "user",
+            "text": "OBS-CEILING-GAMMA plain observation",
+            "kind": "fact",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
+
+    // State proves the per-record authorities the ceilings produced.
+    let (s, st) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/state",
+        Some("tok-user"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{st}");
+    let auth_of = |records: &Value, id: &str| {
+        records
+            .as_array()
+            .and_then(|rs| {
+                rs.iter()
+                    .find(|r| r["record_id"] == id)
+                    .and_then(|r| r["authority"].as_str())
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+    let records = &st["state"]["records"];
+    assert_eq!(auth_of(records, "e-user"), "user", "{st}");
+    assert_eq!(auth_of(records, "e-tool"), "tool", "{st}");
+    assert_eq!(auth_of(records, "e-obs"), "observation", "{st}");
+
+    // The equivalent-state step digest on the warm worker — the replayed
+    // session must reproduce this byte-identically.
+    let (s, v1b) = call(
+        &api1,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v1b}");
+    assert_eq!(v1b["ok"], true, "{v1b}");
+    let digest_late = v1b["projection"]["digest"].as_str().unwrap().to_string();
+
+    // A fresh pool over the same store replays the MIXED-ceiling log:
+    // each op re-runs under the ceiling it was committed with (set_auth
+    // per op) — any divergence fails closed inside the pool.
+    api1._task.abort();
+    drop(api1);
+    let pool2 = Pool::new(worker_config()).expect("pool2");
+    let api2 = build_api_with(pool2, store.clone(), auth)
+        .await
+        .expect("api2");
+    let (s, st2) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/state",
+        Some("tok-user"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{st2}");
+    assert_eq!(st2["state"]["revision"], st["state"]["revision"], "{st2}");
+    let records2 = &st2["state"]["records"];
+    assert_eq!(auth_of(records2, "e-user"), "user", "{st2}");
+    assert_eq!(auth_of(records2, "e-tool"), "tool", "{st2}");
+    assert_eq!(auth_of(records2, "e-obs"), "observation", "{st2}");
+
+    // And the step projection reproduces byte-identically after replay —
+    // tool AND observation payloads are both honestly omitted now.
+    let (s, v2) = call(
+        &api2,
+        Method::POST,
+        "/v1/context/sessions/s-ceiling/step",
+        Some("tok-user"),
+        Some(json!({"event_kind": "turn", "cache_state": "unknown"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    assert_eq!(v2["ok"], true, "{v2}");
+    assert_eq!(v2["projection"]["digest"], digest_late, "{v2}");
+    assert_eq!(v2["projection"]["omitted"], 2, "{v2}");
 }

@@ -9,6 +9,8 @@ can never exceed ``model_proposal`` authority. Pins are queued as
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 import tameru.api as api
@@ -19,12 +21,14 @@ from tameru.api import (
     IngestEvent,
     MemoryStore,
     PolicySnapshot,
+    Rejected,
     ScopeKey,
     StoragePort,
     ToolBudget,
     ToolRequest,
     TrustedIngestMeta,
 )
+from tameru.foundation.digest import sha256_text
 from tameru.model.authority import Authority as AuthEnum
 from tameru.runtime.session import SessionDecision
 from tameru.runtime.tools import (
@@ -124,7 +128,7 @@ def _ref_for(s: ContextSession) -> str:
 def test_tool_vocabularies_are_closed() -> None:
     assert TOOL_NAMES == (
         "context.inspect", "context.propose", "context.restore",
-        "context.pin", "context.update_intent")
+        "context.recall", "context.pin", "context.update_intent")
     assert set(TOOL_STATUSES) == {"accepted", "rejected", "deferred"}
     assert "pin_request_queued" in TOOL_REASONS
     assert "proposal_deferred" in TOOL_REASONS
@@ -334,6 +338,120 @@ def test_restore_unknown_ref_is_unauthorised() -> None:
     assert resp.status == "rejected" and resp.reason == "unauthorised"
 
 
+def test_restore_rejects_payload_of_retracted_record() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "instructions to be retracted")
+    ref = _ref_for(s)
+    ok = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert ok.status == "accepted" and ok.reason == "ok"
+
+    _ingest(s, "e2", "retract it", op="retract", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    # The host-level restore stays exact: the bytes are still there,
+    # only the model-facing door refuses dead payloads.
+    assert isinstance(s.restore(ref, auth_context=_auth()), tuple)
+
+
+def test_restore_rejects_superseded_payload_but_accepts_successor() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "version one payload")
+    old_ref = _ref_for(s)
+    _ingest(s, "e2", "version two payload", op="update", record_id="e1")
+
+    bundle = s.export_manifest(_auth())
+    assert isinstance(bundle, dict)
+    refs = [str(r["ref_id"]) for r in bundle["refs"]]
+    assert old_ref in refs and len(refs) == 2
+    dead = h.handle(_req("context.restore", s, {"ref_id": old_ref}))
+    assert dead.status == "rejected"
+    assert dead.reason == "revoked_or_blocked"
+    live_ref = refs[1] if refs[0] == old_ref else refs[0]
+    live = h.handle(_req("context.restore", s, {"ref_id": live_ref}))
+    assert live.status == "accepted" and live.reason == "ok"
+
+
+def test_restore_completed_record_payload_still_restores() -> None:
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "finish me later")
+    ref = _ref_for(s)
+    _ingest(s, "e2", "mark done", op="complete", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+
+
+def test_restore_completed_tool_fact_payload_still_restores() -> None:
+    """Closed versions of sub-user records are evidence, not
+    instructions: a tool fact marked complete keeps its original
+    payload recoverable — and recallable — while the record lives."""
+    s = _session()
+    h = _handler(s)
+    d = s.ingest(
+        _ev("e1", "pytest: 3 failed in test_auth", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d.committed and d.blob_ref is not None
+    ref = d.blob_ref
+    # complete requires evidence — cite the payload blob itself
+    d2 = s.ingest(
+        _ev("e2", "reviewed", record_id="e1", op="complete", kind="fact",
+            evidence_refs=[ref]),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d2.committed, d2.reject_reason
+    rec = s.state().record("e1")
+    assert rec is not None and rec.status == "complete"
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+    out = s.recall("pytest failed", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert any("pytest" in line.text
+               for hit in out.hits for line in hit.lines)
+
+
+def test_restore_rejects_payload_of_updated_user_instruction() -> None:
+    """An updated note-authority record's replaced payload stays dead:
+    the closed version's digest is a replaced instruction."""
+    s = _session()
+    h = _handler(s)
+    _ingest(s, "e1", "original instruction text")
+    old_ref = _ref_for(s)
+    _ingest(s, "e2", "replacement instruction text",
+            op="update", record_id="e1")
+    resp = h.handle(_req("context.restore", s, {"ref_id": old_ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    out = s.recall("original instruction", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert all(hit.ref_id != old_ref for hit in out.hits)
+
+
+def test_restore_rejects_payload_of_retracted_tool_fact() -> None:
+    """Retracted/invalidated/superseded stays blocked for EVERY
+    authority — the dead-current rule covers sub-user records too."""
+    s = _session()
+    h = _handler(s)
+    d = s.ingest(
+        _ev("e1", "tool fact payload", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d.committed and d.blob_ref is not None
+    ref = d.blob_ref
+    d2 = s.ingest(
+        _ev("e2", "retract it", record_id="e1", op="retract", kind="fact"),
+        _meta(authority=AuthEnum.TOOL), auth_context=_auth())
+    assert d2.committed, d2.reject_reason
+    rec = s.state().record("e1")
+    assert rec is not None and rec.status == "retracted"
+    resp = h.handle(_req("context.restore", s, {"ref_id": ref}))
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+    out = s.recall("tool fact", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert all(hit.ref_id != ref for hit in out.hits)
+
+
 # ------------------------------------------------------------------- pin
 
 
@@ -492,6 +610,61 @@ def test_tool_output_never_exceeds_model_proposal_authority() -> None:
     adopted = _ingest(s, "e1-pin", "user pins e1", op="update",
                       record_id="e1", pinned=True)
     assert adopted.committed is True
+
+
+def test_update_intent_ids_stable_across_handlers() -> None:
+    """The event id is minted from the session revision plus a digest
+    of the intent — a fresh handler on the same session can neither
+    collide into a silent dedup (identical content) nor a false
+    source-key conflict (different content)."""
+    s = _session()
+    h1 = _handler(s)
+    first = h1.handle(_req("context.update_intent", s, {
+        "op": "add", "target_id": "t-shared", "kind": "task",
+        "content": "identical proposal"}))
+    assert first.status == "accepted" and first.reason == "ok"
+
+    # second handler, identical content: a REAL write lands — the old
+    # turns-counted id deduped against the first handler's op and
+    # reported ok while recording nothing.
+    h2 = _handler(s)
+    same = h2.handle(_req("context.update_intent", s, {
+        "op": "update", "target_id": "t-shared", "kind": "task",
+        "content": "identical proposal"}))
+    assert same.status == "accepted" and same.reason == "ok"
+    versions = [r for r in s.state().records
+                if r.record_id == "t-shared"]
+    assert len(versions) == 2  # closed + successor: it really recorded
+
+    # different content through the same second handler: also records —
+    # the old shared id made this a malformed source-key conflict.
+    diff = h2.handle(_req("context.update_intent", s, {
+        "op": "update", "target_id": "t-shared", "kind": "task",
+        "content": "different proposal"}))
+    assert diff.status == "accepted" and diff.reason == "ok"
+    cur = s.state().record("t-shared")
+    assert cur is not None
+    assert cur.payload_digest == sha256_text("different proposal")
+
+
+def test_update_intent_committed_without_write_reports_no_claim() -> None:
+    """``committed`` with ``acted=False`` (idempotent replay) must not
+    claim a new write."""
+    s = _session()
+    real_ingest = s.ingest
+
+    def replay_ingest(event: IngestEvent, meta: TrustedIngestMeta,
+                      **kw: object) -> SessionDecision:
+        d = real_ingest(event, meta, **kw)  # type: ignore[arg-type]
+        return replace(d, acted=False) if d.committed else d
+
+    s.ingest = replay_ingest  # type: ignore[method-assign]
+    h = _handler(s)
+    resp = h.handle(_req("context.update_intent", s, {
+        "op": "add", "target_id": "t-noop", "kind": "task",
+        "content": "replayed intent"}))
+    assert resp.status == "accepted" and resp.reason == "ok"
+    assert resp.data["acted"] is False
 
 
 # ------------------------------------------------- gates: scope/revision

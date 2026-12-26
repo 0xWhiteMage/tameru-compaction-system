@@ -20,6 +20,7 @@ from .context_planner.v2 import (
     HostTransaction as HostTransaction,
     PassiveTimingStore as PassiveTimingStore,
     RegressionCandidate as RegressionCandidate,
+    RemainingTurns as RemainingTurns,
     SPLIT_ROLES as SPLIT_ROLES,
     SplitProvenance as SplitProvenance,
     TIMING_OPERATIONS as TIMING_OPERATIONS,
@@ -33,6 +34,11 @@ from .core.tokenizer import TokenizerPort as TokenizerPort
 from .foundation.state_registry import clear_all as _clear_all_state
 from .model.authority import Authority as Authority
 from .model.records import AuthContext as AuthContext
+from .evidence.recall import (
+    RecallRanking as RecallRanking,
+    RecallSpan as RecallSpan,
+    rank_spans as rank_spans,
+)
 from .runtime import (
     ContextSession as ContextSession,
     ContextToolHandler as ContextToolHandler,
@@ -51,6 +57,8 @@ from .runtime import (
     PendingEffect as PendingEffect,
     PinRequest as PinRequest,
     PolicySnapshot as PolicySnapshot,
+    RecallHit as RecallHit,
+    RecallOutcome as RecallOutcome,
     RuntimeTriple as RuntimeTriple,
     SessionDecision as SessionDecision,
     ToolBudget as ToolBudget,
@@ -100,8 +108,13 @@ __all__ = [
     "PendingEffect",
     "PinRequest",
     "PolicySnapshot",
+    "RecallHit",
+    "RecallOutcome",
+    "RecallRanking",
+    "RecallSpan",
     "RegressionCandidate",
     "Rejected",
+    "RemainingTurns",
     "RuntimeTriple",
     "SPLIT_ROLES",
     "ScopeKey",
@@ -121,6 +134,7 @@ __all__ = [
     "export_handoff_bundle",
     "import_handoff_bundle",
     "merge_handoff_lineage",
+    "rank_spans",
     "reset_process_state",
     "validate_on_held_out",
 ]

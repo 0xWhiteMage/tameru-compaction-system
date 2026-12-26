@@ -62,6 +62,48 @@ deployment must terminate TLS in front of the server — pass
 `--tls-terminated-externally` (or `TAMERU_TLS_TERMINATED_EXTERNALLY=1`)
 to attest that, otherwise startup fails closed.
 
+### Principal token files
+
+`--auth-tokens-file` / `TAMERU_AUTH_TOKENS_FILE` take a JSON array of
+principal specs — the per-caller identity every session op runs under:
+
+```json
+[
+  {
+    "token": "<bearer-secret>",
+    "principal": "ci-deploy",
+    "tenant": null,
+    "branch": "main",
+    "rights": ["read", "commit", "blob_write", "lease", "journal", "restore", "write"],
+    "epoch": 1,
+    "ingest_authority": "observation",
+    "provider_access": false
+  }
+]
+```
+
+`ingest_authority` is an operator-granted ceiling on the authority wire
+ingest content may claim: `observation` (the default when the field is
+absent), `assistant`, or `user`. `system`/`developer` are never
+grantable, the field is refused anywhere a client request body could
+reach it, and a wire `role` can only lower the ceiling — never raise
+it. Under `user`, that caller's `role="user"` text is treated as the
+user's own instructions while `role="tool"`/`function` text stays
+tool-level; grant `user` only to callers you would trust with the
+user's voice. The honest default: with `observation` every ingest
+screens at observation authority, which has no wire form — the session
+projection renders an empty context until a ceiling is granted.
+
+`provider_access` (default `false`) grants a token-file principal
+permission to spend the operator's configured provider key through the
+`/v1/chat/completions`, `/v1/responses` and `/v1/messages` gateway
+routes — any valid bearer token alone is not enough, and storage
+`rights` (including an empty list meaning all rights) never imply it.
+Token files written before this field existed need
+`"provider_access": true` added for callers that should reach the
+gateway; `--auth-token` keeps access because it configures exactly one
+caller together with the upstream key.
+
 ### Endpoints
 
 - `GET /healthz` — liveness + store reachability.
