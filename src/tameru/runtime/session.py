@@ -232,6 +232,9 @@ class RecallOutcome:
     scanned_refs: int
     skipped_refs: int
     truncated: bool
+    # Query terms found in no scanned payload; empty when every scored
+    # term matched at least one window that was read.
+    unmatched_terms: tuple[str, ...] = ()
 
 
 # Rejection reasons that are security rejects, never functional degradation.
@@ -1690,7 +1693,10 @@ class ContextSession:
     ) -> RecallOutcome | Rejected:
         """Deterministic question-driven recall over this session's
         stored payloads. Read-only: no receipts, no state change, and
-        every returned line is re-screened as ``observation``-sourced."""
+        every returned line is re-screened as ``observation``-sourced.
+        ``unmatched_terms`` lists query terms found in no scanned
+        payload; when ``truncated`` is true, older payloads beyond the
+        scan cap were not searched."""
         auth = auth_context if auth_context is not None else self._auth
         if not auth.permits("restore"):
             return Rejected("unauthorised", missing_right="restore")
@@ -1733,7 +1739,8 @@ class ContextSession:
         return RecallOutcome(
             hits=tuple(hits), scanned_refs=scanned_refs,
             skipped_refs=skipped_refs,
-            truncated=ranking.truncated or dropped)
+            truncated=ranking.truncated or dropped,
+            unmatched_terms=ranking.unmatched_terms)
 
     # -------------------------------------------------------------- export
 

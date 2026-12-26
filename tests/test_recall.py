@@ -227,6 +227,82 @@ def test_rank_spans_deterministic_across_hash_seeds() -> None:
 # ------------------------------------------------------- session recall
 
 
+def test_rank_spans_unmatched_terms_reported() -> None:
+    """An identifier present nowhere must be named: near-identical
+    records still score, but the caller can see the term never matched."""
+    docs = [
+        ("ref-101", b"Record vault passkey for silver-falcon-101 is 5550101.\n"),
+        ("ref-102", b"Record vault passkey for silver-falcon-102 is 5550102.\n"),
+    ]
+    ranking = rank_spans(
+        docs, "What is the vault passkey for silver-falcon-999?", limit=5)
+    assert ranking.spans, "near-identical records still score"
+    assert "silver-falcon-999" in ranking.unmatched_terms
+    # a present identifier is not listed
+    present = rank_spans(docs, "vault passkey silver-falcon-101", limit=5)
+    assert "silver-falcon-101" not in present.unmatched_terms
+    assert present.unmatched_terms == ()
+
+
+def test_rank_spans_unmatched_terms_empty_cases() -> None:
+    # no candidates at all: every scored query term is unmatched
+    empty = rank_spans([], "alpha beta", limit=5)
+    assert empty.spans == ()
+    assert empty.unmatched_terms == ("alpha", "beta")
+    # candidates but no query terms: nothing to report
+    no_terms = rank_spans([("ref-a", b"alpha beta\n")], "!!!", limit=5)
+    assert no_terms.unmatched_terms == ()
+
+
+def test_recall_density_identifiers_stay_top1() -> None:
+    """500 same-template facts mixed into filler prose: probing any one
+    exact fact line must keep its own record at rank 1 — reporting
+    unmatched terms must not disturb BM25 scoring."""
+    import random  # noqa: PLC0415
+
+    rng = random.Random(20261226)
+    adjs = ["amber", "brisk", "calm", "dusky", "eager", "faint", "grand",
+            "hollow", "ivory", "jade"]
+    nouns = ["falcon", "heron", "ibis", "jay", "koala", "lynx", "marten",
+             "newt", "otter", "pika"]
+    facts = []
+    for i in range(500):
+        ident = f"{rng.choice(adjs)}-{rng.choice(nouns)}-{101 + i}"
+        digits = f"{rng.randrange(1_000_000, 10_000_000):07d}"
+        facts.append(
+            f"Record #{i}: The vault passkey for {ident} is {digits}.")
+    docs = []
+    for d in range(25):
+        lines = []
+        for j, fact in enumerate(facts[d * 20:(d + 1) * 20]):
+            lines.append(f"routine log line {d}-{j} status ok")
+            lines.append(fact)
+        docs.append((f"ref-{d}", ("\n".join(lines) + "\n").encode()))
+    by_ref = dict(docs)
+    for k in range(20):
+        idx = (k * 499) // 19
+        fact = facts[idx]
+        ranking = rank_spans(docs, fact, limit=5)
+        assert ranking.spans, f"probe {idx}: no hits"
+        top = ranking.spans[0]
+        text = by_ref[top.ref_id][top.start:top.end].decode("utf-8")
+        assert fact in text, f"probe {idx}: top span missed its fact"
+
+
+def test_session_recall_reports_unmatched_terms() -> None:
+    s = _session()
+    _ingest(s, "e1", "Record vault passkey for silver-falcon-101 is 5550101.\n")
+    _ingest(s, "e2", "Record vault passkey for silver-falcon-102 is 5550102.\n")
+    outcome = s.recall("vault passkey silver-falcon-999")
+    assert not isinstance(outcome, Rejected)
+    assert outcome.hits, "near-identical records still returned"
+    assert "silver-falcon-999" in outcome.unmatched_terms
+    # a query whose terms all matched reports none
+    hit = s.recall("vault passkey silver-falcon-101")
+    assert not isinstance(hit, Rejected)
+    assert hit.unmatched_terms == ()
+
+
 def test_session_recall_finds_payload() -> None:
     s = _session()
     refs = []
@@ -396,6 +472,7 @@ def test_tool_context_recall_accepted() -> None:
                         "quarantined_lines"}
     assert any("deploy token" in line for line in hit["lines"])
     assert resp.data["truncated"] is False
+    assert resp.data["unmatched_terms"] == []
 
 
 def test_tool_context_recall_malformed_arguments() -> None:
@@ -435,6 +512,19 @@ def test_tool_context_recall_many_terms_never_raises() -> None:
     assert resp.status == "accepted"
     assert resp.reason == "ok"
     assert resp.data["hits"]
+
+
+def test_tool_context_recall_unmatched_terms() -> None:
+    s = _session()
+    _ingest(s, "e1", "Record vault passkey for silver-falcon-101 is 5550101.\n")
+    h = ContextToolHandler(s)
+    rev = s.state().revision
+    resp = h.handle(_tool_req(
+        "context.recall", rev,
+        {"query": "vault passkey silver-falcon-999"}))
+    assert resp.status == "accepted"
+    assert resp.data["hits"]
+    assert "silver-falcon-999" in resp.data["unmatched_terms"]
 
 
 def test_tool_context_recall_blocked_and_budget() -> None:

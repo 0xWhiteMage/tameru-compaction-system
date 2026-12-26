@@ -445,6 +445,7 @@ class ContextToolHandler:
                     for hit in outcome.hits
                 ],
                 "truncated": outcome.truncated,
+                "unmatched_terms": list(outcome.unmatched_terms),
             },
         )
 

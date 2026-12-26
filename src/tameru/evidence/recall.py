@@ -68,6 +68,9 @@ class RecallRanking:
     spans: tuple[RecallSpan, ...]
     scanned_bytes: int
     truncated: bool
+    # Scored query terms (post-cap, sorted) with document frequency 0
+    # across the scanned windows — they matched nothing that was read.
+    unmatched_terms: tuple[str, ...] = ()
 
 
 def _is_cjk(ch: str) -> bool:
@@ -262,8 +265,11 @@ def rank_spans(
             candidates.append((idx, start, end, ref_id, wtext))
 
     if not candidates or not qterms:
-        return RecallRanking(spans=(), scanned_bytes=scanned,
-                             truncated=truncated)
+        return RecallRanking(
+            spans=(), scanned_bytes=scanned, truncated=truncated,
+            # nothing was scored: every query term is unmatched, and an
+            # empty query has no terms to report
+            unmatched_terms=tuple(qterms) if not candidates else ())
 
     qset = frozenset(qterms)
     cjk_terms = any(_is_cjk(t[0]) for t in qset)
@@ -299,5 +305,6 @@ def rank_spans(
         RecallSpan(ref_id=ref_id, start=start, end=end, score=milli)
         for milli, _idx, start, end, ref_id in scored[:limit]
     )
-    return RecallRanking(spans=spans, scanned_bytes=scanned,
-                         truncated=truncated)
+    return RecallRanking(
+        spans=spans, scanned_bytes=scanned, truncated=truncated,
+        unmatched_terms=tuple(t for t in qterms if not df.get(t)))
