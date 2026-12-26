@@ -255,9 +255,8 @@ def test_rank_spans_unmatched_terms_empty_cases() -> None:
 
 
 def test_recall_density_identifiers_stay_top1() -> None:
-    """500 same-template facts mixed into filler prose: probing any one
-    exact fact line must keep its own record at rank 1 — reporting
-    unmatched terms must not disturb BM25 scoring."""
+    """500 same-template facts mixed into filler prose: asking for one
+    identifier's value must rank that identifier's own record first."""
     import random  # noqa: PLC0415
 
     rng = random.Random(20261226)
@@ -269,20 +268,22 @@ def test_recall_density_identifiers_stay_top1() -> None:
     for i in range(500):
         ident = f"{rng.choice(adjs)}-{rng.choice(nouns)}-{101 + i}"
         digits = f"{rng.randrange(1_000_000, 10_000_000):07d}"
-        facts.append(
-            f"Record #{i}: The vault passkey for {ident} is {digits}.")
+        facts.append((
+            ident,
+            f"Record #{i}: The vault passkey for {ident} is {digits}."))
     docs = []
     for d in range(25):
         lines = []
-        for j, fact in enumerate(facts[d * 20:(d + 1) * 20]):
+        for j, (_ident, fact) in enumerate(facts[d * 20:(d + 1) * 20]):
             lines.append(f"routine log line {d}-{j} status ok")
             lines.append(fact)
         docs.append((f"ref-{d}", ("\n".join(lines) + "\n").encode()))
     by_ref = dict(docs)
     for k in range(20):
         idx = (k * 499) // 19
-        fact = facts[idx]
-        ranking = rank_spans(docs, fact, limit=5)
+        ident, fact = facts[idx]
+        ranking = rank_spans(
+            docs, f"What is the vault passkey for {ident}?", limit=5)
         assert ranking.spans, f"probe {idx}: no hits"
         top = ranking.spans[0]
         text = by_ref[top.ref_id][top.start:top.end].decode("utf-8")
