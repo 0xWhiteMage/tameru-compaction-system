@@ -51,7 +51,6 @@ from ..intent.reducer import (
 from ..intent.state import (
     STATE_KINDS,
     STATUSES,
-    TERMINAL_STATUSES,
     Conflict,
     IntentRecord,
     IntentState,
@@ -326,11 +325,11 @@ def _import_diverges(
 ) -> bool:
     """Content-level divergence between an existing record and an
     imported one. ``a_status``/``b_status`` carry the PRE-downgrade source
-    statuses: the importer rewrites terminal states to ``active`` before
-    the record exists, so comparing stored statuses would flag every
-    benign re-import of a completed record and mask real disagreements.
-    Authority/pinned stay excluded — the mandatory downgrade rewrites
-    them mechanically on every import."""
+    statuses: the importer rewrites ``complete`` (and unknown) statuses
+    to ``active`` before the record exists, so comparing stored statuses
+    would flag every benign re-import of a completed record and mask
+    real disagreements. Authority/pinned stay excluded — the mandatory
+    downgrade rewrites them mechanically on every import."""
     return (
         a.kind != b.kind
         or a_status != b_status
@@ -2130,27 +2129,32 @@ class ContextSession:
         self._quarantined_imported_pins.update(quarantined)
         self._imported_manifest_ids.add(manifest_id)
         self._untrusted_only_refs.update(untrusted_evidence)
-        # Register recall visibility for payload refs whose record
-        # arrived LIVE: the pre-downgrade status decides — a donor's
-        # retracted/replaced instruction must never become recallable
-        # here. Closed (non-current) versions never import at all, so
-        # they cannot qualify either. ``_blob_refs`` stays untouched:
-        # these refs are observation text, never citable evidence.
-        live_payloads = {
-            rec.payload_digest for rec in imported
-            if orig_statuses.get(rec.record_id, "") not in _DEAD_STATUSES}
+        # Register recall visibility for every verified payload ref an
+        # imported record claims: dead statuses now survive the
+        # downgrade, so ``_dead_payload_refs`` excludes a donor's
+        # withdrawn payload at every hop — registration needs no
+        # live-status filter, and digests only closed bundle versions
+        # claim never qualify. ``_blob_refs`` stays untouched: these
+        # refs are observation text, never citable evidence.
+        imported_digests = {
+            rec.payload_digest for rec in imported if rec.payload_digest}
         for ref_id, digest in payload_refs.items():
-            if digest in live_payloads:
+            if digest in imported_digests:
                 self._imported_payload_refs[ref_id] = digest
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text
             # enters history as untrusted tool output — never promoted.
+            # A dead-status import stays withdrawn: its text never
+            # enters history or ``_record_texts`` — a live imported
+            # record carrying the same digest appends it under its own
+            # binding.
+            dead = rec.status in _DEAD_STATUSES
             text = payload_texts.get(rec.payload_digest)
             self._record_texts[rec.record_id] = (
-                text if text is not None else "")
+                text if text is not None and not dead else "")
             self._record_rev[rec.record_id] = new_rev
-            if text is not None:
+            if text is not None and not dead:
                 msg = Message(
                     role="tool",
                     parts=(Part.text_part(
@@ -2255,8 +2259,10 @@ class ContextSession:
         """Bundle records → downgraded ``observation_untrusted`` imports.
 
         ``permission_ref`` never crosses; ``pinned`` strips to quarantine;
-        ``complete``/terminal statuses arrive ``active`` — an unverified
-        import never claims completion it did not earn under this engine.
+        ``complete`` and unknown statuses arrive ``active`` — an
+        unverified import never claims completion it did not earn under
+        this engine — while dead statuses (retracted/superseded/
+        invalidated) are preserved so a withdrawal survives every hop.
         Only CURRENT records (``valid_to_revision`` unset) import: history
         intervals cannot be re-anchored onto this revision honestly.
         Returns ``(records, quarantined_ids, untrusted_evidence,
@@ -2300,9 +2306,14 @@ class ContextSession:
                     final_id = f"{final_id}@{manifest_id[:8]}"
             seen_ids.add(final_id)
             was_pinned = bool(rec.get("pinned", False))
-            final_status = ("active" if status in TERMINAL_STATUSES
-                            or status not in STATUSES or status == "complete"
-                            else status)
+            # ``complete`` and unknown statuses arrive ``active`` — an
+            # unverified import never claims completion it did not earn
+            # under this engine. Dead statuses (retracted/superseded/
+            # invalidated) are PRESERVED: a withdrawn instruction must
+            # stay withdrawn at every hop, and the preserved status is
+            # what lets ``_dead_payload_refs`` exclude its payload.
+            final_status = ("active" if status not in STATUSES
+                            or status == "complete" else status)
             record = IntentRecord(
                 record_id=final_id, kind=kind, status=final_status,
                 authority="observation_untrusted",

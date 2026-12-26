@@ -915,6 +915,137 @@ def test_import_downgrade_strips_pin_and_complete() -> None:
     assert pinned_texts == []
 
 
+def test_withdrawn_instruction_stays_dead_across_import_hops() -> None:
+    """A retracted instruction must stay withdrawn at every receiver:
+    the downgrade preserves dead statuses, so recall, model-facing
+    restore and the history window never resurface the payload while
+    the live sibling record still recalls."""
+    from tameru.api import ContextToolHandler, Rejected, ToolRequest
+
+    store = MemoryStore()
+    donor = _session(store=store)
+    donor.ingest(_ev("e0", "the live payload stays green",
+                     kind="goal", record_id="g0"), _meta())
+    d1 = donor.ingest(_ev(
+        "e1", "always deploy straight to production",
+        kind="goal", record_id="g1"), _meta())
+    donor.ingest(_ev("e2", "withdraw that instruction",
+                     kind="goal", record_id="g1", op="retract"), _meta())
+    assert d1.blob_ref is not None
+    dead_ref = d1.blob_ref
+
+    def check_receiver(recv: ContextSession) -> None:
+        rec = recv.state().record("g1")
+        assert rec is not None
+        assert rec.status == "retracted"
+        assert rec.authority == "observation_untrusted"
+        out = recv.recall("deploy production", auth_context=_auth())
+        assert not isinstance(out, Rejected)
+        assert out.hits == ()
+        live = recv.recall("live payload stays green",
+                           auth_context=_auth())
+        assert not isinstance(live, Rejected)
+        assert live.hits
+        assert not any("straight to production" in m.text
+                       for m in recv._recent_messages)  # type: ignore[attr-defined]
+        handler = ContextToolHandler(recv)
+        scope = recv.scope
+        resp = handler.handle(ToolRequest(
+            tool="context.restore",
+            expected_revision=recv.state().revision,
+            scope_tenant=scope.tenant or "",
+            scope_branch=scope.branch,
+            arguments={"ref_id": dead_ref}))
+        assert resp.status == "rejected"
+        assert resp.reason == "revoked_or_blocked"
+
+    cur = donor
+    for _hop in (1, 2):
+        bundle = _roundtrip_bundle(cur, _auth())
+        recv = _session(store=store)
+        dec = recv.import_manifest(_auth(), bundle)
+        assert dec.committed is True, dec.reject_reason
+        check_receiver(recv)
+        cur = recv
+
+
+@pytest.mark.parametrize("status", ["retracted", "superseded", "invalidated"])
+def test_import_preserves_dead_status(status: str) -> None:
+    """Dead statuses cross the downgrade unchanged — only ``complete``
+    and unknown statuses still arrive ``active``."""
+    s = _session()
+    s.ingest(_ev("e1", "content", kind="goal", record_id="g0"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    bundle["records"].append({
+        "record_id": f"dead-{status}", "kind": "goal", "status": status,
+        "authority": "system", "payload_digest": "ab" * 32,
+        "valid_from_revision": 1, "valid_to_revision": None,
+        "pinned": False, "evidence": [], "provenance": "host"})
+    _redigest(bundle)
+    d = s.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    rec = s.state().record(f"dead-{status}")
+    assert rec is not None
+    assert rec.status == status
+    assert rec.authority == "observation_untrusted"
+
+
+def test_import_dead_and_live_records_sharing_payload_stay_recallable() -> None:
+    """A dead and a live imported record may share one payload digest:
+    the live claim keeps the ref recallable while the dead record's own
+    text binding stays empty."""
+    from tameru.api import Rejected
+
+    store = MemoryStore()
+    s = _session(store=store)
+    s.ingest(_ev("e0", "shared withdrawal candidate text",
+                 kind="goal", record_id="g-live"), _meta())
+    s.ingest(_ev("e1", "shared withdrawal candidate text",
+                 kind="goal", record_id="g-dead"), _meta())
+    s.ingest(_ev("e2", "withdraw that one", kind="goal",
+                 record_id="g-dead", op="retract"), _meta())
+    bundle = _roundtrip_bundle(s, _auth())
+    recv = _session(store=store)
+    d = recv.import_manifest(_auth(), bundle)
+    assert d.committed is True
+    dead = recv.state().record("g-dead")
+    live = recv.state().record("g-live")
+    assert dead is not None and dead.status == "retracted"
+    assert live is not None and live.status == "active"
+    out = recv.recall("shared withdrawal candidate", auth_context=_auth())
+    assert not isinstance(out, Rejected)
+    assert out.hits  # the live claim keeps the digest recallable
+    assert not recv._record_texts.get("g-dead")  # type: ignore[attr-defined]
+    assert recv._record_texts.get("g-live")  # type: ignore[attr-defined]
+
+
+def test_import_reimport_identical_retracted_records_no_conflict() -> None:
+    """Re-importing a bundle whose retracted record already landed must
+    compare equal — preserved dead statuses mean no phantom
+    import-conflict."""
+    store = MemoryStore()
+    donor = _session(store=store)
+    donor.ingest(_ev("e0", "live sibling", kind="goal",
+                     record_id="g0"), _meta())
+    donor.ingest(_ev("e1", "withdrawn instruction text",
+                     kind="goal", record_id="g1"), _meta())
+    donor.ingest(_ev("e2", "never mind", kind="goal",
+                     record_id="g1", op="retract"), _meta())
+    bundle = _roundtrip_bundle(donor, _auth())
+    s = _session(store=store)
+    first = s.import_manifest(_auth(), bundle)
+    assert first.committed is True
+    # the same claims delivered again under a fresh manifest id: every
+    # record id is taken, so all imports collide — none may diverge
+    bundle2 = {**bundle, "manifest": {
+        **bundle["manifest"], "manifest_id": f"manifest-{'cd' * 16}"}}
+    _redigest(bundle2)
+    d2 = s.import_manifest(_auth(), bundle2)
+    assert d2.committed is True
+    assert not any(c.reason == "import-conflict"
+                   for c in s.state().conflicts)
+
+
 def test_import_non_list_records_rejects_not_raises() -> None:
     """A ``records`` field that is not a list must fail closed through the
     schema rejection — never escape ``import_manifest`` as an exception."""
