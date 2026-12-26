@@ -24,11 +24,26 @@ class RemainingTurns:
     def __post_init__(self) -> None:
         if not self.outcomes:
             raise ValueError("distribution must have at least one outcome")
+        prev_turns = -1
+        for outcome in self.outcomes:
+            if not isinstance(outcome, (tuple, list)) or len(outcome) != 2:
+                raise ValueError(
+                    "each outcome must be a (turns, probability) pair")
+            turns, prob = outcome
+            if (isinstance(turns, bool) or isinstance(prob, bool)
+                    or not isinstance(turns, int)
+                    or not isinstance(prob, int)):
+                raise ValueError("outcome members must be ints")
+            if turns <= prev_turns:
+                raise ValueError(
+                    "outcome turns must be strictly ascending")
+            prev_turns = turns
+            if turns < 0 or prob < 0:
+                raise ValueError(
+                    "turns and probabilities must be non-negative")
         total = sum(p for _, p in self.outcomes)
         if total != 1000:
             raise ValueError(f"milli-probabilities must sum to 1000, got {total}")
-        if any(t < 0 or p < 0 for t, p in self.outcomes):
-            raise ValueError("turns and probabilities must be non-negative")
 
     def expected_milli(self) -> int:
         """Mean remaining turns in milli-units (7.5 turns -> 7500).

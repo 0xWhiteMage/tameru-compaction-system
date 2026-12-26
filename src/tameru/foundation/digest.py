@@ -18,8 +18,14 @@ def sha256_bytes(payload: bytes) -> str:
 
 
 def sha256_text(text: str) -> str:
-    """Hex digest of a text string encoded as UTF-8."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Hex digest of a text string encoded as UTF-8.
+
+    ``surrogatepass`` keeps lone surrogates hashable — valid text
+    produces byte-identical (and therefore hash-identical) output, while
+    ``\\ud800``-``\\udfff`` code units get their reserved three-byte
+    form instead of raising ``UnicodeEncodeError``.
+    """
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def sha256_canonical(obj: Any) -> str:

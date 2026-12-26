@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..context_planner.v2.cache import reusable_prefix
-from ..context_planner.v2.cost import CLOUD_CACHED, MICRO, CostProfile
+from ..context_planner.v2.cost import CLOUD_CACHED, CostProfile
 from ..context_planner.v2.select import (
     CandidateAction,
     DecisionContext,
@@ -35,6 +35,7 @@ from ..context_planner.v2.select import (
 )
 from ..core.pipeline import compress_context
 from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
+from ..evidence.recall import SCAN_CAP_BYTES, rank_spans
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
@@ -50,7 +51,6 @@ from ..intent.reducer import (
 from ..intent.state import (
     STATE_KINDS,
     STATUSES,
-    TERMINAL_STATUSES,
     Conflict,
     IntentRecord,
     IntentState,
@@ -78,6 +78,7 @@ from ..projection import (
 from ..storage.port import (
     BlobPolicy,
     Committed,
+    JournalPage,
     Rejected,
     ScopeKey,
     StoragePort,
@@ -210,6 +211,31 @@ class SessionDecision:
     planner: PlannerDecision | None = None
 
 
+@dataclass(frozen=True)
+class RecallHit:
+    """One recall result: a byte span of a stored payload plus its
+    re-screened lines (always labelled ``observation``-sourced)."""
+
+    ref_id: str
+    start: int
+    end: int
+    score: int
+    lines: tuple[LabelledLine, ...]
+
+
+@dataclass(frozen=True)
+class RecallOutcome:
+    """The read-only result of ``ContextSession.recall``."""
+
+    hits: tuple[RecallHit, ...]
+    scanned_refs: int
+    skipped_refs: int
+    truncated: bool
+    # Query terms found in no scanned payload; empty when every scored
+    # term matched at least one window that was read.
+    unmatched_terms: tuple[str, ...] = ()
+
+
 # Rejection reasons that are security rejects, never functional degradation.
 _SECURITY_REJECT_REASONS = frozenset({
     "authority-insufficient", "pin-requires-user-authority",
@@ -230,6 +256,11 @@ _UNTRUSTED_ROLES = ("tool", "tool_output")
 _MAX_HISTORY_MESSAGES = 512
 _IMPORT_ID_CAP = 16
 
+# sparse state notes are re-sent on every rendered read until a
+# consolidation rewrite folds them into the stable prefix; the candidate
+# prices that re-send over this many future turns.
+_CONSOLIDATION_HORIZON_TURNS = 8
+
 # Authorities the projection can render as standalone state notes — mirrors
 # ``projection.render._authority_render``: content below ``user`` has no
 # honest standalone role and must never be promoted into one. Such records
@@ -243,6 +274,31 @@ _NOTE_AUTHORITIES = frozenset({
 # into an honest receipt total.
 _TOKEN_SOURCES = frozenset({
     "estimate:v1", "tokenizer", "provider_usage_field", "host_counter"})
+
+# Record statuses whose content must never resurface through restore or
+# recall: a retracted, invalidated or superseded record's payload is dead
+# unless a live current record still claims the same digest.
+_DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
+
+
+def _payload_bytes(text: str) -> bytes:
+    """UTF-8 bytes of payload text; ``surrogatepass`` encodes lone
+    surrogates so any Unicode text round-trips through storage instead
+    of raising ``UnicodeEncodeError``."""
+    return text.encode("utf-8", "surrogatepass")
+
+
+def _stored_payload_text(data: bytes) -> str:
+    """Decode stored payload bytes back to text.
+
+    ``surrogatepass`` round-trips lone surrogates written by ingest;
+    bytes that are not valid UTF-8 even under that mapping fall back to
+    replacement characters so labelling never raises.
+    """
+    try:
+        return data.decode("utf-8", errors="surrogatepass")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
 
 
 def _record_dict(r: IntentRecord) -> dict[str, Any]:
@@ -269,11 +325,11 @@ def _import_diverges(
 ) -> bool:
     """Content-level divergence between an existing record and an
     imported one. ``a_status``/``b_status`` carry the PRE-downgrade source
-    statuses: the importer rewrites terminal states to ``active`` before
-    the record exists, so comparing stored statuses would flag every
-    benign re-import of a completed record and mask real disagreements.
-    Authority/pinned stay excluded — the mandatory downgrade rewrites
-    them mechanically on every import."""
+    statuses: the importer rewrites ``complete`` (and unknown) statuses
+    to ``active`` before the record exists, so comparing stored statuses
+    would flag every benign re-import of a completed record and mask
+    real disagreements. Authority/pinned stay excluded — the mandatory
+    downgrade rewrites them mechanically on every import."""
     return (
         a.kind != b.kind
         or a_status != b_status
@@ -342,6 +398,13 @@ class ContextSession:
         self._imported_manifest_ids: set[str] = set()
         self._untrusted_only_refs: set[str] = set()
         self._blob_refs: dict[str, str] = {}
+        # Insertion-ordered recall candidates (ref_id -> digest) in
+        # actual registration order — local ingest/step blobs AND
+        # verified manifest payload refs, so recall's newest-first
+        # scan honours real arrival time across the import boundary.
+        # Imported refs stay OUT of ``_blob_refs`` so evidence validity
+        # never launders import authority into trusted citations.
+        self._recall_refs: dict[str, str] = {}
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -403,7 +466,7 @@ class ContextSession:
         if (auth.tenant != self._scope.tenant
                 or auth.branch != self._scope.branch):
             return Rejected("unauthorised")
-        probe = self._storage.heads(auth, self._scope)
+        probe = self._store_call("heads", auth, self._scope)
         if isinstance(probe, Rejected):
             # ``heads`` fences caller/epoch/scope before its own data right;
             # a ``missing_right`` rejection therefore means fencing passed
@@ -536,7 +599,8 @@ class ContextSession:
         if not auth.permits("blob_write"):
             return
         try:
-            self._storage.put_blob(
+            self._store_call(
+                "put_blob",
                 auth, self._scope,
                 canonical_bytes(receipt.to_dict()),
                 BlobPolicy(
@@ -587,7 +651,7 @@ class ContextSession:
         """Live caller/epoch/scope fencing — ``heads`` runs the store's
         authorisation check with no extra right, so revocation, epoch
         regress and foreign scope still refuse before anything is served."""
-        probe = self._storage.heads(auth, self._scope)
+        probe = self._store_call("heads", auth, self._scope)
         return probe if isinstance(probe, Rejected) else None
 
     def _check_read_auth(self, auth: AuthContext) -> Rejected | None:
@@ -597,7 +661,21 @@ class ContextSession:
             return Rejected("unauthorised", missing_right="read")
         return self._storage_probe(auth)
 
-    def _evidence_view(self) -> EvidenceView:
+    def _store_call(self, op: str, *args: Any, **kwargs: Any) -> Any:
+        """Invoke one ``StoragePort`` method; a raising adapter is a
+        storage fault surfaced as ``Rejected("storage_unavailable")`` —
+        never an escaping exception and never payload or exception
+        text in the result. The reason is minted at this runtime
+        boundary; it is deliberately NOT part of the port's closed
+        reject vocabulary."""
+        try:
+            return getattr(self._storage, op)(*args, **kwargs)
+        except Exception:
+            return Rejected("storage_unavailable")
+
+    def _evidence_view(
+        self, consolidated_revision: int | None = None
+    ) -> EvidenceView:
         pinned: list[PinnedItem] = []
         notes: list[StateNote] = []
         for r in self._state.records:
@@ -631,10 +709,13 @@ class ContextSession:
                 summary=summary, revision=rev, authority=r.authority,
                 evidence_refs=r.evidence))
         pinned.sort(key=lambda p: p.record_id)
+        boundary = (self._consolidated_revision
+                    if consolidated_revision is None
+                    else consolidated_revision)
         snapshot = tuple(
-            n for n in notes if n.revision <= self._consolidated_revision)
+            n for n in notes if n.revision <= boundary)
         sparse = tuple(
-            n for n in notes if n.revision > self._consolidated_revision)
+            n for n in notes if n.revision > boundary)
         return EvidenceView(
             pinned=tuple(pinned), active_snapshot=snapshot,
             sparse_notes=sparse)
@@ -646,21 +727,29 @@ class ContextSession:
             provider=self._target.provider)
 
     def _render_current(
-        self, extra: tuple[Message, ...] = ()
+        self,
+        extra: tuple[Message, ...] = (),
+        *,
+        consolidated_revision: int | None = None,
     ) -> Projection:
+        boundary = (self._consolidated_revision
+                    if consolidated_revision is None
+                    else consolidated_revision)
         target = RenderTarget(
             provider=self._target.provider, model=self._target.model,
             chat_template_id=self._target.chat_template_id,
             tokenizer_id=self._target.tokenizer_id,
             cache_block_size=self._target.cache_block_size,
-            consolidated_revision=self._consolidated_revision)
+            consolidated_revision=boundary)
         checkpoint = self._head if self._head is not None else Checkpoint(
             checkpoint_id="ckpt-genesis", branch=self._state.branch,
             state_digest=_state_digest(self._state),
             created_seq=self._state.revision,
             record_count=sum(1 for r in self._state.records if r.current))
         return render_projection(
-            checkpoint, self._evidence_view(), self._envelope(extra),
+            checkpoint,
+            self._evidence_view(consolidated_revision=consolidated_revision),
+            self._envelope(extra),
             target, system_prompt=self._system_prompt,
             tool_schemas=self._tool_schemas)
 
@@ -747,7 +836,7 @@ class ContextSession:
         #    event source key, or leave a dangling blob reference after
         #    verification rejects. The screened payload itself is only
         #    persisted after every gate below has passed.
-        payload_bytes = len(screened.encode("utf-8"))
+        payload_bytes = len(_payload_bytes(screened))
         resource_budget = ResourceBudget()
         if payload_bytes > resource_budget.max_payload_bytes:
             return self._reject_decision(
@@ -852,12 +941,18 @@ class ContextSession:
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
                     reason="semantic_disabled")
-            if self._check_read_auth(auth) is not None or not all(
-                    auth.permits(r)
-                    for r in ("commit", "blob_write", "lease")):
+            read_err = self._check_read_auth(auth)
+            if (read_err is not None
+                    or not all(auth.permits(r)
+                               for r in ("commit", "blob_write", "lease"))):
+                storage_fault = (
+                    read_err is not None
+                    and read_err.reason == "storage_unavailable")
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
-                    reason="unauthorised", security=True)
+                    reason=("storage_unavailable" if storage_fault
+                            else "unauthorised"),
+                    security=not storage_fault)
             hook = semantic_review
 
             def review(
@@ -891,8 +986,9 @@ class ContextSession:
         #    is a no-op: re-committing would regress the write fence to
         #    the replayed revision and duplicate the event's
         #    history/message effects — report it without a new commit.
-        blob = self._storage.put_blob(
-            auth, self._scope, screened.encode("utf-8"),
+        blob = self._store_call(
+            "put_blob",
+            auth, self._scope, _payload_bytes(screened),
             BlobPolicy(
                 source_key=self._scoped_key(
                     "blob", "ingest", event.event_id)))
@@ -918,7 +1014,8 @@ class ContextSession:
             if read_err is not None:
                 return self._reject_decision(
                     auth, correlation_id=cid, input_digest=input_digest,
-                    reason=read_err.reason, security=True,
+                    reason=read_err.reason,
+                    security=read_err.reason != "storage_unavailable",
                     extra_codes=((read_err.missing_right,)
                                  if read_err.missing_right else ()))
             projection = self._render_current()
@@ -949,6 +1046,7 @@ class ContextSession:
         #    citable session evidence only now that the commit holding
         #    it has landed.
         self._blob_refs[blob.ref_id] = blob.digest
+        self._recall_refs.setdefault(blob.ref_id, blob.digest)
         self._state = next_state
         self._head = committed.checkpoint
         self._commit_revision = committed.revision
@@ -1005,6 +1103,29 @@ class ContextSession:
             projection=served, unsealed=self._unsealed,
             blob_ref=blob.ref_id)
 
+    def _store_head_revision(
+        self, auth: AuthContext, branch: str, state_digest: str
+    ) -> int | None:
+        """The store-assigned revision of a branch head, proven through
+        the public journal — ``None`` when the port cannot show it
+        (missing ``journal`` right, faulting adapter, compacted away).
+        A commit's ``checkpoint_digest`` is unique per revision, so at
+        most one journal entry matches."""
+        since = 0
+        while True:
+            page: JournalPage | Rejected = self._store_call(
+                "journal", auth, self._scope, since=since,
+                page_limit=512)
+            if isinstance(page, Rejected):
+                return None
+            for entry in page.entries:
+                if (entry.branch == branch
+                        and entry.checkpoint_digest == state_digest):
+                    return entry.revision
+            if page.next_since is None:
+                return None
+            since = page.next_since
+
     def _commit_state(
         self,
         auth: AuthContext,
@@ -1014,20 +1135,34 @@ class ContextSession:
         referenced_blobs: tuple[str, ...],
         correlation_id: str,
         input_digest: str,
+        parent: tuple[str | None, str | None, int] | None = None,
     ) -> Committed | Rejected:
         """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
-        caller advances ``self._state`` only on ``Committed``."""
-        lease = self._storage.acquire_lease(auth, self._scope)
+        caller advances ``self._state`` only on ``Committed``.
+
+        ``parent`` overrides the CAS parent for this one commit as
+        ``(checkpoint_id, state_digest, revision)`` — a pristine receiver
+        completing a hand-off onto a head it does not own yet, proven
+        through ``heads`` + ``journal``. Session fields are never mutated
+        from it."""
+        lease = self._store_call("acquire_lease", auth, self._scope)
         if isinstance(lease, Rejected):
             return lease
+        if parent is None:
+            parent_id = (
+                self._head.checkpoint_id if self._head is not None else None)
+            parent_state_digest = (
+                self._head.state_digest if self._head is not None else None)
+            parent_revision = self._commit_revision
+        else:
+            parent_id, parent_state_digest, parent_revision = parent
         state_digest = _state_digest(state)
         checkpoint = Checkpoint(
             checkpoint_id=f"ckpt-{state_digest[:40]}",
             branch=state.branch, state_digest=state_digest,
             created_seq=state.revision,
             record_count=sum(1 for r in state.records if r.current),
-            parent=(self._head.checkpoint_id
-                    if self._head is not None else None))
+            parent=parent_id)
         payload_digest = sha256_bytes(canonical_bytes(checkpoint.to_dict()))
         # Idempotency is namespaced by session AND hashed over the full
         # operation id: the same caller key in two sessions is two distinct
@@ -1038,23 +1173,23 @@ class ContextSession:
                 f"commit-{sha256_text(ns_key + state_digest)[:40]}"),
             idempotency_key=ns_key, scope=self._scope,
             branch=state.branch,
-            parent_revision=self._commit_revision,
-            parent_digest=(self._head.state_digest
-                           if self._head is not None else None),
+            parent_revision=parent_revision,
+            parent_digest=parent_state_digest,
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
             referenced_blobs=referenced_blobs)
-        committed = self._storage.commit(auth, req)
+        committed: Committed | Rejected = self._store_call(
+            "commit", auth, req)
         if isinstance(committed, Rejected) \
                 and committed.reason == "stale_policy":
             # retention advanced beneath the session: re-read the live
             # epoch fence and retry once — a second stale_policy is a
             # genuine reject, not a refreshable race.
-            pol = self._storage.retention_policy(auth, self._scope)
+            pol = self._store_call("retention_policy", auth, self._scope)
             if not isinstance(pol, Rejected):
                 self._retention_epoch = pol.policy_epoch
                 req = replace(req, policy_epoch=self._retention_epoch)
-                committed = self._storage.commit(auth, req)
+                committed = self._store_call("commit", auth, req)
         return committed
 
     # ---------------------------------------------------------------- step
@@ -1125,17 +1260,23 @@ class ContextSession:
         # projection — the same gate the functional fallback applies.
         read_err = self._check_read_auth(auth)
         if read_err is not None:
+            # a storage fault is NOT a security reject: authority could
+            # not be verified, so nothing is served — but the receipt
+            # names the fault and carries no veto.
+            storage_fault = read_err.reason == "storage_unavailable"
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
                 tokens_before=0, tokens_after=0,
-                reason_codes=("unauthorised", "step_denied"), veto=True)
+                reason_codes=(read_err.reason, "step_denied"),
+                veto=not storage_fault)
             self._persist_receipt(auth, receipt)
             return SessionDecision(
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
-                projection=None, reject_reason="unauthorised",
-                unsealed=self._unsealed, security_reject=True)
+                projection=None, reject_reason=read_err.reason,
+                unsealed=self._unsealed,
+                security_reject=not storage_fault)
 
         # stable-mode recoverability: lossy compaction is refused fail-open
         # when any evidence ref it could drop does not resolve — or when the
@@ -1168,10 +1309,10 @@ class ContextSession:
         fingerprint = (
             self._state.revision, auth.epoch, self._policy.digest(),
             self._policy.policy_epoch, self._policy.workspace_fingerprint,
-            self._consolidated_revision)
+            self._consolidated_revision, cost_profile)
         if self._prepared_fingerprint != fingerprint:
             self._prepared_fingerprint = fingerprint
-            self._prepared_candidate = self._prepare_candidate()
+            self._prepared_candidate = self._prepare_candidate(cost_profile)
 
         prev_projection = self._last_valid_projection
         projection = self._render_current(extra)
@@ -1213,8 +1354,9 @@ class ContextSession:
         # cannot be written the lossy result is refused fail-open.
         if lossy is not None:
             screened_original = lossy[1]
-            original = self._storage.put_blob(
-                auth, self._scope, screened_original.encode("utf-8"),
+            original = self._store_call(
+                "put_blob",
+                auth, self._scope, _payload_bytes(screened_original),
                 BlobPolicy(
                     pinned=True,
                     source_key=self._scoped_key(
@@ -1233,6 +1375,7 @@ class ContextSession:
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
             self._blob_refs[original.ref_id] = original.digest
+            self._recall_refs.setdefault(original.ref_id, original.digest)
             original_ref = original.ref_id
 
         # diff + reusable prefix + joint select — no provider token streams
@@ -1273,7 +1416,9 @@ class ContextSession:
             tokens_before=tokens_before, tokens_after=projection_count,
             reason_codes=(
                 ("planner-act",) if acted else ("keep-now",))
-            + (change.reason,),
+            + (change.reason,)
+            + ((f"omitted:{len(projection.omitted)}",)
+               if projection.omitted else ()),
             selected=(original_ref,) if original_ref is not None else ())
         self._persist_receipt(auth, receipt)
         self._last_valid_projection = projection
@@ -1283,7 +1428,9 @@ class ContextSession:
             receipt=receipt, projection=projection, unsealed=self._unsealed,
             blob_ref=original_ref, planner=decision)
 
-    def _prepare_candidate(self) -> CandidateAction | None:
+    def _prepare_candidate(
+        self, cost_profile: CostProfile
+    ) -> CandidateAction | None:
         """The one candidate this session knows: consolidate sparse notes
         into the stable prefix when any exist past the snapshot boundary."""
         view = self._evidence_view()
@@ -1293,24 +1440,35 @@ class ContextSession:
             self._token_count(n.summary).value for n in view.sparse_notes)
         if sparse_tokens <= 0:
             return None
-        # utility = sparse tokens re-sent every turn over an 8-turn horizon,
-        # priced in micro-token-equivalents like the cost profile
+        # utility = sparse tokens re-sent every turn over an 8-turn
+        # horizon, priced at the uncached-minus-cached read spread —
+        # consolidation only pays while future reads still cost the
+        # difference folding the notes removes.
         return CandidateAction(
-            position=self._sparse_start_token(),
+            position=self._consolidation_position(),
             kind="consolidate-state-notes",
-            utility_utok=sparse_tokens * MICRO * 8)
+            utility_utok=(
+                sparse_tokens * _CONSOLIDATION_HORIZON_TURNS
+                * max(0, cost_profile.uncached_token
+                      - cost_profile.cached_read_token)))
 
-    def _sparse_start_token(self) -> int:
-        projection = self._render_current()
-        sparse = next(
-            (s for s in projection.layout_map
-             if s.name == "sparse_state_notes"), None)
-        if sparse is None or sparse.start_message >= len(projection.messages):
-            return sum(self._token_count(m.text).value
-                       for m in projection.messages)
+    def _consolidation_position(self) -> int:
+        """Token offset where a consolidation first diverges: the leading
+        run of messages byte-identical between the current render and the
+        render with every sparse note already folded into the snapshot.
+        Consolidation inserts into the stable prefix, so everything after
+        the insertion point — not just the sparse tail — is rebuilt."""
+        current = self._render_current()
+        consolidated = self._render_current(
+            consolidated_revision=self._state.revision)
+        same = 0
+        for before, after in zip(current.messages, consolidated.messages):
+            if before != after:
+                break
+            same += 1
         return sum(
             self._token_count(m.text).value
-            for m in projection.messages[:sparse.start_message])
+            for m in current.messages[:same])
 
     def _lossy_compress(
         self, auth: AuthContext, text: str, query: str
@@ -1333,7 +1491,7 @@ class ContextSession:
         refs = {ev for r in self._state.records for ev in r.evidence}
         refs |= set(self._blob_refs)
         for ref in refs:
-            res = self._storage.read_range(auth, ref, 0, 1)
+            res = self._store_call("read_range", auth, ref, 0, 1)
             if isinstance(res, Rejected):
                 return None
         labelled = label_lines(text.splitlines(), source_authority="user")
@@ -1385,19 +1543,20 @@ class ContextSession:
         input_digest = sha256_text(original_input or "")
         read_err = self._check_read_auth(auth)
         if read_err is not None:
+            storage_fault = read_err.reason == "storage_unavailable"
             receipt = self._mint_receipt(
                 correlation_id=cid, input_digest=input_digest,
                 output_digest=_state_digest(self._state),
                 tokens_before=0, tokens_after=0,
-                reason_codes=("unauthorised", "functional_fallback_denied"),
-                veto=True)
+                reason_codes=(read_err.reason, "functional_fallback_denied"),
+                veto=not storage_fault)
             self._persist_receipt(auth, receipt)
             return SessionDecision(
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
-                projection=None, reject_reason="unauthorised",
+                projection=None, reject_reason=read_err.reason,
                 degraded=True, unsealed=self._unsealed,
-                security_reject=True)
+                security_reject=not storage_fault)
 
         policy_ok = (
             self._policy.digest() == self._last_valid_policy_digest
@@ -1486,13 +1645,137 @@ class ContextSession:
         # protected blob bytes are read; storage authz stays as depth.
         if not auth.permits("restore"):
             return Rejected("unauthorised", missing_right="restore")
-        data = self._storage.read_range(auth, ref_id, start, end)
+        data = self._store_call("read_range", auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
         labelled = tuple(label_lines(
-            data.decode("utf-8", errors="replace").splitlines(),
+            _stored_payload_text(data).splitlines(),
             source_authority="observation"))
         return data, labelled
+
+    def _dead_payload_refs(self) -> frozenset[str]:
+        """Blob refs whose content is dead: payloads tied by digest to a
+        replaced instruction — a closed version of a note-authority
+        record — or to any version of a record whose current version is
+        dead, plus refs cited as evidence only by dead current records.
+        Restoring or recalling these would resurrect retracted or
+        replaced instructions; closed versions of sub-user records are
+        evidence, not instructions, and stay recoverable while their
+        record lives."""
+        live_digests: set[str] = set()
+        dead_digests: set[str] = set()
+        current_status = {
+            r.record_id: r.status for r in self._state.records if r.current}
+        for r in self._state.records:
+            digest = r.payload_digest
+            if not digest:
+                continue
+            if r.current:
+                if r.status in _DEAD_STATUSES:
+                    dead_digests.add(digest)
+                else:
+                    live_digests.add(digest)
+            elif (r.authority in _NOTE_AUTHORITIES
+                    or current_status.get(r.record_id) in _DEAD_STATUSES):
+                dead_digests.add(digest)
+        tied_dead = dead_digests - live_digests
+        out = {
+            ref_id for ref_id, digest in (
+                self._recall_refs).items()
+            if digest in tied_dead
+        }
+        citing: dict[str, list[bool]] = {}
+        for r in self._state.records:
+            if not r.current:
+                continue
+            is_dead = r.status in _DEAD_STATUSES
+            for ref_id in r.evidence:
+                citing.setdefault(ref_id, []).append(is_dead)
+        for ref_id, flags in citing.items():
+            if flags and all(flags):
+                out.add(ref_id)
+        return frozenset(out)
+
+    def recall(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        max_bytes: int = 16_384,
+        exclude_refs: frozenset[str] = frozenset(),
+        auth_context: AuthContext | None = None,
+    ) -> RecallOutcome | Rejected:
+        """Deterministic question-driven recall over this session's
+        stored payloads. Read-only: no receipts, no state change, and
+        every returned line is re-screened as ``observation``-sourced.
+        ``unmatched_terms`` lists query terms found in no scanned
+        payload; when ``truncated`` is true, older payloads beyond the
+        scan cap were not searched."""
+        auth = auth_context if auth_context is not None else self._auth
+        if not auth.permits("restore"):
+            return Rejected("unauthorised", missing_right="restore")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
+                or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive int")
+        dead = self._dead_payload_refs()
+        docs: list[tuple[str, bytes]] = []
+        scanned_refs = 0
+        skipped_refs = 0
+        scan_truncated = False
+        payload_refs = self._recall_refs
+        scanned = 0
+        # Read newest-first — the same order rank_spans scans — under
+        # the same byte cap, so the cap stops reads at the document it
+        # would stop scoring instead of fetching every blob first.
+        for ref_id, _digest in reversed(list(payload_refs.items())):
+            if ref_id in exclude_refs or ref_id in dead:
+                continue
+            remaining = SCAN_CAP_BYTES - scanned
+            data = self._store_call(
+                "read_range", auth, ref_id, 0, remaining + 1)
+            if isinstance(data, Rejected):
+                if data.detail == "bad_range":
+                    # end beyond the blob's size: the whole document
+                    # fits the remaining budget — read it in full.
+                    data = self._store_call("read_range", auth, ref_id)
+                if isinstance(data, Rejected):
+                    if data.reason in ("unauthorised", "storage_unavailable"):
+                        return data
+                    skipped_refs += 1
+                    continue
+            if len(data) > remaining:
+                # Larger than the remaining scan budget — the same
+                # stop rule rank_spans applies: older payloads stay
+                # unread.
+                scan_truncated = True
+                break
+            docs.append((ref_id, data))
+            scanned += len(data)
+            scanned_refs += 1
+        docs.reverse()
+        ranking = rank_spans(docs, query, limit=limit)
+        by_ref = {ref_id: data for ref_id, data in docs}
+        hits: list[RecallHit] = []
+        total = 0
+        dropped = False
+        for span in ranking.spans:
+            size = span.end - span.start
+            if total + size > max_bytes:
+                dropped = True
+                break
+            total += size
+            text = _stored_payload_text(
+                by_ref[span.ref_id][span.start:span.end])
+            hits.append(RecallHit(
+                ref_id=span.ref_id, start=span.start, end=span.end,
+                score=span.score,
+                lines=tuple(label_lines(
+                    text.splitlines(), source_authority="observation"))))
+        return RecallOutcome(
+            hits=tuple(hits), scanned_refs=scanned_refs,
+            skipped_refs=skipped_refs,
+            truncated=scan_truncated or ranking.truncated or dropped,
+            unmatched_terms=ranking.unmatched_terms)
 
     # -------------------------------------------------------------- export
 
@@ -1515,7 +1798,7 @@ class ContextSession:
     def _export_locked(
         self, auth_context: AuthContext
     ) -> dict[str, Any] | Rejected:
-        export_id = self._storage.begin_export(auth_context, self._scope)
+        export_id = self._store_call("begin_export", auth_context, self._scope)
         if isinstance(export_id, Rejected):
             return export_id
         refs: list[dict[str, str]] = []
@@ -1523,8 +1806,8 @@ class ContextSession:
         cursor = 0
         try:
             while True:
-                page = self._storage.read_export_page(
-                    auth_context, export_id, cursor)
+                page = self._store_call(
+                    "read_export_page", auth_context, export_id, cursor)
                 if isinstance(page, Rejected):
                     return page
                 for br in page.blob_refs:
@@ -1535,7 +1818,9 @@ class ContextSession:
                     break
                 cursor = page.next_cursor
         finally:
-            self._storage.close_export(auth_context, export_id)
+            # ``_store_call`` converts adapter faults to Rejected — a
+            # failing close can never mask the export's own outcome.
+            self._store_call("close_export", auth_context, export_id)
 
         handoff = materialise_handoff(self._state)
         head = self._head
@@ -1678,15 +1963,22 @@ class ContextSession:
             and isinstance(rec.get("payload_digest"), str)
             and rec["payload_digest"]}
         payload_texts: dict[str, str] = {}
+        # ref_id -> verified content digest for manifest blobs that carry
+        # a record payload — candidates for recall registration after the
+        # commit lands; unrelated manifest blobs never qualify.
+        payload_refs: dict[str, str] = {}
         for ref in raw_refs:
             ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
             if not isinstance(ref_id, str) or not ref_id:
                 return fail("foreign_scope_import", manifest_id)
-            data = self._storage.read_range(auth, ref_id)
+            data = self._store_call("read_range", auth, ref_id)
             if isinstance(data, Rejected):
                 # unknown to this store or bound to a foreign scope —
-                # either way it does not belong to the destination.
+                # either way it does not belong to the destination. A
+                # storage fault is reported honestly, not as scope.
+                if data.reason == "storage_unavailable":
+                    return fail("storage_unavailable", manifest_id)
                 return fail(
                     "unauthorised" if data.reason == "unauthorised"
                     else "foreign_scope_import", manifest_id)
@@ -1695,8 +1987,8 @@ class ContextSession:
                     and data_digest != ref_digest):
                 return fail("foreign_scope_import", manifest_id)
             if data_digest in needed_digests:
-                payload_texts[data_digest] = data.decode(
-                    "utf-8", errors="replace")
+                payload_texts[data_digest] = _stored_payload_text(data)
+                payload_refs[ref_id] = data_digest
             resolved_refs.append(ref_id)
 
         # 5. workspace match — bound to the receiver's configured policy
@@ -1787,11 +2079,51 @@ class ContextSession:
             revoked_permissions=self._state.revoked_permissions,
             gc_roots=self._state.gc_roots)
 
+        # A pristine receiver on the same store can complete the
+        # hand-off through the public API: when the branch head IS the
+        # exported checkpoint it becomes this commit's CAS parent —
+        # proven through ``heads`` + ``journal``, never by poking
+        # session state. A moved head or missing rights keeps the
+        # honest ``stale_parent``.
+        cas_parent: tuple[str | None, str | None, int] | None = None
+        if (self._head is None and self._commit_revision is None
+                and self._state.revision == 0):
+            heads_map = self._store_call("heads", auth, self._scope)
+            if not isinstance(heads_map, Rejected):
+                head_cp = heads_map.get(self._state.branch)
+                if (head_cp is not None
+                        and head_cp.checkpoint_id
+                        == manifest.get("checkpoint")
+                        and head_cp.state_digest
+                        == manifest.get("state_digest")):
+                    head_rev = self._store_head_revision(
+                        auth, self._state.branch, head_cp.state_digest)
+                    if head_rev is not None:
+                        cas_parent = (
+                            head_cp.checkpoint_id,
+                            head_cp.state_digest, head_rev)
+                elif (head_cp is not None
+                        and head_cp.state_digest
+                        == _state_digest(next_state)
+                        and head_cp.parent == manifest.get("checkpoint")):
+                    # The head IS this exact import already landed —
+                    # the first attempt committed but its ack was lost.
+                    # Rebuild the ORIGINAL cas parent from the manifest
+                    # so the store's idempotent dedup returns the first
+                    # ``Committed``; any other head stays ``stale_parent``.
+                    orig_rev = self._store_head_revision(
+                        auth, self._state.branch,
+                        str(manifest.get("state_digest")))
+                    if orig_rev is not None:
+                        cas_parent = (
+                            str(manifest.get("checkpoint")),
+                            str(manifest.get("state_digest")), orig_rev)
+
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"import:{manifest_id}",
             referenced_blobs=tuple(resolved_refs),
             correlation_id=f"import:{manifest_id[:96]}",
-            input_digest=sha256_text(manifest_id))
+            input_digest=sha256_text(manifest_id), parent=cas_parent)
         if isinstance(committed, Rejected):
             return fail(committed.reason, manifest_id)
 
@@ -1801,15 +2133,35 @@ class ContextSession:
         self._quarantined_imported_pins.update(quarantined)
         self._imported_manifest_ids.add(manifest_id)
         self._untrusted_only_refs.update(untrusted_evidence)
+        # Register recall visibility for every verified payload ref an
+        # imported record claims, in BUNDLE RECORD order — manifest ref
+        # order follows export paging, not arrival semantics. Dead
+        # statuses now survive the downgrade, so ``_dead_payload_refs``
+        # excludes a donor's withdrawn payload at every hop —
+        # registration needs no live-status filter, and digests only
+        # closed bundle versions claim never qualify. ``_blob_refs``
+        # stays untouched: these refs are observation text, never
+        # citable evidence.
+        refs_by_digest: dict[str, list[str]] = {}
+        for ref_id, digest in payload_refs.items():
+            refs_by_digest.setdefault(digest, []).append(ref_id)
+        for rec in imported:
+            for ref_id in refs_by_digest.get(rec.payload_digest, ()):
+                self._recall_refs.setdefault(ref_id, rec.payload_digest)
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text
             # enters history as untrusted tool output — never promoted.
+            # A dead-status import stays withdrawn: its text never
+            # enters history or ``_record_texts`` — a live imported
+            # record carrying the same digest appends it under its own
+            # binding.
+            dead = rec.status in _DEAD_STATUSES
             text = payload_texts.get(rec.payload_digest)
             self._record_texts[rec.record_id] = (
-                text if text is not None else "")
+                text if text is not None and not dead else "")
             self._record_rev[rec.record_id] = new_rev
-            if text is not None:
+            if text is not None and not dead:
                 msg = Message(
                     role="tool",
                     parts=(Part.text_part(
@@ -1914,8 +2266,10 @@ class ContextSession:
         """Bundle records → downgraded ``observation_untrusted`` imports.
 
         ``permission_ref`` never crosses; ``pinned`` strips to quarantine;
-        ``complete``/terminal statuses arrive ``active`` — an unverified
-        import never claims completion it did not earn under this engine.
+        ``complete`` and unknown statuses arrive ``active`` — an
+        unverified import never claims completion it did not earn under
+        this engine — while dead statuses (retracted/superseded/
+        invalidated) are preserved so a withdrawal survives every hop.
         Only CURRENT records (``valid_to_revision`` unset) import: history
         intervals cannot be re-anchored onto this revision honestly.
         Returns ``(records, quarantined_ids, untrusted_evidence,
@@ -1959,9 +2313,14 @@ class ContextSession:
                     final_id = f"{final_id}@{manifest_id[:8]}"
             seen_ids.add(final_id)
             was_pinned = bool(rec.get("pinned", False))
-            final_status = ("active" if status in TERMINAL_STATUSES
-                            or status not in STATUSES or status == "complete"
-                            else status)
+            # ``complete`` and unknown statuses arrive ``active`` — an
+            # unverified import never claims completion it did not earn
+            # under this engine. Dead statuses (retracted/superseded/
+            # invalidated) are PRESERVED: a withdrawn instruction must
+            # stay withdrawn at every hop, and the preserved status is
+            # what lets ``_dead_payload_refs`` exclude its payload.
+            final_status = ("active" if status not in STATUSES
+                            or status == "complete" else status)
             record = IntentRecord(
                 record_id=final_id, kind=kind, status=final_status,
                 authority="observation_untrusted",

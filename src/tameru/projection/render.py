@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..evidence.references import EvidenceRef
-from ..foundation.digest import sha256_canonical
+from ..foundation.digest import sha256_canonical, sha256_text
 from ..model.authority import Authority
 from ..model.records import Checkpoint
 from ..transcript import envelope as _envelope
@@ -136,6 +136,10 @@ class Projection:
     checkpoint_id: str
     branch: str
     consolidated_revision: int
+    # sha256_text of each history message the projection could not
+    # represent, in envelope order — omissions are evidence, never
+    # silent, and never part of ``digest``.
+    omitted: tuple[str, ...] = ()
 
 
 def _system_text(text: str) -> _envelope.Message:
@@ -171,10 +175,29 @@ def _authority_render(authority: str) -> tuple[str, str]:
         "provider role — decline rather than promote to user")
 
 
+def _escape_record_id(record_id: str) -> str:
+    """Neutralise a model-supplied record id inside a ``|``-delimited
+    note line: control characters, every ``str.splitlines`` break and
+    the field separator itself become ``\\xNN``/``\\uNNNN`` escapes, so
+    an id can never inject extra lines or shift fields. Ordinary ids
+    pass through byte-identical."""
+    out: list[str] = []
+    for ch in record_id:
+        code = ord(ch)
+        if ch == "|" or code < 0x20 or 0x7F <= code <= 0x9F \
+                or code in (0x2028, 0x2029):
+            out.append(
+                f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _note_line(note: StateNote) -> str:
     return "|".join((
-        note.record_id, note.kind, note.status, f"r{note.revision}",
-        note.summary, ",".join(note.evidence_refs), note.authority))
+        _escape_record_id(note.record_id), note.kind, note.status,
+        f"r{note.revision}", note.summary,
+        ",".join(note.evidence_refs), note.authority))
 
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
@@ -347,6 +370,9 @@ def render(
     stable_tuple = tuple(stable)
 
     history_list = list(_validated_history(recent_turns, target))
+    omitted = tuple(
+        sha256_text(m.text) for m in recent_turns.messages
+        if not _wire_representable(m, target.provider))
     history_list.extend(
         _snippet_message(s) for s in evidence_view.snippets)
     history_tuple = tuple(history_list)
@@ -390,4 +416,4 @@ def render(
         messages=messages, digest=digest, layout_map=tuple(layout_map),
         prefix_inputs=prefix_inputs, target=target,
         checkpoint_id=checkpoint.checkpoint_id, branch=checkpoint.branch,
-        consolidated_revision=consolidated)
+        consolidated_revision=consolidated, omitted=omitted)

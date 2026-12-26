@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..evidence.recall import MAX_QUERY_CHARS
+from ..foundation.digest import sha256_canonical
 from ..intent.state import STATE_KINDS
 from ..model.authority import Authority
 from ..model.records import AuthContext
@@ -23,6 +25,7 @@ TOOL_NAMES = (
     "context.inspect",
     "context.propose",
     "context.restore",
+    "context.recall",
     "context.pin",
     "context.update_intent",
 )
@@ -53,8 +56,6 @@ _UPDATE_OPS = (
 
 _PROPOSE_ACTIONS = ("compact", "keep")
 
-_DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
-
 # Session reject reasons are hyphenated on the wire; normalise to the
 # underscored tool vocabulary before matching the authority class.
 _AUTHORITY_REJECT_REASONS = frozenset({
@@ -67,6 +68,7 @@ _ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "context.inspect": frozenset(),
     "context.propose": frozenset({"action"}),
     "context.restore": frozenset({"ref_id", "start", "end"}),
+    "context.recall": frozenset({"query", "limit"}),
     "context.pin": frozenset({"target_id", "reason"}),
     "context.update_intent": frozenset(
         {"op", "target_id", "kind", "content", "evidence_refs"}),
@@ -256,6 +258,8 @@ class ContextToolHandler:
             return self._propose(args, auth_context=auth_context)
         if tool == "context.restore":
             return self._restore(args, auth_context=auth_context)
+        if tool == "context.recall":
+            return self._recall(args, auth_context=auth_context)
         if tool == "context.pin":
             return self._pin(args)
         return self._update_intent(args, auth_context=auth_context)
@@ -360,15 +364,12 @@ class ContextToolHandler:
         if ref_id in self._blocked_refs:
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
-        # Only CURRENT records count: closed interval versions keep their
-        # old status, so checking all records would never see a revocation.
-        referencing = [
-            r for r in self._session.state().records
-            if r.current and ref_id in r.evidence
-        ]
-        if referencing and all(
-            r.status in _DEAD_STATUSES for r in referencing
-        ):
+        # Dead payloads stay unrestorable through the model-facing door:
+        # the session's shared exclusion set covers refs tied by digest
+        # to a dead record version (retracted/replaced instructions) and
+        # refs cited as evidence only by dead current records. The
+        # host-level ``ContextSession.restore`` stays exact.
+        if ref_id in self._session._dead_payload_refs():
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
         result = self._session.restore(
@@ -396,6 +397,55 @@ class ContextToolHandler:
                 "quarantined_lines": sum(
                     1 for line in labelled if line.quarantined),
                 "lines": [line.text for line in labelled],
+            },
+        )
+
+    def _recall(
+        self,
+        args: dict[str, Any],
+        *,
+        auth_context: AuthContext | None,
+    ) -> ToolResponse:
+        query = args.get("query")
+        limit = args.get("limit", 5)
+        if (
+            not isinstance(query, str)
+            or not query
+            or len(query) > self._budget.max_payload_chars
+            or len(query) > MAX_QUERY_CHARS
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 20
+        ):
+            return self._respond(
+                "rejected", "context.recall", "malformed_arguments")
+        outcome = self._session.recall(
+            query,
+            limit=limit,
+            max_bytes=self._budget.max_restore_bytes,
+            exclude_refs=frozenset(self._blocked_refs),
+            auth_context=auth_context)
+        if isinstance(outcome, Rejected):
+            return self._respond(
+                "rejected", "context.recall", "unauthorised")
+        return self._respond(
+            "accepted",
+            "context.recall",
+            "ok",
+            data={
+                "hits": [
+                    {
+                        "ref_id": hit.ref_id,
+                        "start": hit.start,
+                        "end": hit.end,
+                        "lines": [line.text for line in hit.lines],
+                        "quarantined_lines": sum(
+                            1 for line in hit.lines if line.quarantined),
+                    }
+                    for hit in outcome.hits
+                ],
+                "truncated": outcome.truncated,
+                "unmatched_terms": list(outcome.unmatched_terms),
             },
         )
 
@@ -458,8 +508,19 @@ class ContextToolHandler:
             return self._respond(
                 "rejected", "context.update_intent", "malformed_arguments")
         state = self._session.state()
+        # Deterministic idempotency key: a fresh handler on the same
+        # session must mint the SAME id for the SAME intent (dedup,
+        # never a silent lost update) and a DIFFERENT id for different
+        # content (never a false source-key conflict).
+        intent_digest = sha256_canonical({
+            "op": op,
+            "target_id": target_id,
+            "kind": kind,
+            "content": content,
+            "evidence_refs": list(evidence),
+        })
         event = IngestEvent(
-            event_id=f"ctx-tool-{self.turns_counted}",
+            event_id=f"ctx-tool-{state.revision}-{intent_digest[:32]}",
             role="assistant",
             text=content,
             kind=kind,
@@ -477,14 +538,19 @@ class ContextToolHandler:
         decision = self._session.ingest(
             event, meta, auth_context=auth_context)
         if decision.committed:
+            data: dict[str, Any] = {
+                "revision": decision.revision,
+                "authority": "model_proposal",
+            }
+            if not decision.acted:
+                # Idempotent replay of an already-recorded intent:
+                # committed but nothing new was written — say so.
+                data["acted"] = False
             return self._respond(
                 "accepted",
                 "context.update_intent",
                 "ok",
-                data={
-                    "revision": decision.revision,
-                    "authority": "model_proposal",
-                },
+                data=data,
             )
         reason = (decision.reject_reason or "").replace("-", "_")
         if decision.security_reject or reason in _AUTHORITY_REJECT_REASONS:

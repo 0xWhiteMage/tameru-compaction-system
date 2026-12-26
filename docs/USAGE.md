@@ -182,6 +182,20 @@ outcome = adapter.handle_event(
 )
 ```
 
+`handle_event` also accepts `horizon`, a `RemainingTurns` distribution
+over the turns still to come AFTER the current request (exported from
+`tameru.api`). It is only valid together with `transactions`: the
+conservative read count (`conservative_reads()`, the 25% quantile —
+never the mean) is priced as `future_reads` identically for the
+baseline and every candidate. Each future read re-reads the resulting
+`rendered_tokens` at the cached-read price when the cache state is
+`warm`/`partial`/`cold` and at the uncached price otherwise, plus the
+resident-memory price; overhead and avoided work are still charged
+once, on this request only. A rewrite that only pays off across many
+future turns can therefore beat a warm keep — pass `horizon=None` (the
+default) for single-request pricing, which is byte-identical to the
+pre-horizon accounting including the proposal digest.
+
 Only `observed` provenance with a host-supported `cache_state` earns
 verified-prefix reuse — `estimated` telemetry and unsupported
 observations price as `unknown`, and a

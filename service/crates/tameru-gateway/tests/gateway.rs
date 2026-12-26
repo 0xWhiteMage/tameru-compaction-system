@@ -173,6 +173,24 @@ fn gw_config(openai: Option<Upstream>, anthropic: Option<Upstream>) -> GatewayCo
     }
 }
 
+/// Registry from an explicit spec — `single_token` always grants
+/// provider access, so grant tests need a hand-built principal.
+fn spec_auth(provider_access: bool, rights: Vec<String>) -> Arc<TokenRegistry> {
+    Arc::new(
+        TokenRegistry::from_specs(&[tameru_auth::PrincipalSpec {
+            token: "caller-token".into(),
+            principal: "p".into(),
+            tenant: None,
+            branch: "main".into(),
+            rights,
+            epoch: 1,
+            ingest_authority: "observation".into(),
+            provider_access,
+        }])
+        .unwrap(),
+    )
+}
+
 // ------------------------------------------------------------------ tests
 
 #[tokio::test]
@@ -580,4 +598,79 @@ async fn invalid_upstream_key_fails_closed_500() {
     )
     .await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{b:?}");
+}
+
+#[tokio::test]
+async fn missing_provider_grant_403s_all_routes() {
+    // A valid token without the operator grant is refused on every
+    // provider route — full rights (empty `rights`) and a narrow
+    // `["read"]` grant alike — with zero bytes reaching the upstream.
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({})) }).await;
+    for rights in [Vec::new(), vec!["read".to_string()]] {
+        let mut cfg = gw_config(
+            Some(upstream_for(up_addr, Some("sk-provider"))),
+            Some(upstream_for(up_addr, Some("ant-key"))),
+        );
+        cfg.auth = spec_auth(false, rights);
+        let gw = serve_gateway(cfg).await;
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            let (s, _, b) = post(
+                &client(),
+                gw.addr,
+                path,
+                Some("caller-token"),
+                Bytes::from_static(b"{}"),
+            )
+            .await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+            assert!(
+                String::from_utf8_lossy(&b).contains("missing_right"),
+                "{path}: {b:?}"
+            );
+        }
+    }
+    assert!(seen.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_grant_allows_gateway() {
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = spec_auth(true, Vec::new());
+    let gw = serve_gateway(cfg).await;
+    let (s, _, _) = post(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(seen.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn missing_grant_beats_unconfigured_upstream() {
+    // The grant check runs before the upstream-configured check: a
+    // no-grant caller gets 403 missing_right, not 503.
+    let mut cfg = gw_config(None, None);
+    cfg.auth = spec_auth(false, Vec::new());
+    let gw = serve_gateway(cfg).await;
+    let (s, _, b) = post(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b:?}");
+    assert!(
+        String::from_utf8_lossy(&b).contains("missing_right"),
+        "{b:?}"
+    );
 }

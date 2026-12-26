@@ -11,6 +11,7 @@ known digest reconciles through the C10 AD-10 funnel.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 
 import pytest
 
@@ -33,8 +34,11 @@ from tameru.api import (
 )
 from tameru.context_planner.v2 import (
     CandidateOutcome,
+    RemainingTurns,
     assert_content_free,
+    degenerate,
 )
+from tameru.foundation.digest import sha256_canonical
 from tameru.model.authority import Authority as AuthEnum
 from tameru.storage.port import STORAGE_RIGHTS
 from support.auth import mint_auth
@@ -1144,3 +1148,164 @@ def test_plan_mutates_no_session_state_or_receipts() -> None:
     assert _rev(session) == rev
     assert len(session.receipts()) == receipts
     assert session.state().branch == "main"
+
+
+# ------------------------------------------------- horizon-priced planning
+
+
+def _horizon_pair() -> tuple[HostTransaction, HostTransaction]:
+    # keep_now: 90_000 rendered tokens, all verified-prefix; compact:
+    # 60_000 rendered, fully rebuilt. cloud_cached/warm prices a future
+    # read at the cached-read rate (100_000 utok/token), so per read the
+    # baseline costs 9e9 and the compact 6e9 on top of one-time costs of
+    # 9e9 (warm keep) and 6e10 (full rebuild) — the delta closes at
+    # exactly 17 reads and flips at 18.
+    return (
+        _txn("keep_now", 90_000, verified=90_000),
+        _txn("compact", 60_000, rebuild=60_000),
+    )
+
+
+def _horizon_event(session: ContextSession, event_id: str) -> LifecycleEvent:
+    return _event("request_preparation", event_id, provenance="observed",
+                  cache_state="warm", committed_revision=_rev(session))
+
+
+def test_horizon_requires_transactions() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    with pytest.raises(ValueError, match="horizon requires transactions"):
+        adapter.handle_event(
+            _horizon_event(session, "ev-hz"), auth_context=_auth(),
+            horizon=degenerate(3))
+    with pytest.raises(ValueError, match="RemainingTurns"):
+        adapter.handle_event(
+            _horizon_event(session, "ev-hz"), auth_context=_auth(),
+            transactions=(_txn("keep_now", 10, verified=10),),
+            horizon="soon")  # type: ignore[arg-type]
+
+
+def test_horizon_zero_and_seventeen_reads_keep_baseline() -> None:
+    for reads in (0, 17):
+        session = _session()
+        _prime(session)
+        adapter = _plan_adapter(session)
+        baseline, compact = _horizon_pair()
+        outcome = adapter.handle_event(
+            _horizon_event(session, f"ev-h{reads}"),
+            auth_context=_auth(), transactions=(baseline, compact),
+            horizon=degenerate(reads))
+        assert outcome.accepted is True
+        # 0 reads: unchanged single-request pricing; 17 reads: the
+        # amortised costs tie exactly and only a strictly cheaper
+        # candidate may win
+        assert outcome.transaction is baseline
+        assert outcome.proposal_digest is None
+
+
+def test_horizon_eighteen_reads_chooses_compact() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _horizon_pair()
+    outcome = adapter.handle_event(
+        _horizon_event(session, "ev-h18"),
+        auth_context=_auth(), transactions=(baseline, compact),
+        horizon=degenerate(18))
+    assert outcome.transaction is compact
+    assert outcome.proposal_digest is not None
+    assert outcome.proposal_digest in adapter.pending_proposals
+
+
+def test_horizon_uses_conservative_quantile_not_mean() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _horizon_pair()
+    # mean is 250 reads but the 25% quantile is 0: no amortisation is
+    # justified, so the warm keep still wins
+    skewed = RemainingTurns(outcomes=((0, 750), (1000, 250)))
+    assert skewed.expected_milli() == 250_000
+    assert skewed.conservative_reads() == 0
+    outcome = adapter.handle_event(
+        _horizon_event(session, "ev-hq"),
+        auth_context=_auth(), transactions=(baseline, compact),
+        horizon=skewed)
+    assert outcome.transaction is baseline
+    # the same mass shifted so the quantile clears the threshold flips it
+    session2 = _session()
+    _prime(session2)
+    adapter2 = _plan_adapter(session2)
+    outcome2 = adapter2.handle_event(
+        _horizon_event(session2, "ev-hq2"),
+        auth_context=_auth(), transactions=_horizon_pair(),
+        horizon=RemainingTurns(outcomes=((20, 750), (1000, 250))))
+    assert outcome2.transaction is not None
+    assert outcome2.transaction.action == "compact"
+
+
+def _digest_fields(
+    session: ContextSession,
+    adapter: LifecycleAdapter,
+    *,
+    event_id: str,
+    cache_state: str,
+    winner: HostTransaction,
+    limit: int = 200_000,
+    future_reads: int | None = None,
+) -> dict[str, object]:
+    scope = session.scope
+    fields: dict[str, object] = {
+        "event_id": event_id,
+        "scope": {
+            "session": scope.session,
+            "tenant": scope.tenant,
+            "branch": scope.branch,
+        },
+        "generation": adapter.generation.config_digest(),
+        "profile": "cloud_cached",
+        "policy": session.policy.digest(),
+        "committed_revision": _rev(session),
+        "comparator": "keep_now",
+        "cache_state": cache_state,
+        "action": winner.action,
+        "content_digest": winner.content_digest,
+        "limit": limit,
+        "economics": asdict(winner),
+    }
+    if future_reads is not None:
+        fields["future_reads"] = future_reads
+    return fields
+
+
+def test_proposal_digest_gains_future_reads_only_with_horizon() -> None:
+    session = _session()
+    _prime(session)
+    adapter = _plan_adapter(session)
+    baseline, compact = _warm_pair()
+    outcome = adapter.handle_event(
+        _event("request_preparation", "ev-dg", provenance="observed",
+               cache_state="cold", committed_revision=_rev(session)),
+        auth_context=_auth(), transactions=(baseline, compact))
+    assert outcome.proposal_digest is not None
+    # the no-horizon digest is byte-identical to the pre-horizon field
+    # set: no future_reads key may leak into it
+    assert outcome.proposal_digest == sha256_canonical(_digest_fields(
+        session, adapter, event_id="ev-dg", cache_state="cold",
+        winner=compact))
+
+    session2 = _session()
+    _prime(session2)
+    adapter2 = _plan_adapter(session2)
+    baseline2, compact2 = _warm_pair()
+    outcome2 = adapter2.handle_event(
+        _event("request_preparation", "ev-dg", provenance="observed",
+               cache_state="cold", committed_revision=_rev(session2)),
+        auth_context=_auth(), transactions=(baseline2, compact2),
+        horizon=degenerate(3))
+    assert outcome2.proposal_digest is not None
+    assert outcome2.proposal_digest == sha256_canonical(_digest_fields(
+        session2, adapter2, event_id="ev-dg", cache_state="cold",
+        winner=compact2, future_reads=3))
+    assert outcome2.proposal_digest != outcome.proposal_digest

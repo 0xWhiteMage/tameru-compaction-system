@@ -103,16 +103,34 @@ class HostTransaction:
                 "verified_prefix_tokens + rebuild_tokens exceeds "
                 "rendered_tokens")
 
-    def net_cost(self, profile: CostProfile, cache_state: str) -> int:
+    def net_cost(
+        self,
+        profile: CostProfile,
+        cache_state: str,
+        *,
+        future_reads: int = 0,
+    ) -> int:
         """µtok cost of this transaction under ``profile``/``cache_state``.
 
         Only ``warm``/``partial`` cache earns verified-prefix reuse;
         ``cold``, ``unknown`` and anything else reprocess it. Verified
         prefix and rebuild regions never overlap, so nothing is priced
-        twice.
+        twice. ``future_reads`` amortises the per-read cost of the
+        resulting context over the turns still to come: each future read
+        re-reads ``rendered_tokens`` at the cached-read price when the
+        cache state is ``warm``/``partial``/``cold`` (the rewrite is what
+        makes those reads cheap) and at the uncached price otherwise,
+        plus the resident-memory price — while overhead and avoided work
+        are charged once, on this request only.
         """
+        if isinstance(future_reads, bool) or not isinstance(future_reads, int) \
+                or not 0 <= future_reads <= (1 << 20):
+            raise ValueError("future_reads must be an int in 0..2**20")
         reuse = (self.verified_prefix_tokens
                  if cache_state in ("warm", "partial") else 0)
+        read_price = (profile.cached_read_token
+                      if cache_state in ("warm", "partial", "cold")
+                      else profile.uncached_token)
         return (transaction_cost(
             profile=profile, reused_tokens=reuse,
             reprocessed_tokens=(
@@ -120,7 +138,10 @@ class HostTransaction:
             suffix_rebuilt_tokens=self.rebuild_tokens,
             resident_payload_bytes=self.resident_bytes,
             cache_state=cache_state)
-            + self.overhead_utok - self.avoided_work_utok)
+            + self.overhead_utok - self.avoided_work_utok
+            + future_reads * (
+                self.rendered_tokens * read_price
+                + profile.memory_cost(self.resident_bytes)))
 
 
 def comparator_for(ctx: DecisionContext) -> str:

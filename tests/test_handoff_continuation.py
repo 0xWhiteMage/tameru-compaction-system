@@ -487,3 +487,92 @@ def test_handoff_frequency_subject_to_hysteresis() -> None:
             turns_since_last_handoff=turns)
         assert out.accepted is True
         head = rcv  # its commit advanced the shared branch head
+
+
+# ------------------------------------------- public-API receiver import
+
+
+def test_pristine_receiver_completes_handoff_via_public_api() -> None:
+    """A fresh session on the same store imports the donor's bundle
+    through the public API alone — the exported head becomes the
+    import's CAS parent, no private state pokes."""
+    store = MemoryStore()
+    src = _session(store=store)
+    _ingest(src, "g1", "ship the handoff", kind="goal")
+    bundle = export_handoff_bundle(src, _auth())
+    assert isinstance(bundle, dict)
+
+    rcv = _session(store=store)  # pristine: no head, no revision
+    decision = import_handoff_bundle(rcv, _auth(), bundle)
+    assert decision.accepted is True
+    assert decision.session_decision is not None
+    assert decision.session_decision.committed is True
+    # state revision is receiver-local: the import is its first commit
+    assert rcv.state().revision == 1
+    imported = {r.record_id for r in rcv.state().records if r.current}
+    assert "g1" in imported
+
+    # the donor's NEXT commit now meets the moved head -> stale_parent
+    d2 = src.ingest(
+        _ev("g2", "donor continues"), _meta(), auth_context=_auth())
+    assert d2.committed is False
+    assert d2.reject_reason == "stale_parent"
+
+
+def test_pristine_receiver_moved_head_stays_stale_parent() -> None:
+    """Head moved after export -> the manifest checkpoint no longer
+    matches -> honest ``stale_parent``, nothing committed."""
+    store = MemoryStore()
+    src = _session(store=store)
+    _ingest(src, "g1", "x", kind="goal")
+    bundle = export_handoff_bundle(src, _auth())
+    assert isinstance(bundle, dict)
+    _ingest(src, "g2", "post-export work", kind="task")  # head moves
+
+    rcv = _session(store=store)
+    out = import_handoff_bundle(rcv, _auth(), bundle)
+    assert out.accepted is False
+    assert out.reason == "manifest_import_rejected"
+    assert out.session_decision is not None
+    assert out.session_decision.reject_reason == "stale_parent"
+    assert rcv.state().revision == 0
+
+
+def test_pristine_receiver_tampered_state_digest_stale_parent() -> None:
+    """A manifest whose declared state_digest does not match the head
+    keeps ``stale_parent`` even with a recomputed integrity digest."""
+    store = MemoryStore()
+    src = _session(store=store)
+    _ingest(src, "g1", "x", kind="goal")
+    bundle = export_handoff_bundle(src, _auth())
+    assert isinstance(bundle, dict)
+    bundle["manifest"] = dict(bundle["manifest"])
+    bundle["manifest"]["state_digest"] = "0" * 64
+    _redigest_manifest(bundle)
+    _redigest_handoff(bundle)
+
+    rcv = _session(store=store)
+    out = import_handoff_bundle(rcv, _auth(), bundle)
+    assert out.accepted is False
+    assert out.session_decision is not None
+    assert out.session_decision.reject_reason == "stale_parent"
+    assert rcv.state().revision == 0
+
+
+def test_pristine_receiver_without_journal_right_stale_parent() -> None:
+    """The CAS parent revision is read through the journal right —
+    a caller without it keeps the honest ``stale_parent``."""
+    store = MemoryStore()
+    src = _session(store=store)
+    _ingest(src, "g1", "x", kind="goal")
+    bundle = export_handoff_bundle(src, _auth())
+    assert isinstance(bundle, dict)
+
+    rcv = _session(store=store)
+    limited = _auth(rights=frozenset(
+        set(STORAGE_RIGHTS) - {"journal"}))
+    out = import_handoff_bundle(rcv, limited, bundle)
+    assert out.accepted is False
+    assert out.session_decision is not None
+    assert out.session_decision.reject_reason == "stale_parent"
+    assert rcv.state().revision == 0

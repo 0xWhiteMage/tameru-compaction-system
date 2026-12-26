@@ -386,16 +386,6 @@ def test_full_session_op_parity() -> None:
         "schema"] == "tameru.context-manifest/1"
     assert all(r["kind"] != "permission_ref" for r in export["bundle"]["records"])
 
-    # a fresh session on the same store cannot claim the committed head —
-    # the fenced commit refuses it as stale_parent (fail closed, receipted)
-    session2 = ContextSession(
-        store, _auth(), RuntimePolicy("extract", 200_000, 0),
-        session_id="sess-v4-parity-2")
-    w2 = WorkerV4(session2, _auth())
-    stale = w2.handle_request(_v4("import_manifest", bundle=export["bundle"]))
-    assert stale["ok"] is True and stale["committed"] is False
-    assert stale["reject_reason"] == "stale_parent"
-
     # the exporting session itself imports the bundle (the P1-05 semantic)
     imp = w.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert imp["ok"] is True and imp["committed"] is True
@@ -407,6 +397,19 @@ def test_full_session_op_parity() -> None:
     replay = w.handle_request(_v4("import_manifest", bundle=export["bundle"]))
     assert replay["committed"] is False
     assert replay["reject_reason"] == "manifest_replay"
+
+    # a fresh pristine session on the same store now meets the moved
+    # head: the exported checkpoint is no longer the branch head, so the
+    # fenced commit still refuses it as stale_parent (fail closed,
+    # receipted) — a pristine receiver whose head DOES still match the
+    # manifest completes the import through the public API instead.
+    session2 = ContextSession(
+        store, _auth(), RuntimePolicy("extract", 200_000, 0),
+        session_id="sess-v4-parity-2")
+    w2 = WorkerV4(session2, _auth())
+    stale = w2.handle_request(_v4("import_manifest", bundle=export["bundle"]))
+    assert stale["ok"] is True and stale["committed"] is False
+    assert stale["reject_reason"] == "stale_parent"
 
 
 def test_ingest_reply_withholds_projection_without_read() -> None:
@@ -545,6 +548,19 @@ def test_payload_text_keeps_explicit_fffd_replacement() -> None:
     w = _worker()
     reply = w.handle_request(_ingest_req("p1", "bad\ud800char"))
     assert reply["ok"] is True and reply["committed"] is True
+
+
+def test_wire_surrogate_payload_stores_fffd_bytes() -> None:
+    """The wire contract normalises lone surrogates to U+FFFD before the
+    session sees them: the stored blob is the replacement character's
+    UTF-8, and restore returns exactly those bytes. The in-process
+    ``surrogatepass`` storage path is a host-side affordance only."""
+    w = _worker()
+    reply = w.handle_request(_ingest_req("p2", "bad\ud800char"))
+    assert reply["ok"] is True and reply["committed"] is True
+    r = w.handle_request(_v4("restore", handle=reply["handle"]))
+    assert r["ok"] is True
+    assert base64.b64decode(r["data_b64"]) == "bad\ufffdchar".encode("utf-8")
 
 
 # ------------------------------------------------------------- wire bounds
@@ -1077,3 +1093,78 @@ def test_negotiate_protocol_schema_validates_reply() -> None:
     with pytest.raises(ProtocolError) as e:
         negotiate_protocol(lambda _p: ["not", "a", "mapping"])
     assert e.value.code == "negotiation_failed"
+
+
+def test_projection_reply_reports_omitted_count() -> None:
+    """The wire projection carries the omission count — observation
+    content with no wire form is counted, never silently dropped."""
+    session = _session()
+    w = _worker(session=session)  # default trusted_meta = OBSERVATION
+    w.handle_request(_ingest_req("o1", "observation text"))
+    reply = w.handle_request(_v4("projection"))
+    assert reply["ok"] is True
+    assert reply["projection"]["omitted"] == 1
+
+
+def test_ingest_role_only_lowers_the_host_ceiling() -> None:
+    """The wire ``role`` is a ceiling, never a grant: the effective source
+    authority is the WEAKER of the host-minted ceiling and the role's own
+    level. Under a USER ceiling a ``tool``-roled payload must not pose as
+    a user instruction, and no role can exceed the ceiling."""
+    from tameru.model.authority import Authority
+    from tameru.runtime.session import TrustedIngestMeta
+
+    session = _session()
+    w = _worker(session=session, trusted_meta=TrustedIngestMeta(
+        source_authority=Authority.USER, branch="main"))
+    cases = {
+        "system": "user",        # the ceiling caps the stronger role
+        "developer": "user",
+        "user": "user",
+        "assistant": "assistant",
+        "tool": "tool",
+        "function": "tool",
+        "unlisted_role": "observation",
+        "user_pin": "observation",  # the wire can never mint the pin
+    }
+    for role in cases:
+        reply = w.handle_request(_ingest_req(
+            f"d-{role}", f"payload for {role}", role=role))
+        assert reply["ok"] is True and reply["committed"] is True, reply
+    records = {r.record_id: r for r in session.state().records}
+    for role, expected in cases.items():
+        assert records[f"d-{role}"].authority == expected, role
+
+    # The lowered authority is what the projection honestly renders:
+    # the user instruction appears with role ``user`` while the tool
+    # payload has no wire form and is counted as omitted.
+    w.handle_request(_ingest_req("d-user2", "the real user instruction",
+                                 role="user"))
+    w.handle_request(_ingest_req("d-tool2", "tool output text",
+                                 role="tool"))
+    reply = w.handle_request(_v4("projection"))
+    assert reply["ok"] is True
+    proj = reply["projection"]
+    joined = "\n".join(
+        p["text"] or "" for m in proj["messages"] for p in m["parts"])
+    roles = {m["role"] for m in proj["messages"]}
+    assert "the real user instruction" in joined
+    assert "tool output text" not in joined
+    assert "user" in roles
+    assert proj["omitted"] >= 1
+
+
+def test_ingest_role_never_raises_the_default_observation_ceiling() -> None:
+    """With the default OBSERVATION trusted_meta every role — however
+    privileged it claims to be — still screens at OBSERVATION."""
+    session = _session()
+    w = _worker(session=session)
+    for role in ("system", "developer", "user", "user_pin",
+                 "assistant", "tool", "function", "root"):
+        reply = w.handle_request(_ingest_req(
+            f"o-{role}", f"payload for {role}", role=role))
+        assert reply["ok"] is True and reply["committed"] is True, reply
+    records = {r.record_id: r for r in session.state().records}
+    for role in ("system", "developer", "user", "user_pin",
+                 "assistant", "tool", "function", "root"):
+        assert records[f"o-{role}"].authority == "observation", role

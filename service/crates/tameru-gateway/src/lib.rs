@@ -276,8 +276,15 @@ pub async fn handle(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    if st.cfg.auth.authenticate(auth_header.as_deref()).is_err() {
-        return Ok(err_response(StatusCode::UNAUTHORIZED, "unauthorized"));
+    let principal = match st.cfg.auth.authenticate(auth_header.as_deref()) {
+        Ok(p) => p,
+        Err(_) => return Ok(err_response(StatusCode::UNAUTHORIZED, "unauthorized")),
+    };
+    // Any valid token is not enough: spending the operator's provider
+    // key needs the explicit provider_access grant — decided before the
+    // upstream-configured check and before any body byte is read.
+    if !principal.provider_access {
+        return Ok(err_response(StatusCode::FORBIDDEN, "missing_right"));
     }
     let upstream = match route.provider {
         Provider::OpenAi => st.cfg.openai.as_ref(),

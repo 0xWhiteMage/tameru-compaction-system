@@ -24,6 +24,8 @@ from .session import (
     ContextSession as ContextSession,
     IngestEvent as IngestEvent,
     PolicySnapshot as PolicySnapshot,
+    RecallHit as RecallHit,
+    RecallOutcome as RecallOutcome,
     RuntimeTriple as RuntimeTriple,
     SessionDecision as SessionDecision,
     TrustedIngestMeta as TrustedIngestMeta,
