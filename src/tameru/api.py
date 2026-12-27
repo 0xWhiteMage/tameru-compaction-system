@@ -69,6 +69,12 @@ from .runtime import (
     import_handoff_bundle as import_handoff_bundle,
     merge_handoff_lineage as merge_handoff_lineage,
 )
+from .runtime.fitter import (
+    Fit as Fit,
+    FitPolicy as FitPolicy,
+    FitSession as FitSession,
+    ToolResult as ToolResult,
+)
 from .storage.memory import MemoryStore as MemoryStore
 from .storage.port import (
     BlobPolicy as BlobPolicy,
@@ -90,6 +96,9 @@ __all__ = [
     "ContextToolHandler",
     "DEFAULT_TOKENIZER",
     "EffectReceipt",
+    "Fit",
+    "FitPolicy",
+    "FitSession",
     "HandoffDecision",
     "HandoffPolicy",
     "HeldOutValidationReport",
@@ -129,6 +138,7 @@ __all__ = [
     "ToolBudget",
     "ToolRequest",
     "ToolResponse",
+    "ToolResult",
     "TrustedIngestMeta",
     "derive_diagnostics",
     "export_handoff_bundle",

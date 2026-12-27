@@ -1,0 +1,186 @@
+"""``FitSession``: try a method, check it, try the next, and learn when the model asks again."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from tameru.runtime.fitter import FitPolicy, FitSession, ToolResult
+
+PROSE = "\n".join(f"Paragraph {i} explains how the billing module treats case {i * 7919 % 9973} and why." for i in range(300))
+LOG = "\n".join(f"2026-04-01T00:{i // 60 % 60:02d}:{i % 60:02d}Z INFO worker tick #{i}" for i in range(400))
+ERROR = "2026-04-01T09:00:00Z ERROR db_pool.py:142 ConnectionRefusedError: host=db-7"
+POLICY = FitPolicy()
+
+
+def row(key: str, text: str = PROSE, age: int = 5, **kw) -> ToolResult:
+    return ToolResult(key=key, text=text, ref=f"ref-{key}", tool=kw.pop("tool", "read_file"), call=kw.pop("call", key), age=age, **kw)
+
+
+def whole(session: FitSession, *rows: ToolResult) -> int:
+    return sum(session._count(r.text) for r in rows)
+
+
+def test_nothing_changes_while_there_is_room():
+    session = FitSession()
+    fit = session.fit([500, row("a")], 1_000_000)
+    assert (fit.reason, fit.changes, session.shown) == ("room", {}, {})
+
+
+def test_a_method_that_fails_is_followed_by_the_next_and_the_reason_is_kept():
+    session, a, b = FitSession(), row("a"), row("b", PROSE + "\nend")
+    fit = session.fit([500, a, b], whole(FitSession(), a, b))
+    assert fit.reason == "fitted" and fit.after <= fit.target < fit.before
+    assert {made.level for made in fit.changes.values()} <= {"brief", "pointer"}
+    assert fit.refused["extract:fail_open"] == 2      # plain prose: nothing the extract may drop
+
+
+def test_going_deeper_happens_only_until_the_target_is_met_and_oldest_first():
+    rows = [row(k, PROSE + f"\n{k}") for k in "abcdef"]
+    session = FitSession(replace(POLICY, retain=0.02))
+    fit = session.fit([100, *rows], whole(FitSession(), *rows))
+    levels = [fit.changes[k].level if k in fit.changes else "whole" for k in "abcdef"]
+    order = {"pointer": 0, "brief": 1, "extract": 2, "whole": 3}
+    assert fit.after <= fit.target
+    assert [order[x] for x in levels] == sorted(order[x] for x in levels)
+
+
+def test_every_distinct_error_survives_each_method():
+    noisy = LOG + "\n" + ERROR + "\n" + LOG
+    for level in ("extract", "brief", "pointer"):
+        made = FitSession()
+        a = row("a", noisy)
+        made._sizes = {"a": made._count(noisy)}
+        shown = made._show(a, level)
+        assert shown is None or "ConnectionRefusedError" in shown.text
+        if level == "pointer":
+            assert shown is not None and "ref-a" in shown.text
+
+
+def test_unread_and_just_read_results_stay_whole():
+    fresh, just_read, old = row("a", age=0), row("b", PROSE + "\nb", age=1), row("c", PROSE + "\nc", age=9)
+    fit = FitSession().fit([100, old, just_read, fresh], int(whole(FitSession(), fresh, just_read, old) * 1.4))
+    assert set(fit.changes) == {"c"}
+
+
+def test_urgent_ignores_quiet_but_never_touches_an_unread_result():
+    fresh, just_read = row("a", age=0), row("b", PROSE + "\nb", age=1)
+    fit = FitSession().fit([100, just_read, fresh], whole(FitSession(), fresh, just_read))
+    assert set(fit.changes) == {"b"}
+
+
+def test_asking_again_for_the_same_answer_cuts_that_tool_less():
+    session, a = FitSession(), row("a", call="read x")
+    filler = 100
+    session.fit([filler, a], whole(FitSession(), a) * 2)
+    assert session.shown["a"].level != "extract"
+    session.fit([filler, a, row("a2", age=0, call="read x")], 1_000_000)
+    assert session._strikes == {"read_file": 1}
+    c = row("c", PROSE + "\nc", call="read y")
+    fit = session.fit([filler, c], whole(FitSession(), c) * 2)
+    assert {made.level for made in fit.changes.values()} <= {"extract", "brief"}
+    other = row("d", PROSE + "\nd", tool="terminal", call="run z")
+    assert FitPolicy().calm > 1
+    fit = session.fit([filler, other], int(whole(FitSession(), other) * 1.3))
+    assert "d" not in session.shown or session.shown["d"].level in ("brief", "pointer")
+
+
+def test_a_rerun_with_a_new_answer_is_progress_not_regret():
+    session, a = FitSession(), row("a", call="pytest", tool="terminal")
+    session.fit([100, a], whole(FitSession(), a) * 2)
+    session.fit([100, a, row("b", LOG, age=0, call="pytest", tool="terminal")], 1_000_000)
+    assert session._strikes == {}
+
+
+def test_strikes_fade_after_calm_answers():
+    session = FitSession(replace(POLICY, calm=2))
+    session.note_read_back("read_file")
+    for _ in range(2):
+        session.fit([10], 1_000)
+    assert session._strikes == {}
+
+
+def test_an_older_answer_to_the_same_call_becomes_a_pointer_first():
+    old, new = row("a", call="status"), row("b", PROSE + "\nnow", call="status")
+    fit = FitSession(replace(POLICY, retain=0.5)).fit([10, old, new], int(whole(FitSession(), old, new) * 1.5))
+    assert fit.changes["a"].superseded and fit.changes["a"].level == "pointer" and "b" not in fit.changes
+
+
+def test_a_change_that_does_not_repay_the_cache_is_dropped_unless_the_cache_is_cold():
+    a = row("a")
+    size = whole(FitSession(), a)
+    parts, window, lean = [10, a, size * 20, row("z", "short", age=1)], size * 60, replace(POLICY, retain=0.001)
+    warm = FitSession(lean).fit(parts, window)
+    assert (warm.reason, warm.changes, warm.after) == ("not_worth_it", {}, warm.before)
+    assert FitSession(lean).fit(parts, window, cold=True).changes
+
+
+def test_the_same_pass_is_not_retried_until_the_context_grew():
+    session, a = FitSession(replace(POLICY, retain=0.001)), row("a")
+    size = whole(FitSession(), a)
+    parts = [10, a, size * 20, row("z", "short", age=1)]
+    assert session.fit(parts, size * 60).reason == "not_worth_it"
+    assert session.fit(parts, size * 60).reason == "waiting"
+
+
+def test_a_fit_never_reports_success_above_the_window():
+    older, other = row("a", PROSE + "\na"), row("b", PROSE + "\nb")
+    fit = FitSession().fit([9700, older, other], 10_000)
+    assert fit.reason == "fitted" and fit.target <= 10_000 and fit.after <= 10_000
+    assert fit.changes["b"].level == "pointer"
+
+
+def test_reaching_the_target_without_repaying_the_cache_still_tries_shorter_methods():
+    old, small = row("a"), row("z", "short", age=1)
+    fit = FitSession().fit([old, 9500, small], 35_000)
+    assert fit.reason == "fitted" and fit.changes["a"].level == "pointer"
+
+
+def test_an_unread_result_does_not_start_the_growth_cooldown():
+    session = FitSession()
+    assert session.fit([100, row("a", age=0)], 7_200).reason == "nothing_to_shorten"
+    fit = session.fit([100, row("a", age=2)], 7_200)
+    assert fit.reason == "fitted" and "a" in fit.changes
+
+
+def test_shown_text_is_stable_between_passes():
+    session, a = FitSession(), row("a")
+    window = whole(FitSession(), a) * 2
+    first = session.fit([100, a], window).changes["a"].text
+    session.fit([100, a], window)
+    assert session.shown["a"].text == first
+
+
+def test_the_providers_count_corrects_a_low_estimate():
+    session, a = FitSession(), row("a")
+    window = whole(FitSession(), a) * 5
+    assert session.fit([10, a], window).reason == "room"
+    session.note_usage(10_000, 25_000)
+    assert session.fit([10, a], window).changes
+
+
+def test_a_host_compaction_makes_the_next_pass_start_earlier_within_bounds():
+    session = FitSession()
+    for _ in range(50):
+        session.note_host_compaction()
+    assert session._activation == pytest.approx(POLICY.target + 0.05)
+
+
+def test_results_the_host_dropped_are_forgotten():
+    session, a = FitSession(), row("a")
+    session.fit([100, a], whole(FitSession(), a) * 2)
+    session.fit([100], 1_000_000)
+    assert not session.shown and not session._tried and not session._sizes
+
+
+@pytest.mark.parametrize("bad", [dict(target=0.5), dict(activation=0.9), dict(quiet=0), dict(min_saving=1.0), dict(payback=-1.0)])
+def test_policy_rejects_nonsense(bad):
+    with pytest.raises(ValueError):
+        FitPolicy(**bad)
+
+
+def test_bad_inputs_are_refused():
+    with pytest.raises(ValueError):
+        FitSession().fit([row("a"), row("a")], 100)
+    with pytest.raises(ValueError):
+        FitSession().fit([], 0)
