@@ -11694,7 +11694,7 @@ def sweep_ccr_cache(
         # ``_ccr_store`` always writes stored_at=now and the constant TTL, so a
         # file modified less than a TTL ago cannot have expired; stat it once
         # here instead of paying a JSON read per record. A stat error or a
-        # future mtime is "not recent" and stays a candidate.
+        # mtime beyond the allowed clock skew stays a candidate.
         by_name = {entry.name: entry for entry in entries}
         kept = []
         for fp in records:
@@ -11704,7 +11704,7 @@ def sweep_ccr_cache(
             except OSError:
                 kept.append(fp)
                 continue
-            if 0 <= current - mtime < CCR_TTL_SECONDS:
+            if -CCR_MAX_CLOCK_SKEW_SECONDS <= current - mtime < CCR_TTL_SECONDS:
                 continue
             kept.append(fp)
         records = kept
