@@ -157,7 +157,7 @@ class FitSession:
         before = self._total(parts, self.shown)
         fixed = sum(part if isinstance(part, int) else 0 if self._open(part, 0) else self._row_tokens(part, self.shown)
                     for part in parts)
-        target = int(max(capacity * self.policy.target, fixed + capacity * self.policy.retain))
+        target = int(min(capacity, max(capacity * self.policy.target, fixed + capacity * self.policy.retain)))
         urgent = before >= capacity * self.policy.urgent
         if before < capacity * self._activation:
             return self._result("room", before, before, target)
@@ -175,7 +175,9 @@ class FitSession:
         for level, ignore_strikes in passes:
             for row in open_rows:
                 if after <= target:
-                    break
+                    worth = after < before and (cold or urgent or before - after >= self.policy.payback * self._rewritten(parts, view))
+                    if worth:
+                        break
                 replaced = bool(row.call) and newest[row.call] != row.key
                 if not replaced and not ignore_strikes and LEVELS.index(level) >= len(LEVELS) - self._strikes.get(row.tool, 0):
                     continue
@@ -188,7 +190,8 @@ class FitSession:
             if after <= target and worth:
                 break
         if not worth:
-            self._settled = before
+            if open_rows:
+                self._settled = before
             return self._result("not_worth_it" if after < before else "nothing_to_shorten", before, before, target)
         changes = {key: made for key, made in view.items() if self.shown.get(key) != made}
         self.shown, self._settled = view, after

@@ -123,6 +123,26 @@ def test_the_same_pass_is_not_retried_until_the_context_grew():
     assert session.fit(parts, size * 60).reason == "waiting"
 
 
+def test_a_fit_never_reports_success_above_the_window():
+    older, other = row("a", PROSE + "\na"), row("b", PROSE + "\nb")
+    fit = FitSession().fit([9700, older, other], 10_000)
+    assert fit.reason == "fitted" and fit.target <= 10_000 and fit.after <= 10_000
+    assert fit.changes["b"].level == "pointer"
+
+
+def test_reaching_the_target_without_repaying_the_cache_still_tries_shorter_methods():
+    old, small = row("a"), row("z", "short", age=1)
+    fit = FitSession().fit([old, 9500, small], 35_000)
+    assert fit.reason == "fitted" and fit.changes["a"].level == "pointer"
+
+
+def test_an_unread_result_does_not_start_the_growth_cooldown():
+    session = FitSession()
+    assert session.fit([100, row("a", age=0)], 7_200).reason == "nothing_to_shorten"
+    fit = session.fit([100, row("a", age=2)], 7_200)
+    assert fit.reason == "fitted" and "a" in fit.changes
+
+
 def test_shown_text_is_stable_between_passes():
     session, a = FitSession(), row("a")
     window = whole(FitSession(), a) * 2
