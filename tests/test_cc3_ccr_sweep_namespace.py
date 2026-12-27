@@ -40,6 +40,8 @@ def test_store_skips_reading_recent_records(tmp_path, monkeypatch):
     now = time.time()
     for i in range(300):
         _write_record(tmp_path, i, stored_at=now, ttl=ccr.CCR_TTL_SECONDS)
+    # Windows' clock can lag a file's own timestamp by a tick.
+    os.utime(tmp_path / f"{_name(0)}.json", (now + 1, now + 1))
     calls = _counting_reads(monkeypatch)
 
     info = ccr._ccr_store("a fresh original", tmp_path)
