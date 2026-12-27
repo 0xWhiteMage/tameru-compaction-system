@@ -141,12 +141,16 @@ def sweep_ccr_cache(
     *,
     now: float | None = None,
     max_records: int | None = None,
+    skip_recent: bool = False,
 ) -> int:
     """Delete expired valid CCR records and return the removal count.
 
     Files that cannot be read or parsed are left untouched: retention
     maintenance is best-effort. A file that parses but is not a valid record
     (bad metadata, a non-object payload) is removed like an expired one.
+    With ``skip_recent``, a file modified within the TTL is left for a later
+    sweep without being read, so a copied or touched record can outlive its
+    TTL by at most one TTL.
     """
     global _CCR_SWEEP_CURSOR
     root = Path(ccr_dir)
@@ -163,10 +167,30 @@ def sweep_ccr_cache(
     # Cursor progression only works when every call sees the same ordering,
     # so the directory is listed once, partitioned by name, and sorted.
     try:
-        names = [entry.name for entry in root.iterdir()]
+        with os.scandir(root) as scanned:
+            entries = list(scanned)
     except OSError:
         return 0
-    records = sorted((root / name) for name in names if name.endswith(".json"))
+    names = [entry.name for entry in entries]
+    records = sorted(root / entry.name for entry in entries if entry.name.endswith(".json"))
+    if skip_recent:
+        # ``_ccr_store`` always writes stored_at=now and the constant TTL, so a
+        # file modified less than a TTL ago cannot have expired; stat it once
+        # here instead of paying a JSON read per record. A stat error or a
+        # mtime beyond the allowed clock skew stays a candidate.
+        by_name = {entry.name: entry for entry in entries}
+        kept = []
+        for fp in records:
+            entry = by_name[fp.name]
+            try:
+                mtime = entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                kept.append(fp)
+                continue
+            if -CCR_MAX_CLOCK_SKEW_SECONDS <= current - mtime < CCR_TTL_SECONDS:
+                continue
+            kept.append(fp)
+        records = kept
     if limit is not None and records:
         total = len(records)
         key = str(root.resolve())
@@ -252,7 +276,7 @@ def _ccr_store(original: str, ccr_dir: str | Path) -> dict[str, Any] | None:
         path.chmod(0o700)
     except OSError:
         pass
-    sweep_ccr_cache(path, max_records=CCR_SWEEP_MAX_RECORDS)
+    sweep_ccr_cache(path, max_records=CCR_SWEEP_MAX_RECORDS, skip_recent=True)
     digest = hashlib.sha256(original.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
     payload = {
         "hash": digest,
