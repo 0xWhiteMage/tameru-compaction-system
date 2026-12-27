@@ -45,7 +45,7 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\r?\n.*?-----END \1-----",
     re.DOTALL,
 )
-_REV_CHUNK = 200
+_BLOB_CHUNK = 500    # 41 characters each: well under Windows' command-line limit
 
 
 def literal_digest(literal: str) -> str:
@@ -107,29 +107,37 @@ def scan_worktree(root: Path) -> list[tuple[str, int, str, str]]:
     return hits
 
 
+def _history_blobs(root: Path) -> dict[str, str]:
+    """Every distinct file content reachable from any ref: ``{blob sha: one path it was stored under}``."""
+    named = dict(line.split(" ", 1) for line in _git(["rev-list", "--objects", "--all"], root).splitlines() if " " in line)
+    kinds = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"], cwd=root, input="".join(f"{sha}" + chr(10) for sha in named),
+        capture_output=True, text=True, encoding="utf-8", check=True,
+    ).stdout.splitlines()
+    if len(kinds) != len(named):
+        raise RuntimeError(f"git cat-file answered for {len(kinds)} of {len(named)} objects")
+    return {sha: named[sha] for sha, kind in (line.split(" ", 1) for line in kinds) if kind == "blob"}
+
+
 def scan_history(root: Path) -> list[tuple[str, str, int, str, str]]:
-    """All revs: returns (rev, path, lineno, pattern_id, literal)."""
-    revs = _git(["rev-list", "--all"], root).split()
+    """Each distinct blob of all revs, read once: returns (blob, path, lineno, pattern_id, literal)."""
+    blobs = _history_blobs(root)
+    shas = list(blobs)
     hits: list[tuple[str, str, int, str, str]] = []
-    pem_scanned: set[tuple[str, str]] = set()
     for name, pat in PATTERNS.items():
-        for i in range(0, max(len(revs), 1), _REV_CHUNK):
-            chunk = revs[i : i + _REV_CHUNK]
-            if not chunk:
-                break
-            out = _git(["grep", "-I", "-n", "-E", "-e", pat] + chunk, root)
+        pem_shas: dict[str, None] = {}
+        for i in range(0, len(shas), _BLOB_CHUNK):
+            out = _git(["grep", "-I", "-n", "-E", "-e", pat] + shas[i : i + _BLOB_CHUNK], root)
             for line in out.splitlines():
-                rev, path, num, content = line.split(":", 3)
+                sha, num, content = line.split(":", 2)
                 if name == "pem-private-key":
-                    if (rev, path) in pem_scanned:
-                        continue
-                    pem_scanned.add((rev, path))
-                    blob = _git(["show", f"{rev}:{path}"], root)
-                    for pem_lineno, literal in _pem_blocks(blob):
-                        hits.append((rev[:12], path, pem_lineno, name, literal))
+                    pem_shas[sha] = None
                     continue
                 for m in _COMPILED[name].finditer(content):
-                    hits.append((rev[:12], path, int(num), name, m.group(0)))
+                    hits.append((sha[:12], blobs[sha], int(num), name, m.group(0)))
+        for sha in pem_shas:
+            for pem_lineno, literal in _pem_blocks(_git(["cat-file", "blob", sha], root)):
+                hits.append((sha[:12], blobs[sha], pem_lineno, name, literal))
     return hits
 
 
@@ -155,9 +163,9 @@ def main(argv: list[str] | None = None) -> int:
     for path, num, pat, lit in tree_hits:
         seen_literals.add((pat, literal_digest(lit)))
         findings.append(f"worktree:{path}:{num} pattern={pat} sha256={literal_digest(lit)[:16]}")
-    for rev, path, num, pat, lit in hist_hits:
+    for blob, path, num, pat, lit in hist_hits:
         seen_literals.add((pat, literal_digest(lit)))
-        findings.append(f"history:{rev}:{path}:{num} pattern={pat} sha256={literal_digest(lit)[:16]}")
+        findings.append(f"history:{blob}:{path}:{num} pattern={pat} sha256={literal_digest(lit)[:16]}")
 
     if args.write_baseline:
         data = {

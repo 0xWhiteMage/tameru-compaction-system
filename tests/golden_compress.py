@@ -99,10 +99,10 @@ OPTIONS = [
 ]
 
 
-def capture(ccr_dir: Path) -> dict[str, str]:
+def capture(ccr_dir: Path, inputs: dict[str, str] | None = None) -> dict[str, str]:
     """``{"<corpus>|q<i>": hash}``: one hash per input and query over every option (the per-option hashes are folded in)."""
     out: dict[str, str] = {}
-    for name, text in corpus().items():
+    for name, text in (corpus() if inputs is None else inputs).items():
         for qi, query in enumerate(QUERIES):
             folded = hashlib.sha256()
             for oi, option in enumerate(OPTIONS):

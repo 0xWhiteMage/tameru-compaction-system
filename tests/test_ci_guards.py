@@ -7,6 +7,7 @@ be caught. Each test feeds the scripts synthetic JSON/text so no GitHub API call
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -202,6 +203,29 @@ def test_workflow_lint_accepts_current_workflows():
 def test_secret_scan_flags_seeded_literal():
     hits = check_no_secrets.scan_line("token = 'AKIAZZZZZZZZZZZZZZZZ'  # fake-looking")
     assert hits and hits[0][0] == "aws-access-key"
+
+
+def test_secret_scan_reads_deleted_and_side_branch_history(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+                       cwd=tmp_path, check=True, capture_output=True)
+
+    aws, pem = "AKIA" + "Z" * 16, "-----BEGIN RSA PRIVATE" + " KEY-----"
+    git("init", "-q", "-b", "main")
+    (tmp_path / "a file.txt").write_text(f"one{chr(10)}token {aws}{chr(10)}", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "add")
+    git("rm", "-q", "a file.txt")
+    git("commit", "-q", "-m", "remove")
+    git("checkout", "-q", "-b", "side")
+    (tmp_path / "key.txt").write_text(f"{pem}{chr(10)}abc{chr(10)}{pem.replace('BEGIN', 'END')}{chr(10)}", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "side")
+    git("checkout", "-q", "main")
+    assert check_no_secrets.scan_worktree(tmp_path) == []
+    hits = check_no_secrets.scan_history(tmp_path)
+    assert [(path, line, name) for _, path, line, name, _ in hits] == [
+        ("key.txt", 1, "pem-private-key"), ("a file.txt", 2, "aws-access-key")]
 
 
 def test_secret_scan_clean_line():
