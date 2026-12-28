@@ -61,7 +61,15 @@ CREATE TABLE IF NOT EXISTS scopes(
   policy_grace REAL, policy_epoch INTEGER NOT NULL DEFAULT 1,
   journal_seq INTEGER NOT NULL DEFAULT 0,
   lease_holder TEXT, lease_epoch INTEGER, lease_expires REAL,
-  lease_counter INTEGER NOT NULL DEFAULT 0
+  lease_counter INTEGER NOT NULL DEFAULT 0,
+  tombstone_epoch INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS scope_tombstones(
+  scope_id TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  dead_epoch INTEGER,
+  live_epoch INTEGER,
+  PRIMARY KEY(scope_id, ref_id)
 );
 CREATE TABLE IF NOT EXISTS commits(
   scope_id TEXT NOT NULL, branch TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -325,6 +333,18 @@ impl SqliteStore {
         if !snap_cols.iter().any(|n| n == "opener") {
             conn.execute("ALTER TABLE snapshots ADD COLUMN opener TEXT", [])?;
         }
+        // `scopes.tombstone_epoch` (Gap 8 scope-wide dead-ref tombstones):
+        // default 0 for DBs created before scope tombstones existed.
+        let scope_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(scopes)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !scope_cols.iter().any(|n| n == "tombstone_epoch") {
+            conn.execute(
+                "ALTER TABLE scopes ADD COLUMN tombstone_epoch INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         // The handle-id sequence is durable: one shared counter for
         // snapshot and export ids so a reopen can never re-issue an id a
         // previous process lifetime already used. Seeded ONCE from the
@@ -583,6 +603,122 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    // ------------------------------------------------- scope tombstones
+
+    /// Mirror of `MemoryStore.record_dead_refs`: record newly dead or
+    /// explicitly reauthorized model-facing payload refs for a scope.
+    ///
+    /// When `revision` is provided, updates use `max(existing, revision)` so
+    /// a stale retry from an older session cannot undo a newer withdrawal or
+    /// reauthorization. Equal epochs stay blocked (fail closed).
+    pub fn record_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope: &ScopeKey,
+        dead_refs: &BTreeSet<String>,
+        live_refs: &BTreeSet<String>,
+        revision: Option<i64>,
+    ) -> OpResult<()> {
+        self.check_auth_key(auth, scope, Some("commit"))
+            .map_err(StoreError::Rejected)?;
+        if let Some(rev) = revision {
+            if rev < 0 {
+                return rej(Rejected::detail("malformed", "negative_revision"));
+            }
+        }
+        if dead_refs.is_empty() && live_refs.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> OpResult<()> {
+            let srow = Self::ensure_scope(&conn, scope)?;
+            self.check_auth(auth, &srow, Some("commit"))
+                .map_err(StoreError::Rejected)?;
+            let current_epoch: i64 = conn.query_row(
+                "SELECT tombstone_epoch FROM scopes WHERE scope_id=?1",
+                params![srow.scope_id],
+                |r| r.get(0),
+            )?;
+            let epoch = match revision {
+                Some(rev) => rev,
+                None => current_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Rejected(Rejected::detail("malformed", "epoch_overflow")))?,
+            };
+            let next_epoch = current_epoch.max(epoch);
+            conn.execute(
+                "UPDATE scopes SET tombstone_epoch=?1 WHERE scope_id=?2",
+                params![next_epoch, srow.scope_id],
+            )?;
+            for ref_id in dead_refs {
+                conn.execute(
+                    "INSERT INTO scope_tombstones(scope_id, ref_id, dead_epoch, live_epoch)
+                     VALUES(?1, ?2, ?3, NULL)
+                     ON CONFLICT(scope_id, ref_id) DO UPDATE SET
+                       dead_epoch = CASE
+                         WHEN excluded.dead_epoch >= COALESCE(scope_tombstones.dead_epoch, -1)
+                         THEN excluded.dead_epoch
+                         ELSE scope_tombstones.dead_epoch
+                       END",
+                    params![srow.scope_id, ref_id, epoch],
+                )?;
+            }
+            for ref_id in live_refs {
+                if dead_refs.contains(ref_id) {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO scope_tombstones(scope_id, ref_id, dead_epoch, live_epoch)
+                     VALUES(?1, ?2, NULL, ?3)
+                     ON CONFLICT(scope_id, ref_id) DO UPDATE SET
+                       live_epoch = CASE
+                         WHEN excluded.live_epoch >= COALESCE(scope_tombstones.live_epoch, -1)
+                         THEN excluded.live_epoch
+                         ELSE scope_tombstones.live_epoch
+                       END",
+                    params![srow.scope_id, ref_id, epoch],
+                )?;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Mirror of `MemoryStore.scope_dead_refs`: payload refs whose latest
+    /// scope tombstone is not superseded by a strictly newer trusted
+    /// reauthorization.
+    pub fn scope_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope: &ScopeKey,
+    ) -> OpResult<BTreeSet<String>> {
+        self.check_auth_key(auth, scope, Some("restore"))
+            .map_err(StoreError::Rejected)?;
+        let sid = scope.scope_id();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ref_id FROM scope_tombstones
+             WHERE scope_id=?1
+               AND dead_epoch IS NOT NULL
+               AND dead_epoch >= COALESCE(live_epoch, 0)
+             ORDER BY ref_id",
+        )?;
+        let refs = stmt
+            .query_map(params![sid], |r| r.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(refs)
     }
 
     // ----------------------------------------------------------- blobs
@@ -2923,6 +3059,108 @@ mod tests {
                 "{id} must exceed every legacy handle suffix"
             );
         }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scope_tombstones_survive_restart_order_revisions_and_isolate_scopes() {
+        let path = std::env::temp_dir().join(format!(
+            "tameru-scope-tombstones-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let a = auth(&["commit", "restore"]);
+        let s_a = ScopeKey {
+            tenant: Some("t1".into()),
+            branch: "main".into(),
+            session: "sess-a".into(),
+        };
+        let s_b = ScopeKey {
+            tenant: Some("t1".into()),
+            branch: "main".into(),
+            session: "sess-b".into(),
+        };
+        let other_auth = AuthContext {
+            principal: "p1".into(),
+            rights: ["commit", "restore"].iter().map(|s| s.to_string()).collect(),
+            branch: "other".into(),
+            epoch: 1,
+            tenant: Some("t1".into()),
+        };
+        let other_scope = ScopeKey {
+            tenant: Some("t1".into()),
+            branch: "other".into(),
+            session: "sess-c".into(),
+        };
+        let bset = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        };
+
+        let store = SqliteStore::open(&path).unwrap();
+        // Unauthorized caller cannot read or allocate scope tombstones.
+        let no_restore = auth(&["commit"]);
+        assert!(store.scope_dead_refs(&no_restore, &s_a).is_err());
+        assert!(store.record_dead_refs(&auth(&["restore"]), &s_a, &bset(&["r"]), &bset(&[]), Some(1)).is_err());
+        // Negative revision rejected.
+        assert!(store.record_dead_refs(&a, &s_a, &bset(&["r"]), &bset(&[]), Some(-1)).is_err());
+
+        // Withdrawal, equal-revision tie (stays blocked), higher reauth, stale retry, unversioned, both-lists.
+        store.record_dead_refs(&a, &s_a, &bset(&["dead", "tie"]), &bset(&[]), Some(5)).unwrap();
+        store.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["tie"]), Some(5)).unwrap();
+        store.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["dead"]), Some(6)).unwrap();
+        store.record_dead_refs(&a, &s_a, &bset(&["dead"]), &bset(&[]), Some(4)).unwrap();
+        store.record_dead_refs(&a, &s_a, &bset(&["auto"]), &bset(&[]), None).unwrap();
+        store.record_dead_refs(&a, &s_a, &bset(&["both"]), &bset(&["both"]), Some(8)).unwrap();
+
+        let restarted = store.restart().unwrap();
+        drop(store);
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_b).unwrap(),
+            bset(&["auto", "both", "tie"])
+        );
+        assert!(restarted.scope_dead_refs(&other_auth, &other_scope).unwrap().is_empty());
+
+        // Unversioned reauthorization after restart advances above epoch 8 and clears "auto".
+        restarted.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["auto"]), None).unwrap();
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_b).unwrap(),
+            bset(&["both", "tie"])
+        );
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scope_tombstones_migrate_legacy_scopes_table() {
+        let path = std::env::temp_dir().join(format!(
+            "tameru-scope-tombstones-mig-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scopes(
+                   scope_id TEXT PRIMARY KEY,
+                   tenant TEXT, branch TEXT,
+                   policy_ttl REAL, policy_dedup_s REAL, policy_dedup_r INTEGER,
+                   policy_grace REAL, policy_epoch INTEGER NOT NULL DEFAULT 1,
+                   journal_seq INTEGER NOT NULL DEFAULT 0,
+                   lease_holder TEXT, lease_epoch INTEGER, lease_expires REAL,
+                   lease_counter INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO scopes(scope_id, tenant, branch,
+                                    policy_dedup_s, policy_dedup_r, policy_grace)
+                   VALUES('[\"t1\",\"main\"]', 't1', 'main', 0.0, 0, 0.0);",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let a = auth(&["commit", "restore"]);
+        let s = scope();
+        let dead: BTreeSet<String> = ["ref-1".to_string()].into_iter().collect();
+        store.record_dead_refs(&a, &s, &dead, &BTreeSet::new(), None).unwrap();
+        assert_eq!(store.scope_dead_refs(&a, &s).unwrap(), dead);
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
