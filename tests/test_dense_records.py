@@ -18,8 +18,8 @@ from tameru.formats.dense_records import (
 def test_auto_mode_picks_kv_for_single_and_tsv_for_batch() -> None:
     one = [{"service": "checkout", "status": 504, "msg": "timeout"}]
     r1 = render_dense_records(one, mode="auto")
-    assert r1.applied and r1.format == "kv"
-    assert parse_dense_records(r1.text, mode="kv") == [
+    assert r1.applied and r1.format == "kv_space"
+    assert parse_dense_records(r1.text, mode="kv_space") == [
         {"service": "checkout", "status": "504", "msg": "timeout"}
     ]
 

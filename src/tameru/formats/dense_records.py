@@ -1,7 +1,7 @@
 """Opt-in deterministic dense record renderer (KV pipe-delimited / TSV+header).
 
 Experimental alternative encoding measured in research experiment A1:
-- Single record (``N == 1``): pipe-delimited ``k=v`` avoids header/legend overhead.
+- Single record (``N == 1``): space-delimited ``k=v`` (``kv_space``) avoids header/legend overhead and beats pipe-delimited ``kv`` on BPE tokenizers.
 - Batches (``N >= 2``): ``TSV + header`` amortizes column names and cuts tokens
   ~39-40% versus compact JSON on cl100k_base / o200k_base with zero translation.
 
@@ -150,7 +150,7 @@ def render_dense_records(
     if not cols or any(not isinstance(c, str) or not c or any(ch in "\t\n\r" for ch in c) for c in cols):
         return DenseRenderResult(False, mode, "", (), len(records), reason="invalid_columns")
 
-    chosen = ("kv" if len(records) == 1 else "tsv") if mode == "auto" else mode
+    chosen = ("kv_space" if len(records) == 1 else "tsv") if mode == "auto" else mode
     if chosen in ("kv", "kv_space"):
         sep = " " if chosen == "kv_space" else "|"
         lines: list[str] = []
