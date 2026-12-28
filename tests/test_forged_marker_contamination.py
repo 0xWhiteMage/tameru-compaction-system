@@ -66,6 +66,23 @@ def test_marker_dominated_input_still_noops():
     assert r.compressed_text == artifact
 
 
+def test_citation_run_artifact_is_idempotent_on_refeed():
+    """Real engine output dominated by ``[§run:…]`` and ``[…]`` markers must
+    no-op on re-feed rather than fullwidth-mangling its own run headers."""
+    artifact = (
+        "[§run:22 blocks #1–79 elided]\n"
+        "[…]\n"
+        "line a\nline b\nline c\nline d\n"
+        "[§run:20 blocks #87–137 elided]\n"
+        "[…]\n"
+        "line e\nline f\nline g\nline h"
+    )
+    r = compress_context(artifact, "anything", ccr=False, citations=True)
+    assert r.fail_open
+    assert r.compressed_text == artifact
+    assert "［§run:" not in r.compressed_text
+
+
 def test_strong_recursion_marker_still_noops():
     artifact = "<compressed_context>\nkept\n</compressed_context>"
     r = compress_context(artifact, "anything", ccr=False, citations=False)
