@@ -716,6 +716,83 @@ class TestGrep:
         assert not result.fail_open
 
 
+def test_counted_grouped_headings_keep_their_rows_file_attribution():
+    # A counted ``path  (N match[es])`` heading directly above grouped rows is
+    # provenance: stripping it orphans the rows into the preceding file's
+    # group. Singular and plural counts must both survive the artifact screen
+    # so each row stays under the file the heading names.
+    rows = ["src/a.py"]
+    rows += [f"  {n}: alpha filler row {n} padding text" for n in range(1, 9)]
+    rows += [
+        "src/b.py  (1 match)",
+        "  10: needle_target unique_b_row",
+        "src/c.py  (2 matches)",
+        "  20: needle_target unique_c_row_one",
+        "  21: needle_target unique_c_row_two",
+    ]
+    for file_no in range(3, 30):
+        rows.append(f"src/f{file_no}.py")
+        rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+    result = compress_context("\n".join(rows), "needle_target", ccr=False, citations=False)
+    assert result.receipt["adapter"]["name"] == "grep"
+    text = result.compressed_text
+    assert "src/b.py  (1 match)" in text
+    assert "src/c.py  (2 matches)" in text
+    b_section = text.split("src/b.py  (1 match)", 1)[1].split("src/c.py", 1)[0]
+    assert "unique_b_row" in b_section
+    assert "unique_c_row" not in b_section
+    c_section = text.split("src/c.py  (2 matches)", 1)[1]
+    assert "unique_c_row_one" in c_section and "unique_c_row_two" in c_section
+    assert "unique_b_row" not in c_section
+
+
+def test_owned_counted_heading_with_sparse_marker_fail_opens_on_oversized_row():
+    # The sparse ``[…]`` line breaks the raw grouped parse, so the cleaned
+    # numeric view decides: the counted heading owns the row beneath it and
+    # must survive the strip or the sanitized parse loses its heading and the
+    # oversized row escapes the exact fail-open.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    text = "[…]\nsrc/core.py  (199 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_owned_counted_heading_above_oversized_first_row_fail_opens():
+    # Same cleaned-view path, but the grouped row beneath the heading is itself
+    # oversized: it is still the grouped-row shape, so the heading owns it and
+    # the sanitized parse keeps its file attribution for the fail-open.
+    number = "1" * 5000
+    rows = ["  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(1, 199)]
+    text = "[…]\nsrc/core.py  (199 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_orphan_counted_headings_still_fail_open_on_oversized_row():
+    # Orphan counted headings — bare and checkbox-marked — are still artifact
+    # noise: they must leave the sanitized view so the uncounted ``src/core.py``
+    # heading keeps owning the rows and the oversized row still exact-fail-opens.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    payload = "src/core.py\n" + "\n".join(rows)
+    for marker in (
+        "stale.py  (3 matches)",
+        "[ ] stale.py  (1 match)",
+        "- [x] stale.py  (2 matches)",
+        "[X] stale.py  (4 matches)",
+    ):
+        text = marker + "\n" + payload
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open, marker
+        assert result.compressed_text == text
+
+
 def _grep_context_over_timestamped_logs() -> str:
     # The shape `grep -rn -C1 ERROR logs/` prints over timestamped logs: the
     # context lines are `path-N-text`, and their text holds a clock.

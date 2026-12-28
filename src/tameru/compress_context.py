@@ -43,6 +43,8 @@ from .agent_formats import (
     malformed_numeric_agent_row,
     preprocess_test_output,
     rejects_table,
+    _GROUPED_GREP_ROW_RE,
+    _MALFORMED_GROUPED_GREP_ROW_RE,
     _env_is_sensitive,
     _env_match,
 )
@@ -259,6 +261,10 @@ _GREP_GROUP_BODY = (
     r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} match(?:es)?\)"
 )
+# The counted grouped-grep heading is artifact noise only when no grouped row
+# sits beneath it — ``_owned_grep_group_headings`` exempts the
+# provenance-bearing case in both the noise count and the strip.
+_GREP_GROUP_HEADER_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:
 # no host's banner is named here). Index 0 is the elision marker, which
@@ -301,7 +307,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL),
+    _GREP_GROUP_HEADER_RE,
 )
 
 # The fold lines whose claim the text can PROVE, and which therefore survive
@@ -531,6 +537,33 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     }
 
 
+def _owned_grep_group_headings(text: str) -> set[int]:
+    """Indices of counted grep-group headings that own the row beneath them.
+
+    ``path  (N match[es])`` directly above an indented ``N:``/``N-`` grouped
+    row is provenance-bearing structure — the row's file is the heading's
+    path, so stripping the heading orphans the row into the preceding file's
+    group. An oversized row still counts: it is the same grouped-row shape the
+    malformed-numeric scan sanitizes, and keeping the heading is what lets
+    that scan's sanitized parse succeed and exact-fail-open. A counted
+    heading with no grouped row beneath it is chrome and still counts and
+    strips as noise.
+    """
+    if " match" not in text:
+        return set()
+    lines = text.split("\n")
+    cleaned = [strip_ansi(ln) for ln in lines]
+    owned: set[int] = set()
+    for index in range(len(cleaned) - 1):
+        following = cleaned[index + 1]
+        if _GREP_GROUP_HEADER_RE.match(cleaned[index]) and (
+            _GROUPED_GREP_ROW_RE.match(following)
+            or _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
+        ):
+            owned.add(index)
+    return owned
+
+
 def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -544,10 +577,13 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     engine span on the same line still strips."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
+    owned_headings = _owned_grep_group_headings(text)
     for index, ln in enumerate(text.split("\n")):
         clean = strip_ansi(ln)
         if index in provenanced:
             continue  # a fold whose claim the text supports survives
+        if index in owned_headings:
+            continue  # a counted heading above its rows is provenance, not noise
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
             all(rx is _FOREIGN_BANNER_RE for rx in matched)
@@ -568,6 +604,7 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
+    owned_headings = _owned_grep_group_headings(text)
     for index, ln in enumerate(text.split("\n")):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
@@ -594,6 +631,9 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
             # idempotent. A forged copy of the shape — one whose claim the
             # text does not support — is still stripped.
             if index in provenanced:
+                kept.append(ln)
+                continue
+            if index in owned_headings:
                 kept.append(ln)
                 continue
             matched = [rx for rx in res if rx.search(clean)]
