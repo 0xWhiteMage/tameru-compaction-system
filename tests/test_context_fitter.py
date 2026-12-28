@@ -307,3 +307,21 @@ def test_admit_max_chars_caps_large_result_with_brief_and_fails_open_on_small():
     shown = sess.admit(big)
     assert shown is not None and shown.level == "brief"
     assert len(shown.text) < 1600
+
+
+def test_admit_repeated_call_records_read_back_strike():
+    lines = [f"INFO req id={i} service=api status=200 ok" for i in range(260)]
+    lines[120] = "ERROR gateway=DB-PAY-99 status=504 timeout=3000ms"
+    noisy = "\n".join(lines)
+    r1 = row("r1", noisy, age=0, tool="terminal", call="cat api.log", query="timeout DB-PAY-99")
+    r2 = row("r2", noisy, age=0, tool="terminal", call="cat api.log", query="timeout DB-PAY-99")
+    sess = FitSession(FitPolicy(admit_ratio=0.25))
+    assert sess.admit(r1) is not None
+    sess.fit([100, r1], 100_000)
+    assert sess._strikes.get("terminal", 0) == 0
+    assert sess.admit(r2) is not None
+    sess.fit([100, r1, r2], 100_000)
+    assert sess._strikes.get("terminal", 0) == 1
+    # Re-fitting the same rows does not double-count the strike.
+    sess.fit([100, r1, r2], 100_000)
+    assert sess._strikes.get("terminal", 0) == 1

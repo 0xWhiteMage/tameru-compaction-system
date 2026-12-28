@@ -159,6 +159,7 @@ class FitSession:
         self.refused: dict[str, int] = {}
         self._tried: dict[tuple[str, Level], Shown | None] = {}
         self._sizes: dict[str, int] = {}
+        self._seen: set[str] = set()
         self._strikes: dict[str, int] = {}
         self._densities: dict[str, float] = {}
         self._calm = 0
@@ -303,9 +304,10 @@ class FitSession:
     def _learn(self, rows: Sequence[ToolResult]) -> None:
         present = {row.key for row in rows}
         # Only the same answer again is regret; a re-run that says something new (tests after a fix) is progress.
+        # Compare against rows seen in prior fit() calls so pre-populated admit() entries still register regret.
         known = {(row.call, row.text) for row in rows
-                 if row.call and row.key in self.shown and not self.shown[row.key].superseded}
-        asked_again = {row.tool for row in rows if row.key not in self._sizes and (row.call, row.text) in known}
+                 if row.call and row.key in self._seen and row.key in self.shown and not self.shown[row.key].superseded}
+        asked_again = {row.tool for row in rows if row.key not in self._seen and (row.call, row.text) in known}
         for tool in asked_again:
             self.note_read_back(tool)
         if not asked_again:
@@ -316,6 +318,7 @@ class FitSession:
         self.shown = {key: made for key, made in self.shown.items() if key in present}
         self._tried = {at: made for at, made in self._tried.items() if at[0] in present}
         self._sizes = {row.key: self._sizes[row.key] if row.key in self._sizes else self._count(row.text) for row in rows}
+        self._seen = present
         self._densities = {key: val for key, val in self._densities.items() if key in present}
 
     def _open(self, row: ToolResult, quiet: int) -> bool:
