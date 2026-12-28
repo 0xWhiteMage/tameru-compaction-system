@@ -89,11 +89,13 @@ class StoreCommitRequest:
     ``dead_refs``/``live_refs`` name payload refs whose scope tombstone
     markers move with this commit. An adapter that honours them applies
     the markers at the commit's own revision inside the commit's atomic
-    section, so a sibling session can never observe the state change
-    without its tombstones; such adapters expose ``atomic_dead_refs =
-    True`` and callers may skip the post-commit ``record_dead_refs``
-    fallback. Adapters that do not honour the fields ignore them — the
-    caller's fallback publication then behaves exactly as before.
+    section and persists them with the commit record so a restart
+    replays them at that same revision, so a sibling session or a
+    recovered store can never observe the state change without its
+    tombstones; such adapters expose ``atomic_dead_refs = True`` and
+    callers may skip the post-commit ``record_dead_refs`` fallback.
+    Adapters that do not honour the fields ignore them — the caller's
+    fallback publication then behaves exactly as before.
     """
 
     commit_id: str

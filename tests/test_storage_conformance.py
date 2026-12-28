@@ -13,7 +13,8 @@ through their own runners. This file interprets the versioned step notation:
   ``reason`` (plus optional ``detail``/``missing_right``), ``committed``,
   ``blob``, ``bytes``, ``lease``, ``checkpoint``, ``heads``, ``journal_page``,
   ``snapshot_handle``, ``export_id``, ``export_page``, ``usage``,
-  ``gc_report``, ``retention``, ``bool``, ``int`` or ``ok``.
+  ``gc_report``, ``retention``, ``dead_refs``, ``bool``, ``int`` or
+  ``ok``.
 """
 from __future__ import annotations
 
@@ -126,6 +127,8 @@ def _commit_request(d: dict[str, Any]) -> StoreCommitRequest:
         is_fork=d.get("is_fork", False),
         fork_parent_branch=d.get("fork_parent_branch"),
         merged_branches=tuple(d.get("merged_branches", ())),
+        dead_refs=frozenset(d.get("dead_refs", ())),
+        live_refs=frozenset(d.get("live_refs", ())),
     )
 
 
@@ -218,6 +221,10 @@ def _expect(result: Any, expect: dict[str, Any]) -> None:
         assert isinstance(result, RetentionPolicy)
         if "policy_epoch" in expect:
             assert result.policy_epoch == expect["policy_epoch"]
+    elif kind == "dead_refs":
+        assert isinstance(result, frozenset), f"expected frozenset, got {result!r}"
+        assert result == frozenset(expect["refs"]), (
+            f"dead refs {sorted(result)!r} != {expect['refs']!r}")
     elif kind == "bool":
         assert result is expect["value"]
     elif kind == "int":
@@ -247,6 +254,14 @@ def _run_step(store: Any, step: dict[str, Any], ctx: dict[str, Any]) -> None:
                 pin_parent_digest=resolved.get("pin_parent_digest"))
         if op == "commit":
             return store.commit(auth, _commit_request(resolved["request"]))
+        if op == "record_dead_refs":
+            return store.record_dead_refs(
+                auth, _scope(resolved["scope"]),
+                frozenset(resolved.get("dead_refs", ())),
+                live_refs=frozenset(resolved.get("live_refs", ())),
+                revision=resolved.get("revision"))
+        if op == "scope_dead_refs":
+            return store.scope_dead_refs(auth, _scope(resolved["scope"]))
         if op == "get_checkpoint":
             return store.get_checkpoint(
                 auth, _scope(resolved["scope"]), resolved.get("rev"),
@@ -359,6 +374,56 @@ def test_storage_conformance_vector(vector: dict[str, Any],
     }
     for step in vector["steps"]:
         _run_step(ctx["store"], step, ctx)
+
+
+def test_atomic_dead_refs_adapters_declare_and_apply_the_contract() -> None:
+    """``atomic_dead_refs = True`` is a promise, not a label: an adapter
+    exposing it must apply commit-carried ``dead_refs``/``live_refs`` at
+    the commit's own revision with the same max-ordered dead-wins-tie
+    semantics ``record_dead_refs`` uses. The conformance vectors replay
+    this behaviour against every registered profile, so an adapter
+    cannot claim the contract without honouring it."""
+    clock = [0.0]
+    for make in (
+        lambda: MemoryStore(clock=lambda: clock[0]),
+        lambda: SimulatedDurableStore(bytearray(), clock=lambda: clock[0]),
+    ):
+        store = make()
+        assert store.atomic_dead_refs is True
+        auth = mint_auth("writer", _FULL_RIGHTS)
+        scope = ScopeKey(tenant=None, branch="main", session="s1")
+        lease = store.acquire_lease(auth, scope)
+        assert isinstance(lease, Lease)
+
+        def commit(cid: str, key: str, parent_rev: int | None,
+                   parent_digest: str | None, cp_id: str, seq: int,
+                   **tombstones: Any) -> Committed:
+            cp = Checkpoint(
+                checkpoint_id=cp_id, branch="main",
+                state_digest=sha256_text(cp_id), created_seq=seq,
+                record_count=seq)
+            res = store.commit(auth, StoreCommitRequest(
+                commit_id=cid, idempotency_key=key, scope=scope,
+                branch="main", parent_revision=parent_rev,
+                parent_digest=parent_digest, checkpoint=cp,
+                payload_digest=sha256_canonical(cp.to_dict()),
+                lease_epoch=lease.epoch, policy_epoch=1, **tombstones))
+            assert isinstance(res, Committed), res
+            return res
+
+        commit("c1", "k1", None, None, "cp1", 1,
+               dead_refs=frozenset({"ref-a"}), live_refs=frozenset({"ref-b"}))
+        dead = store.scope_dead_refs(auth, scope)
+        assert dead == frozenset({"ref-a"})
+        # A later commit's live epoch clears the dead marker; a stale
+        # record_dead_refs revision cannot move either epoch backwards.
+        commit("c2", "k2", 1, sha256_text("cp1"), "cp2", 2,
+               live_refs=frozenset({"ref-a"}))
+        assert store.scope_dead_refs(auth, scope) == frozenset()
+        assert store.record_dead_refs(
+            auth, scope, frozenset({"ref-a"}),
+            live_refs=frozenset({"ref-b"}), revision=1) is True
+        assert store.scope_dead_refs(auth, scope) == frozenset()
 
 
 def test_closed_handles_release_payload_references() -> None:
