@@ -370,8 +370,10 @@ def search_lines(
     Returns exact 1-based line numbers and byte offsets into ``data`` without
     splitting UTF-8 sequences. Literal search uses NFKC+casefold matching when
     ``case_sensitive=False``; regex search refuses backreferences, lookarounds,
-    nested quantifiers and patterns over 256 characters, and matches at most
-    ``SEARCH_LINE_CAP`` characters per line to bound backtracking.
+    nested quantifiers and patterns over 256 characters, skips lines longer
+    than ``SEARCH_LINE_CAP`` (marking ``truncated=True`` instead of matching
+    against a synthetic cutoff), and is intended for trusted host callers —
+    the model-facing ``context.search`` tool accepts literal patterns only.
     """
     if not isinstance(pattern, str) or not pattern:
         raise ValueError("pattern must be a non-empty string")
@@ -413,40 +415,70 @@ def search_lines(
     hi_idx = line_count if end_line is None else min(end_line, line_count)
 
     matched_indices: list[int] = []
+    all_matched_indices: set[int] = set()
     total_matches = 0
+    truncated = False
     for idx in range(lo_idx, hi_idx):
         s, e = spans[idx]
         text = data[s:e].decode("utf-8", errors="replace").rstrip("\r\n")
         if compiled is not None:
-            hit = compiled.search(text[:SEARCH_LINE_CAP]) is not None
+            if len(text) > SEARCH_LINE_CAP:
+                truncated = True
+                continue
+            hit = compiled.search(text) is not None
         elif case_sensitive:
             hit = needle in text
         else:
             hit = needle in unicodedata.normalize("NFKC", text).casefold()
         if hit:
             total_matches += 1
+            all_matched_indices.add(idx)
             if len(matched_indices) < limit:
                 matched_indices.append(idx)
 
-    truncated = total_matches > len(matched_indices)
+    truncated = truncated or (total_matches > len(matched_indices))
     selected: dict[int, bool] = {}
     for idx in matched_indices:
         c_lo = max(lo_idx, idx - context_lines)
         c_hi = min(hi_idx - 1, idx + context_lines)
         for j in range(c_lo, c_hi + 1):
-            selected[j] = selected.get(j, False) or (j == idx)
+            if j == idx:
+                selected[j] = True
+            elif j not in all_matched_indices:
+                # Never emit overflow matches beyond limit as nonmatching context.
+                selected.setdefault(j, False)
 
-    matches: list[SearchMatch] = []
+    # Reserve bytes for matching lines first so oversized context never hides hits.
+    chosen: set[int] = set()
     used = 0
-    for idx in sorted(selected):
+    for idx in matched_indices:
         s, e = spans[idx]
         size = e - s
-        if used + size > max_bytes:
+        if used + size <= max_bytes:
+            chosen.add(idx)
+            used += size
+        else:
             truncated = True
-            break
-        used += size
-        matches.append(SearchMatch(
-            line_number=idx + 1, start=s, end=e, matched=selected[idx]))
+    for idx in sorted(selected):
+        if selected[idx]:
+            continue
+        s, e = spans[idx]
+        size = e - s
+        if used + size <= max_bytes:
+            chosen.add(idx)
+            used += size
+        else:
+            truncated = True
+
+    matches: list[SearchMatch] = [
+        SearchMatch(
+            line_number=idx + 1,
+            start=spans[idx][0],
+            end=spans[idx][1],
+            matched=selected[idx],
+        )
+        for idx in sorted(chosen)
+    ]
     return ScopedSearchResult(
         matches=tuple(matches),
         total_matches=total_matches,

@@ -914,15 +914,16 @@ def test_context_search_tool_quarantines_and_blocks_dead_and_sibling_refs() -> N
     assert resp.data["hits"][0]["line_number"] == 1
     assert resp.data["hits"][1]["matched"] is True
 
-    # Malformed unsafe regex rejected cleanly at tool boundary.
-    bad_rx = h_a.handle(ToolRequest(
-        tool="context.search",
-        expected_revision=s_a.state().revision,
-        scope_tenant="t1",
-        scope_branch="main",
-        arguments={"ref_id": ref, "pattern": r"(a+)+", "regex": True},
-    ), auth_context=auth)
-    assert bad_rx.status == "rejected" and bad_rx.reason == "malformed_arguments"
+    # SEC-1: regex=True is rejected at the model-facing door (literal only).
+    for pat in (r"(a+)+", r"a*a*a*a*a*b", "target"):
+        bad_rx = h_a.handle(ToolRequest(
+            tool="context.search",
+            expected_revision=s_a.state().revision,
+            scope_tenant="t1",
+            scope_branch="main",
+            arguments={"ref_id": ref, "pattern": pat, "regex": True},
+        ), auth_context=auth)
+        assert bad_rx.status == "rejected" and bad_rx.reason == "malformed_arguments"
 
     # Retracting in s_a blocks both s_a and sibling s_b context.search.
     d2 = s_a.ingest(
@@ -946,6 +947,28 @@ def test_context_search_tool_quarantines_and_blocks_dead_and_sibling_refs() -> N
     no_restore = _auth(rights=("read", "write", "commit"), branch="main", tenant="t1")
     denied = s_a.search_original(ref, "target", auth_context=no_restore)
     assert isinstance(denied, Rejected) and denied.reason == "unauthorised"
+
+
+def test_search_lines_reserves_budget_for_matches_skips_long_regex_and_caps_limit() -> None:
+    # BUG-3: oversized context before a match must not suppress the match itself.
+    big_ctx = ("x" * 20_000 + "\nERROR timeout\n").encode("utf-8")
+    r_ctx = search_lines(big_ctx, "timeout", context_lines=1, max_bytes=16_384)
+    assert r_ctx.truncated
+    assert [(m.line_number, m.matched) for m in r_ctx.matches] == [(2, True)]
+
+    # BUG-4: regex must not evaluate '$' against an artificial SEARCH_LINE_CAP cutoff.
+    long_line = ("a" * 8_190 + "OK retrying\n").encode("utf-8")
+    r_long = search_lines(long_line, r"OK$", regex=True)
+    assert r_long.truncated
+    assert r_long.total_matches == 0
+    assert r_long.matches == ()
+
+    # BUG-5: overflow match beyond limit must never appear as matched=False context.
+    consec = b"timeout 1\ntimeout 2\nother 3\n"
+    r_lim = search_lines(consec, "timeout", limit=1, context_lines=1)
+    assert r_lim.total_matches == 2
+    assert r_lim.truncated
+    assert [(m.line_number, m.matched) for m in r_lim.matches] == [(1, True)]
 
 
 def test_api_exports_recall_types() -> None:

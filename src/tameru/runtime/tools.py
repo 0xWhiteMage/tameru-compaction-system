@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..evidence.recall import MAX_CONTEXT_LINES, MAX_QUERY_CHARS, MAX_REGEX_CHARS
+from ..evidence.recall import MAX_CONTEXT_LINES, MAX_QUERY_CHARS
 from ..foundation.digest import sha256_canonical
 from ..intent.state import STATE_KINDS
 from ..model.authority import Authority
@@ -489,8 +489,7 @@ class ContextToolHandler:
             or not pattern
             or len(pattern) > self._budget.max_payload_chars
             or len(pattern) > MAX_QUERY_CHARS
-            or not isinstance(regex, bool)
-            or (regex and len(pattern) > MAX_REGEX_CHARS)
+            or regex is not False
             or not isinstance(case_sensitive, bool)
             or isinstance(start_line, bool)
             or not isinstance(start_line, int)
