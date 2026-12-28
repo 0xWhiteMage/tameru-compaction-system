@@ -18,7 +18,7 @@ from typing import Literal, Sequence, Union
 
 from ..context_planner.v1.decide import HERMES_POLICY, decide, surviving_fingerprints
 from ..core.pipeline import brief_context, compress_context, error_fingerprints
-from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
+from ..core.tokenizer import EstimateV2Tokenizer, TokenizerPort
 
 Level = Literal["extract", "brief", "pointer"]
 LEVELS: tuple[Level, ...] = ("extract", "brief", "pointer")   # least loss first
@@ -40,6 +40,7 @@ class FitPolicy:
     min_saving: float = 0.10     # of one result
     calm: int = 12               # answers without regret that forgive one strike
     density_weighted: bool = False  # opt-in: shed repetitive results first and scale per-result budgets by density
+    telegraphic_headers: bool = False  # opt-in: compact [tameru:level what NL Mc recall/restore ref] headers (~43-45% fewer tokens)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.target < self.activation < self.urgent <= 1.0:
@@ -84,6 +85,7 @@ class Fit:
 
 Part = Union[int, ToolResult]
 RECOVER = "use context.recall with a question or context.restore ref_id={ref}"     # how this host gets text back
+_DEFAULT_FIT_TOKENIZER = EstimateV2Tokenizer()
 _OUTLINE_RE = re.compile(
     r"^\s*(?:\d+[|\t:]\s*)?(#{1,4} \S.*|(?:async )?def \w+|class \w+|(?:pub )?(?:fn|struct|enum|impl|trait) \w+"
     r"|(?:export )?(?:default )?(?:function|interface|const) \w+|\[[\w.\" -]+\]\s*$)")
@@ -136,7 +138,7 @@ def _outline(text: str, limit: int = 400) -> str:
 class FitSession:
     """One session's view and what it has learnt. Holds text only for results still in the request."""
 
-    def __init__(self, policy: FitPolicy = FitPolicy(), *, tokenizer: TokenizerPort = DEFAULT_TOKENIZER,
+    def __init__(self, policy: FitPolicy = FitPolicy(), *, tokenizer: TokenizerPort = _DEFAULT_FIT_TOKENIZER,
                  recover: str = RECOVER) -> None:
         self.policy = policy
         self._tokenizer = tokenizer
@@ -330,6 +332,9 @@ class FitSession:
     def _head(self, row: ToolResult, level: Level) -> str:
         what = _clip(row.label or row.tool or "tool result", 160)
         lines = row.text.count("\n") + 1
+        if self.policy.telegraphic_headers:
+            hint = f"recall/restore {row.ref}" if self._recover == RECOVER else self._recover.format(ref=row.ref)
+            return f"[tameru:{level} {what} {lines}L {len(row.text)}c {hint}]\n"
         kept = "not shown" if level == "pointer" else "shortened"
         return (f"[tameru:{level} {what}: {lines} lines, {len(row.text)} characters, {kept}. Before relying on what is "
                 f"missing, {self._recover.format(ref=row.ref)}]\n")

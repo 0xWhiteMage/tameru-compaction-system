@@ -133,7 +133,7 @@ def test_a_fit_never_reports_success_above_the_window():
 
 def test_reaching_the_target_without_repaying_the_cache_still_tries_shorter_methods():
     old, small = row("a"), row("z", "short", age=1)
-    fit = FitSession().fit([old, 9500, small], 35_000)
+    fit = FitSession().fit([old, 12_000, small], 52_000)
     assert fit.reason == "fitted" and fit.changes["a"].level == "pointer"
 
 
@@ -239,3 +239,22 @@ def test_density_weighted_extract_does_not_force_error_row_compression():
     total = sum(fs._count(r.text) for r in (code, l1, l2, err))
     fit = fs.fit([100, code, l1, l2, err], int(total * 2.0))
     assert "e1" not in fit.changes
+
+
+def test_default_tokenizer_is_estimate_v2_while_core_default_stays_v1():
+    from tameru.core.tokenizer import DEFAULT_TOKENIZER, ESTIMATE_V1, ESTIMATE_V2
+
+    assert DEFAULT_TOKENIZER.source == ESTIMATE_V1
+    assert FitSession()._tokenizer.source == ESTIMATE_V2
+
+
+def test_telegraphic_headers_opt_in_and_preserves_custom_recover():
+    sample = row("a", LOG, tool="terminal", label="tail app.log")
+    verbose = FitSession()._head(sample, "pointer")
+    assert "Before relying on what is missing" in verbose
+    assert "ref-a" in verbose
+    compact = FitSession(FitPolicy(telegraphic_headers=True))._head(sample, "pointer")
+    assert compact == f"[tameru:pointer tail app.log 400L {len(LOG)}c recall/restore ref-a]\n"
+    assert len(compact) < len(verbose)
+    custom = FitSession(FitPolicy(telegraphic_headers=True), recover="fetch {ref}")._head(sample, "extract")
+    assert custom == f"[tameru:extract tail app.log 400L {len(LOG)}c fetch ref-a]\n"
