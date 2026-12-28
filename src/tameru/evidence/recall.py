@@ -26,6 +26,15 @@ WINDOW_MAX_LINES = 12
 WINDOW_MAX_BYTES = 2_000
 BM25_K1 = 1.2
 BM25_B = 0.75
+MAX_REGEX_CHARS = 256
+MAX_CONTEXT_LINES = 5
+SEARCH_LINE_CAP = 8_192
+
+_UNSAFE_REGEX_RE = re.compile(
+    r"\\[1-9]"                         # backreferences
+    r"|\(\?(?:=|!|<=|<!)"              # lookarounds
+    r"|\([^()]*[+*][^()]*\)[+*{]"      # nested quantifiers e.g. (a+)+
+)
 
 _CJK_RANGES = (
     (0x3040, 0x30FF),    # hiragana, katakana
@@ -310,3 +319,169 @@ def rank_spans(
     return RecallRanking(
         spans=spans, scanned_bytes=scanned, truncated=truncated,
         unmatched_terms=tuple(t for t in qterms if not df.get(t)))
+
+
+@dataclass(frozen=True)
+class SearchMatch:
+    """One scoped-search line hit or surrounding context line."""
+
+    line_number: int  # 1-based physical line number
+    start: int        # byte offset in source payload
+    end: int          # exclusive byte offset in source payload
+    matched: bool     # False for context-only lines
+
+
+@dataclass(frozen=True)
+class ScopedSearchResult:
+    """Bounded result of literal or safe-regex line search on one payload."""
+
+    matches: tuple[SearchMatch, ...]
+    total_matches: int
+    line_count: int
+    truncated: bool
+
+
+def _compile_search_regex(pattern: str, case_sensitive: bool) -> re.Pattern[str]:
+    if len(pattern) > MAX_REGEX_CHARS:
+        raise ValueError(f"regex pattern exceeds {MAX_REGEX_CHARS} characters")
+    if _UNSAFE_REGEX_RE.search(pattern) is not None:
+        raise ValueError("unsafe regex pattern")
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        return re.compile(pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"invalid regex pattern: {exc}") from exc
+
+
+def search_lines(
+    data: bytes,
+    pattern: str,
+    *,
+    regex: bool = False,
+    case_sensitive: bool = False,
+    start_line: int = 1,
+    end_line: int | None = None,
+    context_lines: int = 0,
+    limit: int = MAX_LIMIT,
+    max_bytes: int = 16_384,
+) -> ScopedSearchResult:
+    """Search lines in one stored payload by literal substring or safe regex.
+
+    Returns exact 1-based line numbers and byte offsets into ``data`` without
+    splitting UTF-8 sequences. Literal search uses NFKC+casefold matching when
+    ``case_sensitive=False``; regex search refuses backreferences, lookarounds,
+    nested quantifiers and patterns over 256 characters, skips lines longer
+    than ``SEARCH_LINE_CAP`` (marking ``truncated=True`` instead of matching
+    against a synthetic cutoff), and is intended for trusted host callers —
+    the model-facing ``context.search`` tool accepts literal patterns only.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("pattern must be a non-empty string")
+    if len(pattern) > MAX_QUERY_CHARS:
+        raise ValueError(f"pattern exceeds {MAX_QUERY_CHARS} characters")
+    if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+        raise ValueError("start_line must be an int >= 1")
+    if end_line is not None and (
+        isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < start_line
+    ):
+        raise ValueError("end_line must be an int >= start_line")
+    if (
+        isinstance(context_lines, bool)
+        or not isinstance(context_lines, int)
+        or not 0 <= context_lines <= MAX_CONTEXT_LINES
+    ):
+        raise ValueError(f"context_lines must be an int in 0..{MAX_CONTEXT_LINES}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError(f"limit must be an int in 1..{MAX_LIMIT}")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive int")
+
+    compiled = _compile_search_regex(pattern, case_sensitive) if regex else None
+    needle = (
+        pattern if case_sensitive else unicodedata.normalize("NFKC", pattern).casefold()
+    )
+
+    # Split into exact byte spans preserving physical line indices (1-based).
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    total_len = len(data)
+    while pos < total_len:
+        nl = data.find(b"\n", pos)
+        stop = total_len if nl < 0 else nl + 1
+        spans.append((pos, stop))
+        pos = stop
+    line_count = len(spans)
+    lo_idx = min(start_line - 1, line_count)
+    hi_idx = line_count if end_line is None else min(end_line, line_count)
+
+    matched_indices: list[int] = []
+    all_matched_indices: set[int] = set()
+    total_matches = 0
+    truncated = False
+    for idx in range(lo_idx, hi_idx):
+        s, e = spans[idx]
+        text = data[s:e].decode("utf-8", errors="replace").rstrip("\r\n")
+        if compiled is not None:
+            if len(text) > SEARCH_LINE_CAP:
+                truncated = True
+                continue
+            hit = compiled.search(text) is not None
+        elif case_sensitive:
+            hit = needle in text
+        else:
+            hit = needle in unicodedata.normalize("NFKC", text).casefold()
+        if hit:
+            total_matches += 1
+            all_matched_indices.add(idx)
+            if len(matched_indices) < limit:
+                matched_indices.append(idx)
+
+    truncated = truncated or (total_matches > len(matched_indices))
+    selected: dict[int, bool] = {}
+    for idx in matched_indices:
+        c_lo = max(lo_idx, idx - context_lines)
+        c_hi = min(hi_idx - 1, idx + context_lines)
+        for j in range(c_lo, c_hi + 1):
+            if j == idx:
+                selected[j] = True
+            elif j not in all_matched_indices:
+                # Never emit overflow matches beyond limit as nonmatching context.
+                selected.setdefault(j, False)
+
+    # Reserve bytes for matching lines first so oversized context never hides hits.
+    chosen: set[int] = set()
+    used = 0
+    for idx in matched_indices:
+        s, e = spans[idx]
+        size = e - s
+        if used + size <= max_bytes:
+            chosen.add(idx)
+            used += size
+        else:
+            truncated = True
+    for idx in sorted(selected):
+        if selected[idx]:
+            continue
+        s, e = spans[idx]
+        size = e - s
+        if used + size <= max_bytes:
+            chosen.add(idx)
+            used += size
+        else:
+            truncated = True
+
+    matches: list[SearchMatch] = [
+        SearchMatch(
+            line_number=idx + 1,
+            start=spans[idx][0],
+            end=spans[idx][1],
+            matched=selected[idx],
+        )
+        for idx in sorted(chosen)
+    ]
+    return ScopedSearchResult(
+        matches=tuple(matches),
+        total_matches=total_matches,
+        line_count=line_count,
+        truncated=truncated,
+    )

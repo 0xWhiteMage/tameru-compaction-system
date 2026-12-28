@@ -35,7 +35,7 @@ from ..context_planner.v2.select import (
 )
 from ..core.pipeline import compress_context
 from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
-from ..evidence.recall import SCAN_CAP_BYTES, rank_spans
+from ..evidence.recall import MAX_LIMIT, SCAN_CAP_BYTES, rank_spans, search_lines
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
@@ -236,6 +236,29 @@ class RecallOutcome:
     unmatched_terms: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class SearchHit:
+    """One scoped-search line result, re-screened as ``observation`` text."""
+
+    ref_id: str
+    line_number: int
+    start: int
+    end: int
+    matched: bool
+    line: LabelledLine
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    """The read-only result of ``ContextSession.search_original``."""
+
+    ref_id: str
+    hits: tuple[SearchHit, ...]
+    total_matches: int
+    line_count: int
+    truncated: bool
+
+
 # Rejection reasons that are security rejects, never functional degradation.
 _SECURITY_REJECT_REASONS = frozenset({
     "authority-insufficient", "pin-requires-user-authority",
@@ -405,6 +428,9 @@ class ContextSession:
         # Imported refs stay OUT of ``_blob_refs`` so evidence validity
         # never launders import authority into trusted citations.
         self._recall_refs: dict[str, str] = {}
+        self._published_dead_set: frozenset[str] = frozenset()
+        self._pending_dead_refs: dict[str, int] = {}
+        self._pending_live_refs: dict[str, int] = {}
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1079,6 +1105,22 @@ class ContextSession:
         # a USER/USER_PIN re-authorization clears a quarantined import pin
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
+        reauthorized: frozenset[str] = frozenset()
+        if (
+            authority in (Authority.USER, Authority.USER_PIN)
+            and event.op not in ("retract", "invalidate", "supersede")
+        ):
+            if retain_payload and prior is not None and prior.payload_digest:
+                reauthorized = frozenset(
+                    ref_id for ref_id, digest in self._recall_refs.items()
+                    if digest == prior.payload_digest
+                )
+            else:
+                reauthorized = frozenset({blob.ref_id})
+        published = self._publish_dead_payload_refs(auth, live_refs=reauthorized)
+        extra_codes = (
+            () if published else ("tombstone_publish_failed",)
+        )
 
         rendered = self._render_current()
         receipt = self._mint_receipt(
@@ -1086,7 +1128,7 @@ class ContextSession:
             output_digest=committed.checkpoint.state_digest,
             tokens_before=0,
             tokens_after=self._projection_count(rendered),
-            reason_codes=("committed", *review_codes))
+            reason_codes=("committed", *review_codes, *extra_codes))
         self._persist_receipt(auth, receipt)
         self._last_valid_projection = rendered
         self._last_valid_state = self._state
@@ -1699,6 +1741,83 @@ class ContextSession:
                 out.add(ref_id)
         return frozenset(out)
 
+    def _publish_dead_payload_refs(
+        self,
+        auth: AuthContext,
+        *,
+        live_refs: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Publish only newly withdrawn refs and explicitly reauthorized refs
+        tagged with their commit revision so stale retries cannot overwrite a
+        newer withdrawal or reauthorization. Retains unsent deltas on failure
+        so subsequent model-facing reads retry and fail closed until sent."""
+        if not hasattr(self._storage, "record_dead_refs"):
+            return True
+        local_dead = self._dead_payload_refs()
+        rev = self._commit_revision if self._commit_revision is not None else 0
+        newly_dead = local_dead - self._published_dead_set
+        pending_dead = dict(self._pending_dead_refs)
+        pending_live = dict(self._pending_live_refs)
+        for ref_id in newly_dead:
+            pending_dead[ref_id] = max(pending_dead.get(ref_id, -1), rev)
+            if pending_live.get(ref_id, -1) <= rev:
+                pending_live.pop(ref_id, None)
+        for ref_id in live_refs:
+            if ref_id not in newly_dead:
+                pending_live[ref_id] = max(pending_live.get(ref_id, -1), rev)
+                if pending_dead.get(ref_id, -1) <= rev:
+                    pending_dead.pop(ref_id, None)
+        if not pending_dead and not pending_live:
+            self._published_dead_set = local_dead
+            return True
+        by_rev: dict[int, tuple[set[str], set[str]]] = {}
+        for ref_id, r in pending_dead.items():
+            by_rev.setdefault(r, (set(), set()))[0].add(ref_id)
+        for ref_id, r in pending_live.items():
+            by_rev.setdefault(r, (set(), set()))[1].add(ref_id)
+        for batch_rev in sorted(by_rev):
+            d_set, l_set = by_rev[batch_rev]
+            res = self._store_call(
+                "record_dead_refs", auth, self._scope,
+                frozenset(d_set), live_refs=frozenset(l_set),
+                revision=batch_rev,
+            )
+            if isinstance(res, Rejected):
+                self._pending_dead_refs = pending_dead
+                self._pending_live_refs = pending_live
+                return False
+            for ref_id in d_set:
+                pending_dead.pop(ref_id, None)
+            for ref_id in l_set:
+                pending_live.pop(ref_id, None)
+        self._published_dead_set = local_dead
+        self._pending_dead_refs = {}
+        self._pending_live_refs = {}
+        return True
+
+    def _effective_dead_payload_refs(
+        self, auth: AuthContext
+    ) -> frozenset[str] | Rejected:
+        """Local dead payload refs unioned with scope-level tombstones.
+
+        Retries any pending tombstone publication first and fails closed
+        (returns ``Rejected``) if publication or reading scope tombstones
+        rejects or faults."""
+        if self._pending_dead_refs or self._pending_live_refs:
+            if not self._publish_dead_payload_refs(auth):
+                return Rejected("storage_unavailable")
+        local_dead = self._dead_payload_refs()
+        if not hasattr(self._storage, "scope_dead_refs"):
+            return local_dead
+        scope_dead = self._store_call("scope_dead_refs", auth, self._scope)
+        if isinstance(scope_dead, Rejected):
+            return scope_dead
+        if not isinstance(scope_dead, (set, frozenset)) or not all(
+            isinstance(ref, str) for ref in scope_dead
+        ):
+            return Rejected("storage_unavailable")
+        return local_dead | frozenset(str(ref) for ref in scope_dead)
+
     def recall(
         self,
         query: str,
@@ -1720,7 +1839,9 @@ class ContextSession:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
                 or max_bytes < 1:
             raise ValueError("max_bytes must be a positive int")
-        dead = self._dead_payload_refs()
+        dead = self._effective_dead_payload_refs(auth)
+        if isinstance(dead, Rejected):
+            return dead
         docs: list[tuple[str, bytes]] = []
         scanned_refs = 0
         skipped_refs = 0
@@ -1779,6 +1900,84 @@ class ContextSession:
             skipped_refs=skipped_refs,
             truncated=scan_truncated or ranking.truncated or dropped,
             unmatched_terms=ranking.unmatched_terms)
+
+    # -------------------------------------------------------------- export
+
+    def search_original(
+        self,
+        ref_id: str,
+        pattern: str,
+        *,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        start_line: int = 1,
+        end_line: int | None = None,
+        context_lines: int = 0,
+        limit: int = MAX_LIMIT,
+        max_bytes: int = 16_384,
+        block_dead: bool = True,
+        auth_context: AuthContext | None = None,
+    ) -> SearchOutcome | Rejected:
+        """Deterministic scoped search (literal or safe regex) inside one
+        stored original payload. Read-only: gates on ``restore``, blocks
+        dead payload refs by default (including scope-level tombstones),
+        caps reads at ``SCAN_CAP_BYTES`` and re-screens every returned line
+        as ``observation``-sourced."""
+        auth = auth_context if auth_context is not None else self._auth
+        if not auth.permits("restore"):
+            return Rejected("unauthorised", missing_right="restore")
+        if block_dead:
+            dead = self._effective_dead_payload_refs(auth)
+            if isinstance(dead, Rejected):
+                return dead
+            if ref_id in dead:
+                return Rejected("unauthorised", detail="revoked_or_blocked")
+        size_truncated = False
+        data = self._store_call("read_range", auth, ref_id, 0, SCAN_CAP_BYTES)
+        if isinstance(data, Rejected):
+            if data.detail == "bad_range":
+                data = self._store_call("read_range", auth, ref_id)
+            if isinstance(data, Rejected):
+                return data
+        elif len(data) >= SCAN_CAP_BYTES:
+            size_truncated = True
+        found = search_lines(
+            data,
+            pattern,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            start_line=start_line,
+            end_line=end_line,
+            context_lines=context_lines,
+            limit=limit,
+            max_bytes=max_bytes,
+        )
+        hits: list[SearchHit] = []
+        for match in found.matches:
+            raw_line = _stored_payload_text(
+                data[match.start:match.end]).rstrip("\r\n")
+            screened = label_lines([raw_line], source_authority="observation")
+            hits.append(SearchHit(
+                ref_id=ref_id,
+                line_number=match.line_number,
+                start=match.start,
+                end=match.end,
+                matched=match.matched,
+                line=screened[0] if screened else LabelledLine(
+                    text="",
+                    authority="observation",
+                    instruction_imitating=False,
+                    forged_label=False,
+                    quarantined=False,
+                ),
+            ))
+        return SearchOutcome(
+            ref_id=ref_id,
+            hits=tuple(hits),
+            total_matches=found.total_matches,
+            line_count=found.line_count,
+            truncated=size_truncated or found.truncated,
+        )
 
     # -------------------------------------------------------------- export
 
@@ -2151,6 +2350,7 @@ class ContextSession:
         for rec in imported:
             for ref_id in refs_by_digest.get(rec.payload_digest, ()):
                 self._recall_refs.setdefault(ref_id, rec.payload_digest)
+        self._publish_dead_payload_refs(auth)
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text

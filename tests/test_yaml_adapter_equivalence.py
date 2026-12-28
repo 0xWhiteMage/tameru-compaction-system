@@ -24,14 +24,17 @@ def _adapt_yaml_reference(
         match_indent = _indent(lines[match])
         anchor = match
         list_anchor_found = False
+        min_indent = match_indent + 1
         for index in range(match, -1, -1):
             if not lines[index].strip() or lines[index].lstrip().startswith("#"):
                 continue
             indent = _indent(lines[index])
-            if indent <= match_indent and re.match(r"^\s*-\s+", lines[index]):
+            if indent < min_indent and re.match(r"^\s*-\s+", lines[index]):
                 anchor = index
                 list_anchor_found = True
                 break
+            if indent < min_indent:
+                min_indent = indent
         for index in range(match - 1, -1, -1):
             if list_anchor_found:
                 break
@@ -63,9 +66,28 @@ def _adapt_yaml_reference(
             if indent < anchor_indent and lines[index].rstrip().endswith(":"):
                 selected.add(index)
         selected.add(anchor)
-        for index in range(anchor + 1, len(lines)):
-            if lines[index].strip() and _indent(lines[index]) <= anchor_indent:
+        same_indent_seq = False
+        if (
+            not lines[anchor].lstrip().startswith("#")
+            and not re.match(r"^\s*-\s+", lines[anchor])
+            and fa._ends_yaml_mapping_key(lines[anchor])
+        ):
+            for index in range(anchor + 1, len(lines)):
+                if not lines[index].strip() or lines[index].lstrip().startswith("#"):
+                    continue
+                same_indent_seq = (
+                    _indent(lines[index]) == anchor_indent
+                    and bool(re.match(r"^\s*-\s+", lines[index]))
+                )
                 break
+        for index in range(anchor + 1, len(lines)):
+            if lines[index].strip() and not lines[index].lstrip().startswith("#"):
+                line_indent = _indent(lines[index])
+                if line_indent < anchor_indent or (
+                    line_indent == anchor_indent
+                    and not (same_indent_seq and re.match(r"^\s*-\s+", lines[index]))
+                ):
+                    break
             selected.add(index)
     if not selected or len(selected) >= len(lines):
         return _decline(text, "yaml", "no selective subtree match", total_records=len(nonblank))

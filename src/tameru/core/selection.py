@@ -604,6 +604,10 @@ def select_adaptive(
     for b in safe_blocks:
         if b["score"] >= floor and not _bare_fold(b):
             kept.add(b["id"])
+    # If the query matched safe blocks but the hardcoded floor excluded every
+    # one of them, refuse to emit a silent [head, tail] extract with low risk.
+    if not kept and any_hit:
+        return _ret({b["id"] for b in blocks}, True, "high", "floor-empty-failopen")
     # Saturation guard (v0.6.0, production QA v3 performance finding): on huge
     # homogeneous dumps every line matches a broad query, so the floor
     # keeps everything and the payload never shrinks. When the floor pass

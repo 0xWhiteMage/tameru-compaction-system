@@ -542,8 +542,13 @@ def detect_format(text: str) -> str:
         and not code_vetoes_yaml(value)
         and not looks_like_diagnostics(value)
         and not looks_like_stack_trace(value)
-        # A heading-shaped YAML comment must not hide anchor/alias dependencies.
-        and (not markdown or yaml_requires_original(value))
+        # A heading-shaped YAML comment must not hide anchor/alias dependencies
+        # or turn a pure YAML config file into a markdown document.
+        and (
+            not markdown
+            or yaml_requires_original(value)
+            or _looks_like_commented_yaml(value)
+        )
         and not _TAB_NOT_YAML_RE.search(value)
     ):
         return "yaml"
@@ -562,6 +567,29 @@ def yaml_requires_original(text: str) -> bool:
     """Conservative anchor/alias guard: YAML references need the original
     document, so a partial render declines instead of inventing closure."""
     return bool(_YAML_REFERENCE_RE.search(text or ""))
+
+
+_YAML_LINE_RE = re.compile(
+    r"^(?:---|\.\.\.|[ \t]+(?:- .+|[^:\n]{1,120}:.*)|[^\s:#][^:\n]{0,120}:.*|- .+)$"
+)
+_MD_STRONG_RE = re.compile(r"(?m)^#{2,6}\s+|^```|^~~~")
+
+
+def _looks_like_commented_yaml(text: str) -> bool:
+    """True when markdown matched only single-``#`` YAML comments and every
+    non-empty non-comment line is YAML structure (no fences, no ``##+``
+    headings, no prose paragraphs)."""
+    if _MD_STRONG_RE.search(text):
+        return False
+    seen = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _YAML_LINE_RE.match(line) is None:
+            return False
+        seen += 1
+    return seen >= 2
 
 
 def _adapt_ndjson(
@@ -1000,14 +1028,46 @@ def _adapt_yaml(
     colon_nonblank = [index for index in nonblank
                      if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
-    # next nonblank line (strictly after i) whose indent is <= indents[i]; n when none
+    # Next YAML content line (strictly after i, ignoring comments) whose indent
+    # is <= indents[i]; n when none. Root-level comments must not close a parent
+    # mapping's subtree before its indented children.
+    is_content = set(content)
     next_le = [n] * n
+    next_seq_end = [n] * n
+    next_content = n
     stack: list[int] = []
+    stack_indents: list[int] = []
     for index in reversed(nonblank):
-        while stack and indents[stack[-1]] > indents[index]:
-            stack.pop()
-        next_le[index] = stack[-1] if stack else n
-        stack.append(index)
+        ind = indents[index]
+        if index in is_content:
+            while stack_indents and stack_indents[-1] > ind:
+                stack_indents.pop()
+                stack.pop()
+            nxt = stack[-1] if stack else n
+            next_le[index] = nxt
+            if nxt < n and indents[nxt] == ind and is_list[nxt]:
+                next_seq_end[index] = next_seq_end[nxt]
+            else:
+                next_seq_end[index] = nxt
+            # YAML allows a mapping key's block sequence to start at the key's
+            # indent; keep that sequence through its final item while stopping
+            # at the next non-list sibling or any dedented content line.
+            if (
+                is_colon[index]
+                and not is_list[index]
+                and next_content < n
+                and indents[next_content] == ind
+                and is_list[next_content]
+            ):
+                next_le[index] = next_seq_end[index]
+            stack.append(index)
+            stack_indents.append(ind)
+            next_content = index
+        else:
+            # Comments never mutate the boundary stack so a dedented comment
+            # between deeper siblings cannot swallow the next sibling.
+            pos = bisect.bisect_right(stack_indents, ind) - 1
+            next_le[index] = stack[pos] if pos >= 0 else n
 
     selected: set[int] = set()
     spans: list[tuple[int, int]] = []
@@ -1023,11 +1083,14 @@ def _adapt_yaml(
         while lpos < len(content) and content[lpos] <= match:
             line_index = content[lpos]
             lpos += 1
+            d = indents[line_index]
+            # Any content line (list or non-list) at or above a list item's
+            # indent ends that item, so later sibling keys are not anchored to
+            # an earlier section's list.
+            while list_indents and list_indents[-1] >= d:
+                list_indents.pop()
+                list_stack.pop()
             if is_list[line_index]:
-                d = indents[line_index]
-                while list_indents and list_indents[-1] >= d:
-                    list_indents.pop()
-                    list_stack.pop()
                 list_stack.append(line_index)
                 list_indents.append(d)
         while cpos < len(content) and content[cpos] < match:

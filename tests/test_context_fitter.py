@@ -5,7 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from tameru.runtime.fitter import FitPolicy, FitSession, ToolResult
+from tameru.compress_context import compress_context
+from tameru.runtime.fitter import FitPolicy, FitSession, ToolResult, result_density
 
 PROSE = "\n".join(f"Paragraph {i} explains how the billing module treats case {i * 7919 % 9973} and why." for i in range(300))
 LOG = "\n".join(f"2026-04-01T00:{i // 60 % 60:02d}:{i % 60:02d}Z INFO worker tick #{i}" for i in range(400))
@@ -132,7 +133,7 @@ def test_a_fit_never_reports_success_above_the_window():
 
 def test_reaching_the_target_without_repaying_the_cache_still_tries_shorter_methods():
     old, small = row("a"), row("z", "short", age=1)
-    fit = FitSession().fit([old, 9500, small], 35_000)
+    fit = FitSession().fit([old, 12_000, small], 52_000)
     assert fit.reason == "fitted" and fit.changes["a"].level == "pointer"
 
 
@@ -184,3 +185,76 @@ def test_bad_inputs_are_refused():
         FitSession().fit([row("a"), row("a")], 100)
     with pytest.raises(ValueError):
         FitSession().fit([], 0)
+
+
+def test_adaptive_empty_floor_fails_open_instead_of_dropping_all_hits():
+    dense_lines = [f"entry {i:03d}: billing metric val={i*7} tag=D-{i:03d}" for i in range(60)]
+    dense_lines += [f"note {i:03d}: background detail code=B-{i:03d} memo text alpha beta gamma" for i in range(60)]
+    dense_doc = "\n\n".join(dense_lines)
+    res = compress_context(dense_doc, "billing", budget_ratio=0.5, mode="adaptive", ccr=False, citations=False)
+    assert res.fail_open
+    assert res.compressed_text == dense_doc
+
+
+def test_density_weighted_allocation_sheds_repetitive_before_dense_and_scales_budget():
+    rep = row("rep", LOG, age=5, tool="terminal")
+    dense_text = "\n".join(f"record {i:03d}: metric={i*13} code=ALPHA-{i:03d} note=unique_{i*17}" for i in range(80))
+    dense_text += "\n" + ERROR
+    dense = row("dense", dense_text, age=9, tool="terminal", query="ALPHA code metric")
+    assert result_density(rep.text) < result_density(dense.text, error_count=1)
+    # Even though dense is older (age=9 > age=5), density_weighted shortens repetitive log first;
+    # with retain=0.20, shedding rep alone hits target so dense stays whole.
+    weighted = FitSession(replace(POLICY, density_weighted=True, retain=0.20))
+    fit_w = weighted.fit([100, dense, rep], int(whole(weighted, dense, rep) * 1.4))
+    assert set(fit_w.changes) == {"rep"}
+    # Under default policy (oldest first), dense is shortened first instead.
+    default = FitSession(replace(POLICY, density_weighted=False, retain=0.20))
+    fit_d = default.fit([100, dense, rep], int(whole(default, dense, rep) * 1.4))
+    assert "dense" in fit_d.changes
+    # Dropping rows also prunes cached densities.
+    weighted.fit([100], 1_000_000)
+    assert not weighted._densities
+
+
+def test_result_density_separates_counter_logs_from_diverse_templates():
+    diverse = "\n".join(f"section_{chr(65 + i % 26)} field_{i % 13} action_{chr(97 + (i * 3) % 26)}" for i in range(40))
+    assert result_density(LOG) < 0.25 < result_density(diverse)
+
+
+def test_density_weighted_extract_does_not_force_error_row_compression():
+    def _mk_code(n: int) -> str:
+        out = []
+        for i in range(n):
+            out += [f"def compute_{i}(ctx, val={i}):", f"    return val + ctx.get('k_{i}', {i * 3})", ""]
+        return "\n".join(f"{ln}|{text}" for ln, text in enumerate(out, 1))
+
+    code = row("c1", _mk_code(120), age=10, tool="read_file", query="compute_88")
+    l1 = row("l1", "\n".join(f"INFO cron tick #{i} ok" for i in range(400)), age=6, tool="terminal", query="status")
+    l2 = row("l2", "\n".join(f"INFO sync tick #{i} ok" for i in range(350)), age=4, tool="terminal", query="status")
+    err_lines = [f"INFO checkout req id={i} ok" for i in range(220)]
+    err_lines[80] = "ERROR checkout gateway=DB-PAY-17 status=504 timeout=3000ms"
+    err_lines[160] = "FATAL reservation stock_leak sku=SKU-441 remaining=-1"
+    err = row("e1", "\n".join(err_lines), age=2, tool="terminal", query="stock_leak SKU-441")
+    fs = FitSession(FitPolicy(density_weighted=True))
+    total = sum(fs._count(r.text) for r in (code, l1, l2, err))
+    fit = fs.fit([100, code, l1, l2, err], int(total * 2.0))
+    assert "e1" not in fit.changes
+
+
+def test_default_tokenizer_is_estimate_v2_while_core_default_stays_v1():
+    from tameru.core.tokenizer import DEFAULT_TOKENIZER, ESTIMATE_V1, ESTIMATE_V2
+
+    assert DEFAULT_TOKENIZER.source == ESTIMATE_V1
+    assert FitSession()._tokenizer.source == ESTIMATE_V2
+
+
+def test_telegraphic_headers_opt_in_and_preserves_custom_recover():
+    sample = row("a", LOG, tool="terminal", label="tail app.log")
+    verbose = FitSession()._head(sample, "pointer")
+    assert "Before relying on what is missing" in verbose
+    assert "ref-a" in verbose
+    compact = FitSession(FitPolicy(telegraphic_headers=True))._head(sample, "pointer")
+    assert compact == f"[tameru:pointer tail app.log 400L {len(LOG)}c recall/restore ref-a]\n"
+    assert len(compact) < len(verbose)
+    custom = FitSession(FitPolicy(telegraphic_headers=True), recover="fetch {ref}")._head(sample, "extract")
+    assert custom == f"[tameru:extract tail app.log 400L {len(LOG)}c fetch ref-a]\n"

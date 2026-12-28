@@ -18,7 +18,7 @@ from typing import Literal, Sequence, Union
 
 from ..context_planner.v1.decide import HERMES_POLICY, decide, surviving_fingerprints
 from ..core.pipeline import brief_context, compress_context, error_fingerprints
-from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
+from ..core.tokenizer import EstimateV2Tokenizer, TokenizerPort
 
 Level = Literal["extract", "brief", "pointer"]
 LEVELS: tuple[Level, ...] = ("extract", "brief", "pointer")   # least loss first
@@ -39,6 +39,8 @@ class FitPolicy:
     brief_share: float = 0.10    # of one result, between 1,200 and 6,000 characters
     min_saving: float = 0.10     # of one result
     calm: int = 12               # answers without regret that forgive one strike
+    density_weighted: bool = False  # opt-in: shed repetitive results first and scale per-result budgets by density
+    telegraphic_headers: bool = False  # opt-in: compact [tameru:level what NL Mc recall/restore ref] headers (~43-45% fewer tokens)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.target < self.activation < self.urgent <= 1.0:
@@ -83,9 +85,34 @@ class Fit:
 
 Part = Union[int, ToolResult]
 RECOVER = "use context.recall with a question or context.restore ref_id={ref}"     # how this host gets text back
+_DEFAULT_FIT_TOKENIZER = EstimateV2Tokenizer()
 _OUTLINE_RE = re.compile(
     r"^\s*(?:\d+[|\t:]\s*)?(#{1,4} \S.*|(?:async )?def \w+|class \w+|(?:pub )?(?:fn|struct|enum|impl|trait) \w+"
     r"|(?:export )?(?:default )?(?:function|interface|const) \w+|\[[\w.\" -]+\]\s*$)")
+_NUM_MASK_RE = re.compile(r"\d+")
+_DENSITY_LINE_CAP = 2000
+
+
+def result_density(text: str, *, error_count: int = 0) -> float:
+    """Bounded deterministic information-density estimate in ``[0.05, 1.0]``.
+
+    Uses digit-masked line template uniqueness (so repetitive logs with
+    incrementing counters do not tie with structurally diverse output) plus a
+    bounded boost for distinct errors.
+    """
+    non_empty: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            non_empty.append(stripped)
+            if len(non_empty) >= _DENSITY_LINE_CAP:
+                break
+    if not non_empty:
+        return 0.05
+    n = len(non_empty)
+    template_ratio = len({_NUM_MASK_RE.sub("#", ln) for ln in non_empty}) / n
+    error_boost = min(0.35, 0.12 * max(0, error_count))
+    return min(1.0, max(0.05, template_ratio + error_boost))
 
 
 def _clip(text: str, limit: int) -> str:
@@ -111,7 +138,7 @@ def _outline(text: str, limit: int = 400) -> str:
 class FitSession:
     """One session's view and what it has learnt. Holds text only for results still in the request."""
 
-    def __init__(self, policy: FitPolicy = FitPolicy(), *, tokenizer: TokenizerPort = DEFAULT_TOKENIZER,
+    def __init__(self, policy: FitPolicy = FitPolicy(), *, tokenizer: TokenizerPort = _DEFAULT_FIT_TOKENIZER,
                  recover: str = RECOVER) -> None:
         self.policy = policy
         self._tokenizer = tokenizer
@@ -121,6 +148,7 @@ class FitSession:
         self._tried: dict[tuple[str, Level], Shown | None] = {}
         self._sizes: dict[str, int] = {}
         self._strikes: dict[str, int] = {}
+        self._densities: dict[str, float] = {}
         self._calm = 0
         self._settled: int | None = None
         self._activation = policy.activation
@@ -167,7 +195,10 @@ class FitSession:
         view, after = dict(self.shown), before
         newest = {row.call: row.key for row in rows if row.call}
         open_rows = [row for row in rows if self._open(row, 0 if urgent else self.policy.quiet)]
-        open_rows.sort(key=lambda row: self._strikes.get(row.tool, 0))     # stable: oldest first within a strike count
+        if self.policy.density_weighted:
+            open_rows.sort(key=lambda row: (self._strikes.get(row.tool, 0), self._density(row)))
+        else:
+            open_rows.sort(key=lambda row: self._strikes.get(row.tool, 0))     # stable: oldest first within a strike count
         passes: list[tuple[Level, bool]] = [(level, False) for level in LEVELS]
         if urgent:
             passes.append(("pointer", True))
@@ -218,12 +249,19 @@ class FitSession:
         self.shown = {key: made for key, made in self.shown.items() if key in present}
         self._tried = {at: made for at, made in self._tried.items() if at[0] in present}
         self._sizes = {row.key: self._sizes[row.key] if row.key in self._sizes else self._count(row.text) for row in rows}
+        self._densities = {key: val for key, val in self._densities.items() if key in present}
 
     def _open(self, row: ToolResult, quiet: int) -> bool:
         return row.age > quiet and len(row.text) >= self.policy.min_chars
 
     def _count(self, text: str) -> int:
         return self._tokenizer.count(text).value
+
+    def _density(self, row: ToolResult) -> float:
+        if row.key not in self._densities:
+            errs = error_fingerprints(row.text, status_rows=False)
+            self._densities[row.key] = result_density(row.text, error_count=len(errs))
+        return self._densities[row.key]
 
     def _row_tokens(self, row: ToolResult, view: dict[str, Shown]) -> int:
         made = view.get(row.key)
@@ -259,11 +297,19 @@ class FitSession:
     def _make(self, row: ToolResult, level: Level) -> tuple[str | None, str]:
         errors = error_fingerprints(row.text, status_rows=False)
         if level == "extract":
+            # Keep extract adaptive even under density_weighted: inflating
+            # fixed ratios for dense rows leaves them oversized after pass 1
+            # and escalates them into brief/pointer ahead of repetitive rows.
             result = compress_context(row.text, row.query, ccr=False, citations=False, anchor_errors=True)
             verdict = decide(result, HERMES_POLICY, fingerprints=errors)
             return (self._head(row, level) + result.compressed_text, "") if verdict.accept else (None, verdict.reason)
         if level == "brief":
-            budget = min(6000, max(1200, int(len(row.text) * self.policy.brief_share)))
+            if self.policy.density_weighted:
+                density = self._density(row)
+                share = self.policy.brief_share * (0.5 + density)
+                budget = min(6000, max(600, int(len(row.text) * share)))
+            else:
+                budget = min(6000, max(1200, int(len(row.text) * self.policy.brief_share)))
             for size in (budget, budget * 3 // 2, budget * 9 // 4):
                 body = brief_context(row.text, budget_chars=size, query=row.query)
                 if errors.keys() <= surviving_fingerprints(body).keys():
@@ -286,6 +332,9 @@ class FitSession:
     def _head(self, row: ToolResult, level: Level) -> str:
         what = _clip(row.label or row.tool or "tool result", 160)
         lines = row.text.count("\n") + 1
+        if self.policy.telegraphic_headers:
+            hint = f"recall/restore {row.ref}" if self._recover == RECOVER else self._recover.format(ref=row.ref)
+            return f"[tameru:{level} {what} {lines}L {len(row.text)}c {hint}]\n"
         kept = "not shown" if level == "pointer" else "shortened"
         return (f"[tameru:{level} {what}: {lines} lines, {len(row.text)} characters, {kept}. Before relying on what is "
                 f"missing, {self._recover.format(ref=row.ref)}]\n")

@@ -387,6 +387,7 @@ _ARTIFACT_NOISE_RES = (
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
     _GREP_GROUP_RE,
+    re.compile(_ARTIFACT_NOISE_LEAD + r"\[§run:\d{1,12} blocks #\d{1,12}\u2013\d{1,12} elided\]" + _ARTIFACT_NOISE_TAIL),
 )
 
 
@@ -420,7 +421,7 @@ _JSON_SHAPE_RE = re.compile(r"^[ \t]*[{\[]|^[ \t]*\"[^\"]+\"\s*:")
 _FOREIGN_BANNER_RE = _ARTIFACT_NOISE_RES[2]
 
 
-_ARTIFACT_NOISE_TOKENS = ("…", "[tameru:", "⟪", "[×", "... ", "identical lines", "rows omitted", "items")
+_ARTIFACT_NOISE_TOKENS = ("…", "[tameru:", "⟪", "[×", "... ", "identical lines", "rows omitted", "items", "[§run:")
 
 
 _ARTIFACT_SHAPE_RE = re.compile(

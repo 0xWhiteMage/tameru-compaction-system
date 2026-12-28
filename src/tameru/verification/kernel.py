@@ -307,6 +307,8 @@ def _production_pipeline(prep: PreparedTransaction) -> bool:
     return prep.production_gates or any((
         prep.v5_hook is not None,
         prep.auth_context is not None,
+        prep.expected_scope is not None,
+        bool(prep.revoked_principals),
         prep.resource_budget is not None,
         prep.disclosure is not None,
         prep.provenance is not None,

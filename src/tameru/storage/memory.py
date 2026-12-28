@@ -204,6 +204,12 @@ class _ScopeState:
         default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
+    # Scope-wide model-facing tombstone epochs so a later trusted reauthorization
+    # supersedes an earlier withdrawal (including across handoff), while stale
+    # sibling reads or untrusted imports never clear a tombstone.
+    tombstone_epoch: int = 0
+    dead_ref_epoch: dict[str, int] = field(default_factory=dict)
+    live_ref_epoch: dict[str, int] = field(default_factory=dict)
 
 
 class MemoryStore:
@@ -245,6 +251,70 @@ class MemoryStore:
         """Fencing hook: auth contexts below ``min_epoch`` fail on ``scope_id``."""
         self._min_auth_epoch[scope_id] = max(
             min_epoch, self._min_auth_epoch.get(scope_id, 0)
+        )
+
+    def record_dead_refs(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+        dead_refs: frozenset[str],
+        *,
+        live_refs: frozenset[str] = frozenset(),
+        revision: int | None = None,
+    ) -> bool | Rejected:
+        """Record newly dead or explicitly reauthorized payload refs in scope.
+
+        When ``revision`` is supplied, updates use ``max(existing, revision)``
+        so a stale retry from an older session can never overwrite a newer
+        withdrawal or reauthorization. Ties stay blocked (fail closed).
+        """
+        err = self._check_caller(auth_context)
+        if err is not None:
+            return err
+        sid = _scope_id(scope)
+        err = self._check_auth(
+            auth_context, sid, scope.tenant, scope.branch, "commit")
+        if err is not None:
+            return err
+        if not dead_refs and not live_refs:
+            return True
+        st = self._scope_state(scope)
+        if revision is None:
+            st.tombstone_epoch += 1
+            epoch = st.tombstone_epoch
+        else:
+            epoch = revision
+            st.tombstone_epoch = max(st.tombstone_epoch, epoch)
+        for ref_id in dead_refs:
+            if epoch >= st.dead_ref_epoch.get(ref_id, -1):
+                st.dead_ref_epoch[ref_id] = epoch
+        for ref_id in live_refs:
+            if ref_id not in dead_refs and epoch >= st.live_ref_epoch.get(ref_id, -1):
+                st.live_ref_epoch[ref_id] = epoch
+        return True
+
+    def scope_dead_refs(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+    ) -> frozenset[str] | Rejected:
+        """Payload refs whose latest scope tombstone is not superseded by a
+        later trusted reauthorization."""
+        err = self._check_caller(auth_context)
+        if err is not None:
+            return err
+        sid = _scope_id(scope)
+        err = self._check_auth(
+            auth_context, sid, scope.tenant, scope.branch, "restore")
+        if err is not None:
+            return err
+        st = self._scopes.get(sid)
+        if st is None or not st.dead_ref_epoch:
+            return frozenset()
+        return frozenset(
+            ref_id
+            for ref_id, dead_epoch in st.dead_ref_epoch.items()
+            if dead_epoch >= st.live_ref_epoch.get(ref_id, 0)
         )
 
     # ----------------------------------------------------------- internals
