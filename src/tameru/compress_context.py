@@ -13313,7 +13313,7 @@ def _state_summary_lines(lines: list[str], max_regions: int) -> list[str]:
         matched = False
         for m in _STATE_SUMMARY_RE.finditer(line):
             numerator = re.match(r"\d+", line[m.start():]).group()
-            if numerator.lstrip("0"):
+            if any(unicodedata.decimal(ch) != 0 for ch in numerator):
                 matched = True
                 break
         if matched:

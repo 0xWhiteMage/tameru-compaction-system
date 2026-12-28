@@ -59,6 +59,14 @@ def test_zero_numerator_summary_does_not_match() -> None:
     assert _state_summary_lines(lines, 2) == []
 
 
+def test_unicode_zero_numerator_summary_does_not_match() -> None:
+    for zero in ("٠", "۰", "𝟘"):
+        line = f"2026-10-18 09:21:00 INFO health: summary {zero}/40 degraded"
+        lines = _pad_to_twenty([line])
+
+        assert _state_summary_lines(lines, 2) == []
+
+
 def test_non_incident_fraction_does_not_match() -> None:
     line = "2026-10-18 09:21:00 INFO health: page 2/40 loaded"
     lines = _pad_to_twenty([line])
