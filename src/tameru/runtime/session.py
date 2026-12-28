@@ -1751,7 +1751,11 @@ class ContextSession:
         scope_dead = self._store_call("scope_dead_refs", auth, self._scope)
         if isinstance(scope_dead, Rejected):
             return scope_dead
-        return local_dead | scope_dead
+        if not isinstance(scope_dead, (set, frozenset)) or not all(
+            isinstance(ref, str) for ref in scope_dead
+        ):
+            return Rejected("storage_unavailable")
+        return local_dead | frozenset(str(ref) for ref in scope_dead)
 
     def recall(
         self,
@@ -1899,7 +1903,12 @@ class ContextSession:
                 end=match.end,
                 matched=match.matched,
                 line=screened[0] if screened else LabelledLine(
-                    text="", source_authority="observation", quarantined=False),
+                    text="",
+                    authority="observation",
+                    instruction_imitating=False,
+                    forged_label=False,
+                    quarantined=False,
+                ),
             ))
         return SearchOutcome(
             ref_id=ref_id,
