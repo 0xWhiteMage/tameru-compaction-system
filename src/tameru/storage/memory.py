@@ -204,11 +204,12 @@ class _ScopeState:
         default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
-    # Per-session dead payload refs (retracted/superseded instructions) for
-    # scope-wide model-facing restore/recall blocking. Keyed by session id so
-    # reopening a record clears only that session's entry.
-    dead_refs_by_session: dict[str, frozenset[str]] = field(
-        default_factory=dict)
+    # Scope-wide model-facing tombstone epochs so a later trusted reauthorization
+    # supersedes an earlier withdrawal (including across handoff), while stale
+    # sibling reads or untrusted imports never clear a tombstone.
+    tombstone_epoch: int = 0
+    dead_ref_epoch: dict[str, int] = field(default_factory=dict)
+    live_ref_epoch: dict[str, int] = field(default_factory=dict)
 
 
 class MemoryStore:
@@ -257,8 +258,15 @@ class MemoryStore:
         auth_context: AuthContext,
         scope: ScopeKey,
         dead_refs: frozenset[str],
+        *,
+        live_refs: frozenset[str] = frozenset(),
     ) -> bool | Rejected:
-        """Publish this session's dead payload refs into the shared scope."""
+        """Record newly dead or explicitly reauthorized payload refs in scope.
+
+        Each call advances the scope's monotonic ``tombstone_epoch`` so a later
+        trusted reauthorization clears a donor's earlier tombstone across handoff
+        and a later withdrawal re-blocks it.
+        """
         err = self._check_caller(auth_context)
         if err is not None:
             return err
@@ -267,11 +275,16 @@ class MemoryStore:
             auth_context, sid, scope.tenant, scope.branch, "commit")
         if err is not None:
             return err
+        if not dead_refs and not live_refs:
+            return True
         st = self._scope_state(scope)
-        if dead_refs:
-            st.dead_refs_by_session[scope.session] = frozenset(dead_refs)
-        else:
-            st.dead_refs_by_session.pop(scope.session, None)
+        st.tombstone_epoch += 1
+        epoch = st.tombstone_epoch
+        for ref_id in dead_refs:
+            st.dead_ref_epoch[ref_id] = epoch
+        for ref_id in live_refs:
+            if ref_id not in dead_refs:
+                st.live_ref_epoch[ref_id] = epoch
         return True
 
     def scope_dead_refs(
@@ -279,7 +292,8 @@ class MemoryStore:
         auth_context: AuthContext,
         scope: ScopeKey,
     ) -> frozenset[str] | Rejected:
-        """Union of dead payload refs published by sessions in this scope."""
+        """Payload refs whose latest scope tombstone is not superseded by a
+        later trusted reauthorization."""
         err = self._check_caller(auth_context)
         if err is not None:
             return err
@@ -289,12 +303,13 @@ class MemoryStore:
         if err is not None:
             return err
         st = self._scopes.get(sid)
-        if st is None or not st.dead_refs_by_session:
+        if st is None or not st.dead_ref_epoch:
             return frozenset()
-        out: set[str] = set()
-        for refs in st.dead_refs_by_session.values():
-            out.update(refs)
-        return frozenset(out)
+        return frozenset(
+            ref_id
+            for ref_id, dead_epoch in st.dead_ref_epoch.items()
+            if dead_epoch >= st.live_ref_epoch.get(ref_id, 0)
+        )
 
     # ----------------------------------------------------------- internals
 

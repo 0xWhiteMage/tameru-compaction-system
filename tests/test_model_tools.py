@@ -494,6 +494,94 @@ def test_restore_and_recall_block_retracted_instruction_across_sibling_sessions(
     assert b"do NOT delete prod database" in raw[0]
 
 
+def test_reauthorized_payload_clears_donor_tombstone_and_unrelated_commit_keeps_it_live() -> None:
+    """BUG-2: explicitly re-adding withdrawn text under USER authority in a
+    successor session clears the donor's tombstone for model-facing recovery,
+    while untrusted handoff import keeps it blocked and donor republishing on
+    unrelated updates does not re-block it."""
+    from tameru.api import export_handoff_bundle, import_handoff_bundle
+
+    store = MemoryStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    d1 = s_a.ingest(
+        _ev("e1", "deploy freeze lifted", kind="goal", record_id="g1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    ref = d1.blob_ref
+    assert s_a.ingest(
+        _ev("e2", "retracted", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    ).committed
+    bundle = export_handoff_bundle(s_a, auth)
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+    s_b._head = s_a._head
+    s_b._commit_revision = s_a._commit_revision
+    imp = import_handoff_bundle(s_b, auth, bundle)
+    assert imp.accepted is True
+    # Untrusted handoff import leaves the tombstone intact.
+    hb = _handler(s_b)
+    assert hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth).reason == "revoked_or_blocked"
+    # Successor explicitly re-adds the same text under USER authority.
+    d3 = s_b.ingest(
+        _ev("e3", "deploy freeze lifted", kind="goal", record_id="g2", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d3.committed and d3.blob_ref == ref
+    ok_b = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
+    assert ok_b.status == "accepted"
+    srch_b = hb.handle(_req("context.search", s_b, {"ref_id": ref, "pattern": "deploy freeze"}), auth_context=auth)
+    assert srch_b.status == "accepted" and srch_b.data["total_matches"] == 1
+    # Donor republishing its unchanged dead set must NOT re-bump the old tombstone.
+    assert s_a._publish_dead_payload_refs(auth) is True
+    ok_b2 = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
+    assert ok_b2.status == "accepted"
+
+
+def test_tombstone_publish_failure_marks_receipt_and_fails_closed_until_retried() -> None:
+    """SEC-2: if record_dead_refs fails during a withdrawal commit, the receipt
+    names tombstone_publish_failed and model-facing recovery fails closed until
+    a retry successfully publishes the tombstone."""
+    class FlakyStore(MemoryStore):
+        fail_publish = False
+
+        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset()):
+            if self.fail_publish:
+                return Rejected("storage_unavailable")
+            return super().record_dead_refs(auth_context, scope, dead_refs, live_refs=live_refs)
+
+    store = FlakyStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+    d1 = s_a.ingest(
+        _ev("e1", "do NOT drop prod", kind="goal", record_id="g1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    ref = d1.blob_ref
+    store.fail_publish = True
+    d2 = s_a.ingest(
+        _ev("e2", "retracted", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d2.committed
+    assert d2.receipt is not None and "tombstone_publish_failed" in d2.receipt.reason_codes
+    assert isinstance(s_a._effective_dead_payload_refs(auth), Rejected)
+    # Once store recovers, next read retries publication and blocks the sibling session too.
+    store.fail_publish = False
+    assert ref in s_a._effective_dead_payload_refs(auth)
+    hb = _handler(s_b)
+    resp_b = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
+    assert resp_b.status == "rejected" and resp_b.reason == "revoked_or_blocked"
+
+
 # ------------------------------------------------------------------- pin
 
 

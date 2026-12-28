@@ -428,7 +428,9 @@ class ContextSession:
         # Imported refs stay OUT of ``_blob_refs`` so evidence validity
         # never launders import authority into trusted citations.
         self._recall_refs: dict[str, str] = {}
-        self._published_dead_refs = False
+        self._published_dead_set: frozenset[str] = frozenset()
+        self._pending_dead_refs: frozenset[str] = frozenset()
+        self._pending_live_refs: frozenset[str] = frozenset()
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1103,7 +1105,18 @@ class ContextSession:
         # a USER/USER_PIN re-authorization clears a quarantined import pin
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
-        self._publish_dead_payload_refs(auth)
+        reauthorized = (
+            frozenset({blob.ref_id})
+            if (
+                authority in (Authority.USER, Authority.USER_PIN)
+                and event.op not in ("retract", "invalidate", "supersede")
+            )
+            else frozenset()
+        )
+        published = self._publish_dead_payload_refs(auth, live_refs=reauthorized)
+        extra_codes = (
+            () if published else ("tombstone_publish_failed",)
+        )
 
         rendered = self._render_current()
         receipt = self._mint_receipt(
@@ -1111,7 +1124,7 @@ class ContextSession:
             output_digest=committed.checkpoint.state_digest,
             tokens_before=0,
             tokens_after=self._projection_count(rendered),
-            reason_codes=("committed", *review_codes))
+            reason_codes=("committed", *review_codes, *extra_codes))
         self._persist_receipt(auth, receipt)
         self._last_valid_projection = rendered
         self._last_valid_state = self._state
@@ -1724,27 +1737,47 @@ class ContextSession:
                 out.add(ref_id)
         return frozenset(out)
 
-    def _publish_dead_payload_refs(self, auth: AuthContext) -> None:
-        """Mirror session dead payload refs to scope-level tombstones when the
-        backing store supports them (prevents sibling sessions in the same
-        scope from restoring or recalling withdrawn instructions)."""
+    def _publish_dead_payload_refs(
+        self,
+        auth: AuthContext,
+        *,
+        live_refs: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Publish only newly withdrawn refs and explicitly reauthorized refs
+        to the scope tombstone store, retaining unsent deltas on failure so
+        subsequent model-facing reads retry and fail closed until published."""
         if not hasattr(self._storage, "record_dead_refs"):
-            return
+            return True
         local_dead = self._dead_payload_refs()
-        if not local_dead and not self._published_dead_refs:
-            return
+        newly_dead = local_dead - self._published_dead_set
+        send_dead = (self._pending_dead_refs - live_refs) | newly_dead
+        send_live = (self._pending_live_refs | live_refs) - send_dead
+        if not send_dead and not send_live:
+            self._published_dead_set = local_dead
+            return True
         res = self._store_call(
-            "record_dead_refs", auth, self._scope, local_dead)
-        if not isinstance(res, Rejected):
-            self._published_dead_refs = bool(local_dead)
+            "record_dead_refs", auth, self._scope, send_dead,
+            live_refs=send_live)
+        if isinstance(res, Rejected):
+            self._pending_dead_refs = send_dead
+            self._pending_live_refs = send_live
+            return False
+        self._published_dead_set = local_dead
+        self._pending_dead_refs = frozenset()
+        self._pending_live_refs = frozenset()
+        return True
 
     def _effective_dead_payload_refs(
         self, auth: AuthContext
     ) -> frozenset[str] | Rejected:
         """Local dead payload refs unioned with scope-level tombstones.
 
-        Fails closed (returns ``Rejected``) if the store rejects or faults
-        while reading scope tombstones."""
+        Retries any pending tombstone publication first and fails closed
+        (returns ``Rejected``) if publication or reading scope tombstones
+        rejects or faults."""
+        if self._pending_dead_refs or self._pending_live_refs:
+            if not self._publish_dead_payload_refs(auth):
+                return Rejected("storage_unavailable")
         local_dead = self._dead_payload_refs()
         if not hasattr(self._storage, "scope_dead_refs"):
             return local_dead
