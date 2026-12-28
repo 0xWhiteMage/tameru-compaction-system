@@ -568,7 +568,9 @@ def _owned_grep_group_headings(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> s
         declared = int(counted.group(1))
         match_rows = 0
         row_count = 0
-        for following in cleaned[index + 1 :]:
+        following_index = index + 1
+        while following_index < len(cleaned):
+            following = cleaned[following_index]
             row = _GROUPED_GREP_ROW_RE.match(following)
             malformed = _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
             if row is None and malformed is None:
@@ -576,11 +578,13 @@ def _owned_grep_group_headings(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> s
                     break
                 if not any(rx.search(following) for rx in res):
                     break
+                following_index += 1
                 continue
             row_count += 1
             separator = row.group(2) if row is not None else malformed.group(1)
             if separator == ":":
                 match_rows += 1
+            following_index += 1
         if row_count and match_rows == declared:
             owned.add(index)
     return owned
