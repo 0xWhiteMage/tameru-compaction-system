@@ -144,6 +144,20 @@ def test_commented_yaml_is_not_misrouted_to_markdown():
     assert detect_format(fenced_md) == "markdown"
 
 
+def test_commented_yaml_with_gap_marker_stays_yaml():
+    cfg = (
+        'version: "1.0.0"\n'
+        "engine: default\n"
+        "# Network settings\n"
+        "network:\n"
+        '  host: "0.0.0.0"\n'
+        "  port: 8080\n"
+        "[…]\n"
+        "# Logging\n"
+    )
+    assert detect_format(cfg) == "yaml"
+
+
 def test_root_comment_inside_yaml_mapping_does_not_truncate_match():
     doc = (
         "# Configuration\n"

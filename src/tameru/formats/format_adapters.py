@@ -584,7 +584,7 @@ def _looks_like_commented_yaml(text: str) -> bool:
     seen = 0
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or stripped == "[…]":
             continue
         if _YAML_LINE_RE.match(line) is None:
             return False
