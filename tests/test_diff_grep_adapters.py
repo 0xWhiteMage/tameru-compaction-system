@@ -332,6 +332,26 @@ class TestGrep:
         assert result.fail_open
         assert result.compressed_text == text
 
+    def test_color_split_oversized_row_in_envelope_preserves_input(self):
+        number = "\x1b[31m".join(["1" * 10] * 500)
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        envelope = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        assert "\\u001b" in envelope
+        for prefix in ("", "\x1b[32m", "[…]\n"):
+            text = prefix + envelope
+            result = compress_context(text, "needle", ccr=False, citations=False)
+            assert result.fail_open
+            assert result.compressed_text == text
+
     def test_nested_tool_record_does_not_trigger_outer_numeric_fail_open(self):
         number = "1" * 5000
         rows = ["  L1: needle first", "  L" + number + ": needle huge"]

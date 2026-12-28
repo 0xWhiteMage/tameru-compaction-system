@@ -6665,9 +6665,11 @@ def preprocess_flat_records(text: str, query: str) -> str:
 
 
 # Conservative scan gate: raw digits or consecutive JSON ``\uXXXX`` escapes.
-# The escaped form is checked only when a literal escape introducer is present;
-# false positives then cost a bounded malformed-row scan, while false negatives
-# can hide an encoded numeric row inside a tool envelope.
+# The escaped form is checked only when a literal escape introducer is present.
+# An encoded ANSI introducer also activates the scan because a color sequence
+# can split a serialized digit run before JSON decoding rejoins the payload.
+# False positives cost a bounded malformed-row scan, while false negatives can
+# hide an encoded numeric row inside a tool envelope.
 _OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
 _OVERLONG_ESCAPED_DECIMAL_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\d){19}")
 _ANSI_RE = re.compile(
@@ -15730,8 +15732,10 @@ def _compress_context_impl(
             if "\x1b" in malformed_source
             else malformed_source
         )
+        encoded_ansi = "\\u001b" in ansi_source or "\\u001B" in ansi_source
         if (
-            _OVERLONG_DECIMAL_RE.search(ansi_source) is None
+            not encoded_ansi
+            and _OVERLONG_DECIMAL_RE.search(ansi_source) is None
             and (
                 "\\u" not in ansi_source
                 or _OVERLONG_ESCAPED_DECIMAL_RE.search(ansi_source) is None
