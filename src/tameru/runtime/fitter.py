@@ -92,11 +92,11 @@ _DENSITY_LINE_CAP = 2000
 
 
 def result_density(text: str, *, error_count: int = 0) -> float:
-    """Bounded deterministic information-density estimate in ``[0.25, 1.0]``.
+    """Bounded deterministic information-density estimate in ``[0.05, 1.0]``.
 
-    Blends literal line uniqueness with digit-masked template uniqueness so
-    repetitive logs with incrementing counters score low, and adds a bounded
-    boost for distinct errors.
+    Uses digit-masked line template uniqueness (so repetitive logs with
+    incrementing counters do not tie with structurally diverse output) plus a
+    bounded boost for distinct errors.
     """
     non_empty: list[str] = []
     for line in text.splitlines():
@@ -106,13 +106,11 @@ def result_density(text: str, *, error_count: int = 0) -> float:
             if len(non_empty) >= _DENSITY_LINE_CAP:
                 break
     if not non_empty:
-        return 0.25
+        return 0.05
     n = len(non_empty)
-    unique_ratio = len(set(non_empty)) / n
     template_ratio = len({_NUM_MASK_RE.sub("#", ln) for ln in non_empty}) / n
-    base = 0.5 * unique_ratio + 0.5 * template_ratio
     error_boost = min(0.35, 0.12 * max(0, error_count))
-    return min(1.0, max(0.25, base + error_boost))
+    return min(1.0, max(0.05, template_ratio + error_boost))
 
 
 def _clip(text: str, limit: int) -> str:
@@ -297,27 +295,16 @@ class FitSession:
     def _make(self, row: ToolResult, level: Level) -> tuple[str | None, str]:
         errors = error_fingerprints(row.text, status_rows=False)
         if level == "extract":
-            if self.policy.density_weighted:
-                density = self._densities.get(row.key)
-                if density is None:
-                    density = result_density(row.text, error_count=len(errors))
-                    self._densities[row.key] = density
-                ratio = max(0.15, min(0.70, 0.15 + 0.55 * density))
-                result = compress_context(
-                    row.text, row.query, mode="fixed", budget_ratio=ratio,
-                    ccr=False, citations=False, anchor_errors=True,
-                )
-            else:
-                result = compress_context(row.text, row.query, ccr=False, citations=False, anchor_errors=True)
+            # Keep extract adaptive even under density_weighted: inflating
+            # fixed ratios for dense rows leaves them oversized after pass 1
+            # and escalates them into brief/pointer ahead of repetitive rows.
+            result = compress_context(row.text, row.query, ccr=False, citations=False, anchor_errors=True)
             verdict = decide(result, HERMES_POLICY, fingerprints=errors)
             return (self._head(row, level) + result.compressed_text, "") if verdict.accept else (None, verdict.reason)
         if level == "brief":
             if self.policy.density_weighted:
-                density = self._densities.get(row.key)
-                if density is None:
-                    density = result_density(row.text, error_count=len(errors))
-                    self._densities[row.key] = density
-                share = self.policy.brief_share * (0.5 + 1.5 * density)
+                density = self._density(row)
+                share = self.policy.brief_share * (0.5 + density)
                 budget = min(6000, max(600, int(len(row.text) * share)))
             else:
                 budget = min(6000, max(1200, int(len(row.text) * self.policy.brief_share)))

@@ -214,3 +214,28 @@ def test_density_weighted_allocation_sheds_repetitive_before_dense_and_scales_bu
     # Dropping rows also prunes cached densities.
     weighted.fit([100], 1_000_000)
     assert not weighted._densities
+
+
+def test_result_density_separates_counter_logs_from_diverse_templates():
+    diverse = "\n".join(f"section_{chr(65 + i % 26)} field_{i % 13} action_{chr(97 + (i * 3) % 26)}" for i in range(40))
+    assert result_density(LOG) < 0.25 < result_density(diverse)
+
+
+def test_density_weighted_extract_does_not_force_error_row_compression():
+    def _mk_code(n: int) -> str:
+        out = []
+        for i in range(n):
+            out += [f"def compute_{i}(ctx, val={i}):", f"    return val + ctx.get('k_{i}', {i * 3})", ""]
+        return "\n".join(f"{ln}|{text}" for ln, text in enumerate(out, 1))
+
+    code = row("c1", _mk_code(120), age=10, tool="read_file", query="compute_88")
+    l1 = row("l1", "\n".join(f"INFO cron tick #{i} ok" for i in range(400)), age=6, tool="terminal", query="status")
+    l2 = row("l2", "\n".join(f"INFO sync tick #{i} ok" for i in range(350)), age=4, tool="terminal", query="status")
+    err_lines = [f"INFO checkout req id={i} ok" for i in range(220)]
+    err_lines[80] = "ERROR checkout gateway=DB-PAY-17 status=504 timeout=3000ms"
+    err_lines[160] = "FATAL reservation stock_leak sku=SKU-441 remaining=-1"
+    err = row("e1", "\n".join(err_lines), age=2, tool="terminal", query="stock_leak SKU-441")
+    fs = FitSession(FitPolicy(density_weighted=True))
+    total = sum(fs._count(r.text) for r in (code, l1, l2, err))
+    fit = fs.fit([100, code, l1, l2, err], int(total * 2.0))
+    assert "e1" not in fit.changes
