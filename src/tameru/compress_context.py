@@ -15719,11 +15719,8 @@ def _compress_context_impl(
         malformed_numeric_allowed.update(("docker_build", "maven", "vmstat"))
     malformed_scan_chars = (limits or IndustrialLimits()).max_input_chars
     malformed_numeric_reason = None
-    malformed_sources = [caller_text]
-    if unwrapped_payload != caller_text:
-        malformed_sources.append(unwrapped_payload)
     allowed_numeric_kinds = frozenset(malformed_numeric_allowed)
-    for malformed_source in malformed_sources:
+    for malformed_source in (caller_text,):
         if not malformed_numeric_allowed or len(malformed_source) > malformed_scan_chars:
             continue
         ansi_source = (

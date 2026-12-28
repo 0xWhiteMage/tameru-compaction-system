@@ -332,6 +332,32 @@ class TestGrep:
         assert result.fail_open
         assert result.compressed_text == text
 
+    def test_nested_tool_record_does_not_trigger_outer_numeric_fail_open(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        nested = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        outer = json.dumps({
+            "content": nested,
+            "exit_code": 0,
+            "tool": "shell",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        result = compress_context(outer, "needle", ccr=False, citations=False)
+        assert not result.fail_open
+        assert len(result.compressed_text) < len(outer)
+        assert result.receipt["industrial"]["reason"] != "oversized grouped grep line number"
+
     def test_oversized_digit_line_in_flat_grep_output_is_not_grouped_row(self):
         number = "1" * 5000
         rows = [f"src/core.py:{n}: needle ordinary row" for n in range(1, 20)]
