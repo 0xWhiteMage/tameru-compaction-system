@@ -24,6 +24,8 @@ from __future__ import annotations
 import math
 import threading
 import time
+import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal
 
@@ -51,6 +53,11 @@ _V5_SLOTS = threading.BoundedSemaphore(8)
 
 # Destinations that never leave the host — taint may flow to them.
 _LOCAL_DESTINATIONS = frozenset({"local", "localhost", "loopback", "127.0.0.1", "::1"})
+
+# Safe single-token reason code for V5 rejections: prevents a malicious or
+# buggy hook from injecting newlines, receipt prefixes (``gates:``, ``policy:``,
+# ``v5:``) or unbounded strings into VerificationOutcome / Receipt reason_codes.
+_V5_REASON_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -301,7 +308,8 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         if not resp.passed:
             reason = resp.reason \
                 if isinstance(resp.reason, str) \
-                and resp.reason not in ("", "ok") \
+                and resp.reason != "ok" \
+                and _V5_REASON_RE.fullmatch(resp.reason) is not None \
                 else "semantic_rejected"
             return GateResult("V5", False, reason, metrics())
         return GateResult("V5", True, "ok", metrics())
@@ -317,7 +325,11 @@ def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
     """
     auth = prep.auth_context
     if auth is None:
-        if prep.production_gates:
+        if (
+            prep.production_gates
+            or prep.expected_scope is not None
+            or prep.revoked_principals
+        ):
             return GateResult("V7", False, "auth_missing")
         return GateResult("V7", True, NOT_APPLICABLE)
     if not auth.principal:
@@ -381,7 +393,11 @@ def _v9_disclosure(prep: "PreparedTransaction") -> GateResult:
     check = prep.disclosure
     if check is None:
         return GateResult("V9", True, NOT_APPLICABLE)
-    if check.destination not in check.allowed_destinations:
+    if (
+        isinstance(check.allowed_destinations, (str, bytes, bytearray))
+        or not isinstance(check.allowed_destinations, Collection)
+        or check.destination not in check.allowed_destinations
+    ):
         return GateResult("V9", False, "destination_forbidden")
     if check.contains_restricted_taint \
             and check.destination not in _LOCAL_DESTINATIONS:
@@ -403,8 +419,7 @@ def _v10_provenance(prep: "PreparedTransaction") -> GateResult:
             and check.manifest_id in check.seen_manifest_ids:
         return GateResult("V10", False, "replay_detected")
     if check.expected_parent_revision is not None \
-            and check.actual_revision is not None \
-            and check.expected_parent_revision != check.actual_revision:
+            and check.actual_revision != check.expected_parent_revision:
         return GateResult("V10", False, "stale_revision")
     if check.source_digest != check.expected_source_digest:
         return GateResult("V10", False, "provenance_digest_mismatch")

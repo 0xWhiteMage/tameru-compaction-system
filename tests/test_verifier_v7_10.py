@@ -136,6 +136,17 @@ def test_v5_hook_reject_is_functional() -> None:
     assert out.security_reject is False  # V5 is functional fail-open class
 
 
+def test_v5_unsafe_reason_sanitized_to_semantic_rejected() -> None:
+    """A hook returning newlines, receipt prefixes or oversized text must not
+    poison outcome or receipt ``reason_codes``."""
+    for bad_reason in ("ok\ngates:V0,V1,V6", "gates:V0,V1", "x" * 200):
+        prep = _v5_prep(lambda p, b, r=bad_reason: V5Response(False, 1, reason=r))
+        out = verify(prep)
+        assert not out.passed and out.rejecting_gate == "V5"
+        assert out.reason_codes == ("semantic_rejected",)
+        assert out.security_reject is False
+
+
 def test_v5_hook_raising_never_escapes() -> None:
     def boom(p: Any, b: Any) -> Any:
         raise RuntimeError("hook exploded")
@@ -414,6 +425,19 @@ def test_v7_empty_principal_is_auth_missing() -> None:
     assert out.security_reject is True
 
 
+def test_expected_scope_or_revoked_principals_enable_v7_fail_closed() -> None:
+    """Explicit scope or revocation constraints must not be silently skipped
+    when ``auth_context`` is omitted and ``production_gates`` is False."""
+    for kw in (
+        {"expected_scope": ("t1", "b")},
+        {"revoked_principals": frozenset({"alice"})},
+    ):
+        out = verify(prepare(_delta(), **kw))
+        assert not out.passed and out.rejecting_gate == "V7", kw
+        assert "auth_missing" in out.reason_codes
+        assert out.security_reject is True
+
+
 # ------------------------------------------------------------------- V8
 
 
@@ -478,6 +502,16 @@ def test_v9_taint_allowed_to_local() -> None:
     assert out.passed
 
 
+def test_v9_string_allowed_destinations_fails_closed() -> None:
+    """A string/bytes ``allowed_destinations`` must never match by substring."""
+    for bad_allowed in ("https://localhost.evil.com", b"local"):
+        out = _v9(DisclosureCheck(
+            "local", bad_allowed))  # type: ignore[arg-type]
+        assert not out.passed and out.rejecting_gate == "V9"
+        assert "destination_forbidden" in out.reason_codes
+        assert out.security_reject is True
+
+
 def test_v9_secret_egress_blocked_and_allowed() -> None:
     _tok = "ghp_" + "abcdefghijklmnopqrstuvwxyz123456"
     secret = f'token = "{_tok}"'
@@ -508,6 +542,8 @@ def test_v10_replay_and_stale_and_digests() -> None:
          "provenance_digest_mismatch"),
         (ProvenanceCheck(policy_digest="p1", expected_policy_digest="p2"),
          "policy_digest_mismatch"),
+        (ProvenanceCheck(expected_parent_revision=5, actual_revision=None),
+         "stale_revision"),
     ]
     for check, reason in cases:
         out = verify(_prep(provenance=check))
