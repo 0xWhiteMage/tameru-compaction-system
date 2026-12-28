@@ -5,7 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from tameru.runtime.fitter import FitPolicy, FitSession, ToolResult
+from tameru.compress_context import compress_context
+from tameru.runtime.fitter import FitPolicy, FitSession, ToolResult, result_density
 
 PROSE = "\n".join(f"Paragraph {i} explains how the billing module treats case {i * 7919 % 9973} and why." for i in range(300))
 LOG = "\n".join(f"2026-04-01T00:{i // 60 % 60:02d}:{i % 60:02d}Z INFO worker tick #{i}" for i in range(400))
@@ -184,3 +185,32 @@ def test_bad_inputs_are_refused():
         FitSession().fit([row("a"), row("a")], 100)
     with pytest.raises(ValueError):
         FitSession().fit([], 0)
+
+
+def test_adaptive_empty_floor_fails_open_instead_of_dropping_all_hits():
+    dense_lines = [f"entry {i:03d}: billing metric val={i*7} tag=D-{i:03d}" for i in range(60)]
+    dense_lines += [f"note {i:03d}: background detail code=B-{i:03d} memo text alpha beta gamma" for i in range(60)]
+    dense_doc = "\n\n".join(dense_lines)
+    res = compress_context(dense_doc, "billing", budget_ratio=0.5, mode="adaptive", ccr=False, citations=False)
+    assert res.fail_open
+    assert res.compressed_text == dense_doc
+
+
+def test_density_weighted_allocation_sheds_repetitive_before_dense_and_scales_budget():
+    rep = row("rep", LOG, age=5, tool="terminal")
+    dense_text = "\n".join(f"record {i:03d}: metric={i*13} code=ALPHA-{i:03d} note=unique_{i*17}" for i in range(80))
+    dense_text += "\n" + ERROR
+    dense = row("dense", dense_text, age=9, tool="terminal", query="ALPHA code metric")
+    assert result_density(rep.text) < result_density(dense.text, error_count=1)
+    # Even though dense is older (age=9 > age=5), density_weighted shortens repetitive log first;
+    # with retain=0.20, shedding rep alone hits target so dense stays whole.
+    weighted = FitSession(replace(POLICY, density_weighted=True, retain=0.20))
+    fit_w = weighted.fit([100, dense, rep], int(whole(weighted, dense, rep) * 1.4))
+    assert set(fit_w.changes) == {"rep"}
+    # Under default policy (oldest first), dense is shortened first instead.
+    default = FitSession(replace(POLICY, density_weighted=False, retain=0.20))
+    fit_d = default.fit([100, dense, rep], int(whole(default, dense, rep) * 1.4))
+    assert "dense" in fit_d.changes
+    # Dropping rows also prunes cached densities.
+    weighted.fit([100], 1_000_000)
+    assert not weighted._densities

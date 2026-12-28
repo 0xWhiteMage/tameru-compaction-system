@@ -39,6 +39,7 @@ class FitPolicy:
     brief_share: float = 0.10    # of one result, between 1,200 and 6,000 characters
     min_saving: float = 0.10     # of one result
     calm: int = 12               # answers without regret that forgive one strike
+    density_weighted: bool = False  # opt-in: shed repetitive results first and scale per-result budgets by density
 
     def __post_init__(self) -> None:
         if not 0.0 < self.target < self.activation < self.urgent <= 1.0:
@@ -86,6 +87,32 @@ RECOVER = "use context.recall with a question or context.restore ref_id={ref}"  
 _OUTLINE_RE = re.compile(
     r"^\s*(?:\d+[|\t:]\s*)?(#{1,4} \S.*|(?:async )?def \w+|class \w+|(?:pub )?(?:fn|struct|enum|impl|trait) \w+"
     r"|(?:export )?(?:default )?(?:function|interface|const) \w+|\[[\w.\" -]+\]\s*$)")
+_NUM_MASK_RE = re.compile(r"\d+")
+_DENSITY_LINE_CAP = 2000
+
+
+def result_density(text: str, *, error_count: int = 0) -> float:
+    """Bounded deterministic information-density estimate in ``[0.25, 1.0]``.
+
+    Blends literal line uniqueness with digit-masked template uniqueness so
+    repetitive logs with incrementing counters score low, and adds a bounded
+    boost for distinct errors.
+    """
+    non_empty: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            non_empty.append(stripped)
+            if len(non_empty) >= _DENSITY_LINE_CAP:
+                break
+    if not non_empty:
+        return 0.25
+    n = len(non_empty)
+    unique_ratio = len(set(non_empty)) / n
+    template_ratio = len({_NUM_MASK_RE.sub("#", ln) for ln in non_empty}) / n
+    base = 0.5 * unique_ratio + 0.5 * template_ratio
+    error_boost = min(0.35, 0.12 * max(0, error_count))
+    return min(1.0, max(0.25, base + error_boost))
 
 
 def _clip(text: str, limit: int) -> str:
@@ -121,6 +148,7 @@ class FitSession:
         self._tried: dict[tuple[str, Level], Shown | None] = {}
         self._sizes: dict[str, int] = {}
         self._strikes: dict[str, int] = {}
+        self._densities: dict[str, float] = {}
         self._calm = 0
         self._settled: int | None = None
         self._activation = policy.activation
@@ -167,7 +195,10 @@ class FitSession:
         view, after = dict(self.shown), before
         newest = {row.call: row.key for row in rows if row.call}
         open_rows = [row for row in rows if self._open(row, 0 if urgent else self.policy.quiet)]
-        open_rows.sort(key=lambda row: self._strikes.get(row.tool, 0))     # stable: oldest first within a strike count
+        if self.policy.density_weighted:
+            open_rows.sort(key=lambda row: (self._strikes.get(row.tool, 0), self._density(row)))
+        else:
+            open_rows.sort(key=lambda row: self._strikes.get(row.tool, 0))     # stable: oldest first within a strike count
         passes: list[tuple[Level, bool]] = [(level, False) for level in LEVELS]
         if urgent:
             passes.append(("pointer", True))
@@ -218,12 +249,19 @@ class FitSession:
         self.shown = {key: made for key, made in self.shown.items() if key in present}
         self._tried = {at: made for at, made in self._tried.items() if at[0] in present}
         self._sizes = {row.key: self._sizes[row.key] if row.key in self._sizes else self._count(row.text) for row in rows}
+        self._densities = {key: val for key, val in self._densities.items() if key in present}
 
     def _open(self, row: ToolResult, quiet: int) -> bool:
         return row.age > quiet and len(row.text) >= self.policy.min_chars
 
     def _count(self, text: str) -> int:
         return self._tokenizer.count(text).value
+
+    def _density(self, row: ToolResult) -> float:
+        if row.key not in self._densities:
+            errs = error_fingerprints(row.text, status_rows=False)
+            self._densities[row.key] = result_density(row.text, error_count=len(errs))
+        return self._densities[row.key]
 
     def _row_tokens(self, row: ToolResult, view: dict[str, Shown]) -> int:
         made = view.get(row.key)
@@ -259,11 +297,30 @@ class FitSession:
     def _make(self, row: ToolResult, level: Level) -> tuple[str | None, str]:
         errors = error_fingerprints(row.text, status_rows=False)
         if level == "extract":
-            result = compress_context(row.text, row.query, ccr=False, citations=False, anchor_errors=True)
+            if self.policy.density_weighted:
+                density = self._densities.get(row.key)
+                if density is None:
+                    density = result_density(row.text, error_count=len(errors))
+                    self._densities[row.key] = density
+                ratio = max(0.15, min(0.70, 0.15 + 0.55 * density))
+                result = compress_context(
+                    row.text, row.query, mode="fixed", budget_ratio=ratio,
+                    ccr=False, citations=False, anchor_errors=True,
+                )
+            else:
+                result = compress_context(row.text, row.query, ccr=False, citations=False, anchor_errors=True)
             verdict = decide(result, HERMES_POLICY, fingerprints=errors)
             return (self._head(row, level) + result.compressed_text, "") if verdict.accept else (None, verdict.reason)
         if level == "brief":
-            budget = min(6000, max(1200, int(len(row.text) * self.policy.brief_share)))
+            if self.policy.density_weighted:
+                density = self._densities.get(row.key)
+                if density is None:
+                    density = result_density(row.text, error_count=len(errors))
+                    self._densities[row.key] = density
+                share = self.policy.brief_share * (0.5 + 1.5 * density)
+                budget = min(6000, max(600, int(len(row.text) * share)))
+            else:
+                budget = min(6000, max(1200, int(len(row.text) * self.policy.brief_share)))
             for size in (budget, budget * 3 // 2, budget * 9 // 4):
                 body = brief_context(row.text, budget_chars=size, query=row.query)
                 if errors.keys() <= surviving_fingerprints(body).keys():
