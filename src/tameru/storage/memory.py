@@ -216,6 +216,9 @@ class MemoryStore:
     """Volatile-capability ``StoragePort`` — full self-enforcing semantics."""
 
     capability_profile = "volatile"
+    # ``commit`` applies ``StoreCommitRequest.dead_refs``/``live_refs``
+    # atomically at the commit's revision.
+    atomic_dead_refs = True
 
     def __init__(
         self,
@@ -526,6 +529,7 @@ class MemoryStore:
             req.payload_digest, list(req.referenced_blobs),
             req.is_fork, req.fork_parent_branch,
             list(req.merged_branches),
+            sorted(req.dead_refs), sorted(req.live_refs),
         ]))
         # Idempotency lookup runs before parent/lease/policy checks: a seen
         # key replays its original Committed even after the parent moved —
@@ -582,6 +586,18 @@ class MemoryStore:
         scope.journal.append(entry)
         scope.commits[(req.branch, revision)] = crec
         scope.branch_heads[req.branch] = crec
+        if req.dead_refs or req.live_refs:
+            # Tombstone markers land in the same mutation block as the
+            # commit they belong to, tagged at this commit's revision —
+            # a failed commit leaves no partial publication behind.
+            scope.tombstone_epoch = max(scope.tombstone_epoch, revision)
+            for ref_id in req.dead_refs:
+                if revision >= scope.dead_ref_epoch.get(ref_id, -1):
+                    scope.dead_ref_epoch[ref_id] = revision
+            for ref_id in req.live_refs:
+                if (ref_id not in req.dead_refs
+                        and revision >= scope.live_ref_epoch.get(ref_id, -1)):
+                    scope.live_ref_epoch[ref_id] = revision
         for ref in req.referenced_blobs:
             scope.blob_backrefs.setdefault(ref, set()).add(
                 (req.branch, revision))
