@@ -542,8 +542,13 @@ def detect_format(text: str) -> str:
         and not code_vetoes_yaml(value)
         and not looks_like_diagnostics(value)
         and not looks_like_stack_trace(value)
-        # A heading-shaped YAML comment must not hide anchor/alias dependencies.
-        and (not markdown or yaml_requires_original(value))
+        # A heading-shaped YAML comment must not hide anchor/alias dependencies
+        # or turn a pure YAML config file into a markdown document.
+        and (
+            not markdown
+            or yaml_requires_original(value)
+            or _looks_like_commented_yaml(value)
+        )
         and not _TAB_NOT_YAML_RE.search(value)
     ):
         return "yaml"
@@ -562,6 +567,29 @@ def yaml_requires_original(text: str) -> bool:
     """Conservative anchor/alias guard: YAML references need the original
     document, so a partial render declines instead of inventing closure."""
     return bool(_YAML_REFERENCE_RE.search(text or ""))
+
+
+_YAML_LINE_RE = re.compile(
+    r"^(?:---|\.\.\.|[ \t]+(?:- .+|[^:\n]{1,120}:.*)|[^\s:#][^:\n]{0,120}:.*|- .+)$"
+)
+_MD_STRONG_RE = re.compile(r"(?m)^#{2,6}\s+|^```|^~~~")
+
+
+def _looks_like_commented_yaml(text: str) -> bool:
+    """True when markdown matched only single-``#`` YAML comments and every
+    non-empty non-comment line is YAML structure (no fences, no ``##+``
+    headings, no prose paragraphs)."""
+    if _MD_STRONG_RE.search(text):
+        return False
+    seen = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _YAML_LINE_RE.match(line) is None:
+            return False
+        seen += 1
+    return seen >= 2
 
 
 def _adapt_ndjson(

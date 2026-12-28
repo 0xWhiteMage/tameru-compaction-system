@@ -124,6 +124,26 @@ def test_real_yaml_is_still_yaml():
     assert detect_format(gh) == "yaml"
 
 
+def test_commented_yaml_is_not_misrouted_to_markdown():
+    cfg = (
+        'version: "1.0.0"\n'
+        "engine: default\n"
+        "# Network settings\n"
+        "network:\n"
+        '  host: "0.0.0.0"\n'
+        "  port: 8080\n"
+        "  timeout: 30\n"
+    )
+    assert detect_format(cfg) == "yaml"
+    # Negative controls: real markdown with prose, ## headings, or fences stays markdown.
+    prose_md = "# Network\n\nConfigure the server below.\n\nnetwork:\n  host: localhost\n"
+    h2_md = "## Network\nnetwork:\n  host: localhost\n"
+    fenced_md = "# Network\n```yaml\nnetwork:\n  host: localhost\n```\n"
+    assert detect_format(prose_md) == "markdown"
+    assert detect_format(h2_md) == "markdown"
+    assert detect_format(fenced_md) == "markdown"
+
+
 def test_a_real_csv_is_still_detected_and_selected():
     assert detect_format(CSV) == "csv"
     assert _looks_like_csv(CSV)
