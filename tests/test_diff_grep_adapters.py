@@ -359,6 +359,7 @@ class TestGrep:
         payload = "core.py\n" + "\n".join(rows)
         for marker in (
             "[ ] stale.py  (1 match)",
+            "- [ ] stale.py  (2 matches)",
             "[ ] stale.py  (2 matches)",
             "[x] stale.py  (2 matches)",
             "[ ] # core.py: +1 -2 in 3 hunks",

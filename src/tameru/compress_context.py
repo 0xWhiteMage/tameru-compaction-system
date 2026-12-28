@@ -248,7 +248,7 @@ _DEFAULT_ELISION_LINE = re.compile(r'^[ \t]*\[…(?: [0-9]{1,12} [^\]\r\n]{1,120
 # error message or a ``[tameru:…]`` reference inside a JSON record is
 # content, not a gap marker — dropping the whole line would erase the
 # diagnostic or the payload it carried.
-_ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:\[[ xX]\][ \t]*)?"
+_ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:(?:[-*+][ \t]+)?\[[ xX]\][ \t]*)?"
 _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # Grep regroup headers are path-shaped. The whitespace boundary matters: an
 # ordinary diagnostic can end in the same parenthesized count, and stripping
