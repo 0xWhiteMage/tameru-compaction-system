@@ -258,3 +258,70 @@ def test_telegraphic_headers_opt_in_and_preserves_custom_recover():
     assert len(compact) < len(verbose)
     custom = FitSession(FitPolicy(telegraphic_headers=True), recover="fetch {ref}")._head(sample, "extract")
     assert custom == f"[tameru:extract tail app.log 400L {len(LOG)}c fetch ref-a]\n"
+
+
+def test_admit_disabled_by_default_and_validates_bounds():
+    sample = row("a", LOG, tool="terminal", label="tail app.log")
+    assert FitSession().admit(sample) is None
+    for bad in (
+        {"admit_ratio": 0.0},
+        {"admit_ratio": 1.0},
+        {"admit_ratio": True},
+        {"admit_max_chars": 0},
+        {"admit_max_chars": False},
+    ):
+        with pytest.raises(ValueError):
+            FitPolicy(**bad)
+
+
+def test_admit_reduces_once_preserves_errors_and_steps_down_on_overflow():
+    lines = [f"INFO req id={i} service=api status=200 ok" for i in range(260)]
+    lines[120] = "ERROR gateway=DB-PAY-99 status=504 timeout=3000ms"
+    noisy = "\n".join(lines)
+    sample = row("r1", noisy, age=0, tool="terminal", label="api.log", query="timeout DB-PAY-99")
+    sess = FitSession(FitPolicy(admit_ratio=0.25, telegraphic_headers=True))
+    shown = sess.admit(sample)
+    assert shown is not None and shown.level == "extract"
+    assert "DB-PAY-99" in shown.text and "ref-r1" in shown.text
+    assert shown.tokens < sess._count(noisy)
+    # Idempotent: calling admit again returns the exact same Shown object.
+    assert sess.admit(sample) is shown
+    # Below window activation, fit() leaves the admitted text completely untouched (0 breaks).
+    fit_room = sess.fit([100, sample], 100_000)
+    assert fit_room.reason == "room" and not fit_room.changes
+    assert sess.shown["r1"] is shown
+    # Under urgent pressure, fit() steps down from extract -> brief/pointer without losing error.
+    aged = replace(sample, age=5)
+    fit_press = sess.fit([100, aged], max(120, shown.tokens))
+    assert "r1" in fit_press.changes
+    assert fit_press.changes["r1"].level in ("brief", "pointer")
+    assert "DB-PAY-99" in fit_press.changes["r1"].text
+
+
+def test_admit_max_chars_caps_large_result_with_brief_and_fails_open_on_small():
+    tiny = row("s", "short output", tool="terminal")
+    sess = FitSession(FitPolicy(admit_ratio=0.25, admit_max_chars=1200))
+    assert sess.admit(tiny) is None
+    big_text = "\n".join(f"record {i:04d}: alpha_{i*7} beta_{i*13} gamma_{i*19} payload" for i in range(400))
+    big = row("b", big_text, tool="terminal", label="dump.txt", query="record payload")
+    shown = sess.admit(big)
+    assert shown is not None and shown.level == "brief"
+    assert len(shown.text) < 1600
+
+
+def test_admit_repeated_call_records_read_back_strike():
+    lines = [f"INFO req id={i} service=api status=200 ok" for i in range(260)]
+    lines[120] = "ERROR gateway=DB-PAY-99 status=504 timeout=3000ms"
+    noisy = "\n".join(lines)
+    r1 = row("r1", noisy, age=0, tool="terminal", call="cat api.log", query="timeout DB-PAY-99")
+    r2 = row("r2", noisy, age=0, tool="terminal", call="cat api.log", query="timeout DB-PAY-99")
+    sess = FitSession(FitPolicy(admit_ratio=0.25))
+    assert sess.admit(r1) is not None
+    sess.fit([100, r1], 100_000)
+    assert sess._strikes.get("terminal", 0) == 0
+    assert sess.admit(r2) is not None
+    sess.fit([100, r1, r2], 100_000)
+    assert sess._strikes.get("terminal", 0) == 1
+    # Re-fitting the same rows does not double-count the strike.
+    sess.fit([100, r1, r2], 100_000)
+    assert sess._strikes.get("terminal", 0) == 1

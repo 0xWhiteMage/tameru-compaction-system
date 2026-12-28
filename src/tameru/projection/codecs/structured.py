@@ -54,6 +54,14 @@ _PAYLOAD_FIELDS = (
     "extra_fields",
 )
 _TUPLE_FIELDS = ("constraints", "decisions", "open_tasks", "evidence_refs")
+_TG_HEADER = "t1 "
+_TG_TUPLE_TAGS = (
+    ("C", "constraints"),
+    ("D", "decisions"),
+    ("T", "open_tasks"),
+    ("E", "evidence_refs"),
+)
+_TG_TAG_INDEX = {tag: (idx, field) for idx, (tag, field) in enumerate(_TG_TUPLE_TAGS)}
 
 
 @dataclass(frozen=True)
@@ -488,6 +496,211 @@ def decode_typed_kv_s06(text: str) -> StructuredPayload:
     )
 
 
+def _tg_goal(value: str) -> str:
+    if value and "\n" not in value and "\r" not in value and not value.startswith('"'):
+        return value
+    return _json_str(value)
+
+
+def _tg_item(value: str) -> str:
+    if (
+        value
+        and value == value.strip()
+        and not any(ch in value for ch in '\n\r;"')
+    ):
+        return value
+    return _json_str(value)
+
+
+def _tg_key(value: str) -> str:
+    if "=" not in value and _BARE_TOKEN.fullmatch(value):
+        return value
+    return _json_str(value)
+
+
+def _raw_json_str(line: str, pos: int) -> tuple[str, int]:
+    value, end = json.JSONDecoder().raw_decode(line, pos)
+    if not isinstance(value, str):
+        raise ValueError("expected JSON string")
+    return value, end
+
+
+def _read_tg_scalar(line: str, pos: int) -> tuple[str, int]:
+    if pos >= len(line):
+        raise ValueError("truncated scalar")
+    if line[pos] == '"':
+        return _raw_json_str(line, pos)
+    end = line.find(" ", pos)
+    if end < 0:
+        end = len(line)
+    raw = line[pos:end]
+    if not _BARE_TOKEN.fullmatch(raw):
+        raise ValueError(f"malformed telegraphic scalar: {raw!r}")
+    return raw, end
+
+
+def _read_tg_key(line: str, pos: int) -> tuple[str, int]:
+    if pos >= len(line):
+        raise ValueError("truncated extra key")
+    if line[pos] == '"':
+        return _raw_json_str(line, pos)
+    eq = line.find("=", pos)
+    if eq < 0:
+        raise ValueError("missing '=' in extra_fields entry")
+    raw = line[pos:eq]
+    if "=" in raw or not _BARE_TOKEN.fullmatch(raw):
+        raise ValueError(f"malformed telegraphic key: {raw!r}")
+    return raw, eq
+
+
+def _decode_tg_items(rest: str) -> tuple[str, ...]:
+    if not rest:
+        raise ValueError("empty telegraphic tuple line")
+    items: list[str] = []
+    pos = 0
+    n = len(rest)
+    while True:
+        if pos >= n:
+            raise ValueError("trailing separator in telegraphic tuple line")
+        if rest[pos] == '"':
+            val, pos = _raw_json_str(rest, pos)
+        else:
+            semi = rest.find(";", pos)
+            if semi < 0:
+                val, pos = rest[pos:], n
+            else:
+                val, pos = rest[pos:semi], semi
+            if not val or val != val.strip() or any(ch in val for ch in '\n\r;"'):
+                raise ValueError(f"malformed telegraphic item: {val!r}")
+        items.append(val)
+        if pos == n:
+            return tuple(items)
+        if not rest.startswith("; ", pos):
+            raise ValueError("expected '; ' separator in telegraphic tuple line")
+        pos += 2
+
+
+def _decode_tg_extra(rest: str) -> tuple[tuple[str, str], ...]:
+    if not rest:
+        raise ValueError("empty telegraphic extra_fields line")
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    pos = 0
+    n = len(rest)
+    while True:
+        key, pos = _read_tg_key(rest, pos)
+        if pos >= n or rest[pos] != "=":
+            raise ValueError("expected '=' in telegraphic extra_fields entry")
+        if key in seen:
+            raise ValueError(f"duplicate extra_fields key: {key!r}")
+        seen.add(key)
+        val, pos = _read_tg_scalar(rest, pos + 1)
+        pairs.append((key, val))
+        if pos == n:
+            return tuple(pairs)
+        if rest[pos] != " " or pos + 1 >= n:
+            raise ValueError("expected single space between extra_fields entries")
+        pos += 1
+
+
+def encode_telegraphic_en(payload: StructuredPayload) -> str:
+    """Compact deterministic checkpoint encoding; empty sections omitted, spans raw."""
+    lines = [
+        f"{_TG_HEADER}{_kv_scalar(payload.checkpoint_id)} "
+        f"{_kv_scalar(payload.branch)} {payload.revision}",
+        f"G:{_tg_goal(payload.goal)}",
+    ]
+    for tag, field in _TG_TUPLE_TAGS:
+        vals: tuple[str, ...] = getattr(payload, field)
+        if vals:
+            lines.append(f"{tag}:" + "; ".join(_tg_item(v) for v in vals))
+    if payload.extra_fields:
+        lines.append(
+            "X:" + " ".join(f"{_tg_key(k)}={_kv_scalar(v)}" for k, v in payload.extra_fields)
+        )
+    for span in payload.verbatim_spans:
+        lines.append(f"V:{_kv_scalar(span.kind)} {len(span.value)}\n{span.value}")
+    return "\n".join(lines)
+
+
+def decode_telegraphic_en(text: str) -> StructuredPayload:
+    """Strict inverse of :func:`encode_telegraphic_en`; tampering raises."""
+    cur = _CharCursor(text)
+    head = cur.read_line()
+    if not head.startswith(_TG_HEADER):
+        raise ValueError("wrong telegraphic_en header")
+    pos = len(_TG_HEADER)
+    checkpoint_id, pos = _read_tg_scalar(head, pos)
+    if pos >= len(head) or head[pos] != " ":
+        raise ValueError("expected space after checkpoint_id")
+    branch, pos = _read_tg_scalar(head, pos + 1)
+    if pos >= len(head) or head[pos] != " ":
+        raise ValueError("expected space after branch")
+    revision_raw = head[pos + 1 :]
+    if not revision_raw.isdigit():
+        raise ValueError("revision is a non-negative integer")
+    revision = int(revision_raw)
+
+    goal_line = cur.read_line()
+    if not goal_line.startswith("G:"):
+        raise ValueError("expected G: goal line")
+    goal_raw = goal_line[2:]
+    if not goal_raw:
+        raise ValueError("empty goal line")
+    goal = _json_strict(goal_raw) if goal_raw.startswith('"') else goal_raw
+
+    tuples: dict[str, tuple[str, ...]] = {name: () for name in _TUPLE_FIELDS}
+    extra: tuple[tuple[str, str], ...] = ()
+    spans: list[VerbatimSpan] = []
+    stage = -1
+    while not cur.finished:
+        line = cur.read_line()
+        if len(line) < 2 or line[1] != ":":
+            raise ValueError(f"malformed telegraphic section line: {line[:40]!r}")
+        tag = line[0]
+        rest = line[2:]
+        if tag in _TG_TAG_INDEX:
+            idx, field = _TG_TAG_INDEX[tag]
+            if idx <= stage:
+                raise ValueError(f"duplicate or out-of-order section {tag}:")
+            stage = idx
+            tuples[field] = _decode_tg_items(rest)
+        elif tag == "X":
+            if stage >= 4:
+                raise ValueError("duplicate or out-of-order section X:")
+            stage = 4
+            extra = _decode_tg_extra(rest)
+        elif tag == "V":
+            stage = 5
+            kind, sp_pos = _read_tg_scalar(rest, 0)
+            if sp_pos >= len(rest) or rest[sp_pos] != " ":
+                raise ValueError("expected space before verbatim span length")
+            chars_raw = rest[sp_pos + 1 :]
+            if not chars_raw.isdigit():
+                raise ValueError("span chars is a non-negative integer")
+            value = cur.read_chars(int(chars_raw))
+            if not cur.finished:
+                cur.expect_newline()
+                if cur.finished:
+                    raise ValueError("trailing newline after verbatim span")
+            spans.append(VerbatimSpan(kind=kind, value=value))
+        else:
+            raise ValueError(f"unknown telegraphic section tag: {tag!r}")
+
+    return StructuredPayload(
+        checkpoint_id=checkpoint_id,
+        branch=branch,
+        revision=revision,
+        goal=goal,
+        constraints=tuples["constraints"],
+        decisions=tuples["decisions"],
+        open_tasks=tuples["open_tasks"],
+        evidence_refs=tuples["evidence_refs"],
+        verbatim_spans=tuple(spans),
+        extra_fields=extra,
+    )
+
+
 def verify_verbatim_spans(
     rendered: str, spans: tuple[VerbatimSpan, ...]
 ) -> tuple[str, ...]:
@@ -505,4 +718,5 @@ CODECS: dict[
     "canonical_en": (encode_canonical_en, decode_canonical_en),
     "minified_json": (encode_minified_json, decode_minified_json),
     "typed_kv_s06": (encode_typed_kv_s06, decode_typed_kv_s06),
+    "telegraphic_en": (encode_telegraphic_en, decode_telegraphic_en),
 }
