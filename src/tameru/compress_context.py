@@ -6664,7 +6664,10 @@ def preprocess_flat_records(text: str, query: str) -> str:
     return "\n".join(kept)
 
 
-_OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
+# Conservative scan gate: raw digits or consecutive JSON ``\uXXXX`` escapes.
+# False positives only cost a bounded malformed-row scan; false negatives can
+# hide an encoded numeric row inside a tool envelope.
+_OVERLONG_DECIMAL_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\d){19,}")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x18\x1a]*(?:\x07|\x1b\\|[\x18\x1a])"
 )

@@ -312,6 +312,26 @@ class TestGrep:
             assert result.fail_open
             assert result.compressed_text == text
 
+    def test_escaped_oversized_row_in_obscured_envelope_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        envelope = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        encoded = envelope.replace(number, "\\u0031" * len(number))
+        assert encoded != envelope
+        text = "\x1b[31m" + encoded
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
     def test_oversized_digit_line_in_flat_grep_output_is_not_grouped_row(self):
         number = "1" * 5000
         rows = [f"src/core.py:{n}: needle ordinary row" for n in range(1, 20)]
