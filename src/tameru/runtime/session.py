@@ -429,8 +429,8 @@ class ContextSession:
         # never launders import authority into trusted citations.
         self._recall_refs: dict[str, str] = {}
         self._published_dead_set: frozenset[str] = frozenset()
-        self._pending_dead_refs: frozenset[str] = frozenset()
-        self._pending_live_refs: frozenset[str] = frozenset()
+        self._pending_dead_refs: dict[str, int] = {}
+        self._pending_live_refs: dict[str, int] = {}
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1105,14 +1105,18 @@ class ContextSession:
         # a USER/USER_PIN re-authorization clears a quarantined import pin
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
-        reauthorized = (
-            frozenset({blob.ref_id})
-            if (
-                authority in (Authority.USER, Authority.USER_PIN)
-                and event.op not in ("retract", "invalidate", "supersede")
-            )
-            else frozenset()
-        )
+        reauthorized: frozenset[str] = frozenset()
+        if (
+            authority in (Authority.USER, Authority.USER_PIN)
+            and event.op not in ("retract", "invalidate", "supersede")
+        ):
+            if retain_payload and prior is not None and prior.payload_digest:
+                reauthorized = frozenset(
+                    ref_id for ref_id, digest in self._recall_refs.items()
+                    if digest == prior.payload_digest
+                )
+            else:
+                reauthorized = frozenset({blob.ref_id})
         published = self._publish_dead_payload_refs(auth, live_refs=reauthorized)
         extra_codes = (
             () if published else ("tombstone_publish_failed",)
@@ -1744,27 +1748,51 @@ class ContextSession:
         live_refs: frozenset[str] = frozenset(),
     ) -> bool:
         """Publish only newly withdrawn refs and explicitly reauthorized refs
-        to the scope tombstone store, retaining unsent deltas on failure so
-        subsequent model-facing reads retry and fail closed until published."""
+        tagged with their commit revision so stale retries cannot overwrite a
+        newer withdrawal or reauthorization. Retains unsent deltas on failure
+        so subsequent model-facing reads retry and fail closed until sent."""
         if not hasattr(self._storage, "record_dead_refs"):
             return True
         local_dead = self._dead_payload_refs()
+        rev = self._commit_revision if self._commit_revision is not None else 0
         newly_dead = local_dead - self._published_dead_set
-        send_dead = (self._pending_dead_refs - live_refs) | newly_dead
-        send_live = (self._pending_live_refs | live_refs) - send_dead
-        if not send_dead and not send_live:
+        pending_dead = dict(self._pending_dead_refs)
+        pending_live = dict(self._pending_live_refs)
+        for ref_id in newly_dead:
+            pending_dead[ref_id] = max(pending_dead.get(ref_id, -1), rev)
+            if pending_live.get(ref_id, -1) <= rev:
+                pending_live.pop(ref_id, None)
+        for ref_id in live_refs:
+            if ref_id not in newly_dead:
+                pending_live[ref_id] = max(pending_live.get(ref_id, -1), rev)
+                if pending_dead.get(ref_id, -1) <= rev:
+                    pending_dead.pop(ref_id, None)
+        if not pending_dead and not pending_live:
             self._published_dead_set = local_dead
             return True
-        res = self._store_call(
-            "record_dead_refs", auth, self._scope, send_dead,
-            live_refs=send_live)
-        if isinstance(res, Rejected):
-            self._pending_dead_refs = send_dead
-            self._pending_live_refs = send_live
-            return False
+        by_rev: dict[int, tuple[set[str], set[str]]] = {}
+        for ref_id, r in pending_dead.items():
+            by_rev.setdefault(r, (set(), set()))[0].add(ref_id)
+        for ref_id, r in pending_live.items():
+            by_rev.setdefault(r, (set(), set()))[1].add(ref_id)
+        for batch_rev in sorted(by_rev):
+            d_set, l_set = by_rev[batch_rev]
+            res = self._store_call(
+                "record_dead_refs", auth, self._scope,
+                frozenset(d_set), live_refs=frozenset(l_set),
+                revision=batch_rev,
+            )
+            if isinstance(res, Rejected):
+                self._pending_dead_refs = pending_dead
+                self._pending_live_refs = pending_live
+                return False
+            for ref_id in d_set:
+                pending_dead.pop(ref_id, None)
+            for ref_id in l_set:
+                pending_live.pop(ref_id, None)
         self._published_dead_set = local_dead
-        self._pending_dead_refs = frozenset()
-        self._pending_live_refs = frozenset()
+        self._pending_dead_refs = {}
+        self._pending_live_refs = {}
         return True
 
     def _effective_dead_payload_refs(

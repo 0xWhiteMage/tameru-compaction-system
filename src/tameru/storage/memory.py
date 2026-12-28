@@ -260,12 +260,13 @@ class MemoryStore:
         dead_refs: frozenset[str],
         *,
         live_refs: frozenset[str] = frozenset(),
+        revision: int | None = None,
     ) -> bool | Rejected:
         """Record newly dead or explicitly reauthorized payload refs in scope.
 
-        Each call advances the scope's monotonic ``tombstone_epoch`` so a later
-        trusted reauthorization clears a donor's earlier tombstone across handoff
-        and a later withdrawal re-blocks it.
+        When ``revision`` is supplied, updates use ``max(existing, revision)``
+        so a stale retry from an older session can never overwrite a newer
+        withdrawal or reauthorization. Ties stay blocked (fail closed).
         """
         err = self._check_caller(auth_context)
         if err is not None:
@@ -278,12 +279,17 @@ class MemoryStore:
         if not dead_refs and not live_refs:
             return True
         st = self._scope_state(scope)
-        st.tombstone_epoch += 1
-        epoch = st.tombstone_epoch
+        if revision is None:
+            st.tombstone_epoch += 1
+            epoch = st.tombstone_epoch
+        else:
+            epoch = revision
+            st.tombstone_epoch = max(st.tombstone_epoch, epoch)
         for ref_id in dead_refs:
-            st.dead_ref_epoch[ref_id] = epoch
+            if epoch >= st.dead_ref_epoch.get(ref_id, -1):
+                st.dead_ref_epoch[ref_id] = epoch
         for ref_id in live_refs:
-            if ref_id not in dead_refs:
+            if ref_id not in dead_refs and epoch >= st.live_ref_epoch.get(ref_id, -1):
                 st.live_ref_epoch[ref_id] = epoch
         return True
 

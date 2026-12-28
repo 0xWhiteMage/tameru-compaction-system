@@ -549,10 +549,11 @@ def test_tombstone_publish_failure_marks_receipt_and_fails_closed_until_retried(
     class FlakyStore(MemoryStore):
         fail_publish = False
 
-        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset()):
+        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset(), revision=None):
             if self.fail_publish:
                 return Rejected("storage_unavailable")
-            return super().record_dead_refs(auth_context, scope, dead_refs, live_refs=live_refs)
+            return super().record_dead_refs(
+                auth_context, scope, dead_refs, live_refs=live_refs, revision=revision)
 
     store = FlakyStore()
     auth = _auth(branch="main", tenant="t1")
@@ -580,6 +581,74 @@ def test_tombstone_publish_failure_marks_receipt_and_fails_closed_until_retried(
     hb = _handler(s_b)
     resp_b = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
     assert resp_b.status == "rejected" and resp_b.reason == "revoked_or_blocked"
+
+
+def test_reopen_with_comment_clears_original_instruction_tombstone_and_stale_retry_loses() -> None:
+    """Covers both round-2 review findings:
+    1. Reopening a withdrawn note with a different comment publishes the
+       retained original instruction ref as live, not the comment's blob ref.
+    2. Retrying an older session's failed reauthorization carries its commit
+       revision and cannot overwrite a successor's newer withdrawal.
+    """
+    class FlakyStore(MemoryStore):
+        fail_publish = False
+
+        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset(), revision=None):
+            if self.fail_publish:
+                return Rejected("storage_unavailable")
+            return super().record_dead_refs(
+                auth_context, scope, dead_refs, live_refs=live_refs, revision=revision)
+
+    store = FlakyStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    d1 = s_a.ingest(
+        _ev("e1", "Keep the draft local", kind="goal", record_id="g1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    orig_ref = d1.blob_ref
+    assert s_a.ingest(
+        _ev("e2", "Withdrawn", kind="goal", record_id="g1", op="invalidate"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    ).committed
+    ha = _handler(s_a)
+    assert ha.handle(_req("context.restore", s_a, {"ref_id": orig_ref}), auth_context=auth).reason == "revoked_or_blocked"
+
+    # Reopen with a different comment: original instruction ref becomes restorable.
+    d3 = s_a.ingest(
+        _ev("e3", "Re-check input", kind="goal", record_id="g1", op="reopen"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d3.committed
+    assert ha.handle(_req("context.restore", s_a, {"ref_id": orig_ref}), auth_context=auth).status == "accepted"
+
+    # Now fail to publish a re-add at an older revision, then have a successor withdraw at a newer revision.
+    store.fail_publish = True
+    assert s_a.ingest(
+        _ev("e4", "Keep the draft local", kind="goal", record_id="g1", op="update"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    ).committed
+    assert orig_ref in s_a._pending_live_refs
+    store.fail_publish = False
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+    s_b._head = s_a._head
+    s_b._state = s_a._state
+    s_b._commit_revision = s_a._commit_revision
+    s_b._recall_refs.update(s_a._recall_refs)
+    assert s_b.ingest(
+        _ev("e5", "Withdrawn again", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    ).committed
+    # Retrying s_a's older pending live write must NOT undo s_b's newer withdrawal.
+    assert s_a._publish_dead_payload_refs(auth) is True
+    hb = _handler(s_b)
+    assert hb.handle(_req("context.restore", s_b, {"ref_id": orig_ref}), auth_context=auth).reason == "revoked_or_blocked"
 
 
 # ------------------------------------------------------------------- pin
