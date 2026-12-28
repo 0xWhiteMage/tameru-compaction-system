@@ -793,6 +793,31 @@ def test_orphan_counted_headings_still_fail_open_on_oversized_row():
         assert result.compressed_text == text
 
 
+def test_crlf_owned_counted_heading_with_sparse_marker_fail_opens():
+    # CRLF line endings are part of the grouped-row format, not a reason to
+    # disown an accurate counted heading before the malformed-row scan.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    text = "\r\n".join(["[…]", "src/core.py  (199 matches)"] + rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_inline_marker_inside_counted_group_does_not_hide_oversized_row():
+    # A sparse marker inside an otherwise accurate counted group disappears in
+    # the cleaned view. Ownership must count the rows across that noise line,
+    # or stripping the heading makes the sanitized grouped parse impossible.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "[…]", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 198)]
+    text = "src/core.py  (198 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
 def test_recompressed_counted_groups_with_omissions_do_not_drop_rows():
     # A compressed grep extract's declared counts include matches now hidden
     # behind omission markers, so those headings are not proven ownership of

@@ -539,23 +539,25 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
     }
 
 
-def _owned_grep_group_headings(text: str) -> set[int]:
+def _owned_grep_group_headings(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> set[int]:
     """Indices of counted grep-group headings whose count the rows prove.
 
     ``path  (N match[es])`` directly above its grouped rows is
     provenance-bearing structure only when the present match rows exactly
     prove the declared count — the same invariant the grouped-grep parser
-    requires. A re-compressed output whose omission markers stand for missing
-    matches fails that invariant, so its headings remain artifact noise and
-    still feed the recursion screen. Checkbox-prefixed headings are chrome
-    rather than parseable source paths and are never exempt. Oversized rows
-    count by their separator: keeping an accurate heading is what lets the
-    malformed-numeric scan's sanitized parse succeed and exact-fail-open.
+    requires after artifact cleanup. Non-heading noise lines are skipped for
+    that count because cleanup removes them; a re-compressed output whose
+    omission markers stand for missing matches still fails the invariant, so
+    its headings remain artifact noise and feed the recursion screen.
+    Checkbox-prefixed headings are chrome rather than parseable source paths
+    and are never exempt. Oversized rows count by their separator: keeping an
+    accurate heading is what lets the malformed-numeric scan's sanitized
+    parse succeed and exact-fail-open.
     """
     if " match" not in text:
         return set()
     lines = text.split("\n")
-    cleaned = [strip_ansi(ln) for ln in lines]
+    cleaned = [strip_ansi(ln).removesuffix("\r") for ln in lines]
     owned: set[int] = set()
     for index in range(len(cleaned) - 1):
         if _BARE_GREP_GROUP_HEADER_RE.match(cleaned[index]) is None:
@@ -570,7 +572,11 @@ def _owned_grep_group_headings(text: str) -> set[int]:
             row = _GROUPED_GREP_ROW_RE.match(following)
             malformed = _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
             if row is None and malformed is None:
-                break
+                if _GREP_GROUP_HEADER_RE.match(following) is not None:
+                    break
+                if not any(rx.search(following) for rx in res):
+                    break
+                continue
             row_count += 1
             separator = row.group(2) if row is not None else malformed.group(1)
             if separator == ":":
@@ -593,7 +599,7 @@ def _artifact_noise_lines(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> list[s
     engine span on the same line still strips."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
-    owned_headings = _owned_grep_group_headings(text)
+    owned_headings = _owned_grep_group_headings(text, res)
     for index, ln in enumerate(text.split("\n")):
         clean = strip_ansi(ln)
         if index in provenanced:
@@ -620,7 +626,7 @@ def _strip_artifact_noise(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> str:
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
-    owned_headings = _owned_grep_group_headings(text)
+    owned_headings = _owned_grep_group_headings(text, res)
     for index, ln in enumerate(text.split("\n")):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
