@@ -69,10 +69,20 @@ def test_round_trip_escapes_delimiters_null_missing_and_unicode() -> None:
             "extra": "only-row-2",
         },
     ]
-    for mode in ("kv", "tsv"):
+    for mode in ("kv", "kv_space", "tsv"):
         res = render_dense_records(records, mode=mode)
         assert res.applied and res.format == mode
         assert parse_dense_records(res.text, mode=mode) == expected
+
+
+def test_kv_space_round_trips_spaces_trailing_backslash_and_delimiters() -> None:
+    records = [
+        {"k 1": "hello world", "eq=k": "a=b c|d\\", "empty": "", "null": None},
+        {"k 1": "single", "eq=k": "end\\", "empty": "  leading trailing  "},
+    ]
+    res = render_dense_records(records, mode="kv_space")
+    assert res.applied and res.format == "kv_space"
+    assert parse_dense_records(res.text, mode="kv_space") == records
 
 
 def test_render_dense_records_fails_open_on_unsupported_inputs() -> None:

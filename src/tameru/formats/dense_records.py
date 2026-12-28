@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-DenseMode = Literal["auto", "kv", "tsv"]
+DenseMode = Literal["auto", "kv", "kv_space", "tsv"]
 
 _MISSING = r"\M"
 _NULL = r"\N"
@@ -32,15 +32,15 @@ class DenseRenderResult:
     reason: str = "ok"
 
 
-def _escape(value: str, *, escape_pipe: bool) -> str:
+def _escape(value: str, *, escape_sep: str | None = None) -> str:
     out = (
         value.replace("\\", "\\\\")
         .replace("\t", "\\t")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
     )
-    if escape_pipe:
-        out = out.replace("|", "\\|").replace("=", "\\=")
+    if escape_sep is not None:
+        out = out.replace(escape_sep, "\\" + escape_sep).replace("=", "\\=")
     return out
 
 
@@ -58,7 +58,7 @@ def _unescape(token: str) -> str:
                 out.append("\n")
             elif nxt == "r":
                 out.append("\r")
-            elif nxt in ("\\", "|", "="):
+            elif nxt in ("\\", "|", " ", "="):
                 out.append(nxt)
             else:
                 out.append("\\" + nxt)
@@ -92,7 +92,7 @@ def _split_unescaped(line: str, sep: str) -> list[str]:
     return parts
 
 
-def _encode_scalar(val: Any, *, escape_pipe: bool) -> str | None:
+def _encode_scalar(val: Any, *, escape_sep: str | None = None) -> str | None:
     if val is None:
         return _NULL
     if isinstance(val, bool):
@@ -102,7 +102,7 @@ def _encode_scalar(val: Any, *, escape_pipe: bool) -> str | None:
     if isinstance(val, str):
         if val in (_NULL, _MISSING):
             return "\\" + val
-        return _escape(val, escape_pipe=escape_pipe)
+        return _escape(val, escape_sep=escape_sep)
     return None
 
 
@@ -128,7 +128,7 @@ def render_dense_records(
     Fails open (``applied=False``) on empty input, invalid mode, non-mapping
     records, nested/non-scalar values, or column names containing control chars.
     """
-    if mode not in ("auto", "kv", "tsv"):
+    if mode not in ("auto", "kv", "kv_space", "tsv"):
         return DenseRenderResult(False, mode, "", (), 0, reason="invalid_mode")
     if not records:
         return DenseRenderResult(False, mode, "", (), 0, reason="empty_records")
@@ -151,23 +151,24 @@ def render_dense_records(
         return DenseRenderResult(False, mode, "", (), len(records), reason="invalid_columns")
 
     chosen = ("kv" if len(records) == 1 else "tsv") if mode == "auto" else mode
-    if chosen == "kv":
+    if chosen in ("kv", "kv_space"):
+        sep = " " if chosen == "kv_space" else "|"
         lines: list[str] = []
         for rec in records:
             fields: list[str] = []
             for col in cols:
-                k = _escape(col, escape_pipe=True)
+                k = _escape(col, escape_sep=sep)
                 if col not in rec:
                     fields.append(f"{k}={_MISSING}")
                 else:
-                    enc = _encode_scalar(rec[col], escape_pipe=True)
+                    enc = _encode_scalar(rec[col], escape_sep=sep)
                     if enc is None:
                         return DenseRenderResult(False, chosen, "", cols, len(records), reason="non_scalar_value")
                     fields.append(f"{k}={enc}")
-            lines.append("|".join(fields))
-        return DenseRenderResult(True, "kv", "\n".join(lines), cols, len(records))
+            lines.append(sep.join(fields))
+        return DenseRenderResult(True, chosen, "\n".join(lines), cols, len(records))
 
-    header = "\t".join(_escape(c, escape_pipe=False) for c in cols)
+    header = "\t".join(_escape(c) for c in cols)
     rows = [header]
     for rec in records:
         cells: list[str] = []
@@ -175,7 +176,7 @@ def render_dense_records(
             if col not in rec:
                 cells.append(_MISSING)
             else:
-                enc = _encode_scalar(rec[col], escape_pipe=False)
+                enc = _encode_scalar(rec[col])
                 if enc is None:
                     return DenseRenderResult(False, chosen, "", cols, len(records), reason="non_scalar_value")
                 cells.append(enc)
@@ -183,9 +184,9 @@ def render_dense_records(
     return DenseRenderResult(True, "tsv", "\n".join(rows), cols, len(records))
 
 
-def parse_dense_records(rendered: str, *, mode: Literal["kv", "tsv"]) -> list[dict[str, str | None]]:
+def parse_dense_records(rendered: str, *, mode: Literal["kv", "kv_space", "tsv"]) -> list[dict[str, str | None]]:
     """Reverse :func:`render_dense_records` losslessly (values as ``str | None``)."""
-    if mode not in ("kv", "tsv"):
+    if mode not in ("kv", "kv_space", "tsv"):
         raise ValueError(f"unsupported dense mode: {mode!r}")
     if not rendered:
         return []
@@ -205,10 +206,11 @@ def parse_dense_records(rendered: str, *, mode: Literal["kv", "tsv"]) -> list[di
             out.append(rec)
         return out
 
+    sep = " " if mode == "kv_space" else "|"
     out_kv: list[dict[str, str | None]] = []
     for line in lines:
         rec = {}
-        for pair in _split_unescaped(line, "|"):
+        for pair in _split_unescaped(line, sep):
             parts = _split_unescaped(pair, "=")
             if len(parts) != 2:
                 raise ValueError(f"invalid KV field: {pair!r}")
