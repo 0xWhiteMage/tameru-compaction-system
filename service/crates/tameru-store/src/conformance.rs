@@ -317,7 +317,19 @@ fn commit_request(d: &Value) -> Result<StoreCommitRequest, String> {
                     .collect()
             })
             .unwrap_or_default(),
+        dead_refs: str_vec(d.get("dead_refs")),
+        live_refs: str_vec(d.get("live_refs")),
     })
+}
+
+fn str_vec(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Save an outcome as a JSON Value for `$name`/`$name.field` refs.
@@ -350,6 +362,7 @@ enum Outcome {
     Usage(Usage),
     GC(GCReport),
     Retention(RetentionPolicy),
+    DeadRefs(BTreeSet<String>),
     Ok,
 }
 
@@ -423,6 +436,7 @@ impl Outcome {
                 "grace_window_seconds": p.grace_window_seconds,
                 "policy_epoch": p.policy_epoch,
             }),
+            Outcome::DeadRefs(s) => json!(s.iter().collect::<Vec<_>>()),
             Outcome::Ok => json!({"ok": true}),
         }
     }
@@ -652,6 +666,24 @@ fn expect_check(result: &OpResult<Outcome>, expect: &Value) -> Result<(), String
                 }
             }
         }
+        "dead_refs" => {
+            let Outcome::DeadRefs(s) = outcome else {
+                return Err("not dead_refs".into());
+            };
+            let want: BTreeSet<String> = expect["refs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if *s != want {
+                let got: Vec<&str> = s.iter().map(String::as_str).collect();
+                let w: Vec<&str> = want.iter().map(String::as_str).collect();
+                return Err(format!("dead refs {got:?} != {w:?}"));
+            }
+        }
         "bool" => {
             let Outcome::Bool(b) = outcome else {
                 return Err("not bool".into());
@@ -725,6 +757,20 @@ fn run_step(ctx: &mut Ctx, step: &Value) -> Result<(), String> {
                 let req = commit_request(&resolved["request"]).map_err(StoreError::Io)?;
                 ctx.store.commit(&auth, &req).map(Outcome::Committed)
             }
+            "record_dead_refs" => ctx
+                .store
+                .record_dead_refs(
+                    &auth,
+                    &scope_of(&resolved["scope"]),
+                    &str_vec(resolved.get("dead_refs")),
+                    &str_vec(resolved.get("live_refs")),
+                    resolved.get("revision").and_then(|x| x.as_i64()),
+                )
+                .map(Outcome::Bool),
+            "scope_dead_refs" => ctx
+                .store
+                .scope_dead_refs(&auth, &scope_of(&resolved["scope"]))
+                .map(Outcome::DeadRefs),
             "get_checkpoint" => ctx
                 .store
                 .get_checkpoint(

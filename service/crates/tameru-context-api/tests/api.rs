@@ -1405,6 +1405,8 @@ async fn legacy_non_oplog_head_still_takes_cold_path() {
         is_fork: false,
         fork_parent_branch: None,
         merged_branches: vec![],
+        dead_refs: vec![],
+        live_refs: vec![],
     };
     store.commit(&auth_ctx, &req).expect("legacy commit");
 

@@ -129,6 +129,15 @@ CREATE TABLE IF NOT EXISTS exports(
 CREATE TABLE IF NOT EXISTS handle_counters(
   name TEXT PRIMARY KEY, value INTEGER NOT NULL
 );
+-- Scope tombstone epochs (memory.py `_ScopeState.dead_ref_epoch`/
+-- `live_ref_epoch`): per (scope, ref) max-ordered epochs where dead wins
+-- ties. Commit-carried markers land here inside the commit transaction,
+-- so they are durable with the commit and replay-free on reopen.
+CREATE TABLE IF NOT EXISTS ref_epochs(
+  scope_id TEXT NOT NULL, ref_id TEXT NOT NULL,
+  dead_epoch INTEGER, live_epoch INTEGER,
+  PRIMARY KEY(scope_id, ref_id)
+);
 "#;
 
 // Row mirrors keep every selected column even when a code path reads only
@@ -777,6 +786,10 @@ impl SqliteStore {
         } else if req.fork_parent_branch.is_some() {
             return Err(Rejected::detail("malformed", "fork_parent_without_fork"));
         }
+        if req.dead_refs.iter().any(|r| r.is_empty()) || req.live_refs.iter().any(|r| r.is_empty())
+        {
+            return Err(Rejected::detail("malformed", "bad_tombstone_refs"));
+        }
         // Checkpoint canonical round-trip + payload digest binding.
         let cp_dict = req.checkpoint.to_dict();
         if Checkpoint::from_dict(&cp_dict).is_err() {
@@ -907,6 +920,13 @@ impl SqliteStore {
         // Idempotency request fingerprint (memory.py `commit`): binds the
         // key to the exact request shape — a replay with any different
         // field is `idempotency_conflict`, not a silent dedup hit.
+        // `dead_refs`/`live_refs` are frozensets in Python: sorted+deduped.
+        let mut dead_sorted = req.dead_refs.clone();
+        dead_sorted.sort();
+        dead_sorted.dedup();
+        let mut live_sorted = req.live_refs.clone();
+        live_sorted.sort();
+        live_sorted.dedup();
         let fingerprint = sha256_canonical(&Value::Array(vec![
             Value::String(req.commit_id.clone()),
             req.parent_revision.map(Value::from).unwrap_or(Value::Null),
@@ -928,6 +948,18 @@ impl SqliteStore {
                 .unwrap_or(Value::Null),
             Value::Array(
                 req.merged_branches
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+            Value::Array(
+                dead_sorted
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+            Value::Array(
+                live_sorted
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
@@ -1089,6 +1121,17 @@ impl SqliteStore {
                 params![scope.scope_id, r, req.branch, revision],
             )?;
         }
+        // Commit-carried tombstone epochs land in the same mutation
+        // block as the commit they belong to, tagged at this commit's
+        // revision — a failed commit leaves no partial publication
+        // (memory.py `_apply_ref_epochs(scope, revision, ...)`).
+        Self::apply_ref_epochs_tx(
+            &tx,
+            &scope.scope_id,
+            revision,
+            &req.dead_refs,
+            &req.live_refs,
+        )?;
         tx.commit()?;
         Ok(committed)
     }
@@ -1528,6 +1571,122 @@ impl SqliteStore {
             params![ref_id],
         )?;
         Ok(true)
+    }
+
+    // ------------------------------------------------- tombstone epochs
+
+    /// Highest epoch any ref marker currently holds for the scope —
+    /// memory.py's `tombstone_epoch` counter is exactly this maximum
+    /// (every applied epoch that advances it is written to at least one
+    /// ref), floored at 0 for the pre-marker empty case.
+    fn max_ref_epoch(conn: &Connection, scope_id: &str) -> Result<i64, StoreError> {
+        let v: Option<i64> = conn.query_row(
+            "SELECT MAX(epoch) FROM (
+               SELECT dead_epoch AS epoch FROM ref_epochs
+                WHERE scope_id=?1 AND dead_epoch IS NOT NULL
+               UNION ALL
+               SELECT live_epoch FROM ref_epochs
+                WHERE scope_id=?1 AND live_epoch IS NOT NULL
+             )",
+            params![scope_id],
+            |r| r.get(0),
+        )?;
+        Ok(v.unwrap_or(0).max(0))
+    }
+
+    /// Max-ordered scope tombstone epochs shared by `record_dead_refs`,
+    /// commit-carried tombstones (memory.py `_apply_ref_epochs`): dead
+    /// wins ties and any ref present in both sets; each side only moves
+    /// forward, so a stale retry can never overwrite a newer withdrawal
+    /// or reauthorization.
+    fn apply_ref_epochs_tx(
+        tx: &rusqlite::Transaction<'_>,
+        scope_id: &str,
+        epoch: i64,
+        dead_refs: &[String],
+        live_refs: &[String],
+    ) -> Result<(), StoreError> {
+        if dead_refs.is_empty() && live_refs.is_empty() {
+            return Ok(());
+        }
+        let dead_set: BTreeSet<&str> = dead_refs.iter().map(String::as_str).collect();
+        for r in dead_refs {
+            tx.execute(
+                "INSERT INTO ref_epochs(scope_id, ref_id, dead_epoch, live_epoch)
+                 VALUES(?1,?2,?3,NULL)
+                 ON CONFLICT(scope_id, ref_id) DO UPDATE SET dead_epoch=?3
+                 WHERE ?3 >= COALESCE(ref_epochs.dead_epoch, -1)",
+                params![scope_id, r, epoch],
+            )?;
+        }
+        for r in live_refs {
+            if dead_set.contains(r.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO ref_epochs(scope_id, ref_id, dead_epoch, live_epoch)
+                 VALUES(?1,?2,NULL,?3)
+                 ON CONFLICT(scope_id, ref_id) DO UPDATE SET live_epoch=?3
+                 WHERE ?3 >= COALESCE(ref_epochs.live_epoch, -1)",
+                params![scope_id, r, epoch],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record newly dead or explicitly reauthorized payload refs in scope
+    /// (memory.py `record_dead_refs`): `revision` updates use
+    /// `max(existing, revision)` ordering; `None` takes the next scope
+    /// epoch. Ties stay blocked (fail closed).
+    pub fn record_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope_key: &ScopeKey,
+        dead_refs: &[String],
+        live_refs: &[String],
+        revision: Option<i64>,
+    ) -> OpResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("commit"))
+            .map_err(StoreError::Rejected)?;
+        let scope = Self::ensure_scope(&conn, scope_key)?;
+        self.check_auth(auth, &scope, Some("commit"))
+            .map_err(StoreError::Rejected)?;
+        if dead_refs.is_empty() && live_refs.is_empty() {
+            return Ok(true);
+        }
+        let epoch = match revision {
+            Some(r) => r,
+            None => Self::max_ref_epoch(&conn, &scope.scope_id)? + 1,
+        };
+        let tx = conn.unchecked_transaction()?;
+        Self::apply_ref_epochs_tx(&tx, &scope.scope_id, epoch, dead_refs, live_refs)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Payload refs whose latest scope tombstone is not superseded by a
+    /// later trusted reauthorization (memory.py `scope_dead_refs`).
+    pub fn scope_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope_key: &ScopeKey,
+    ) -> OpResult<BTreeSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("restore"))
+            .map_err(StoreError::Rejected)?;
+        let scope = Self::ensure_scope(&conn, scope_key)?;
+        self.check_auth(auth, &scope, Some("restore"))
+            .map_err(StoreError::Rejected)?;
+        let mut stmt = conn.prepare(
+            "SELECT ref_id FROM ref_epochs
+             WHERE scope_id=?1 AND dead_epoch IS NOT NULL
+               AND dead_epoch >= COALESCE(live_epoch, 0)",
+        )?;
+        let rows = stmt
+            .query_map(params![scope.scope_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---------------------------------------------------------- journal
