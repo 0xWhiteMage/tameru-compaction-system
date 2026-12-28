@@ -128,7 +128,8 @@ def _ref_for(s: ContextSession) -> str:
 def test_tool_vocabularies_are_closed() -> None:
     assert TOOL_NAMES == (
         "context.inspect", "context.propose", "context.restore",
-        "context.recall", "context.pin", "context.update_intent")
+        "context.recall", "context.search", "context.pin",
+        "context.update_intent")
     assert set(TOOL_STATUSES) == {"accepted", "rejected", "deferred"}
     assert "pin_request_queued" in TOOL_REASONS
     assert "proposal_deferred" in TOOL_REASONS

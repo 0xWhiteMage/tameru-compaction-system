@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..evidence.recall import MAX_QUERY_CHARS
+from ..evidence.recall import MAX_CONTEXT_LINES, MAX_QUERY_CHARS, MAX_REGEX_CHARS
 from ..foundation.digest import sha256_canonical
 from ..intent.state import STATE_KINDS
 from ..model.authority import Authority
@@ -26,6 +26,7 @@ TOOL_NAMES = (
     "context.propose",
     "context.restore",
     "context.recall",
+    "context.search",
     "context.pin",
     "context.update_intent",
 )
@@ -69,6 +70,10 @@ _ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "context.propose": frozenset({"action"}),
     "context.restore": frozenset({"ref_id", "start", "end"}),
     "context.recall": frozenset({"query", "limit"}),
+    "context.search": frozenset({
+        "ref_id", "pattern", "regex", "case_sensitive",
+        "start_line", "end_line", "context_lines", "limit",
+    }),
     "context.pin": frozenset({"target_id", "reason"}),
     "context.update_intent": frozenset(
         {"op", "target_id", "kind", "content", "evidence_refs"}),
@@ -260,6 +265,8 @@ class ContextToolHandler:
             return self._restore(args, auth_context=auth_context)
         if tool == "context.recall":
             return self._recall(args, auth_context=auth_context)
+        if tool == "context.search":
+            return self._search(args, auth_context=auth_context)
         if tool == "context.pin":
             return self._pin(args)
         return self._update_intent(args, auth_context=auth_context)
@@ -458,6 +465,100 @@ class ContextToolHandler:
                 ],
                 "truncated": outcome.truncated,
                 "unmatched_terms": list(outcome.unmatched_terms),
+            },
+        )
+
+    def _search(
+        self,
+        args: dict[str, Any],
+        *,
+        auth_context: AuthContext | None,
+    ) -> ToolResponse:
+        ref_id = args.get("ref_id")
+        pattern = args.get("pattern")
+        regex = args.get("regex", False)
+        case_sensitive = args.get("case_sensitive", False)
+        start_line = args.get("start_line", 1)
+        end_line = args.get("end_line")
+        context_lines = args.get("context_lines", 0)
+        limit = args.get("limit", 20)
+        if (
+            not isinstance(ref_id, str)
+            or not ref_id
+            or not isinstance(pattern, str)
+            or not pattern
+            or len(pattern) > self._budget.max_payload_chars
+            or len(pattern) > MAX_QUERY_CHARS
+            or not isinstance(regex, bool)
+            or (regex and len(pattern) > MAX_REGEX_CHARS)
+            or not isinstance(case_sensitive, bool)
+            or isinstance(start_line, bool)
+            or not isinstance(start_line, int)
+            or start_line < 1
+            or (
+                end_line is not None
+                and (
+                    isinstance(end_line, bool)
+                    or not isinstance(end_line, int)
+                    or end_line < start_line
+                )
+            )
+            or isinstance(context_lines, bool)
+            or not isinstance(context_lines, int)
+            or not 0 <= context_lines <= MAX_CONTEXT_LINES
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 20
+        ):
+            return self._respond(
+                "rejected", "context.search", "malformed_arguments")
+        if ref_id in self._blocked_refs:
+            return self._respond(
+                "rejected", "context.search", "revoked_or_blocked")
+        try:
+            outcome = self._session.search_original(
+                ref_id,
+                pattern,
+                regex=regex,
+                case_sensitive=case_sensitive,
+                start_line=start_line,
+                end_line=end_line,
+                context_lines=context_lines,
+                limit=limit,
+                max_bytes=self._budget.max_restore_bytes,
+                block_dead=True,
+                auth_context=auth_context,
+            )
+        except ValueError:
+            return self._respond(
+                "rejected", "context.search", "malformed_arguments")
+        if isinstance(outcome, Rejected):
+            reason = (
+                "revoked_or_blocked" if outcome.detail == "revoked_or_blocked"
+                else "unauthorised"
+            )
+            return self._respond("rejected", "context.search", reason)
+        return self._respond(
+            "accepted",
+            "context.search",
+            "ok",
+            data={
+                "ref_id": outcome.ref_id,
+                "total_matches": outcome.total_matches,
+                "line_count": outcome.line_count,
+                "truncated": outcome.truncated,
+                "quarantined_lines": sum(
+                    1 for hit in outcome.hits if hit.line.quarantined),
+                "hits": [
+                    {
+                        "line_number": hit.line_number,
+                        "start": hit.start,
+                        "end": hit.end,
+                        "matched": hit.matched,
+                        "text": hit.line.text,
+                    }
+                    for hit in outcome.hits
+                ],
             },
         )
 

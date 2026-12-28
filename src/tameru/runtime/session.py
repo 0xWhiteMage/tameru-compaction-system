@@ -35,7 +35,7 @@ from ..context_planner.v2.select import (
 )
 from ..core.pipeline import compress_context
 from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
-from ..evidence.recall import SCAN_CAP_BYTES, rank_spans
+from ..evidence.recall import MAX_LIMIT, SCAN_CAP_BYTES, rank_spans, search_lines
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from ..foundation.version import ENGINE_VERSION
@@ -234,6 +234,29 @@ class RecallOutcome:
     # Query terms found in no scanned payload; empty when every scored
     # term matched at least one window that was read.
     unmatched_terms: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One scoped-search line result, re-screened as ``observation`` text."""
+
+    ref_id: str
+    line_number: int
+    start: int
+    end: int
+    matched: bool
+    line: LabelledLine
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    """The read-only result of ``ContextSession.search_original``."""
+
+    ref_id: str
+    hits: tuple[SearchHit, ...]
+    total_matches: int
+    line_count: int
+    truncated: bool
 
 
 # Rejection reasons that are security rejects, never functional degradation.
@@ -1812,6 +1835,79 @@ class ContextSession:
             skipped_refs=skipped_refs,
             truncated=scan_truncated or ranking.truncated or dropped,
             unmatched_terms=ranking.unmatched_terms)
+
+    # -------------------------------------------------------------- export
+
+    def search_original(
+        self,
+        ref_id: str,
+        pattern: str,
+        *,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        start_line: int = 1,
+        end_line: int | None = None,
+        context_lines: int = 0,
+        limit: int = MAX_LIMIT,
+        max_bytes: int = 16_384,
+        block_dead: bool = True,
+        auth_context: AuthContext | None = None,
+    ) -> SearchOutcome | Rejected:
+        """Deterministic scoped search (literal or safe regex) inside one
+        stored original payload. Read-only: gates on ``restore``, blocks
+        dead payload refs by default (including scope-level tombstones),
+        caps reads at ``SCAN_CAP_BYTES`` and re-screens every returned line
+        as ``observation``-sourced."""
+        auth = auth_context if auth_context is not None else self._auth
+        if not auth.permits("restore"):
+            return Rejected("unauthorised", missing_right="restore")
+        if block_dead:
+            dead = self._effective_dead_payload_refs(auth)
+            if isinstance(dead, Rejected):
+                return dead
+            if ref_id in dead:
+                return Rejected("unauthorised", detail="revoked_or_blocked")
+        size_truncated = False
+        data = self._store_call("read_range", auth, ref_id, 0, SCAN_CAP_BYTES)
+        if isinstance(data, Rejected):
+            if data.detail == "bad_range":
+                data = self._store_call("read_range", auth, ref_id)
+            if isinstance(data, Rejected):
+                return data
+        elif len(data) >= SCAN_CAP_BYTES:
+            size_truncated = True
+        found = search_lines(
+            data,
+            pattern,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            start_line=start_line,
+            end_line=end_line,
+            context_lines=context_lines,
+            limit=limit,
+            max_bytes=max_bytes,
+        )
+        hits: list[SearchHit] = []
+        for match in found.matches:
+            raw_line = _stored_payload_text(
+                data[match.start:match.end]).rstrip("\r\n")
+            screened = label_lines([raw_line], source_authority="observation")
+            hits.append(SearchHit(
+                ref_id=ref_id,
+                line_number=match.line_number,
+                start=match.start,
+                end=match.end,
+                matched=match.matched,
+                line=screened[0] if screened else LabelledLine(
+                    text="", source_authority="observation", quarantined=False),
+            ))
+        return SearchOutcome(
+            ref_id=ref_id,
+            hits=tuple(hits),
+            total_matches=found.total_matches,
+            line_count=found.line_count,
+            truncated=size_truncated or found.truncated,
+        )
 
     # -------------------------------------------------------------- export
 
