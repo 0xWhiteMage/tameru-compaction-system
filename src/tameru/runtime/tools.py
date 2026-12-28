@@ -365,11 +365,23 @@ class ContextToolHandler:
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
         # Dead payloads stay unrestorable through the model-facing door:
-        # the session's shared exclusion set covers refs tied by digest
-        # to a dead record version (retracted/replaced instructions) and
-        # refs cited as evidence only by dead current records. The
-        # host-level ``ContextSession.restore`` stays exact.
-        if ref_id in self._session._dead_payload_refs():
+        # the session's local dead refs unioned with scope-level tombstones
+        # cover refs tied by digest to a dead record version (retracted or
+        # replaced instructions) and refs cited only by dead current records,
+        # even from a sibling session in the same scope. The host-level
+        # ``ContextSession.restore`` stays exact.
+        effective_auth = (
+            auth_context if auth_context is not None else self._session._auth)
+        if not effective_auth.permits("restore"):
+            return self._respond(
+                "rejected", "context.restore", "unauthorised")
+        dead_refs = self._session._effective_dead_payload_refs(effective_auth)
+        if isinstance(dead_refs, Rejected):
+            reason = (
+                "unauthorised" if dead_refs.reason == "unauthorised"
+                else "storage_unavailable")
+            return self._respond("rejected", "context.restore", reason)
+        if ref_id in dead_refs:
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
         result = self._session.restore(

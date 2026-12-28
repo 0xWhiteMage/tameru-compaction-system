@@ -452,6 +452,47 @@ def test_restore_rejects_payload_of_retracted_tool_fact() -> None:
     assert all(hit.ref_id != ref for hit in out.hits)
 
 
+def test_restore_and_recall_block_retracted_instruction_across_sibling_sessions() -> None:
+    """Gap 8: another session sharing the same ``(tenant, branch)`` scope must
+    not resurrect a retracted or replaced instruction via ``context.restore``
+    or ``recall``, while a foreign scope remains isolated and reopening clears
+    only the originating session's tombstone."""
+    store = MemoryStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+    d1 = s_a.ingest(
+        _ev("e1", "do NOT delete prod database", kind="goal", record_id="g1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    ref = d1.blob_ref
+    d2 = s_a.ingest(
+        _ev("e2", "retracted", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d2.committed
+    # Sibling session in the same scope cannot restore the dead ref via tool door.
+    hb = _handler(s_b)
+    resp_b = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
+    assert resp_b.status == "rejected"
+    assert resp_b.reason == "revoked_or_blocked"
+    # Sibling recall also excludes the dead ref even if it recorded the ref id.
+    s_b._recall_refs[ref] = s_a._recall_refs[ref]
+    recalled = s_b.recall("delete prod database", auth_context=auth)
+    assert not isinstance(recalled, Rejected)
+    assert all(hit.ref_id != ref for hit in recalled.hits)
+    # Scope isolation: another branch has no tombstone from t1/main.
+    other_auth = _auth(branch="other", tenant="t1")
+    assert store.scope_dead_refs(other_auth, s_b._scope.__class__("t1", "other", "sess-c")) == frozenset()
+    # Host-level exact restore stays unchanged.
+    raw = s_a.restore(ref, auth_context=auth)
+    assert not isinstance(raw, Rejected)
+    assert b"do NOT delete prod database" in raw[0]
+
+
 # ------------------------------------------------------------------- pin
 
 

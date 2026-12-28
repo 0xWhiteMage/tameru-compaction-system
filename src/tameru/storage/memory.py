@@ -204,6 +204,11 @@ class _ScopeState:
         default_factory=dict)
     lease: _LeaseRec | None = None
     lease_epoch_counter: int = 0
+    # Per-session dead payload refs (retracted/superseded instructions) for
+    # scope-wide model-facing restore/recall blocking. Keyed by session id so
+    # reopening a record clears only that session's entry.
+    dead_refs_by_session: dict[str, frozenset[str]] = field(
+        default_factory=dict)
 
 
 class MemoryStore:
@@ -246,6 +251,50 @@ class MemoryStore:
         self._min_auth_epoch[scope_id] = max(
             min_epoch, self._min_auth_epoch.get(scope_id, 0)
         )
+
+    def record_dead_refs(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+        dead_refs: frozenset[str],
+    ) -> bool | Rejected:
+        """Publish this session's dead payload refs into the shared scope."""
+        err = self._check_caller(auth_context)
+        if err is not None:
+            return err
+        sid = _scope_id(scope)
+        err = self._check_auth(
+            auth_context, sid, scope.tenant, scope.branch, "commit")
+        if err is not None:
+            return err
+        st = self._scope_state(scope)
+        if dead_refs:
+            st.dead_refs_by_session[scope.session] = frozenset(dead_refs)
+        else:
+            st.dead_refs_by_session.pop(scope.session, None)
+        return True
+
+    def scope_dead_refs(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+    ) -> frozenset[str] | Rejected:
+        """Union of dead payload refs published by sessions in this scope."""
+        err = self._check_caller(auth_context)
+        if err is not None:
+            return err
+        sid = _scope_id(scope)
+        err = self._check_auth(
+            auth_context, sid, scope.tenant, scope.branch, "restore")
+        if err is not None:
+            return err
+        st = self._scopes.get(sid)
+        if st is None or not st.dead_refs_by_session:
+            return frozenset()
+        out: set[str] = set()
+        for refs in st.dead_refs_by_session.values():
+            out.update(refs)
+        return frozenset(out)
 
     # ----------------------------------------------------------- internals
 

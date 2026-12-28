@@ -405,6 +405,7 @@ class ContextSession:
         # Imported refs stay OUT of ``_blob_refs`` so evidence validity
         # never launders import authority into trusted citations.
         self._recall_refs: dict[str, str] = {}
+        self._published_dead_refs = False
         self._consolidated_revision = 0
         self._commit_revision: int | None = None
         self._prepared_fingerprint: tuple[object, ...] | None = None
@@ -1079,6 +1080,7 @@ class ContextSession:
         # a USER/USER_PIN re-authorization clears a quarantined import pin
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
+        self._publish_dead_payload_refs(auth)
 
         rendered = self._render_current()
         receipt = self._mint_receipt(
@@ -1699,6 +1701,35 @@ class ContextSession:
                 out.add(ref_id)
         return frozenset(out)
 
+    def _publish_dead_payload_refs(self, auth: AuthContext) -> None:
+        """Mirror session dead payload refs to scope-level tombstones when the
+        backing store supports them (prevents sibling sessions in the same
+        scope from restoring or recalling withdrawn instructions)."""
+        if not hasattr(self._storage, "record_dead_refs"):
+            return
+        local_dead = self._dead_payload_refs()
+        if not local_dead and not self._published_dead_refs:
+            return
+        res = self._store_call(
+            "record_dead_refs", auth, self._scope, local_dead)
+        if not isinstance(res, Rejected):
+            self._published_dead_refs = bool(local_dead)
+
+    def _effective_dead_payload_refs(
+        self, auth: AuthContext
+    ) -> frozenset[str] | Rejected:
+        """Local dead payload refs unioned with scope-level tombstones.
+
+        Fails closed (returns ``Rejected``) if the store rejects or faults
+        while reading scope tombstones."""
+        local_dead = self._dead_payload_refs()
+        if not hasattr(self._storage, "scope_dead_refs"):
+            return local_dead
+        scope_dead = self._store_call("scope_dead_refs", auth, self._scope)
+        if isinstance(scope_dead, Rejected):
+            return scope_dead
+        return local_dead | scope_dead
+
     def recall(
         self,
         query: str,
@@ -1720,7 +1751,9 @@ class ContextSession:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
                 or max_bytes < 1:
             raise ValueError("max_bytes must be a positive int")
-        dead = self._dead_payload_refs()
+        dead = self._effective_dead_payload_refs(auth)
+        if isinstance(dead, Rejected):
+            return dead
         docs: list[tuple[str, bytes]] = []
         scanned_refs = 0
         skipped_refs = 0
@@ -2151,6 +2184,7 @@ class ContextSession:
         for rec in imported:
             for ref_id in refs_by_digest.get(rec.payload_digest, ()):
                 self._recall_refs.setdefault(ref_id, rec.payload_digest)
+        self._publish_dead_payload_refs(auth)
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
             # the record keeps its downgraded authority and the text
