@@ -818,6 +818,34 @@ def test_inline_marker_inside_counted_group_does_not_hide_oversized_row():
     assert result.compressed_text == text
 
 
+def test_diagnostic_banners_interrupt_counted_group_ownership():
+    # A foreign banner that also reads as a diagnostic is ambiguous and is
+    # kept by artifact cleanup. Ownership must not count rows across it: if it
+    # does, accurate headings stop counting as noise, the recursion screen
+    # misses a re-fed extract, and generic selection drops most file evidence.
+    banner = "⟪ERROR-COMPACTION: database failure⟫"
+    rows = []
+    for index in range(10):
+        rows.append(f"src/f{index}.py  (2 matches)")
+        rows.append(
+            f"  L{index * 2 + 1}: needle hit row {index} "
+            + "retained evidence text " * 15
+        )
+        rows.append(banner)
+        rows.append(
+            f"  L{index * 2 + 2}: needle second row {index} "
+            + "retained evidence text " * 15
+        )
+        rows.append("[…]")
+    text = "\n".join(rows)
+
+    result = compress_context(text, "needle", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.policy_name == "local-noop-recursion"
+    assert result.compressed_text == text
+
+
 def test_recompressed_counted_groups_with_omissions_do_not_drop_rows():
     # A compressed grep extract's declared counts include matches now hidden
     # behind omission markers, so those headings are not proven ownership of

@@ -576,7 +576,11 @@ def _owned_grep_group_headings(text: str, res: tuple = _ARTIFACT_NOISE_RES) -> s
             if row is None and malformed is None:
                 if _GREP_GROUP_HEADER_RE.match(following) is not None:
                     break
-                if not any(rx.search(following) for rx in res):
+                matched = [rx for rx in res if rx.search(following)]
+                if not matched or (
+                    all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                    and _is_error_line(following)
+                ):
                     break
                 following_index += 1
                 continue
