@@ -644,9 +644,9 @@ impl SqliteStore {
             )?;
             let epoch = match revision {
                 Some(rev) => rev,
-                None => current_epoch
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError::Rejected(Rejected::detail("malformed", "epoch_overflow")))?,
+                None => current_epoch.checked_add(1).ok_or_else(|| {
+                    StoreError::Rejected(Rejected::detail("malformed", "epoch_overflow"))
+                })?,
             };
             let next_epoch = current_epoch.max(epoch);
             conn.execute(
@@ -3065,10 +3065,8 @@ mod tests {
 
     #[test]
     fn scope_tombstones_survive_restart_order_revisions_and_isolate_scopes() {
-        let path = std::env::temp_dir().join(format!(
-            "tameru-scope-tombstones-{}.db",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tameru-scope-tombstones-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let a = auth(&["commit", "restore"]);
         let s_a = ScopeKey {
@@ -3083,7 +3081,10 @@ mod tests {
         };
         let other_auth = AuthContext {
             principal: "p1".into(),
-            rights: ["commit", "restore"].iter().map(|s| s.to_string()).collect(),
+            rights: ["commit", "restore"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             branch: "other".into(),
             epoch: 1,
             tenant: Some("t1".into()),
@@ -3093,25 +3094,46 @@ mod tests {
             branch: "other".into(),
             session: "sess-c".into(),
         };
-        let bset = |items: &[&str]| -> BTreeSet<String> {
-            items.iter().map(|s| s.to_string()).collect()
-        };
+        let bset =
+            |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| s.to_string()).collect() };
 
         let store = SqliteStore::open(&path).unwrap();
         // Unauthorized caller cannot read or allocate scope tombstones.
         let no_restore = auth(&["commit"]);
         assert!(store.scope_dead_refs(&no_restore, &s_a).is_err());
-        assert!(store.record_dead_refs(&auth(&["restore"]), &s_a, &bset(&["r"]), &bset(&[]), Some(1)).is_err());
+        assert!(store
+            .record_dead_refs(
+                &auth(&["restore"]),
+                &s_a,
+                &bset(&["r"]),
+                &bset(&[]),
+                Some(1)
+            )
+            .is_err());
         // Negative revision rejected.
-        assert!(store.record_dead_refs(&a, &s_a, &bset(&["r"]), &bset(&[]), Some(-1)).is_err());
+        assert!(store
+            .record_dead_refs(&a, &s_a, &bset(&["r"]), &bset(&[]), Some(-1))
+            .is_err());
 
         // Withdrawal, equal-revision tie (stays blocked), higher reauth, stale retry, unversioned, both-lists.
-        store.record_dead_refs(&a, &s_a, &bset(&["dead", "tie"]), &bset(&[]), Some(5)).unwrap();
-        store.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["tie"]), Some(5)).unwrap();
-        store.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["dead"]), Some(6)).unwrap();
-        store.record_dead_refs(&a, &s_a, &bset(&["dead"]), &bset(&[]), Some(4)).unwrap();
-        store.record_dead_refs(&a, &s_a, &bset(&["auto"]), &bset(&[]), None).unwrap();
-        store.record_dead_refs(&a, &s_a, &bset(&["both"]), &bset(&["both"]), Some(8)).unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead", "tie"]), &bset(&[]), Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["tie"]), Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["dead"]), Some(6))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead"]), &bset(&[]), Some(4))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["auto"]), &bset(&[]), None)
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["both"]), &bset(&["both"]), Some(8))
+            .unwrap();
 
         let restarted = store.restart().unwrap();
         drop(store);
@@ -3119,10 +3141,15 @@ mod tests {
             restarted.scope_dead_refs(&a, &s_b).unwrap(),
             bset(&["auto", "both", "tie"])
         );
-        assert!(restarted.scope_dead_refs(&other_auth, &other_scope).unwrap().is_empty());
+        assert!(restarted
+            .scope_dead_refs(&other_auth, &other_scope)
+            .unwrap()
+            .is_empty());
 
         // Unversioned reauthorization after restart advances above epoch 8 and clears "auto".
-        restarted.record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["auto"]), None).unwrap();
+        restarted
+            .record_dead_refs(&a, &s_a, &bset(&[]), &bset(&["auto"]), None)
+            .unwrap();
         assert_eq!(
             restarted.scope_dead_refs(&a, &s_b).unwrap(),
             bset(&["both", "tie"])
@@ -3159,7 +3186,9 @@ mod tests {
         let a = auth(&["commit", "restore"]);
         let s = scope();
         let dead: BTreeSet<String> = ["ref-1".to_string()].into_iter().collect();
-        store.record_dead_refs(&a, &s, &dead, &BTreeSet::new(), None).unwrap();
+        store
+            .record_dead_refs(&a, &s, &dead, &BTreeSet::new(), None)
+            .unwrap();
         assert_eq!(store.scope_dead_refs(&a, &s).unwrap(), dead);
         drop(store);
         let _ = std::fs::remove_file(&path);
