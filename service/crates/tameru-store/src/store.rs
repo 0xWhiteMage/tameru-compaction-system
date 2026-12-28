@@ -1649,12 +1649,12 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap();
         self.check_auth_key(auth, scope_key, Some("commit"))
             .map_err(StoreError::Rejected)?;
-        let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, Some("commit"))
-            .map_err(StoreError::Rejected)?;
         if dead_refs.is_empty() && live_refs.is_empty() {
             return Ok(true);
         }
+        let scope = Self::ensure_scope(&conn, scope_key)?;
+        self.check_auth(auth, &scope, Some("commit"))
+            .map_err(StoreError::Rejected)?;
         let epoch = match revision {
             Some(r) => r,
             None => Self::max_ref_epoch(&conn, &scope.scope_id)? + 1,
@@ -1675,16 +1675,16 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap();
         self.check_auth_key(auth, scope_key, Some("restore"))
             .map_err(StoreError::Rejected)?;
-        let scope = Self::ensure_scope(&conn, scope_key)?;
-        self.check_auth(auth, &scope, Some("restore"))
-            .map_err(StoreError::Rejected)?;
+        // Read-only probe like `scope_exists`: never allocates a scopes
+        // row for a scope that has no markers (memory.py `_scopes.get`).
+        let scope_id = scope_key.scope_id();
         let mut stmt = conn.prepare(
             "SELECT ref_id FROM ref_epochs
              WHERE scope_id=?1 AND dead_epoch IS NOT NULL
                AND dead_epoch >= COALESCE(live_epoch, 0)",
         )?;
         let rows = stmt
-            .query_map(params![scope.scope_id], |r| r.get::<_, String>(0))?
+            .query_map(params![scope_id], |r| r.get::<_, String>(0))?
             .collect::<Result<BTreeSet<_>, _>>()?;
         Ok(rows)
     }
@@ -3083,6 +3083,116 @@ mod tests {
             );
         }
         drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Scope tombstone epochs (memory.py `record_dead_refs`/`scope_dead_refs`
+    /// and commit-carried `dead_refs`/`live_refs`): one max-ordered,
+    /// dead-wins-tie namespace per scope, durable across `restart`,
+    /// isolated between scopes, gated by auth before any allocation.
+    #[test]
+    fn tombstone_epochs_order_restart_and_isolate() {
+        let path =
+            std::env::temp_dir().join(format!("tameru-tombstone-epochs-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let a = auth(&["commit", "restore"]);
+        let s_a = scope();
+        // scope_id covers (tenant, branch) only — a sibling session in
+        // the same scope shares the markers; a different branch is a
+        // different scope entirely.
+        let s_b = ScopeKey {
+            session: "s2".to_string(),
+            ..scope()
+        };
+        let other_auth = AuthContext {
+            branch: "other".to_string(),
+            ..auth(&["commit", "restore"])
+        };
+        let other = ScopeKey {
+            branch: "other".to_string(),
+            session: "s3".to_string(),
+            ..scope()
+        };
+        let bset =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        let dead_set =
+            |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| s.to_string()).collect() };
+
+        let store = SqliteStore::open(&path).unwrap();
+        // Auth gates run before any scope allocation (BUG-035 convention).
+        assert!(store.scope_dead_refs(&auth(&["commit"]), &s_a).is_err());
+        assert!(store
+            .record_dead_refs(&auth(&["restore"]), &s_a, &bset(&["r"]), &[], None)
+            .is_err());
+        assert!(!store.scope_exists(&s_a).unwrap());
+        // An empty call is a no-op that allocates nothing.
+        assert!(store
+            .record_dead_refs(&other_auth, &other, &[], &[], None)
+            .unwrap());
+        assert!(!store.scope_exists(&other).unwrap());
+
+        // Withdrawal; equal-revision reauth stays dead; newer reauth wins;
+        // stale retry cannot move an epoch back; unversioned call advances.
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead", "tie"]), &[], Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &[], &bset(&["tie"]), Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &[], &bset(&["dead"]), Some(6))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead"]), &[], Some(4))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["auto"]), &[], None)
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["both"]), &bset(&["both"]), Some(8))
+            .unwrap();
+        // A sibling session in the same (tenant, branch) scope sees them.
+        assert_eq!(
+            store.scope_dead_refs(&a, &s_b).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        // Scope isolation: the other branch sees none of them.
+        assert!(store
+            .scope_dead_refs(&other_auth, &other)
+            .unwrap()
+            .is_empty());
+        store
+            .record_dead_refs(&other_auth, &other, &bset(&["x"]), &[], Some(9))
+            .unwrap();
+        assert_eq!(
+            store.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+
+        let restarted = store.restart().unwrap();
+        drop(store);
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_b).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        assert_eq!(
+            restarted.scope_dead_refs(&other_auth, &other).unwrap(),
+            dead_set(&["x"])
+        );
+
+        // Unversioned reauth after restart advances past epoch 8.
+        restarted
+            .record_dead_refs(&a, &s_a, &[], &bset(&["auto"]), None)
+            .unwrap();
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["both", "tie"])
+        );
+        drop(restarted);
         let _ = std::fs::remove_file(&path);
     }
 }

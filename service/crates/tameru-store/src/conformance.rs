@@ -264,17 +264,18 @@ fn bytes_of(v: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
-fn commit_request(d: &Value) -> Result<StoreCommitRequest, String> {
+fn commit_request(d: &Value) -> Result<StoreCommitRequest, StoreError> {
     let cp_d = {
         let mut m = d["checkpoint"]
             .as_object()
             .cloned()
-            .ok_or("bad checkpoint")?;
+            .ok_or_else(|| StoreError::Io("bad checkpoint".into()))?;
         m.entry("schema".to_string())
             .or_insert(Value::String("tameru.checkpoint/1".into()));
         Value::Object(m)
     };
-    let checkpoint = Checkpoint::from_dict(&cp_d).map_err(|e| format!("checkpoint: {e}"))?;
+    let checkpoint =
+        Checkpoint::from_dict(&cp_d).map_err(|e| StoreError::Io(format!("checkpoint: {e}")))?;
     let payload = d
         .get("payload_digest_override")
         .and_then(|x| x.as_str())
@@ -317,8 +318,8 @@ fn commit_request(d: &Value) -> Result<StoreCommitRequest, String> {
                     .collect()
             })
             .unwrap_or_default(),
-        dead_refs: str_vec(d.get("dead_refs")),
-        live_refs: str_vec(d.get("live_refs")),
+        dead_refs: tombstone_vec(d.get("dead_refs"))?,
+        live_refs: tombstone_vec(d.get("live_refs"))?,
     })
 }
 
@@ -330,6 +331,30 @@ fn str_vec(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn bad_tombstone_refs() -> StoreError {
+    StoreError::Rejected(Rejected::detail("malformed", "bad_tombstone_refs"))
+}
+
+/// Commit-carried tombstone fields are validated by the store as
+/// non-empty strings (memory.py `bad_tombstone_refs`): a non-array field
+/// or a non-string element is the same malformed rejection, never a
+/// silently dropped marker.
+fn tombstone_vec(v: Option<&Value>) -> Result<Vec<String>, StoreError> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(bad_tombstone_refs());
+    };
+    arr.iter()
+        .map(|x| {
+            x.as_str()
+                .map(str::to_string)
+                .ok_or_else(bad_tombstone_refs)
+        })
+        .collect()
 }
 
 /// Save an outcome as a JSON Value for `$name`/`$name.field` refs.
@@ -754,7 +779,7 @@ fn run_step(ctx: &mut Ctx, step: &Value) -> Result<(), String> {
                 )
                 .map(Outcome::Bytes),
             "commit" => {
-                let req = commit_request(&resolved["request"]).map_err(StoreError::Io)?;
+                let req = commit_request(&resolved["request"])?;
                 ctx.store.commit(&auth, &req).map(Outcome::Committed)
             }
             "record_dead_refs" => ctx
