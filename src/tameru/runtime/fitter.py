@@ -41,6 +41,8 @@ class FitPolicy:
     calm: int = 12               # answers without regret that forgive one strike
     density_weighted: bool = False  # opt-in: shed repetitive results first and scale per-result budgets by density
     telegraphic_headers: bool = False  # opt-in: compact [tameru:level what NL Mc recall/restore ref] headers (~43-45% fewer tokens)
+    admit_ratio: float | None = None    # opt-in (0, 1): compress incoming results once at admission before appending
+    admit_max_chars: int | None = None  # opt-in: brief incoming results still longer than this cap at admission
 
     def __post_init__(self) -> None:
         if not 0.0 < self.target < self.activation < self.urgent <= 1.0:
@@ -49,6 +51,16 @@ class FitPolicy:
             raise ValueError("quiet, calm and min_chars must be positive")
         if not (0.0 <= self.payback and 0.0 <= self.regrowth <= 1.0 and 0.0 <= self.min_saving < 1.0):
             raise ValueError("payback, regrowth and min_saving are out of range")
+        if self.admit_ratio is not None and (
+            isinstance(self.admit_ratio, bool) or not (0.0 < self.admit_ratio < 1.0)
+        ):
+            raise ValueError("admit_ratio must be in (0, 1)")
+        if self.admit_max_chars is not None and (
+            isinstance(self.admit_max_chars, bool)
+            or not isinstance(self.admit_max_chars, int)
+            or self.admit_max_chars < 1
+        ):
+            raise ValueError("admit_max_chars must be a positive int")
 
 
 @dataclass(frozen=True)
@@ -171,6 +183,59 @@ class FitSession:
         if estimated > 0 and actual > 0:
             self._scale = min(4.0, max(0.5, actual / estimated))
 
+    def admit(self, row: ToolResult) -> Shown | None:
+        """Opt-in admission-time reduction: shrink a new result once before appending.
+
+        Avoids rewriting an already-cached prefix while keeping the original
+        ``row.text`` authoritative if later overflow triggers :meth:`fit`.
+        Returns ``None`` when disabled, below ``min_chars``, fail-open, or when
+        the reduction fails to preserve errors or clear ``min_saving``.
+        """
+        if self.policy.admit_ratio is None and self.policy.admit_max_chars is None:
+            return None
+        if row.key in self.shown:
+            return self.shown[row.key]
+        if len(row.text) < self.policy.min_chars:
+            return None
+        orig_tokens = self._sizes.get(row.key)
+        if orig_tokens is None:
+            orig_tokens = self._count(row.text)
+        errors = error_fingerprints(row.text, status_rows=False)
+        body: str | None = None
+        level: Level = "extract"
+        if self.policy.admit_ratio is not None:
+            res = compress_context(
+                row.text,
+                row.query,
+                mode="fixed",
+                budget_ratio=self.policy.admit_ratio,
+                ccr=False,
+                citations=False,
+                anchor_errors=True,
+            )
+            if not res.fail_open and errors.keys() <= surviving_fingerprints(res.compressed_text).keys():
+                body = res.compressed_text
+        if self.policy.admit_max_chars is not None:
+            cur_len = len(body) if body is not None else len(row.text)
+            if cur_len > self.policy.admit_max_chars:
+                brief = brief_context(row.text, budget_chars=self.policy.admit_max_chars, query=row.query)
+                if (
+                    len(brief) < cur_len
+                    and errors.keys() <= surviving_fingerprints(brief).keys()
+                ):
+                    body = brief
+                    level = "brief"
+        if body is None:
+            return None
+        text = self._head(row, level) + body
+        made = Shown(level, text, self._count(text))
+        if made.tokens > orig_tokens * (1 - self.policy.min_saving):
+            return None
+        self._sizes[row.key] = orig_tokens
+        self.shown[row.key] = made
+        self._tried[(row.key, level)] = made
+        return made
+
     # -- the pass -----------------------------------------------------------------------------------------------
 
     def fit(self, parts: Sequence[Part], window: int, *, cold: bool = False) -> Fit:
@@ -210,6 +275,8 @@ class FitSession:
                     if worth:
                         break
                 replaced = bool(row.call) and newest[row.call] != row.key
+                if not replaced and row.key in view and LEVELS.index(level) <= LEVELS.index(view[row.key].level):
+                    continue
                 if not replaced and not ignore_strikes and LEVELS.index(level) >= len(LEVELS) - self._strikes.get(row.tool, 0):
                     continue
                 made = self._show(row, "pointer" if replaced else level)
