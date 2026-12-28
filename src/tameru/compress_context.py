@@ -6664,14 +6664,6 @@ def preprocess_flat_records(text: str, query: str) -> str:
     return "\n".join(kept)
 
 
-# Conservative scan gate: raw digits or consecutive JSON ``\uXXXX`` escapes.
-# The escaped form is checked only when a literal escape introducer is present.
-# An encoded ANSI introducer also activates the scan because a color sequence
-# can split a serialized digit run before JSON decoding rejoins the payload.
-# False positives cost a bounded malformed-row scan, while false negatives can
-# hide an encoded numeric row inside a tool envelope.
-_OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
-_OVERLONG_ESCAPED_DECIMAL_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\d){19}")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x18\x1a]*(?:\x07|\x1b\\|[\x18\x1a])"
 )
@@ -15732,24 +15724,24 @@ def _compress_context_impl(
             if "\x1b" in malformed_source
             else malformed_source
         )
-        encoded_ansi = "\\u001b" in ansi_source or "\\u001B" in ansi_source
-        if (
-            not encoded_ansi
-            and _OVERLONG_DECIMAL_RE.search(ansi_source) is None
-            and (
-                "\\u" not in ansi_source
-                or _OVERLONG_ESCAPED_DECIMAL_RE.search(ansi_source) is None
-            )
-        ):
-            continue
         # A scan of only the raw input is not the scan format detection makes:
         # adapters see ANSI-free text, with sparse artifact-marker lines
         # removed, and a JSON envelope recovered from either view is decoded
         # before those same two cleanups run inside it. Check those bounded
         # views while the caller original remains the text any fail-open
         # result returns.
+        def clean_numeric_artifacts(view: str) -> str:
+            # The token/shape test only avoids rebuilding an identical view;
+            # every distinct bounded view is still scanned below.
+            if noise_res and (
+                any(tok in view for tok in noise_tokens)
+                or _ARTIFACT_SHAPE_RE.search(view) is not None
+            ):
+                return _strip_artifact_noise(view, noise_res)
+            return view
+
         numeric_sources = [ansi_source]
-        cleaned_numeric_view = _strip_artifact_noise(ansi_source, noise_res)
+        cleaned_numeric_view = clean_numeric_artifacts(ansi_source)
         if cleaned_numeric_view != ansi_source:
             numeric_sources.append(cleaned_numeric_view)
         numeric_views = []
@@ -15764,7 +15756,7 @@ def _compress_context_impl(
                 else numeric_payload.inner
             )
             numeric_views.append(payload_view)
-            cleaned_payload_view = _strip_artifact_noise(payload_view, noise_res)
+            cleaned_payload_view = clean_numeric_artifacts(payload_view)
             if cleaned_payload_view != payload_view:
                 numeric_views.append(cleaned_payload_view)
         for numeric_view in numeric_views:
