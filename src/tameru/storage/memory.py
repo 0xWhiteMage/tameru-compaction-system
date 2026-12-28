@@ -280,11 +280,14 @@ class MemoryStore:
             return True
         st = self._scope_state(scope)
         if revision is None:
-            st.tombstone_epoch += 1
-            epoch = st.tombstone_epoch
+            epoch = st.tombstone_epoch + 1
         else:
             epoch = revision
-            st.tombstone_epoch = max(st.tombstone_epoch, epoch)
+        self._durable_write(
+            "scope_tombstone",
+            _scope_tombstone_frame(sid, epoch, dead_refs, live_refs),
+        )
+        st.tombstone_epoch = max(st.tombstone_epoch, epoch)
         for ref_id in dead_refs:
             if epoch >= st.dead_ref_epoch.get(ref_id, -1):
                 st.dead_ref_epoch[ref_id] = epoch
@@ -1378,6 +1381,20 @@ def _blob_frame(rec: _BlobRec) -> bytes:
 def _tombstone_frame(ref_id: str) -> bytes:
     return json.dumps({"ref_id": ref_id},
                       sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _scope_tombstone_frame(
+    scope_id: str,
+    epoch: int,
+    dead_refs: frozenset[str],
+    live_refs: frozenset[str],
+) -> bytes:
+    return json.dumps({
+        "scope_id": scope_id,
+        "epoch": epoch,
+        "dead_refs": sorted(dead_refs),
+        "live_refs": sorted(live_refs),
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _gc_frame(ref_ids: list[str]) -> bytes:

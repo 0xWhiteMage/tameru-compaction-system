@@ -1551,6 +1551,54 @@ def test_durable_replay_preserves_tombstone() -> None:
     assert res.detail == "tombstoned"
 
 
+def test_durable_replay_preserves_scope_tombstone_epochs_and_isolation() -> None:
+    """Gap 8: scope dead-ref tombstones survive restart/recover, respect
+    revision ordering (ties stay blocked), ignore torn trailing frames, and
+    stay isolated per scope."""
+    store = SimulatedDurableStore()
+    auth = _auth(branch="main", tenant="t1")
+    scope_a = ScopeKey(tenant="t1", branch="main", session="sess-a")
+    scope_b = ScopeKey(tenant="t1", branch="main", session="sess-b")
+    other_auth = _auth(branch="other", tenant="t1")
+    other_scope = ScopeKey(tenant="t1", branch="other", session="sess-c")
+
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset({"ref-dead", "ref-tie"}), revision=5
+    ) is True
+    # Equal-revision reauthorization stays blocked (fail closed).
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset(), live_refs=frozenset({"ref-tie"}), revision=5
+    ) is True
+    # Higher-revision trusted reauthorization supersedes ref-dead.
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset(), live_refs=frozenset({"ref-dead"}), revision=6
+    ) is True
+    # Stale retry cannot re-block ref-dead.
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset({"ref-dead"}), revision=4
+    ) is True
+    # Unversioned withdrawal picks an epoch strictly above 6.
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset({"ref-auto"})
+    ) is True
+    # Both-list frame stays fail-closed on ref-both.
+    assert store.record_dead_refs(
+        auth, scope_a, frozenset({"ref-both"}), live_refs=frozenset({"ref-both"}), revision=8
+    ) is True
+    # Append a torn trailing frame after valid WAL entries.
+    torn_wal = bytearray(store._wal) + b"TMR1T\x00\x00\x00\x20partial"  # type: ignore[attr-defined]
+
+    for recovered in (store.restart(), SimulatedDurableStore.recover(torn_wal)):
+        dead = recovered.scope_dead_refs(auth, scope_b)
+        assert dead == frozenset({"ref-tie", "ref-auto", "ref-both"})
+        assert recovered.scope_dead_refs(other_auth, other_scope) == frozenset()
+        # Next unversioned reauthorization after restart clears ref-auto cleanly.
+        assert recovered.record_dead_refs(
+            auth, scope_a, frozenset(), live_refs=frozenset({"ref-auto"})
+        ) is True
+        assert recovered.scope_dead_refs(auth, scope_b) == frozenset({"ref-tie", "ref-both"})
+
+
 def test_rejected_lossy_step_is_storage_neutral() -> None:
     """A lossy step rejected on budget must not leave a hard-pinned blob or
     consume quota — the pinned write happens only after acceptance. The

@@ -37,7 +37,7 @@ _FRAME_OVERHEAD = 4 + 1 + 4 + 32
 
 _KIND_CODES = {
     "journal": "J", "commit": "C", "blob": "B", "tombstone": "D",
-    "gc": "G", "compact": "M", "retention": "R",
+    "scope_tombstone": "T", "gc": "G", "compact": "M", "retention": "R",
 }
 _KIND_NAMES = {v: k for k, v in _KIND_CODES.items()}
 
@@ -144,6 +144,8 @@ class SimulatedDurableStore(MemoryStore):
                 new = clone._scope_state_for_id(sid, old.tenant, old.branch)
             new.lease_epoch_counter = max(
                 new.lease_epoch_counter, old.lease_epoch_counter)
+            new.tombstone_epoch = max(
+                new.tombstone_epoch, old.tombstone_epoch)
         return clone
 
     @classmethod
@@ -200,6 +202,22 @@ class SimulatedDurableStore(MemoryStore):
             blob = self._blobs.get(doc["ref_id"])
             if blob is not None:
                 blob.tombstoned = True
+        elif kind == "scope_tombstone":
+            tenant, branch = _scope_id_parts(doc["scope_id"])
+            scope = self._scope_state_for_id(doc["scope_id"], tenant, branch)
+            epoch = int(doc["epoch"])
+            scope.tombstone_epoch = max(scope.tombstone_epoch, epoch)
+            dead_list = doc.get("dead_refs") or ()
+            dead_set = set(dead_list)
+            for ref_id in dead_list:
+                if epoch >= scope.dead_ref_epoch.get(ref_id, -1):
+                    scope.dead_ref_epoch[ref_id] = epoch
+            for ref_id in doc.get("live_refs") or ():
+                if (
+                    ref_id not in dead_set
+                    and epoch >= scope.live_ref_epoch.get(ref_id, -1)
+                ):
+                    scope.live_ref_epoch[ref_id] = epoch
         elif kind == "gc":
             for ref in doc["ref_ids"]:
                 self._blobs.pop(ref, None)
