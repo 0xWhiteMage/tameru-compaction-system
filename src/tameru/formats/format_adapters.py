@@ -1034,12 +1034,21 @@ def _adapt_yaml(
     is_content = set(content)
     next_le = [n] * n
     stack: list[int] = []
+    stack_indents: list[int] = []
     for index in reversed(nonblank):
-        while stack and indents[stack[-1]] > indents[index]:
-            stack.pop()
-        next_le[index] = stack[-1] if stack else n
+        ind = indents[index]
         if index in is_content:
+            while stack_indents and stack_indents[-1] > ind:
+                stack_indents.pop()
+                stack.pop()
+            next_le[index] = stack[-1] if stack else n
             stack.append(index)
+            stack_indents.append(ind)
+        else:
+            # Comments never mutate the boundary stack so a dedented comment
+            # between deeper siblings cannot swallow the next sibling.
+            pos = bisect.bisect_right(stack_indents, ind) - 1
+            next_le[index] = stack[pos] if pos >= 0 else n
 
     selected: set[int] = set()
     spans: list[tuple[int, int]] = []

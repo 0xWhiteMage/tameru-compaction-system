@@ -160,6 +160,25 @@ def test_root_comment_inside_yaml_mapping_does_not_truncate_match():
     assert "# Endpoints" in res.compressed_text
 
 
+def test_root_comment_between_yaml_siblings_does_not_pull_in_unrelated_sibling():
+    doc = (
+        "# Configuration\n"
+        "network:\n"
+        "  endpoint:\n"
+        "    host: myhost\n"
+        "    port: 8080\n"
+        "# Logging settings\n"
+        "  logging:\n"
+        "    level: debug\n"
+        "    sink: stdout\n"
+    )
+    assert detect_format(doc) == "yaml"
+    res = compress_context(doc, "myhost", ccr=False, citations=False)
+    assert "host: myhost" in res.compressed_text
+    assert "logging:" not in res.compressed_text
+    assert "sink: stdout" not in res.compressed_text
+
+
 def test_a_real_csv_is_still_detected_and_selected():
     assert detect_format(CSV) == "csv"
     assert _looks_like_csv(CSV)
