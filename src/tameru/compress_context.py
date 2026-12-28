@@ -6665,9 +6665,11 @@ def preprocess_flat_records(text: str, query: str) -> str:
 
 
 # Conservative scan gate: raw digits or consecutive JSON ``\uXXXX`` escapes.
-# False positives only cost a bounded malformed-row scan; false negatives can
-# hide an encoded numeric row inside a tool envelope.
-_OVERLONG_DECIMAL_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\d){19}")
+# The escaped form is checked only when a literal escape introducer is present;
+# false positives then cost a bounded malformed-row scan, while false negatives
+# can hide an encoded numeric row inside a tool envelope.
+_OVERLONG_DECIMAL_RE = re.compile(r"\d{19,}")
+_OVERLONG_ESCAPED_DECIMAL_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\d){19}")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x18\x1a]*(?:\x07|\x1b\\|[\x18\x1a])"
 )
@@ -15728,7 +15730,13 @@ def _compress_context_impl(
             if "\x1b" in malformed_source
             else malformed_source
         )
-        if _OVERLONG_DECIMAL_RE.search(ansi_source) is None:
+        if (
+            _OVERLONG_DECIMAL_RE.search(ansi_source) is None
+            and (
+                "\\u" not in ansi_source
+                or _OVERLONG_ESCAPED_DECIMAL_RE.search(ansi_source) is None
+            )
+        ):
             continue
         # A scan of only the raw input is not the scan format detection makes:
         # adapters see ANSI-free text, with sparse artifact-marker lines
