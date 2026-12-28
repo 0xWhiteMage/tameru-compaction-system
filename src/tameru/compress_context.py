@@ -43,6 +43,7 @@ from .agent_formats import (
     malformed_numeric_agent_row,
     preprocess_test_output,
     rejects_table,
+    _GROUPED_GREP_COUNT_RE,
     _GROUPED_GREP_ROW_RE,
     _MALFORMED_GROUPED_GREP_ROW_RE,
     _env_is_sensitive,
@@ -261,10 +262,11 @@ _GREP_GROUP_BODY = (
     r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
     r"  \(\d{1,12} match(?:es)?\)"
 )
-# The counted grouped-grep heading is artifact noise only when no grouped row
-# sits beneath it — ``_owned_grep_group_headings`` exempts the
+# The counted grouped-grep heading is artifact noise unless the rows beneath
+# it prove its count — ``_owned_grep_group_headings`` exempts that
 # provenance-bearing case in both the noise count and the strip.
 _GREP_GROUP_HEADER_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
+_BARE_GREP_GROUP_HEADER_RE = re.compile(r"^" + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:
 # no host's banner is named here). Index 0 is the elision marker, which
@@ -538,16 +540,17 @@ def _fold_lines_with_provenance(text: str) -> set[int]:
 
 
 def _owned_grep_group_headings(text: str) -> set[int]:
-    """Indices of counted grep-group headings that own the row beneath them.
+    """Indices of counted grep-group headings whose count the rows prove.
 
-    ``path  (N match[es])`` directly above an indented ``N:``/``N-`` grouped
-    row is provenance-bearing structure — the row's file is the heading's
-    path, so stripping the heading orphans the row into the preceding file's
-    group. An oversized row still counts: it is the same grouped-row shape the
-    malformed-numeric scan sanitizes, and keeping the heading is what lets
-    that scan's sanitized parse succeed and exact-fail-open. A counted
-    heading with no grouped row beneath it is chrome and still counts and
-    strips as noise.
+    ``path  (N match[es])`` directly above its grouped rows is
+    provenance-bearing structure only when the present match rows exactly
+    prove the declared count — the same invariant the grouped-grep parser
+    requires. A re-compressed output whose omission markers stand for missing
+    matches fails that invariant, so its headings remain artifact noise and
+    still feed the recursion screen. Checkbox-prefixed headings are chrome
+    rather than parseable source paths and are never exempt. Oversized rows
+    count by their separator: keeping an accurate heading is what lets the
+    malformed-numeric scan's sanitized parse succeed and exact-fail-open.
     """
     if " match" not in text:
         return set()
@@ -555,11 +558,24 @@ def _owned_grep_group_headings(text: str) -> set[int]:
     cleaned = [strip_ansi(ln) for ln in lines]
     owned: set[int] = set()
     for index in range(len(cleaned) - 1):
-        following = cleaned[index + 1]
-        if _GREP_GROUP_HEADER_RE.match(cleaned[index]) and (
-            _GROUPED_GREP_ROW_RE.match(following)
-            or _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
-        ):
+        if _BARE_GREP_GROUP_HEADER_RE.match(cleaned[index]) is None:
+            continue
+        counted = _GROUPED_GREP_COUNT_RE.search(cleaned[index])
+        if counted is None:
+            continue
+        declared = int(counted.group(1))
+        match_rows = 0
+        row_count = 0
+        for following in cleaned[index + 1 :]:
+            row = _GROUPED_GREP_ROW_RE.match(following)
+            malformed = _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
+            if row is None and malformed is None:
+                break
+            row_count += 1
+            separator = row.group(2) if row is not None else malformed.group(1)
+            if separator == ":":
+                match_rows += 1
+        if row_count and match_rows == declared:
             owned.add(index)
     return owned
 

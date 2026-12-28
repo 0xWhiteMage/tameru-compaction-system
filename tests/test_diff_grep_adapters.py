@@ -793,6 +793,35 @@ def test_orphan_counted_headings_still_fail_open_on_oversized_row():
         assert result.compressed_text == text
 
 
+def test_recompressed_counted_groups_with_omissions_do_not_drop_rows():
+    # A compressed grep extract's declared counts include matches now hidden
+    # behind omission markers, so those headings are not proven ownership of
+    # the surviving rows. They must still count as artifact noise: otherwise
+    # the recursion screen misses the extract, the cleaned counts fail grouped
+    # parsing, and generic extraction can drop retained rows and file names.
+    rows = []
+    for index in range(10):
+        rows.append(f"src/f{index}.py  (3 matches)")
+        rows.append(
+            f"  L{index * 10 + 1}: needle hit row {index} "
+            + "retained evidence text " * 20
+        )
+        rows.append(
+            f"  L{index * 10 + 2}- context row {index} "
+            + "ordinary surrounding detail " * 20
+        )
+        rows.append(
+            "  [… 2 matches omitted …]" if index % 2 == 0 else "  [… 1 match omitted …]"
+        )
+    text = "\n".join(rows)
+
+    result = compress_context(text, "needle", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.policy_name == "local-noop-recursion"
+    assert result.compressed_text == text
+
+
 def _grep_context_over_timestamped_logs() -> str:
     # The shape `grep -rn -C1 ERROR logs/` prints over timestamped logs: the
     # context lines are `path-N-text`, and their text holds a clock.

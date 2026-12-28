@@ -86,28 +86,32 @@ def test_the_fold_lines_are_exempted_only_when_their_claim_holds():
     assert "  ... 6 frames omitted" not in cc._strip_artifact_noise(without)
 
 
-def test_a_counted_grep_heading_is_exempt_only_above_its_rows():
-    """``path  (N match[es])`` above an indented grouped row is provenance —
-    the row's file is the heading's path, so the heading must survive both
-    the noise count and the strip. An orphan counted heading is still noise."""
+def test_a_counted_grep_heading_is_exempt_only_when_its_rows_prove_the_count():
+    """``path  (N match[es])`` is provenance only when its present match rows
+    prove the declared count — the same invariant the grouped parser requires.
+    An orphan, count-mismatched or checkbox-prefixed heading is still noise."""
     for owned in (
         "src/b.py  (2 matches)\n  10: hit one\n  11: hit two",
         "src/one.py  (1 match)\n  7: sole hit",
-        "src/c.py  (1 match)\n  9- context row",
-        "src/d.py  (2 matches)\n  L" + "1" * 30 + ": oversized row",
+        "src/c.py  (1 match)\n  9: hit\n  8- context row",
+        "src/d.py  (1 match)\n  L" + "1" * 30 + ": oversized row",
     ):
         heading = owned.split("\n", 1)[0]
         assert heading in cc._strip_artifact_noise(owned)
         assert cc._artifact_noise_lines(owned) == []
     for orphan in (
         "src/stale.py  (3 matches)",
+        "src/c.py  (1 match)\n  9- context row",
+        "src/d.py  (2 matches)\n  L" + "1" * 30 + ": oversized row",
         "[ ] stale.py  (1 match)",
+        "[ ] stale.py  (1 match)\n  7: sole hit",
         "- [x] stale.py  (2 matches)",
         "src/last.py  (2 matches)",
     ):
-        text = orphan + "\nplain prose follows" if "last.py" not in orphan else orphan
-        assert orphan not in cc._strip_artifact_noise(text)
-        assert orphan in cc._artifact_noise_lines(text)
+        heading = orphan.split("\n", 1)[0]
+        text = orphan if "\n" in orphan or "last.py" in orphan else orphan + "\nplain prose follows"
+        assert heading not in cc._strip_artifact_noise(text)
+        assert heading in cc._artifact_noise_lines(text)
 
 
 def test_ordinary_text_is_not_neutralized():

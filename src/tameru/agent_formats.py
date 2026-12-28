@@ -4663,7 +4663,7 @@ def detect_test_runner(text: str) -> str | None:
     return _scan_cached("test-runner", text, lambda: _detect_test_runner_memo(text))
 
 
-_MALFORMED_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?\d{19,}[:-]")
+_MALFORMED_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?\d{19,}([:-])")
 _MALFORMED_GROUPED_GREP_DIGITS_RE = re.compile(r"^(\s+L?)\d{19,}(?=[:-])")
 _MALFORMED_MAVEN_ROW_RE = re.compile(
     r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: \d{19,},"
