@@ -15732,12 +15732,29 @@ def _compress_context_impl(
             continue
         # A scan of only the raw input is not the scan format detection makes:
         # adapters see ANSI-free text, with sparse artifact-marker lines
-        # removed. Check those same bounded views while the caller original
-        # remains the text any fail-open result returns.
-        numeric_views = [ansi_source]
+        # removed, and a JSON envelope recovered from either view is decoded
+        # before those same two cleanups run inside it. Check those bounded
+        # views while the caller original remains the text any fail-open
+        # result returns.
+        numeric_sources = [ansi_source]
         cleaned_numeric_view = _strip_artifact_noise(ansi_source, noise_res)
         if cleaned_numeric_view != ansi_source:
-            numeric_views.append(cleaned_numeric_view)
+            numeric_sources.append(cleaned_numeric_view)
+        numeric_views = []
+        for numeric_source in numeric_sources:
+            numeric_views.append(numeric_source)
+            numeric_payload = unwrap_tool_payload(numeric_source)
+            if not numeric_payload.wrapped:
+                continue
+            payload_view = (
+                strip_ansi(numeric_payload.inner)
+                if "\x1b" in numeric_payload.inner
+                else numeric_payload.inner
+            )
+            numeric_views.append(payload_view)
+            cleaned_payload_view = _strip_artifact_noise(payload_view, noise_res)
+            if cleaned_payload_view != payload_view:
+                numeric_views.append(cleaned_payload_view)
         for numeric_view in numeric_views:
             malformed_numeric_reason = malformed_numeric_agent_row(
                 numeric_view,
