@@ -144,6 +144,38 @@ def test_commented_yaml_is_not_misrouted_to_markdown():
     assert detect_format(fenced_md) == "markdown"
 
 
+def test_commented_yaml_with_gap_marker_stays_yaml():
+    cfg = (
+        'version: "1.0.0"\n'
+        "engine: default\n"
+        "# Network settings\n"
+        "network:\n"
+        '  host: "0.0.0.0"\n'
+        "  port: 8080\n"
+        "[…]\n"
+        "# Logging\n"
+    )
+    assert detect_format(cfg) == "yaml"
+
+
+def test_industrial_preprocess_keeps_yaml_field_after_gap_marker():
+    from tameru.industrial import industrial_preprocess
+
+    cfg = (
+        "# Network settings\n"
+        "network:\n"
+        "  host: localhost\n"
+        "[…]\n"
+        "  port: 8080\n"
+    )
+    res = industrial_preprocess(cfg, "port 8080")
+    assert res.profile.format == "yaml"
+    assert res.applied
+    assert "network:" in res.text
+    assert "[…]" in res.text
+    assert "port: 8080" in res.text
+
+
 def test_root_comment_inside_yaml_mapping_does_not_truncate_match():
     doc = (
         "# Configuration\n"

@@ -188,6 +188,56 @@ def test_canonical_en_malformed_rejected() -> None:
         decode_canonical_en(rendered + "\nextra: 1")
 
 
+def test_telegraphic_en_hostile_edges_and_tampering_rejected() -> None:
+    from tameru.projection.codecs import decode_telegraphic_en, encode_telegraphic_en
+
+    hostile = StructuredPayload(
+        checkpoint_id="ck 1",
+        branch='b "x"',
+        revision=0,
+        goal='"quoted goal"\nline2',
+        constraints=("a; b", " lead ", "", '"q"', "plain"),
+        decisions=("d1",),
+        open_tasks=("t1; t2",),
+        evidence_refs=("ref:1",),
+        verbatim_spans=(
+            VerbatimSpan("error_signature", "V:fake 0\ntrail\n"),
+            VerbatimSpan("raw_log", "end without newline"),
+        ),
+        extra_fields=(("k=1", "v 2"), ("plain", "ok")),
+    )
+    rendered = encode_telegraphic_en(hostile)
+    assert decode_telegraphic_en(rendered) == hostile
+    assert verify_verbatim_spans(rendered, hostile.verbatim_spans) == ()
+    with pytest.raises(ValueError):
+        decode_telegraphic_en("bad header\nG:x")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en(rendered + "\n")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en(rendered + "\nX:z=1")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en("t1 ck main 1\nG:ok\nD:first\nC:out_of_order")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en("t1 ck main 1\nG:ok\nC:one\nC:dup")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en("t1 ck main 1\nG:ok\nX:a=1 a=2")
+    with pytest.raises(ValueError):
+        decode_telegraphic_en("t1 ck main 1\nG:ok\nC:trailing; ")
+    # Remains unqualified by default in an empty CodecRegistry.
+    reg = CodecRegistry()
+    dec = reg.select_and_render(
+        hostile,
+        requested_codec="telegraphic_en",
+        opt_in=True,
+        positive_ev=True,
+        model_id=MODEL,
+        tokenizer_id=TOKENIZER,
+        chat_template_id=TEMPLATE,
+        triple=TRIPLE,
+    )
+    assert dec.applied is False and dec.fallback_used is True and dec.reason == "unqualified_profile"
+
+
 def _qualified_registry(codec_id: str = "minified_json") -> CodecRegistry:
     registry = CodecRegistry()
     registry.register(CodecQualification(

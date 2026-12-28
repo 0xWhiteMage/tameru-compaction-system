@@ -584,7 +584,7 @@ def _looks_like_commented_yaml(text: str) -> bool:
     seen = 0
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or stripped == "[…]":
             continue
         if _YAML_LINE_RE.match(line) is None:
             return False
@@ -1021,8 +1021,12 @@ def _adapt_yaml(
     matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
     has_document_separator = any(line.rstrip() == "---" for line in lines)
     indents = [_indent(line) for line in lines]
-    # content lines (what the backward scans look at): non-blank and not a comment
-    content = [index for index in nonblank if not lines[index].lstrip().startswith("#")]
+    # content lines (what the backward scans look at): non-blank, not a comment,
+    # and not a standalone gap marker emitted by a prior pass.
+    content = [
+        index for index in nonblank
+        if not lines[index].lstrip().startswith("#") and lines[index].strip() != "[…]"
+    ]
     is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
     is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
     colon_nonblank = [index for index in nonblank
