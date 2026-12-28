@@ -257,7 +257,7 @@ _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
 # match; prose without a path slash or file extension does not.
 _GREP_GROUP_BODY = (
     r"(?:[^\s]{0,180}[/\\][^\r\n]{0,180}|[^\s]{1,200}\.[A-Za-z0-9]{1,12})"
-    r"  \(\d{1,12} matches?\)"
+    r"  \(\d{1,12} match(?:es)?\)"
 )
 # The engine screens only ITS OWN artifact spans — a foreign banner is just
 # text until the caller declares it via ``artifact_markers`` (harness-agnostic:

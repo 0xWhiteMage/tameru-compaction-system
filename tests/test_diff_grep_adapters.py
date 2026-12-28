@@ -358,6 +358,7 @@ class TestGrep:
         rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
         payload = "core.py\n" + "\n".join(rows)
         for marker in (
+            "[ ] stale.py  (1 match)",
             "[ ] stale.py  (2 matches)",
             "[x] stale.py  (2 matches)",
             "[ ] # core.py: +1 -2 in 3 hunks",
