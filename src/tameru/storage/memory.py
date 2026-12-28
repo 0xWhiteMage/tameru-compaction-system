@@ -544,13 +544,20 @@ class MemoryStore:
         now = self._clock_now()
         if isinstance(now, Rejected):
             return now
-        fingerprint = sha256_bytes(canonical_bytes([
+        fingerprint_payload = [
             req.commit_id, req.parent_revision, req.parent_digest,
             req.payload_digest, list(req.referenced_blobs),
             req.is_fork, req.fork_parent_branch,
             list(req.merged_branches),
-            sorted(req.dead_refs), sorted(req.live_refs),
-        ]))
+        ]
+        # Tombstone deltas join the fingerprint only when present: an
+        # empty pair keeps the pre-tombstone payload byte-identical, so a
+        # dedup row written before these fields existed still replays the
+        # original commit after upgrade instead of conflicting.
+        if req.dead_refs or req.live_refs:
+            fingerprint_payload += [
+                sorted(set(req.dead_refs)), sorted(set(req.live_refs))]
+        fingerprint = sha256_bytes(canonical_bytes(fingerprint_payload))
         # Idempotency lookup runs before parent/lease/policy checks: a seen
         # key replays its original Committed even after the parent moved —
         # but only for the identical request fingerprint.

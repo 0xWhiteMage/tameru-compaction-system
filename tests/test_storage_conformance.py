@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,8 @@ import pytest
 import tameru.storage
 from support.auth import mint_auth
 from support.durable_store import InjectedCrash, SimulatedDurableStore
-from tameru.foundation.digest import sha256_canonical, sha256_text
+from tameru.foundation.canonical_json import canonical_bytes
+from tameru.foundation.digest import sha256_bytes, sha256_canonical, sha256_text
 from tameru.model.records import Checkpoint
 from tameru.storage import (
     BlobPolicy,
@@ -424,6 +426,69 @@ def test_atomic_dead_refs_adapters_declare_and_apply_the_contract() -> None:
             auth, scope, frozenset({"ref-a"}),
             live_refs=frozenset({"ref-b"}), revision=1) is True
         assert store.scope_dead_refs(auth, scope) == frozenset()
+
+
+def _pre_tombstone_fingerprint(req: StoreCommitRequest) -> str:
+    """The fingerprint payload ``memory.py`` used before commit-carried
+    tombstones: the eight-field canonical array with no tombstone lists."""
+    return sha256_bytes(canonical_bytes([
+        req.commit_id, req.parent_revision, req.parent_digest,
+        req.payload_digest, list(req.referenced_blobs),
+        req.is_fork, req.fork_parent_branch,
+        list(req.merged_branches),
+    ]))
+
+
+def test_empty_tombstone_commit_keeps_pre_tombstone_fingerprint() -> None:
+    """Upgrade contract: with both tombstone lists empty the idempotency
+    fingerprint stays byte-identical to the pre-tombstone payload, so a
+    dedup row an older build wrote still replays the original commit
+    after restart instead of answering ``idempotency_conflict`` — while a
+    genuinely different request under the same key, including one that
+    only adds tombstone deltas, still conflicts."""
+    clock = [0.0]
+    for make_store, durable in (
+        (lambda: MemoryStore(clock=lambda: clock[0]), False),
+        (lambda: SimulatedDurableStore(
+            bytearray(), clock=lambda: clock[0]), True),
+    ):
+        store = make_store()
+        auth = mint_auth("writer", _FULL_RIGHTS)
+        scope = ScopeKey(tenant=None, branch="main", session="s1")
+        lease = store.acquire_lease(auth, scope)
+        assert isinstance(lease, Lease)
+
+        cp = Checkpoint(
+            checkpoint_id="cp1", branch="main",
+            state_digest=sha256_text("cp1"), created_seq=1, record_count=1)
+        req = StoreCommitRequest(
+            commit_id="c1", idempotency_key="k1", scope=scope,
+            branch="main", parent_revision=None, parent_digest=None,
+            checkpoint=cp, payload_digest=sha256_canonical(cp.to_dict()),
+            lease_epoch=lease.epoch, policy_epoch=1)
+        first = store.commit(auth, req)
+        assert isinstance(first, Committed) and not first.deduplicated
+
+        # The stored fingerprint IS the pre-tombstone payload — exactly
+        # what an older build wrote for this same request.
+        st = store._scope_state(scope)
+        prior = st.dedup[(st.scope_id, scope.session, "main", "k1")]
+        assert prior.fingerprint == _pre_tombstone_fingerprint(req)
+
+        if durable:
+            store = store.restart()
+        again = store.commit(auth, req)
+        assert isinstance(again, Committed)
+        assert again.deduplicated and again.revision == first.revision
+
+        for bad in (
+            replace(req, commit_id="c2"),
+            replace(req, dead_refs=frozenset({"ref-x"})),
+        ):
+            res = store.commit(auth, bad)
+            assert isinstance(res, Rejected)
+            assert res.reason == "malformed"
+            assert res.detail == "idempotency_conflict"
 
 
 def test_closed_handles_release_payload_references() -> None:

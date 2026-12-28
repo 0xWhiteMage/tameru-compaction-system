@@ -927,7 +927,7 @@ impl SqliteStore {
         let mut live_sorted = req.live_refs.clone();
         live_sorted.sort();
         live_sorted.dedup();
-        let fingerprint = sha256_canonical(&Value::Array(vec![
+        let mut fingerprint_payload = vec![
             Value::String(req.commit_id.clone()),
             req.parent_revision.map(Value::from).unwrap_or(Value::Null),
             req.parent_digest
@@ -952,19 +952,27 @@ impl SqliteStore {
                     .map(|s| Value::String(s.clone()))
                     .collect(),
             ),
-            Value::Array(
+        ];
+        // Tombstone deltas join the fingerprint only when present: an
+        // empty pair keeps the pre-tombstone payload byte-identical, so a
+        // dedup row written before these fields existed still replays the
+        // original commit after upgrade instead of conflicting
+        // (memory.py `commit`).
+        if !dead_sorted.is_empty() || !live_sorted.is_empty() {
+            fingerprint_payload.push(Value::Array(
                 dead_sorted
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
-            ),
-            Value::Array(
+            ));
+            fingerprint_payload.push(Value::Array(
                 live_sorted
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
-            ),
-        ]));
+            ));
+        }
+        let fingerprint = sha256_canonical(&Value::Array(fingerprint_payload));
         // Idempotency BEFORE parent/lease/policy (memory.py order).
         if let Some(prior) = Self::dedup_lookup(&conn, &scope, req)? {
             let expired = self.dedup_expired(&scope, prior.created_at, prior.journal_seq, now);
@@ -3192,6 +3200,102 @@ mod tests {
             restarted.scope_dead_refs(&a, &s_a).unwrap(),
             dead_set(&["both", "tie"])
         );
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Upgrade contract (memory.py `commit` fingerprint): with both
+    /// tombstone lists empty the idempotency fingerprint must stay the
+    /// exact pre-tombstone eight-field payload, so a `dedup` row written
+    /// before `dead_refs`/`live_refs` existed still replays the original
+    /// commit after reopen — and a genuinely changed request, including
+    /// one that differs only by tombstone deltas, still conflicts.
+    #[test]
+    fn empty_tombstone_commit_keeps_pre_tombstone_fingerprint() {
+        let path = temp_db("idem-fingerprint");
+        let a = full_auth();
+        let s = scope();
+        let cp = Checkpoint {
+            checkpoint_id: "cp1".to_string(),
+            branch: "main".to_string(),
+            state_digest: sha256_bytes(b"cp1"),
+            created_seq: 1,
+            record_count: 1,
+            parent: None,
+            authority_floor: None,
+        };
+        let payload_digest = cp.payload_digest();
+        let make_req = |commit_id: &str, lease_epoch: i64| StoreCommitRequest {
+            commit_id: commit_id.to_string(),
+            idempotency_key: "k1".to_string(),
+            scope: s.clone(),
+            branch: "main".to_string(),
+            parent_revision: None,
+            parent_digest: None,
+            checkpoint: cp.clone(),
+            payload_digest: payload_digest.clone(),
+            lease_epoch,
+            policy_epoch: 1,
+            referenced_blobs: vec![],
+            is_fork: false,
+            fork_parent_branch: None,
+            merged_branches: vec![],
+            dead_refs: vec![],
+            live_refs: vec![],
+        };
+
+        let store = SqliteStore::open(&path).unwrap();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = make_req("c1", lease.epoch);
+        let first = store.commit(&a, &req).unwrap();
+        assert!(!first.deduplicated);
+
+        // The stored fingerprint is byte-identical to the pre-tombstone
+        // payload an older build wrote for this same request.
+        let legacy = sha256_canonical(&Value::Array(vec![
+            Value::String("c1".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::String(payload_digest.clone()),
+            Value::Array(vec![]),
+            Value::Bool(false),
+            Value::Null,
+            Value::Array(vec![]),
+        ]));
+        {
+            let conn = store.conn.lock().unwrap();
+            let stored: String = conn
+                .query_row("SELECT fingerprint FROM dedup WHERE idem='k1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, legacy);
+        }
+
+        // Reopen (upgrade/restart): the identical retry replays the
+        // original commit; changed requests still conflict.
+        let restarted = store.restart().unwrap();
+        drop(store);
+        let again = restarted.commit(&a, &req).unwrap();
+        assert!(again.deduplicated);
+        assert_eq!(again.revision, first.revision);
+        assert_eq!(again.commit_id, "c1");
+
+        for bad in [
+            make_req("c2", lease.epoch),
+            StoreCommitRequest {
+                dead_refs: vec!["ref-x".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+        ] {
+            match restarted.commit(&a, &bad) {
+                Err(StoreError::Rejected(r)) => {
+                    assert_eq!(r.reason, "malformed");
+                    assert_eq!(r.detail, "idempotency_conflict");
+                }
+                other => panic!("expected idempotency_conflict, got {other:?}"),
+            }
+        }
         drop(restarted);
         let _ = std::fs::remove_file(&path);
     }
