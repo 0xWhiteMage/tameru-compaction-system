@@ -1028,14 +1028,18 @@ def _adapt_yaml(
     colon_nonblank = [index for index in nonblank
                      if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
-    # next nonblank line (strictly after i) whose indent is <= indents[i]; n when none
+    # Next YAML content line (strictly after i, ignoring comments) whose indent
+    # is <= indents[i]; n when none. Root-level comments must not close a parent
+    # mapping's subtree before its indented children.
+    is_content = set(content)
     next_le = [n] * n
     stack: list[int] = []
     for index in reversed(nonblank):
         while stack and indents[stack[-1]] > indents[index]:
             stack.pop()
         next_le[index] = stack[-1] if stack else n
-        stack.append(index)
+        if index in is_content:
+            stack.append(index)
 
     selected: set[int] = set()
     spans: list[tuple[int, int]] = []

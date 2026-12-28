@@ -67,7 +67,8 @@ def _adapt_yaml_reference(
                 selected.add(index)
         selected.add(anchor)
         for index in range(anchor + 1, len(lines)):
-            if lines[index].strip() and _indent(lines[index]) <= anchor_indent:
+            if (lines[index].strip() and not lines[index].lstrip().startswith("#")
+                    and _indent(lines[index]) <= anchor_indent):
                 break
             selected.add(index)
     if not selected or len(selected) >= len(lines):
