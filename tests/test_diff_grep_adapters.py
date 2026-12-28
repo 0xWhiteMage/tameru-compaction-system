@@ -352,6 +352,21 @@ class TestGrep:
             assert result.fail_open
             assert result.compressed_text == text
 
+    def test_checkbox_marked_artifact_header_does_not_hide_oversized_row(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "core.py\n" + "\n".join(rows)
+        for marker in (
+            "[ ] stale.py  (2 matches)",
+            "[x] stale.py  (2 matches)",
+            "[ ] # core.py: +1 -2 in 3 hunks",
+        ):
+            text = marker + "\n" + payload
+            result = compress_context(text, "needle", ccr=False, citations=False)
+            assert result.fail_open
+            assert result.compressed_text == text
+
     def test_nested_tool_record_does_not_trigger_outer_numeric_fail_open(self):
         number = "1" * 5000
         rows = ["  L1: needle first", "  L" + number + ": needle huge"]

@@ -365,7 +365,7 @@ _ARTIFACT_NOISE_TOKENS = ("…", "[tameru:", "⟪", "[×", "... ", "identical li
 # runs per line; without this gate the whole scan is skipped for the common
 # "no … in this text" case, and the folds would be missed.
 _ARTIFACT_SHAPE_RE = re.compile(
-    r"^[ \t]*(?:"
+    _ARTIFACT_NOISE_LEAD + r"(?:"
     r"\.\.\. \d{1,12} (?:frames omitted|more items|similar items omitted|of \d{1,12} rows omitted)"
     r"|\[\u00d7\d{1,12} identical lines\]"
     r"|# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks"
