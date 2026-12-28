@@ -14,7 +14,7 @@ import base64
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 
 from ..foundation.canonical_json import canonical_bytes
@@ -106,6 +106,29 @@ def _block_digests(data: bytes) -> tuple[str, ...]:
         sha256_bytes(data[i:i + _BLOCK])
         for i in range(0, len(data), _BLOCK)
     ) or (sha256_bytes(b""),)
+
+
+def _apply_ref_epochs(
+    scope: "_ScopeState",
+    epoch: int,
+    dead_refs: Iterable[str],
+    live_refs: Iterable[str],
+) -> None:
+    """Max-ordered scope tombstone epochs shared by ``record_dead_refs``,
+    commit-carried tombstones and WAL replay: dead wins ties and any
+    ref present in both sets; ``tombstone_epoch`` tracks the highest
+    epoch seen so ``revision=None`` calls stay monotonic."""
+    if not dead_refs and not live_refs:
+        return
+    scope.tombstone_epoch = max(scope.tombstone_epoch, epoch)
+    dead_set = set(dead_refs)
+    for ref_id in dead_set:
+        if epoch >= scope.dead_ref_epoch.get(ref_id, -1):
+            scope.dead_ref_epoch[ref_id] = epoch
+    for ref_id in live_refs:
+        if (ref_id not in dead_set
+                and epoch >= scope.live_ref_epoch.get(ref_id, -1)):
+            scope.live_ref_epoch[ref_id] = epoch
 
 
 @dataclass
@@ -284,13 +307,7 @@ class MemoryStore:
             epoch = st.tombstone_epoch
         else:
             epoch = revision
-            st.tombstone_epoch = max(st.tombstone_epoch, epoch)
-        for ref_id in dead_refs:
-            if epoch >= st.dead_ref_epoch.get(ref_id, -1):
-                st.dead_ref_epoch[ref_id] = epoch
-        for ref_id in live_refs:
-            if ref_id not in dead_refs and epoch >= st.live_ref_epoch.get(ref_id, -1):
-                st.live_ref_epoch[ref_id] = epoch
+        _apply_ref_epochs(st, epoch, dead_refs, live_refs)
         return True
 
     def scope_dead_refs(
@@ -467,6 +484,9 @@ class MemoryStore:
                 return Rejected("malformed", detail="fork_cannot_merge")
         elif req.fork_parent_branch is not None:
             return Rejected("malformed", detail="fork_parent_without_fork")
+        if (not all(isinstance(r, str) and r for r in req.dead_refs)
+                or not all(isinstance(r, str) and r for r in req.live_refs)):
+            return Rejected("malformed", detail="bad_tombstone_refs")
         try:
             canonical = canonical_bytes(req.checkpoint.to_dict())
             Checkpoint.from_dict(req.checkpoint.to_dict())
@@ -585,6 +605,7 @@ class MemoryStore:
         for ref in req.referenced_blobs:
             scope.blob_backrefs.setdefault(ref, set()).add(
                 (req.branch, revision))
+        _apply_ref_epochs(scope, revision, req.dead_refs, req.live_refs)
         scope.dedup[dk] = _DedupRec(committed=committed,
                                     fingerprint=fingerprint, created_at=now,
                                     journal_seq=seq)
@@ -1352,6 +1373,8 @@ def _commit_frame(
                 "journal_seq": entry.seq, "deduplicated": False,
             },
         },
+        "dead_refs": sorted(req.dead_refs),
+        "live_refs": sorted(req.live_refs),
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

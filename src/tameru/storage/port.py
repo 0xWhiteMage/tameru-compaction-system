@@ -85,6 +85,9 @@ class StoreCommitRequest:
     ``parent_revision``/``parent_digest`` name the expected branch tip —
     ``None``/``None`` asserts genesis. ``payload_digest`` must equal the
     canonical digest of ``checkpoint`` or the request is ``malformed``.
+    ``dead_refs``/``live_refs`` are scope tombstone epochs the store
+    applies atomically with the commit at the assigned revision, so a
+    committed withdrawal can never be left unpublished.
     """
 
     commit_id: str
@@ -101,6 +104,8 @@ class StoreCommitRequest:
     is_fork: bool = False
     fork_parent_branch: str | None = None
     merged_branches: tuple[str, ...] = ()
+    dead_refs: frozenset[str] = frozenset()
+    live_refs: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

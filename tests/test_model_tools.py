@@ -536,26 +536,32 @@ def test_reauthorized_payload_clears_donor_tombstone_and_unrelated_commit_keeps_
     assert ok_b.status == "accepted"
     srch_b = hb.handle(_req("context.search", s_b, {"ref_id": ref, "pattern": "deploy freeze"}), auth_context=auth)
     assert srch_b.status == "accepted" and srch_b.data["total_matches"] == 1
-    # Donor republishing its unchanged dead set must NOT re-bump the old tombstone.
-    assert s_a._publish_dead_payload_refs(auth) is True
+    # Donor's unrelated commit must NOT re-bump the old tombstone: once the
+    # synced state shows the reauthorized record live, the dead delta is
+    # empty and no new epoch is written for the ref.
+    s_a._head = s_b._head
+    s_a._commit_revision = s_b._commit_revision
+    s_a._state = s_b._state
+    d4 = s_a.ingest(
+        _ev("e4", "unrelated note", kind="goal", record_id="g9", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d4.committed
+    assert ref not in store.scope_dead_refs(auth, s_a.scope)
     ok_b2 = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
     assert ok_b2.status == "accepted"
 
 
-def test_tombstone_publish_failure_marks_receipt_and_fails_closed_until_retried() -> None:
-    """SEC-2: if record_dead_refs fails during a withdrawal commit, the receipt
-    names tombstone_publish_failed and model-facing recovery fails closed until
-    a retry successfully publishes the tombstone."""
-    class FlakyStore(MemoryStore):
-        fail_publish = False
+def test_withdrawal_tombstones_ride_the_commit_and_survive_restart() -> None:
+    """Tombstone epochs are part of the commit itself: a storage fault
+    rejects the whole withdrawal (nothing commits, the payload stays
+    live), a committed withdrawal tombstones the ref for sibling sessions
+    immediately, and a durable restart replays the epochs from the commit
+    frame — no in-memory retry state is involved anywhere."""
+    from support.durable_store import SimulatedDurableStore
 
-        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset(), revision=None):
-            if self.fail_publish:
-                return Rejected("storage_unavailable")
-            return super().record_dead_refs(
-                auth_context, scope, dead_refs, live_refs=live_refs, revision=revision)
-
-    store = FlakyStore()
+    store = SimulatedDurableStore(bytearray())
     auth = _auth(branch="main", tenant="t1")
     s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
     s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
@@ -566,40 +572,54 @@ def test_tombstone_publish_failure_marks_receipt_and_fails_closed_until_retried(
     )
     assert d1.committed and d1.blob_ref is not None
     ref = d1.blob_ref
-    store.fail_publish = True
+
+    # Storage fault mid-commit: the journal frame lands but the commit
+    # frame faults — the decision rejects and the withdrawal never exists.
+    store.fail_next_at = "after_verify_before_commit"
     d2 = s_a.ingest(
         _ev("e2", "retracted", kind="goal", record_id="g1", op="retract"),
         _meta(authority=AuthEnum.USER, branch="main"),
         auth_context=auth,
     )
-    assert d2.committed
-    assert d2.receipt is not None and "tombstone_publish_failed" in d2.receipt.reason_codes
-    assert isinstance(s_a._effective_dead_payload_refs(auth), Rejected)
-    # Once store recovers, next read retries publication and blocks the sibling session too.
-    store.fail_publish = False
-    assert ref in s_a._effective_dead_payload_refs(auth)
+    assert not d2.committed
+    rec = s_a.state().record("g1")
+    assert rec is not None and rec.status == "active"
+    ha = _handler(s_a)
+    assert ha.handle(
+        _req("context.restore", s_a, {"ref_id": ref}),
+        auth_context=auth).status == "accepted"
+
+    # The retried withdrawal commits WITH its tombstone atomically: the
+    # sibling session in the same scope is blocked at once.
+    d3 = s_a.ingest(
+        _ev("e2", "retracted", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d3.committed
     hb = _handler(s_b)
     resp_b = hb.handle(_req("context.restore", s_b, {"ref_id": ref}), auth_context=auth)
     assert resp_b.status == "rejected" and resp_b.reason == "revoked_or_blocked"
+
+    # Durable restart: the tombstone epochs replay from the commit frame,
+    # so a brand-new session on the recovered store fails closed too.
+    store2 = store.restart()
+    assert ref in store2.scope_dead_refs(auth, s_b.scope)
+    s_c = ContextSession(store2, auth, _policy(), session_id="sess-c")
+    hc = _handler(s_c)
+    resp_c = hc.handle(_req("context.restore", s_c, {"ref_id": ref}), auth_context=auth)
+    assert resp_c.status == "rejected" and resp_c.reason == "revoked_or_blocked"
 
 
 def test_reopen_with_comment_clears_original_instruction_tombstone_and_stale_retry_loses() -> None:
     """Covers both round-2 review findings:
     1. Reopening a withdrawn note with a different comment publishes the
        retained original instruction ref as live, not the comment's blob ref.
-    2. Retrying an older session's failed reauthorization carries its commit
-       revision and cannot overwrite a successor's newer withdrawal.
+    2. A stale live-epoch write at an older revision cannot overwrite a
+       successor's newer withdrawal — tombstone epochs are max-ordered at
+       the store, so the dead epoch recorded by the withdrawal commit stands.
     """
-    class FlakyStore(MemoryStore):
-        fail_publish = False
-
-        def record_dead_refs(self, auth_context, scope, dead_refs, *, live_refs=frozenset(), revision=None):
-            if self.fail_publish:
-                return Rejected("storage_unavailable")
-            return super().record_dead_refs(
-                auth_context, scope, dead_refs, live_refs=live_refs, revision=revision)
-
-    store = FlakyStore()
+    store = MemoryStore()
     auth = _auth(branch="main", tenant="t1")
     s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
     d1 = s_a.ingest(
@@ -626,15 +646,14 @@ def test_reopen_with_comment_clears_original_instruction_tombstone_and_stale_ret
     assert d3.committed
     assert ha.handle(_req("context.restore", s_a, {"ref_id": orig_ref}), auth_context=auth).status == "accepted"
 
-    # Now fail to publish a re-add at an older revision, then have a successor withdraw at a newer revision.
-    store.fail_publish = True
+    # A re-add commits its live epoch at the new revision; a successor then
+    # withdraws at a still newer revision.
     assert s_a.ingest(
         _ev("e4", "Keep the draft local", kind="goal", record_id="g1", op="update"),
         _meta(authority=AuthEnum.USER, branch="main"),
         auth_context=auth,
     ).committed
-    assert orig_ref in s_a._pending_live_refs
-    store.fail_publish = False
+    reauth_rev = s_a._commit_revision
     s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
     s_b._head = s_a._head
     s_b._state = s_a._state
@@ -645,8 +664,13 @@ def test_reopen_with_comment_clears_original_instruction_tombstone_and_stale_ret
         _meta(authority=AuthEnum.USER, branch="main"),
         auth_context=auth,
     ).committed
-    # Retrying s_a's older pending live write must NOT undo s_b's newer withdrawal.
-    assert s_a._publish_dead_payload_refs(auth) is True
+    # A stale live-epoch write replayed at the older reauthorization
+    # revision must NOT undo the successor's newer withdrawal.
+    res = store.record_dead_refs(
+        auth, s_b.scope, frozenset(),
+        live_refs=frozenset({orig_ref}), revision=reauth_rev)
+    assert res is True
+    assert orig_ref in store.scope_dead_refs(auth, s_b.scope)
     hb = _handler(s_b)
     assert hb.handle(_req("context.restore", s_b, {"ref_id": orig_ref}), auth_context=auth).reason == "revoked_or_blocked"
 
