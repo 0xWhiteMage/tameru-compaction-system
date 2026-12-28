@@ -66,10 +66,28 @@ def _adapt_yaml_reference(
             if indent < anchor_indent and lines[index].rstrip().endswith(":"):
                 selected.add(index)
         selected.add(anchor)
-        for index in range(anchor + 1, len(lines)):
-            if (lines[index].strip() and not lines[index].lstrip().startswith("#")
-                    and _indent(lines[index]) <= anchor_indent):
+        same_indent_seq = False
+        if (
+            not lines[anchor].lstrip().startswith("#")
+            and not re.match(r"^\s*-\s+", lines[anchor])
+            and fa._ends_yaml_mapping_key(lines[anchor])
+        ):
+            for index in range(anchor + 1, len(lines)):
+                if not lines[index].strip() or lines[index].lstrip().startswith("#"):
+                    continue
+                same_indent_seq = (
+                    _indent(lines[index]) == anchor_indent
+                    and bool(re.match(r"^\s*-\s+", lines[index]))
+                )
                 break
+        for index in range(anchor + 1, len(lines)):
+            if lines[index].strip() and not lines[index].lstrip().startswith("#"):
+                line_indent = _indent(lines[index])
+                if line_indent < anchor_indent or (
+                    line_indent == anchor_indent
+                    and not (same_indent_seq and re.match(r"^\s*-\s+", lines[index]))
+                ):
+                    break
             selected.add(index)
     if not selected or len(selected) >= len(lines):
         return _decline(text, "yaml", "no selective subtree match", total_records=len(nonblank))

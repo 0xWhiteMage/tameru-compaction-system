@@ -1033,6 +1033,8 @@ def _adapt_yaml(
     # mapping's subtree before its indented children.
     is_content = set(content)
     next_le = [n] * n
+    next_seq_end = [n] * n
+    next_content = n
     stack: list[int] = []
     stack_indents: list[int] = []
     for index in reversed(nonblank):
@@ -1041,9 +1043,26 @@ def _adapt_yaml(
             while stack_indents and stack_indents[-1] > ind:
                 stack_indents.pop()
                 stack.pop()
-            next_le[index] = stack[-1] if stack else n
+            nxt = stack[-1] if stack else n
+            next_le[index] = nxt
+            if nxt < n and indents[nxt] == ind and is_list[nxt]:
+                next_seq_end[index] = next_seq_end[nxt]
+            else:
+                next_seq_end[index] = nxt
+            # YAML allows a mapping key's block sequence to start at the key's
+            # indent; keep that sequence through its final item while stopping
+            # at the next non-list sibling or any dedented content line.
+            if (
+                is_colon[index]
+                and not is_list[index]
+                and next_content < n
+                and indents[next_content] == ind
+                and is_list[next_content]
+            ):
+                next_le[index] = next_seq_end[index]
             stack.append(index)
             stack_indents.append(ind)
+            next_content = index
         else:
             # Comments never mutate the boundary stack so a dedented comment
             # between deeper siblings cannot swallow the next sibling.
