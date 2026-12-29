@@ -606,6 +606,22 @@ def _pending_tool_calls(messages: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _canonical_call_args(args: Any) -> str:
+    """Canonical string representation of tool-call arguments."""
+    if isinstance(args, str):
+        if len(args) > _QUERY_ARG_JSON_CHARS:
+            return str(args)
+        try:
+            parsed = json.loads(args)
+            return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            return str(args)
+    try:
+        return json.dumps(args, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return repr(args)
+
+
 def _call_signature(msg: dict[str, Any]) -> list[tuple[str, str]]:
     """Deterministic (name, canonical-args) pairs for an assistant message."""
     sigs: list[tuple[str, str]] = []
@@ -613,15 +629,7 @@ def _call_signature(msg: dict[str, Any]) -> list[tuple[str, str]]:
         if not isinstance(call, dict):
             continue
         name, args = _call_name_and_args(call)
-        try:
-            canonical = (
-                args
-                if isinstance(args, str)
-                else json.dumps(args, sort_keys=True, ensure_ascii=False)
-            )
-        except (TypeError, ValueError, RecursionError):
-            canonical = repr(args)
-        sigs.append((name, str(canonical)))
+        sigs.append((name, _canonical_call_args(args)))
     return sigs
 
 

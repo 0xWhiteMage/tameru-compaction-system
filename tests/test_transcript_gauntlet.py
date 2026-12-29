@@ -21,6 +21,70 @@ def test_call_signature_handles_malformed_function(function):
     assert t._call_signature({"tool_calls": [call]}) == [("read", '{"path": "a"}')]
 
 
+def test_stuck_loop_detects_reordered_json_string_args():
+    payload = "line " + ("x" * 200 + "\n") * 10
+    variants = [
+        '{"path": "app.py", "opts": {"limit": 20, "offset": 10}}',
+        '{"opts":{"offset":10,"limit":20},"path":"app.py"}',
+        '{ "path" : "app.py" , "opts" : { "limit" : 20 , "offset" : 10 } }',
+    ]
+    messages = [{"role": "user", "content": "find error in app.py"}]
+    for i, args in enumerate(variants, start=1):
+        cid = f"c{i}"
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{"id": cid, "function": {"name": "read_file", "arguments": args}}],
+        })
+        messages.append({"role": "tool", "tool_call_id": cid, "content": payload})
+
+    assert t.trajectory_gate(messages) == (False, "stuck-loop")
+    out, pruned = t.apply_extractive_tool_prune(messages, protect_last_tool=0)
+    assert out is messages and pruned == 0
+
+
+def test_stuck_loop_detects_mixed_dict_and_json_string_args():
+    variants = [
+        {"path": "app.py", "offset": 10},
+        '{"offset":10,"path":"app.py"}',
+        '{"path": "app.py", "offset": 10}',
+    ]
+    messages = [{"role": "user", "content": "go"}]
+    for i, args in enumerate(variants, start=1):
+        cid = f"c{i}"
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{"id": cid, "function": {"name": "read_file", "arguments": args}}],
+        })
+        messages.append({"role": "tool", "tool_call_id": cid, "content": "ok"})
+
+    assert t.trajectory_gate(messages) == (False, "stuck-loop")
+
+
+def test_call_signature_handles_non_json_and_oversized_strings(monkeypatch):
+    bad = {"tool_calls": [{"function": {"name": "sh", "arguments": "not-json{"}}]}
+    assert t._call_signature(bad) == [("sh", "not-json{")]
+
+    distinct = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "assistant", "tool_calls": [{"id": "c2", "function": {"name": "read", "arguments": '{"path": "b.py"}'}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+        {"role": "assistant", "tool_calls": [{"id": "c3", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}]},
+        {"role": "tool", "tool_call_id": "c3", "content": "ok"},
+    ]
+    assert t.trajectory_gate(distinct) == (True, "ok")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("oversized argument was parsed")
+
+    monkeypatch.setattr(t.json, "loads", forbidden)
+    huge = '{"path":"' + "a" * 70000 + '"}'
+    assert t._call_signature({"tool_calls": [{"function": {"name": "read", "arguments": huge}}]}) == [
+        ("read", huge)
+    ]
+
+
 @pytest.mark.parametrize("messages", [[None], [{"role": "assistant", "tool_calls": 12}],
                                       [{"role": "assistant", "tool_calls": {"id": "a"}}]])
 def test_timing_gate_suppresses_malformed_transcripts(messages):
