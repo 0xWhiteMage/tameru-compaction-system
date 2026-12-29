@@ -1764,7 +1764,20 @@ def _classify_lint(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
 
 
 _TF_HEADER_RE = re.compile(
-    r"^\s*# (\S+) (will be (?:created|updated in-place|destroyed|read during apply)|must be replaced|has moved to \S+)"
+    r"^\s*# (\S+) ("
+    r"will be (?:created|updated in-place|destroyed|replaced\b|read during apply)"
+    r"|(?:is tainted, so (?:it )?)?must be replaced"
+    r"|has moved to \S+"
+    r")"
+)
+_TF_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        "will be destroyed",
+        "must be replaced",
+        "will be replaced",
+        "is tainted, so must be replaced",
+        "is tainted, so it must be replaced",
+    }
 )
 
 
@@ -1833,7 +1846,7 @@ def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], l
 
     keep_block = [False] * len(blocks)
     for (block_action, _), idxs in groups.items():
-        if block_action in ("will be destroyed", "must be replaced") or len(idxs) <= 3:
+        if block_action in _TF_DESTRUCTIVE_ACTIONS or len(idxs) <= 3:
             for idx in idxs:
                 keep_block[idx] = True
         else:
