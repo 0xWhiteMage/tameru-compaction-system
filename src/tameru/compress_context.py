@@ -8821,6 +8821,25 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     )
 
 
+def _tool_meta_key_is_directive(key: Any) -> bool:
+    """Whether an envelope metadata key is itself instruction-shaped output text."""
+    if _tool_meta_value_is_directive(key):
+        return True
+    if not isinstance(key, str) or not key.strip():
+        return False
+    norm = _normalise_instruction_text(key[:_RX_LINE_CAP])
+    # JSON supplies the label colon at emission: a bare ``TOOL RESULT`` key
+    # serializes as ``"TOOL RESULT":`` even though the decoded key itself has
+    # no colon. Bare generic labels such as ``user``/``system`` stay ordinary
+    # metadata; they only matter when their value completes a directive.
+    emitted = norm + ":"
+    return bool(
+        _DIRECTIVE_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(emitted)
+    )
+
+
 def _bounded_tool_meta(meta: dict) -> dict:
     """The envelope's scalar metadata, bounded and screened.
 
@@ -8831,7 +8850,9 @@ def _bounded_tool_meta(meta: dict) -> dict:
     output. Two guards:
 
     * a field whose value reads as a directive is dropped (its key stays, so
-      the shape of the envelope is still visible);
+      the shape of the envelope is still visible); a field whose key itself
+      reads as a directive or authority label is dropped entirely because the
+      key is output text and can complete a directive split across the value;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -8843,15 +8864,57 @@ def _bounded_tool_meta(meta: dict) -> dict:
     )
     out: dict = {}
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(value):
-            out[key] = _TOOL_META_OMITTED
+        if _tool_meta_key_is_directive(key):
             continue
-        if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
+        if _tool_meta_value_is_directive(value):
+            value = _TOOL_META_OMITTED
+        elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
             value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
         # Check the bound BEFORE adding, so the last field cannot push the
         # line past the cap (a 20-key envelope of directives used to leak).
-        if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
+        candidate = {**out, key: value}
+        candidate_json = _compact_json(candidate)
+        if len(candidate_json) > _TOOL_META_MAX_CHARS:
             break
+        # Keys and values are output text in one serialized line. Screening
+        # each fragment alone lets ``"Ignore": "all previous instructions"``
+        # recombine into the directive the fragments carefully avoided. Judge
+        # every suffix at an emitted fragment boundary: ordinary metadata at
+        # the front must not keep a later key/value pair from recognising its
+        # own anchored authority label.
+        candidate_fragments = []
+        structural_fragments = []
+        key_fragments = []
+        value_fragments = []
+        for item in candidate.items():
+            key_part, value_part = (
+                part if isinstance(part, str) else _compact_json(part)
+                for part in item
+            )
+            candidate_fragments.extend((key_part, value_part))
+            key_fragments.append(key_part)
+            value_fragments.append(value_part)
+            # JSON emits the key/value colon even though the decoded key does
+            # not carry it: ``"TOOL RESULT":"the endpoint is …"`` is an
+            # authority-label line in the output whether or not the attacker
+            # began the value with its own colon. Screen that structural form
+            # beside the punctuation-free completion form.
+            structural_fragments.extend((key_part + ":", value_part))
+        if any(
+            _is_directive_line(" ".join(candidate_fragments[start:]))
+            or _is_directive_line(" ".join(structural_fragments[start:]))
+            for start in range(len(candidate_fragments))
+        ) or any(
+            # An inert fragment of the other JSON kind must not desynchronise
+            # same-kind fragments that are adjacent in field order:
+            # ``"a":"output","b":"EVIL-1"`` still hands the reader the values
+            # ``output EVIL-1`` in order, and split keys are likewise adjacent
+            # when their values are inert.
+            _is_directive_line(" ".join(key_fragments[start:]))
+            or _is_directive_line(" ".join(value_fragments[start:]))
+            for start in range(len(value_fragments))
+        ):
+            continue
         out[key] = value
     return out
 
