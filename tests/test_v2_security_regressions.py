@@ -1734,4 +1734,88 @@ def test_import_manifest_post_retraction_handoff_and_import_right_enforcement() 
     assert blocked.reject_reason == "revoked_or_blocked"
 
 
+def test_import_manifest_fresh_session_blocks_empty_refs_claim_of_scope_tombstoned_digest() -> None:
+    """A fresh session on the same store rejects a live imported record with
+    empty refs when its payload_digest belongs to a payload tombstoned by
+    another session in the same scope."""
+    from tameru.foundation.digest import sha256_bytes
+
+    store = MemoryStore()
+    auth = mint_auth("alice", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    meta = TrustedIngestMeta(
+        source_authority=Authority.USER,
+        branch="main",
+        tenant="t1",
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(store, auth, policy, session_id="sess-donor-tombstone")
+    withdrawn_text = "SCOPE_TOMBSTONED_DIRECTIVE_EMPTY_REFS"
+    d1 = donor.ingest(
+        IngestEvent(
+            event_id="ev-1",
+            role="user",
+            text=withdrawn_text,
+            record_id="rec-1",
+            op="add",
+        ),
+        meta,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    dead_digest = sha256_bytes(withdrawn_text.encode("utf-8"))
+    d2 = donor.ingest(
+        IngestEvent(
+            event_id="ev-2",
+            role="user",
+            text="retract rec-1",
+            record_id="rec-1",
+            op="retract",
+        ),
+        meta,
+    )
+    assert d2.committed
+    assert dead_digest in store.scope_dead_digests(auth, donor.scope)
+
+    exported = donor.export_manifest(auth)
+    assert isinstance(exported, dict)
+    manifest = dict(exported["manifest"])
+    manifest["manifest_id"] = "manifest-fresh-session-empty-refs-dead-digest"
+    crafted = _seal_manifest_bundle({
+        **exported,
+        "manifest": manifest,
+        "records": [{
+            "record_id": "resurrected-empty-refs",
+            "kind": "task",
+            "status": "active",
+            "authority": "user",
+            "payload_digest": dead_digest,
+            "valid_from_revision": 1,
+            "valid_to_revision": None,
+            "pinned": False,
+            "evidence": [],
+            "provenance": "user_authored",
+        }],
+        "refs": [],
+    })
+
+    fresh_receiver = ContextSession(
+        store, auth, policy, session_id="sess-fresh-receiver"
+    )
+    assert fresh_receiver._recall_refs == {}
+    decision = fresh_receiver.import_manifest(auth, crafted)
+    assert decision.committed is False
+    assert decision.security_reject is True
+    assert decision.reject_reason == "revoked_or_blocked"
+    assert fresh_receiver.state().revision == 0
+    assert fresh_receiver._record_texts == {}
+    assert fresh_receiver._recent_messages == []
+    assert fresh_receiver._recall_refs == {}
+
+
+
 

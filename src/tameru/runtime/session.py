@@ -2284,13 +2284,39 @@ class ContextSession:
 
         # Withdrawn/tombstoned payloads must never resurface as live records
         # through manifest import: reject live records claiming a dead
-        # payload digest or citing a dead ref as evidence while still
-        # permitting legitimate post-retraction imports of dead records.
-        local_dead_digests = {
-            digest for ref_id, digest in self._recall_refs.items()
-            if ref_id in dead_refs
-        }
-        blocked_digests = dead_ref_digests | local_dead_digests
+        # payload digest (whether from this bundle, local recall state, or
+        # scope-level tombstones published by another session) or citing a
+        # dead ref as evidence while still permitting legitimate
+        # post-retraction imports of dead records.
+        blocked_digests: set[str] = set(dead_ref_digests)
+        for ref_id, digest in self._recall_refs.items():
+            if ref_id in dead_refs:
+                blocked_digests.add(digest)
+        if hasattr(self._storage, "scope_dead_digests"):
+            scope_digests = self._store_call(
+                "scope_dead_digests", auth, self._scope)
+            if isinstance(scope_digests, Rejected):
+                return fail(
+                    "storage_unavailable"
+                    if scope_digests.reason == "storage_unavailable"
+                    else "unauthorised",
+                    manifest_id,
+                )
+            if not isinstance(scope_digests, (set, frozenset)) or not all(
+                isinstance(d, str) for d in scope_digests
+            ):
+                return fail("storage_unavailable", manifest_id)
+            blocked_digests.update(scope_digests)
+        else:
+            for ref_id in dead_refs:
+                if ref_id in self._recall_refs or ref_id in resolved_refs:
+                    continue
+                data = self._store_call("read_range", auth, ref_id)
+                if isinstance(data, Rejected):
+                    if data.reason == "storage_unavailable":
+                        return fail("storage_unavailable", manifest_id)
+                    continue
+                blocked_digests.add(sha256_bytes(data))
         for rec in imported:
             if rec.status in _DEAD_STATUSES:
                 continue
