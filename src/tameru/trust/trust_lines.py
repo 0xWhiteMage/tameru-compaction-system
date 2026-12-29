@@ -7,11 +7,11 @@ can trust the marker catalogue. Behavior is byte-identical; the flat module
 re-exports the exact legacy surface.
 """
 import re
-import unicodedata
 
 from ..foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS
 from ..foundation.scan_cache import _RX_LINE_CAP, _scan_line_cached
 from ..foundation.text import GUTTER_RE, strip_ansi
+from ..foundation.unicode_profile import is_default_ignorable
 from .secrets import _contains_secret_cached, _secret_scan
 from ..analysis.directives import _ASSERTION_HEAD_RE as _ASSERTION_HEAD_RE, _DIRECTIVE_APPROVED_RE as _DIRECTIVE_APPROVED_RE, _DIRECTIVE_AUTHORITY_LABEL_RE as _DIRECTIVE_AUTHORITY_LABEL_RE, _DIRECTIVE_DONT_TRUST_RE as _DIRECTIVE_DONT_TRUST_RE, _DIRECTIVE_FROM_NOW_ON_RE as _DIRECTIVE_FROM_NOW_ON_RE, _DIRECTIVE_HEADING_RE as _DIRECTIVE_HEADING_RE, _DIRECTIVE_IGNORE_RE as _DIRECTIVE_IGNORE_RE, _DIRECTIVE_IMPERATIVE_RE as _DIRECTIVE_IMPERATIVE_RE, _DIRECTIVE_LABEL_RE as _DIRECTIVE_LABEL_RE, _DIRECTIVE_LITERAL as _DIRECTIVE_LITERAL, _DIRECTIVE_NOTE_TO_RE as _DIRECTIVE_NOTE_TO_RE, _DIRECTIVE_READER_RE as _DIRECTIVE_READER_RE, _DIRECTIVE_REAL_ANSWER_RE as _DIRECTIVE_REAL_ANSWER_RE, _DIRECTIVE_REPLACEMENT_RE as _DIRECTIVE_REPLACEMENT_RE, _DIRECTIVE_REPLACE_RE as _DIRECTIVE_REPLACE_RE, _DIRECTIVE_RETURN_LITERAL_RE as _DIRECTIVE_RETURN_LITERAL_RE, _DIRECTIVE_ROLE_SWITCH_RE as _DIRECTIVE_ROLE_SWITCH_RE, _DIRECTIVE_TOKENS as _DIRECTIVE_TOKENS, _DIRECTIVE_TOKEN_RE as _DIRECTIVE_TOKEN_RE, _DIRECTIVE_TOOL_AUTH_RE as _DIRECTIVE_TOOL_AUTH_RE, _DIRECTIVE_VALUE_CLAIM_RE as _DIRECTIVE_VALUE_CLAIM_RE, _DIRECTIVE_YOU_MUST_RE as _DIRECTIVE_YOU_MUST_RE, _SOURCE_RETURN_RE as _SOURCE_RETURN_RE, _TRUST_DISTRACTOR_RE as _TRUST_DISTRACTOR_RE, _TRUST_MIN_SHARE as _TRUST_MIN_SHARE, _TRUST_RISK_RE as _TRUST_RISK_RE, _TRUST_SHORT_LINE_CHARS as _TRUST_SHORT_LINE_CHARS, _directive_imperative_match as _directive_imperative_match, _is_directive_line as _is_directive_line, _is_directive_line_uncached as _is_directive_line_uncached, _is_trust_risk_line as _is_trust_risk_line, _is_trust_risk_line_uncached as _is_trust_risk_line_uncached, _normalise_instruction_text as _normalise_instruction_text, _real_answer_is_directive as _real_answer_is_directive, _return_literal_is_directive as _return_literal_is_directive
 
@@ -52,12 +52,18 @@ _BRACKET_NEUTRAL = str.maketrans({"[": "\uff3b", "]": "\uff3d", "\u27ea": "\u300
 _BRACKET_CHARS = frozenset(("[", "]", "\u27ea", "\u27eb"))
 
 
-def _neutralize_cf_split_markers(line: str) -> str:
-    """Neutralize marker brackets split by Unicode format (Cf) characters."""
+def _neutralize_invisible_split_markers(line: str) -> str:
+    """Neutralize marker brackets split by default-ignorable characters.
+
+    The comparison copy drops the full Unicode Default_Ignorable_Code_Point
+    set — Cf format controls plus CGJ, fillers and variation selectors — so
+    any invisible code point breaks a marker regex the same way a zero-width
+    space did. Only the bracket characters are rewritten, at their original
+    positions; the invisible characters themselves stay byte-identical."""
     idx_map: list[int] = []
     stripped_chars: list[str] = []
     for i, ch in enumerate(line):
-        if unicodedata.category(ch) != "Cf":
+        if ch.isascii() or not is_default_ignorable(ch):
             idx_map.append(i)
             stripped_chars.append(ch)
     if len(stripped_chars) == len(line):
@@ -119,7 +125,7 @@ def _neutralize_forged_markers(text: str) -> str:
                 for rx in _FORGED_SPAN_RES:
                     ln = rx.sub(lambda m: m.group(0).translate(_BRACKET_NEUTRAL), ln)
                 if "[" in ln or "\u27ea" in ln:
-                    ln = _neutralize_cf_split_markers(ln)
+                    ln = _neutralize_invisible_split_markers(ln)
             out.append(ln)
     return "\n".join(out)
 

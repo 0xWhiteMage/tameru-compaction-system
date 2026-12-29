@@ -48,6 +48,31 @@ _NO_SPACE_SCRIPTS = frozenset({"han", "kana", "hangul", "thai", "lao", "khmer", 
 _LINE_CONTENT_RE = re.compile(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 _FULL_RUN_MAX_CHARS = 64
 
+# Non-Cf members of Unicode's Default_Ignorable_Code_Point set (PropList.txt):
+# CGJ, Hangul/Khmer fillers, Mongolian free variation selectors, the
+# variation-selector blocks and the reserved tag/specials code points PropList
+# marks default-ignorable. Cf characters are covered by the category check in
+# ``is_default_ignorable``.
+_DEFAULT_IGNORABLE_RANGES = _VARIATION_RANGES + (
+    (0x034F, 0x034F),    # COMBINING GRAPHEME JOINER
+    (0x115F, 0x1160),    # HANGUL CHOSEONG/JUNGSEONG FILLER
+    (0x17B4, 0x17B5),    # KHMER VOWEL INHERENT AQ/AA
+    (0x180B, 0x180D),    # MONGOLIAN FREE VARIATION SELECTOR ONE..THREE
+    (0x180F, 0x180F),    # MONGOLIAN FREE VARIATION SELECTOR FOUR
+    (0x2065, 0x2065),    # unassigned, reserved default-ignorable
+    (0x3164, 0x3164),    # HANGUL FILLER
+    (0xFFA0, 0xFFA0),    # HALFWIDTH HANGUL FILLER
+    (0xFFF0, 0xFFF8),    # reserved specials, default-ignorable
+    (0xE0000, 0xE0000),  # unassigned tag block, default-ignorable
+    (0xE0002, 0xE001F),  # unassigned tag block, default-ignorable
+    (0xE0080, 0xE0FFF),  # unassigned plane 14, default-ignorable
+)
+_DEFAULT_IGNORABLE_NON_CF = frozenset(
+    codepoint
+    for start, end in _DEFAULT_IGNORABLE_RANGES
+    for codepoint in range(start, end + 1)
+)
+
 
 @dataclass(frozen=True)
 class UnicodeProfile:
@@ -159,6 +184,20 @@ def unicode_safety_counts(text: str) -> tuple[int, int, bool]:
             controls += 1
             overrides += int(char in _BIDI_OVERRIDES)
     return controls, overrides, malformed
+
+
+@functools.lru_cache(maxsize=16384)
+def is_default_ignorable(char: str) -> bool:
+    """True when ``char`` is a Unicode Default_Ignorable_Code_Point.
+
+    Covers every Cf format control plus the non-Cf default-ignorable ranges
+    (CGJ, fillers, variation selectors and the reserved tag/specials code
+    points), so invisible characters cannot hide inside markers or queries.
+    """
+    return unicodedata.category(char) == "Cf" or ord(char) in _DEFAULT_IGNORABLE_NON_CF
+
+
+register("unicode_profile.is_default_ignorable", __name__, "lru_cache", is_default_ignorable.cache_clear)
 
 
 @functools.lru_cache(maxsize=16384)
