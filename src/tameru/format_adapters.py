@@ -478,7 +478,63 @@ _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
 
 
-def detect_format(text: str) -> str:
+def _first_non_ws(text: str) -> str:
+    head = text[:64].lstrip()
+    if head:
+        return head[0]
+    for char in text[64:]:
+        if not char.isspace():
+            return char
+    return ""
+
+
+def _last_non_ws(text: str) -> str:
+    tail = text[-64:].rstrip()
+    if tail:
+        return tail[-1]
+    index = len(text) - 65
+    while index >= 0:
+        char = text[index]
+        if not char.isspace():
+            return char
+        index -= 1
+    return ""
+
+
+def _detect_truncated_format(value: str, sample: str) -> str:
+    """Detect format when ``sample`` is a head+tail splice of ``value``.
+
+    Whole-document parsers (XML, JSON) fail on a mid-document splice, so check
+    them against the full ``value`` in ``detect_format()`` precedence order
+    before falling back to line-based heuristics on ``sample``.
+    """
+    first = _first_non_ws(value)
+    if first == "<" and _last_non_ws(value) == ">":
+        stripped_head = value.lstrip()
+        if re.search(r"<!doctype\s+html|<html\b", stripped_head[:512], re.IGNORECASE):
+            return "html"
+        if _XML_DECLARATION_RE.search(value):
+            return "xml"
+        try:
+            ET.fromstring(stripped_head)
+        except (ET.ParseError, RecursionError, UnicodeError):
+            pass
+        else:
+            return "xml"
+    elif (
+        (first == "{" and _last_non_ws(value) == "}")
+        or (first == "[" and _last_non_ws(value) == "]")
+    ):
+        if _looks_ndjson(sample):
+            return "ndjson"
+        if _json_loads(value) is not None:
+            return "json"
+    return detect_format(sample)
+
+
+def detect_format(text: str, *, full_text: str | None = None) -> str:
+    if full_text is not None:
+        return _detect_truncated_format(full_text, str(text or ""))
     value = str(text or "")
     stripped = value.lstrip()
     if re.search(r"<!doctype\s+html|<html\b", stripped[:512], re.IGNORECASE):
