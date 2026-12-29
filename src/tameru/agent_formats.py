@@ -1446,6 +1446,52 @@ _K8S_KEEP_CONTAINER = frozenset({
     "Started", "Finished", "Command", "Args",
 })
 _K8S_KEEP_SECTIONS = frozenset({"Conditions", "Capacity", "Allocatable", "Allocated resources", "Addresses"})
+_K8S_POSITIVE_COND_TYPES = frozenset({
+    "Ready",
+    "ContainersReady",
+    "Initialized",
+    "PodScheduled",
+    "PodReadyToStartContainers",
+    "PodHasNetwork",
+    "Available",
+    "Progressing",
+    "Complete",
+    "Synced",
+    "Healthy",
+    "Accepted",
+    "Programmed",
+    "ResolvedRefs",
+    "Reconciled",
+    "Established",
+    "NamesAccepted",
+    "Valid",
+    "Bound",
+    "Attached",
+    "Connected",
+    "Configured",
+    "Scheduled",
+    "UpToDate",
+})
+_K8S_POSITIVE_COND_SUFFIX_RE = re.compile(
+    r"(?<!Un)(?<!Not)(?:Ready|Available|Healthy|Synced|Accepted|Programmed"
+    r"|Initialized|Scheduled|Complete|Reconciled|Established|Valid)$"
+)
+_K8S_COND_FAIL_RE = re.compile(
+    r"(?:NotReady|Unready|Unavailable|Unschedulable|Unhealthy|NotInitialized|NotFound"
+    r"|DeadlineExceeded|TimedOut|BackoffLimitExceeded|BackOff|CrashLoop|OOMKilled"
+    r"|ErrImagePull|ImagePullBackOff|Insufficient|Degraded|Evicted)"
+    r"|(?<!No)(?:Failed|Error)"
+    r"|(?<!\bno )(?<!\bNo )\b(?:unready|unavailable|unschedulable|unhealthy|timed out|timeout"
+    r"|failed|failure|error|refused|denied|rejected|exceeded|insufficient|forbidden"
+    r"|unauthorized|degraded|invalid|missing|unreachable)\b"
+)
+
+
+def _is_k8s_positive_condition(cond_type: str) -> bool:
+    return (
+        cond_type in _K8S_POSITIVE_COND_TYPES
+        or _K8S_POSITIVE_COND_SUFFIX_RE.search(cond_type) is not None
+    )
 
 
 _LINE_CAP = 400  # test-runner structure lines are short; a longer line is data
@@ -4183,7 +4229,15 @@ def _classify_kubectl(lines):
             first = toks[0] if toks else ""
             status = toks[1] if len(toks) > 1 else ""
             if status in ("True", "False", "Unknown"):
-                if first == "Ready" or status != "False" or is_diagnostic_line(lines[i]) and status != "False":
+                if (
+                    status != "False"
+                    or _is_k8s_positive_condition(first)
+                    or is_diagnostic_line(lines[i])
+                    or (
+                        len(toks) > 2
+                        and _K8S_COND_FAIL_RE.search(" ".join(toks[2:])[:4096]) is not None
+                    )
+                ):
                     keep[i] = True
                 else:
                     keep[i] = False
