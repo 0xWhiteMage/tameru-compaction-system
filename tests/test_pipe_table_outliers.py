@@ -83,3 +83,26 @@ def test_distinctive_query_declines():
 
     result = adapt_format(text, "api-7")
     assert result.applied is False
+
+
+def test_pipe_table_zero_median_numeric_outlier_kept():
+    lines = [
+        "| host | region | errors | status |",
+        "|---|---|---|---|",
+    ]
+    lines.extend(f"| api-{i} | us-east | 0 | ok |" for i in range(30))
+    lines.extend(f"| api-{30 + i} | us-east | {i + 1} | ok |" for i in range(5))
+    lines.append("| api-99 | us-east | 5000 | ok |")
+    lines.append("| api-100 | us-east | 0 | degraded |")
+    text = "\n".join(lines)
+
+    result = adapt_format(text, "")
+    assert result.applied is True
+    assert "| api-99 | us-east | 5000 | ok |" in result.text
+    assert "| api-100 | us-east | 0 | degraded |" in result.text
+    assert "| api-0 |" not in result.text
+
+    compressed = compress_context(text, "", ccr=False, citations=False, anchor_errors=True)
+    assert not compressed.fail_open
+    assert "| api-99 | us-east | 5000 | ok |" in compressed.compressed_text
+
