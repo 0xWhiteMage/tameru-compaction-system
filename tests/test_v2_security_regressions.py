@@ -1147,3 +1147,244 @@ def test_manifest_replay_key_no_prefix_truncation_collision() -> None:
     assert not replay_b.committed and replay_b.security_reject
     assert replay_b.reject_reason == "manifest_replay"
 
+
+def test_memory_store_unauthorized_calls_do_not_allocate_scope_state() -> None:
+    """Unauthorized callers must not allocate _ScopeState entries in MemoryStore."""
+    from tameru.storage.port import RetentionPolicy, StoreCommitRequest
+
+    store = MemoryStore()
+    target_scope = ScopeKey(tenant="victim", branch="main", session="s1")
+    wrong_tenant = mint_auth(
+        "attacker", tenant="attacker", branch="main", rights=ALL_RIGHTS
+    )
+    wrong_branch = mint_auth(
+        "wrong-branch", tenant="victim", branch="other", rights=ALL_RIGHTS
+    )
+    no_rights = mint_auth("no-rights", tenant="victim", branch="main", rights=())
+    revoked = mint_auth(
+        "revoked-user", tenant="victim", branch="main", rights=ALL_RIGHTS
+    )
+    store.revoke_principal("revoked-user")
+
+    ckpt = Checkpoint(
+        checkpoint_id="ckpt-1",
+        branch="main",
+        state_digest="a" * 64,
+        created_seq=1,
+        record_count=0,
+    )
+    commit_req = StoreCommitRequest(
+        scope=target_scope,
+        commit_id="c1",
+        idempotency_key="ik1",
+        branch="main",
+        parent_revision=None,
+        parent_digest=None,
+        payload_digest=ckpt.state_digest,
+        checkpoint=ckpt,
+        lease_epoch=1,
+        policy_epoch=1,
+    )
+    policy = RetentionPolicy(policy_epoch=2)
+
+    for bad_auth in (wrong_tenant, wrong_branch, no_rights, revoked):
+        assert isinstance(store.commit(bad_auth, commit_req), Rejected)
+        assert isinstance(store.put_blob(bad_auth, target_scope, b"x"), Rejected)
+        assert isinstance(store.journal(bad_auth, target_scope), Rejected)
+        assert isinstance(store.journal_compact(bad_auth, target_scope, 1), Rejected)
+        assert isinstance(store.acquire_lease(bad_auth, target_scope), Rejected)
+        assert isinstance(store.renew_lease(bad_auth, target_scope, 1), Rejected)
+        assert isinstance(store.release_lease(bad_auth, target_scope, 1), Rejected)
+        assert isinstance(store.snapshot(bad_auth, target_scope), Rejected)
+        assert isinstance(store.heads(bad_auth, target_scope), Rejected)
+        assert isinstance(store.get_checkpoint(bad_auth, target_scope), Rejected)
+        assert isinstance(store.usage(bad_auth, target_scope), Rejected)
+        assert isinstance(store.begin_export(bad_auth, target_scope), Rejected)
+        assert isinstance(store.retention_policy(bad_auth, target_scope), Rejected)
+        assert isinstance(
+            store.apply_retention(bad_auth, target_scope, policy), Rejected
+        )
+        assert isinstance(store.gc(bad_auth, target_scope), Rejected)
+
+    # Zero scope entries allocated across all unauthorized calls.
+    assert len(store._scopes) == 0
+
+    # Positive control: an authorized caller allocates the scope normally.
+    good_auth = mint_auth("victim", tenant="victim", branch="main", rights=ALL_RIGHTS)
+    usage = store.usage(good_auth, target_scope)
+    assert not isinstance(usage, Rejected)
+    assert len(store._scopes) == 1
+
+
+def test_memory_store_begin_export_skips_tombstoned_blobs() -> None:
+    """MemoryStore.begin_export must not pin or return tombstoned blobs."""
+    from tameru.foundation.digest import sha256_canonical
+    from tameru.storage.port import RetentionPolicy, StoreCommitRequest
+
+    now = [100.0]
+    store = MemoryStore(clock=lambda: now[0])
+    scope = ScopeKey(tenant="t1", branch="main", session="s1")
+    auth = mint_auth("host", tenant="t1", branch="main", rights=ALL_RIGHTS)
+
+    # Configure short retention TTL so the commit ages out of retention,
+    # allowing the referenced blob to be tombstoned before export.
+    applied = store.apply_retention(
+        auth, scope, RetentionPolicy(default_ttl_seconds=10.0, policy_epoch=2)
+    )
+    assert not isinstance(applied, Rejected)
+    lease = store.acquire_lease(auth, scope)
+    assert not isinstance(lease, Rejected)
+    blob = store.put_blob(auth, scope, b"ephemeral payload")
+    assert not isinstance(blob, Rejected)
+
+    ckpt = Checkpoint(
+        checkpoint_id="ckpt-exp-1",
+        branch="main",
+        state_digest="1" * 64,
+        created_seq=1,
+        record_count=0,
+    )
+    committed = store.commit(
+        auth,
+        StoreCommitRequest(
+            scope=scope,
+            commit_id="c-exp-1",
+            idempotency_key="ik-exp-1",
+            branch="main",
+            parent_revision=None,
+            parent_digest=None,
+            payload_digest=sha256_canonical(ckpt.to_dict()),
+            checkpoint=ckpt,
+            lease_epoch=lease.epoch,
+            policy_epoch=2,
+            referenced_blobs=(blob.ref_id,),
+        ),
+    )
+    assert not isinstance(committed, Rejected)
+
+    # Advance past retention TTL, tombstone the blob, then extend retention
+    # so the commit is visible to begin_export again.
+    now[0] = 120.0
+    assert store.delete(auth, blob.ref_id) is True
+    assert not isinstance(
+        store.apply_retention(
+            auth, scope, RetentionPolicy(default_ttl_seconds=1000.0, policy_epoch=3)
+        ),
+        Rejected,
+    )
+
+    export_id = store.begin_export(auth, scope)
+    assert not isinstance(export_id, Rejected)
+    page = store.read_export_page(auth, export_id)
+    assert not isinstance(page, Rejected)
+    assert all(r.ref_id != blob.ref_id for r in page.blob_refs)
+    assert store.close_export(auth, export_id) is True
+
+
+@pytest.mark.parametrize("bad_digest", [None, "", "short", "z" * 64, "0" * 64])
+def test_import_manifest_rejects_missing_or_malformed_ref_digest(
+    bad_digest: object,
+) -> None:
+    """Manifest refs must carry an exact matching SHA-256 hex digest; missing
+    or malformed digests must fail closed rather than skip verification."""
+    from tameru.foundation.digest import sha256_canonical
+
+    store = MemoryStore()
+    auth = mint_auth("host", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(
+        store,
+        auth,
+        policy,
+        session_id="donor",
+    )
+    donor.ingest(
+        IngestEvent(
+            event_id="ev-1", role="user", text="verified payload", kind="goal"
+        ),
+        TrustedIngestMeta(source_authority=Authority.USER, branch="main"),
+    )
+    bundle = donor.export_manifest(auth)
+    assert isinstance(bundle, dict) and bundle["refs"]
+
+    tampered = copy.deepcopy(bundle)
+    if bad_digest is None:
+        tampered["refs"][0].pop("digest", None)
+    else:
+        tampered["refs"][0]["digest"] = bad_digest
+    tampered["integrity_digest"] = sha256_canonical({
+        k: tampered[k]
+        for k in (
+            "manifest", "records", "refs", "lineage", "parents",
+            "workspace_fingerprint", "source_tenant", "source_branch",
+        )
+    })
+
+    receiver = ContextSession(
+        store,
+        auth,
+        policy,
+        session_id="recv",
+    )
+    rejected = receiver.import_manifest(auth, tampered)
+    assert rejected.committed is False
+    assert rejected.security_reject is True
+    assert rejected.reject_reason == "foreign_scope_import"
+
+    # Positive control: untouched bundle with exact ref digest succeeds.
+    accepted = receiver.import_manifest(auth, bundle)
+    assert accepted.committed is True
+
+
+def test_import_manifest_rejects_foreign_receiver_scope_with_empty_refs() -> None:
+    """A foreign-tenant or foreign-branch auth context cannot import even an
+    empty-refs bundle whose source_tenant/source_branch matches the caller."""
+    from tameru.foundation.digest import sha256_canonical
+
+    store = MemoryStore()
+    victim_auth = mint_auth("victim", tenant="victim", branch="main", rights=ALL_RIGHTS)
+    attacker_auth = mint_auth(
+        "attacker", tenant="attacker", branch="main", rights=ALL_RIGHTS
+    )
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(
+        store,
+        attacker_auth,
+        policy,
+        session_id="donor",
+    )
+    bundle = donor.export_manifest(attacker_auth)
+    assert isinstance(bundle, dict) and bundle["refs"] == []
+
+    # Re-seal for completeness (source_tenant == attacker == attacker_auth.tenant).
+    bundle["integrity_digest"] = sha256_canonical({
+        k: bundle[k]
+        for k in (
+            "manifest", "records", "refs", "lineage", "parents",
+            "workspace_fingerprint", "source_tenant", "source_branch",
+        )
+    })
+
+    victim_receiver = ContextSession(
+        store,
+        victim_auth,
+        policy,
+        session_id="recv",
+    )
+    decision = victim_receiver.import_manifest(attacker_auth, bundle)
+    assert decision.committed is False
+    assert decision.security_reject is True
+    assert decision.reject_reason == "foreign_scope_import"
+    assert victim_receiver.state().revision == 0
+
+
