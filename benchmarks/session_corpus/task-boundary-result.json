@@ -1,0 +1,146 @@
+{
+ "admit_ratio": 0.25,
+ "arms": [
+  {
+   "arm": "stock",
+   "boundary_compressions": 0,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 8.1997,
+    "deepseek-v4-pro": 2.1328
+   },
+   "facts_archived": 0,
+   "facts_held": 237,
+   "facts_held_pct": 100.0,
+   "facts_total": 237,
+   "final_tokens": 2987701,
+   "input_tokens": 10249321,
+   "max_scenario_tokens": 365218,
+   "over_window": 12,
+   "prefix_breaks": 0,
+   "scenarios": 12,
+   "seconds": 3.1
+  },
+  {
+   "arm": "capacity",
+   "boundary_compressions": 0,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 8.0287,
+    "deepseek-v4-pro": 2.1152
+   },
+   "facts_archived": 153,
+   "facts_held": 84,
+   "facts_held_pct": 35.4,
+   "facts_total": 237,
+   "final_tokens": 767826,
+   "input_tokens": 4165573,
+   "max_scenario_tokens": 101642,
+   "over_window": 0,
+   "prefix_breaks": 34,
+   "scenarios": 12,
+   "seconds": 30.2
+  },
+  {
+   "arm": "tb_phase",
+   "boundary_compressions": 185,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 10.0539,
+    "deepseek-v4-pro": 2.6422
+   },
+   "facts_archived": 58,
+   "facts_held": 179,
+   "facts_held_pct": 75.5,
+   "facts_total": 237,
+   "final_tokens": 1711564,
+   "input_tokens": 6657658,
+   "max_scenario_tokens": 233292,
+   "over_window": 9,
+   "prefix_breaks": 49,
+   "scenarios": 12,
+   "seconds": 26.5
+  },
+  {
+   "arm": "tb_turn",
+   "boundary_compressions": 188,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 10.0902,
+    "deepseek-v4-pro": 2.6522
+   },
+   "facts_archived": 59,
+   "facts_held": 178,
+   "facts_held_pct": 75.1,
+   "facts_total": 237,
+   "final_tokens": 1700510,
+   "input_tokens": 6567212,
+   "max_scenario_tokens": 233292,
+   "over_window": 8,
+   "prefix_breaks": 51,
+   "scenarios": 12,
+   "seconds": 26.1
+  },
+  {
+   "arm": "admit_capacity",
+   "boundary_compressions": 0,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 4.499,
+    "deepseek-v4-pro": 1.1826
+   },
+   "facts_archived": 156,
+   "facts_held": 81,
+   "facts_held_pct": 34.2,
+   "facts_total": 237,
+   "final_tokens": 573246,
+   "input_tokens": 2915043,
+   "max_scenario_tokens": 81190,
+   "over_window": 0,
+   "prefix_breaks": 20,
+   "scenarios": 12,
+   "seconds": 29.2
+  },
+  {
+   "arm": "admit_tb_phase",
+   "boundary_compressions": 49,
+   "cost_usd": {
+    "anthropic-sonnet-5.5-5m": 4.6914,
+    "deepseek-v4-pro": 1.2272
+   },
+   "facts_archived": 80,
+   "facts_held": 157,
+   "facts_held_pct": 66.2,
+   "facts_total": 237,
+   "final_tokens": 1240974,
+   "input_tokens": 4349875,
+   "max_scenario_tokens": 172469,
+   "over_window": 5,
+   "prefix_breaks": 29,
+   "scenarios": 12,
+   "seconds": 42.0
+  }
+ ],
+ "benchmark": "task-boundary vs capacity-trigger compaction replay",
+ "cache_block_tokens": 64,
+ "facts_note": "held = gold value verbatim in the final shown text of its origin step; archive = absent from context but verbatim in the archived original (scoped retrieval)",
+ "fit_policy": {
+  "activation": 0.3,
+  "density_weighted": true,
+  "target": 0.12,
+  "urgent": 0.8
+ },
+ "pricing": {
+  "caveat": "replay-only until a live billed probe lands within 10%",
+  "file": "src/tameru/context_planner/v1/prices.json",
+  "profiles": [
+   "anthropic-sonnet-5.5-5m",
+   "deepseek-v4-pro"
+  ]
+ },
+ "scenario_count": 12,
+ "scenarios_per_family": "first",
+ "schema": 1,
+ "split": "dev (holdout never read)",
+ "tokenization": {
+  "mode": "exact cl100k_base (tiktoken)",
+  "verified": true
+ },
+ "turn_len": 6,
+ "window": 128000
+}
