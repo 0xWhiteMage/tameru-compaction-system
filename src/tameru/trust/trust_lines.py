@@ -49,6 +49,33 @@ _FORGED_SPAN_RES = (
 )
 
 _BRACKET_NEUTRAL = str.maketrans({"[": "\uff3b", "]": "\uff3d", "\u27ea": "\u300a", "\u27eb": "\u300b"})
+_BRACKET_CHARS = frozenset(("[", "]", "\u27ea", "\u27eb"))
+
+
+def _neutralize_cf_split_markers(line: str) -> str:
+    """Neutralize marker brackets split by Unicode format (Cf) characters."""
+    idx_map: list[int] = []
+    stripped_chars: list[str] = []
+    for i, ch in enumerate(line):
+        if unicodedata.category(ch) != "Cf":
+            idx_map.append(i)
+            stripped_chars.append(ch)
+    if len(stripped_chars) == len(line):
+        return line
+    stripped = "".join(stripped_chars)
+    to_neutralize: set[int] = set()
+    for rx in _FORGED_SPAN_RES:
+        for m in rx.finditer(stripped):
+            for pos in range(m.start(), m.end()):
+                if stripped[pos] in _BRACKET_CHARS:
+                    to_neutralize.add(idx_map[pos])
+    if not to_neutralize:
+        return line
+    chars = list(line)
+    for idx in to_neutralize:
+        chars[idx] = chars[idx].translate(_BRACKET_NEUTRAL)
+    return "".join(chars)
+
 
 def _neutralize_forged_markers(text: str) -> str:
     """Fullwidth the brackets of every marker-shaped span in caller-supplied
@@ -91,6 +118,8 @@ def _neutralize_forged_markers(text: str) -> str:
             if "[" in ln or "\u27ea" in ln:
                 for rx in _FORGED_SPAN_RES:
                     ln = rx.sub(lambda m: m.group(0).translate(_BRACKET_NEUTRAL), ln)
+                if "[" in ln or "\u27ea" in ln:
+                    ln = _neutralize_cf_split_markers(ln)
             out.append(ln)
     return "\n".join(out)
 
