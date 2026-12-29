@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import tameru.plan as plan_mod
+from tameru.compress_context import estimate_tokens
 from tameru.decide import EVPolicy, Policy
 from tameru.plan import (
     ACTIONS, EVENTS, CacheState, Candidate, PlanInput, PlanItem, plan,
@@ -387,6 +388,57 @@ def test_replace_compaction_ignored_off_trigger_and_prune():
     p = plan(inp([item(0, stock_action="demote")], host_mode="compact", event="cache_cold",
                  replace_compaction=True, retained_budget_chars=10_000))
     assert p.acted and not p.reaches_target                         # cold event allocates normally
+
+
+def test_replace_compaction_prices_dense_extract_using_tokens_saved():
+    # Retained CJK text is denser than the dropped ASCII lines: character fraction underprices
+    # the extract at ~45 tokens even though it keeps 160 of 235 tokens (tokens_saved = 75).
+    kept = "東京大阪京都奈良" * 20
+    original = kept + "\n" + "routine background message " * 25
+    orig = estimate_tokens(original)
+    after = estimate_tokens(kept)
+    assert orig == 235 and after == 160
+    cand = Candidate(compressed_chars=len(kept), tokens_saved=orig - after,
+                     confidence=1.0, fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="output", position=0, tokens=orig, chars=len(original),
+                   stock_action="demote", stock_kept_chars=0, candidate=cand)
+
+    over = replace_inp([row], budget=len(kept), prompt_tokens=orig, trigger_tokens=100, policy=Policy())
+    assert over.reaches_target
+    assert over.actions[0].action == "header" and over.actions[0].reason == "no_runway"
+
+    fits = replace_inp([row], budget=len(kept), prompt_tokens=orig, trigger_tokens=after, policy=Policy())
+    assert fits.reaches_target
+    assert fits.actions[0].action == "extract" and fits.actions[0].reason == "ok"
+
+
+def test_replace_compaction_dense_extract_shorter_than_stock_remnant():
+    # Even when compressed_chars < stock_kept_chars, a denser extract saving fewer tokens than
+    # the remnant must still pay the token difference against runway slack.
+    cand = Candidate(compressed_chars=100, tokens_saved=150, confidence=1.0,
+                     fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="dense", position=0, tokens=250, chars=1000,
+                   stock_action="demote", stock_kept_chars=150, candidate=cand)
+    # Remnant saves 212.5 tokens (floor 37.5); extract saves 150 (after 100, cost 62.5 > slack 42.5).
+    p = replace_inp([row], budget=200, prompt_tokens=250, trigger_tokens=80, policy=Policy())
+    assert p.reaches_target
+    assert p.actions[0].action == "header" and p.actions[0].reason == "no_runway"
+
+
+def test_warm_step_runway_respects_dense_extract_tokens_saved():
+    kept = "東京大阪京都奈良" * 20
+    original = kept + "\n" + "routine background message " * 25
+    orig = estimate_tokens(original)
+    after = estimate_tokens(kept)
+    cand = Candidate(compressed_chars=len(kept), tokens_saved=orig - after,
+                     confidence=1.0, fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="output", position=0, tokens=orig, chars=len(original),
+                   stock_action="demote", stock_kept_chars=0, candidate=cand)
+    # Needs runway >= 10 steps at 10 tok/step (after <= 100); extract leaves 160 tokens (runway 4).
+    p = plan(inp([row], event="step", host_mode="compact", warm=True, H=4, margin_steps=6,
+                 steps_to_trigger=4, growth_tokens_per_step=10, retained_budget_chars=len(kept),
+                 prompt_tokens=orig, trigger_tokens=200, policy=Policy()))
+    assert not p.acted and p.gate == "no_runway"
 
 
 # --- determinism and performance --------------------------------------------
