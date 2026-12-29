@@ -1,10 +1,26 @@
-# Task-boundary vs capacity-trigger compaction — dev-split replay
+# Task-boundary vs capacity-trigger compaction — dev-split replay (schema v2)
 
-Measured on the **dev split only** (one scenario per family, 12 scenarios, 128K
+Measured on the **full dev split** (every scenario of every family, 128K
 window) with [`replay_fitter.py`](replay_fitter.py). The holdout was never read.
 Question: does the AutoCompact-style hypothesis — *compact completed tool outputs
-at task boundaries instead of waiting for capacity pressure* — win under exact
-KV-cache prefix economics?
+at task boundaries instead of waiting for capacity pressure* — win on measured
+prefix-cache reuse economics?
+
+## What this replay measures — and what it does not
+
+**Measured**: exact cl100k_base token counts (tiktoken) of every per-turn
+prompt body; prefix reuse over the joined tool-output payload, comparing
+consecutive turns in 64-token blocks. Per arm the report carries raw
+`cache_write_tokens` / `cache_read_tokens` — those are the evidence.
+
+**Not included**: system instructions, tool schemas, user messages, output
+reserve, provider minimum cacheable lengths, cache breakpoint behaviour, and
+TTL/expiry. This is a *partial-cost replay over the context payload*, not an
+exact simulation of any provider's KV-cache billing. The dollar figures are
+kept as `indicative_cost_usd` — a lower-bound magnitude indicator at list
+prices, since the original analysis' dollar magnitudes were decision-relevant
+— but the token counts are primary and the exclusions above apply to every
+conclusion drawn from them.
 
 ## Why this needs a measurement, not an argument
 
@@ -17,13 +33,30 @@ capacity trigger's mid-stream rewrites. Both are empirical.
 ## Methodology (reproduce)
 
 ```
+pip install tiktoken   # required for exact counts; NOT in the dev extra
 python -m benchmarks.session_corpus.replay_fitter --squeez <squeez checkout>
 ```
 
-* Registered numbers: [`task-boundary-result.json`](task-boundary-result.json).
+The full dev split is the default; `--first-per-family` is a quick-iteration
+mode only and its output is not the registered artifact. Multi-arm runs shard
+the scenario list across up to 15 worker processes (strided assignment,
+canonical-order merge) — scenario replays are independent, FitSession and the
+token ledger reset per scenario, and per-scenario costs sum in the same order
+the serial loop would use, so sharding changes execution layout, never
+results. Byte-identity between the sharded and serial paths is verified on
+the stock/capacity probe pair; `--arms` with a single arm runs the serial
+path exactly.
+
+* Registered numbers: [`task-boundary-result.json`](task-boundary-result.json),
+  whose `reproduction` block pins the base revision, Python/platform, tiktoken
+  version, the sha256 of the pricing table, and the exact scenario ids.
 * Tokenisation is exact cl100k_base when tiktoken is installed (`verified: true`
   in the result), estimate:v2 otherwise; cache blocks are 64 tokens, pricing is
   the replay-only table in `src/tameru/context_planner/v1/prices.json`.
+* Wall-clock seconds and Python-heap peaks are recorded under `diagnostics` —
+  host-dependent, never part of the evidence. The token ledger is streaming:
+  it holds only the previous turn's text and ids, so memory stays bounded at
+  two prompts regardless of corpus size.
 * **tb arms are index-anchored**: a step's compressed form is computed once at the
   boundary and never recompressed, so inside a phase the prompt is pure append.
   This is the *only* cache-honest form of boundary compaction — recompressing the
@@ -34,56 +67,93 @@ python -m benchmarks.session_corpus.replay_fitter --squeez <squeez checkout>
   never feed any policy. `archive` counts facts absent from the final context but
   verbatim in the archived original, i.e. recoverable through scoped retrieval.
 
-## Results (128K window, dev split, exact cl100k)
+## Results (128K window, full dev split — 132 scenarios, exact cl100k)
 
-| arm | final tokens | over 128K | input tokens | prefix breaks | facts held | sonnet-5.5-5m | deepseek-v4-pro |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| stock (no compaction) | 2,987,701 | 12/12 | 10,249,321 | 0 | 100.0% | $8.200 | $2.133 |
-| capacity fit (0.30→0.12) | 767,826 | **0/12** | 4,165,573 | 34 | 35.4% (+153 archived) | **$8.029** | **$2.115** |
-| tb phase boundary | 1,711,564 | 9/12 | 6,657,658 | 49 | 75.5% (+58 archived) | $10.054 | $2.642 |
-| tb turn boundary | 1,700,510 | 8/12 | 6,567,212 | 51 | 75.1% (+59 archived) | $10.090 | $2.652 |
-| admit 0.25 + capacity | 573,246 | **0/12** | 2,915,043 | 20 | 34.2% (+156 archived) | **$4.499** | **$1.183** |
-| admit 0.25 + tb phase | 1,240,974 | 5/12 | 4,349,875 | 29 | 66.2% (+80 archived) | $4.691 | $1.227 |
+Token counts are the primary evidence (measured, exact). Dollar figures are
+`indicative_cost_usd` — the exclusions in the first section apply.
+
+| arm | final tokens | over 128K | input tokens | cache write | cache read | prefix breaks | facts held | sonnet-5.5-5m | deepseek-v4-pro |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| stock (no compaction) | 32,445,210 | 132/132 | 111,415,279 | 32,464,495 | 78,950,784 | 0 | 100.0% | $89.056 | $23.163 |
+| capacity fit (0.30→0.12) | 8,773,018 | **0/132** | 47,558,066 | 35,179,506 | 12,378,560 | 348 | 35.0% (+1618 archived) | $89.187 | $23.491 |
+| tb phase boundary | 20,140,188 | 92/132 | 76,733,796 | 42,558,692 | 34,175,104 | 544 | 76.7% (+581 archived) | $109.814 | $28.841 |
+| tb turn boundary | 19,992,130 | 91/132 | 76,292,787 | 42,796,659 | 33,496,128 | 560 | 76.4% (+588 archived) | $110.341 | $28.983 |
+| admit 0.25 + capacity | 6,550,344 | **0/132** | 32,511,093 | 20,225,397 | 12,285,696 | 238 | 35.2% (+1613 archived) | **$51.792** | **$13.619** |
+| admit 0.25 + tb phase | 14,244,918 | 42/132 | 50,811,909 | 19,915,781 | 30,896,128 | 346 | 67.3% (+814 archived) | $52.879 | $13.824 |
+
+Per-scenario spread of facts-held (min/max/mean) — the variance the aggregate
+hides: capacity 10.5/71.4/35.1, admit+capacity 5.0/85.7/35.2, tb phase
+35.0/100/76.3. Full rows with per-scenario digests are in the artifact.
 
 ## Findings
 
-1. **Boundary-only compaction cannot hold the window.** Compressing each output
-   exactly once leaves 9/12 (phase) or 8/12 (turn) scenarios over 128K, because
-   single-pass extract ratios are too weak. Only the capacity loop's escalation
-   ladder — extract → brief → pointer, reaching 0.5–8% of raw bytes — actually
-   fits. A trigger that may act once per output is structurally weaker than a
-   trigger that may act repeatedly under pressure.
+1. **Boundary-only compaction cannot hold the window — confirmed at scale.**
+   Compressing each output exactly once leaves 92/132 (phase) or 91/132 (turn)
+   scenarios over 128K, because single-pass extract ratios are too weak. Only
+   the capacity loop's escalation ladder — extract → brief → pointer, reaching
+   0.5–8% of raw bytes — actually fits (0/132 over). A trigger that may act
+   once per output is structurally weaker than a trigger that may act
+   repeatedly under pressure.
 2. **The cache-break avoidance predicted for boundary compaction does not
-   materialise, even in its most cache-honest form.** The one-time rewrite at
-   each boundary costs 49–51 breaks against capacity's 34: every boundary freezes
+   materialise — the gap widens at scale.** The one-time rewrite at each
+   boundary costs 544–560 breaks against capacity's 348: every boundary freezes
    all prior steps at once, so each rewrite invalidates a long prefix. Capacity
    compaction rewrites fewer, older blocks and its `payback` gate refuses
-   rewrites whose savings do not cover the cache they destroy. tb arms are also
-   *more expensive in dollars than stock* at the Anthropic profile ($10.05 vs
-   $8.20): rewriting a long warm prefix costs more than never compacting at all.
-3. **Admission-time reduction dominates the entire trigger question.** Cutting
-   each output once at ingest (`admit_ratio 0.25`) before any trigger logic runs
-   drops cost from $8.03 to $4.50 with *fewer* breaks (20 vs 34) and is the only
-   arm pair where boundary compaction comes close to breaking even. When outputs
-   arrive pre-shrunk, the trigger debate matters an order of magnitude less.
-4. **Fact visibility trades against fit, not against the trigger choice.**
-   tb arms keep more facts verbatim in context (75% vs 35%) precisely because
-   they fail to compact — they pay for it in overflow and dollars. Every dropped
-   fact in the capacity arms remains verbatim in the archive (`archived` column),
-   which is what scoped retrieval (`context.search`/restore) exists to serve;
-   the right comparison is retrieval-inclusive and belongs to the live-model
-   qualification rounds (RB-1/RB-2), not this replay.
+   rewrites whose savings do not cover the cache they destroy. tb arms cost
+   *measurably more than stock* at both profiles ($109.8 vs $89.1): rewriting a
+   long warm prefix costs more than never compacting at all.
+3. **Boundary granularity barely matters.** tb_phase and tb_turn land within
+   7 facts-held of each other (1908 vs 1901) at nearly identical cost
+   (Δ$0.53 on $110) and similar breaks (544 vs 560) — the phase heuristic's
+   extra intelligence buys nothing the turn clock doesn't already provide.
+   Where a boundary trigger is used at all, the cheaper signal suffices.
+4. **Capacity compaction is cost-neutral, not cost-saving — a reversal the
+   small sample hid.** At 12 scenarios the capacity arm looked slightly
+   cheaper than stock; at 132 the relationship flips ($89.187 vs $89.056).
+   The mechanism is visible in the write/read columns: compaction's rewrites
+   push cache-write volume *above* stock's (35.2M vs 32.5M tokens), and the
+   write premium eats the read savings at these price ratios. What the
+   capacity trigger actually buys is the *window fit* (0/132 over), not
+   dollars. Window fitting is a hard requirement for correctness at finite
+   context, so the trigger still earns its place — but the honest framing is
+   that fitting the window costs roughly what it saves.
+5. **Admission-time reduction dominates the entire trigger question —
+   strengthened.** Cutting each output once at ingest (`admit_ratio 0.25`)
+   before any trigger logic runs drops indicative cost from $89.2 to $51.8
+   (−42%) with *fewer* breaks (238 vs 348) and is the only configuration
+   family where compaction is unambiguously cheaper than stock. When outputs
+   arrive pre-shrunk, the trigger debate matters an order of magnitude less;
+   even the boundary variant nearly breaks even ($52.9 with tb phase).
+6. **Fact visibility trades against fit, not against the trigger choice.**
+   tb arms keep more facts verbatim in context (77% vs 35%) precisely because
+   they fail to compact — they pay for it in overflow and dollars. Every
+   dropped fact in the capacity arms remains verbatim in the archive
+   (`archived` column), which is what scoped retrieval exists to serve. The
+   retrieval-inclusive comparison is no longer hypothetical: RB-2's
+   live-model measurement (iterative-retrieval benchmark) shows static
+   one-shot retrieval over the archive nearly matches full-context answering
+   at a fraction of the tokens, which is the production posture these
+   capacity arms feed.
 
 ## Limitations
 
-* FitSession's internal counting here is v2's stock estimate:v2; exact cl100k is
-  used only for prefix accounting. Numbers shift slightly with the estimate:v2
-  accuracy overhaul (the capacity arm fits a little tighter); the conclusions are
-  structural, not numeric.
-* 12 scenarios, one per family, English-dominant build/test/tool output. The
-  `--all-scenarios` flag runs the full dev split for a wider sample.
-* Costs are replay-only figures from prices.json; the file's own caveat applies
-  (no live billed probe yet).
-* The phase heuristic reads only `tool`+`args` of each step — no gold data. Real
-  hosts have cleaner boundary signals (user turns, task completion events), which
-  can only reduce boundary frequency, not increase compression power per output.
+* FitSession's internal counting here is v2's stock estimate:v2; exact cl100k
+  is used only for prefix accounting. This regeneration already incorporates
+  the estimate:v2 accuracy overhaul from #267 — the capacity arm's numbers
+  shifted versus the pre-#267 sample (its cost rose ~3% on the same probe
+  scenarios), which is exactly why the artifact needed regenerating on the
+  refreshed base. Conclusions are structural, not numeric.
+* 132 scenarios, English-dominant build/test/tool output, dev split only.
+  Per-scenario spread is wide (see above): family-level behaviour varies
+  enough that no smaller sample should be cited for these comparisons.
+* Costs are indicative replay figures from prices.json; the file's own caveat
+  applies (no live billed probe yet), and the partial-cost exclusions listed
+  at the top of this document apply throughout — most importantly, real
+  providers bill system instructions and tool schemas on every turn, which
+  raises all arms' costs but does not change their ordering.
+* The phase heuristic reads only `tool`+`args` of each step — no gold data.
+  Real hosts have cleaner boundary signals (user turns, task completion
+  events), which can only reduce boundary frequency, not increase compression
+  power per output.
+* Wall-clock and memory diagnostics exist in a separate file for a reason;
+  the registered artifact alone is the reproducible evidence.

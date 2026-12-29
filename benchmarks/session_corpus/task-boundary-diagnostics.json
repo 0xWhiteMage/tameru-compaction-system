@@ -1,0 +1,29 @@
+{
+ "arms": {
+  "admit_capacity": {
+   "python_heap_peak_bytes": 83120761,
+   "seconds": 654.6
+  },
+  "admit_tb_phase": {
+   "python_heap_peak_bytes": 93791805,
+   "seconds": 808.2
+  },
+  "capacity": {
+   "python_heap_peak_bytes": 60950970,
+   "seconds": 401.1
+  },
+  "stock": {
+   "python_heap_peak_bytes": 25858857,
+   "seconds": 37.7
+  },
+  "tb_phase": {
+   "python_heap_peak_bytes": 86900536,
+   "seconds": 646.3
+  },
+  "tb_turn": {
+   "python_heap_peak_bytes": 86976229,
+   "seconds": 660.5
+  }
+ },
+ "note": "host-dependent diagnostics, not evidence; tracemalloc covers the Python heap only (tiktoken's native buffers excluded)"
+}
