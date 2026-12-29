@@ -105,3 +105,35 @@ def test_estimate_v2_port_is_opt_in_and_handles_multilingual_text() -> None:
     assert estimate_tokens_v2("src/tameru/formats/dense_records.py") >= 4
     # Lone surrogate must not raise.
     assert estimate_tokens_v2("ERROR \ud800 target 中文 خطأ 한국어") > 0
+
+
+def test_estimate_v2_profiles_and_script_coverage() -> None:
+    import json
+    import pytest
+
+    thai = "การเชื่อมต่อฐานข้อมูลล้มเหลวหลังจากลองใหม่สามครั้งในบริการชำระเงิน"
+    # Thai runs must scale with text length, never collapse to a constant 1.5 tokens.
+    assert estimate_tokens_v2(thai) >= 25
+    assert estimate_tokens_v2(thai, profile="cl100k") > estimate_tokens_v2(thai, profile="o200k")
+    cl_port = EstimateV2Tokenizer("cl100k")
+    o2_port = EstimateV2Tokenizer("o200k")
+    assert cl_port.source == "estimate:v2:cl100k"
+    assert o2_port.source == "estimate:v2:o200k"
+    assert cl_port.count(thai).exact is False
+    # Minified JSON delimiter clusters must not wildly exceed pretty JSON per-field cost.
+    obj = {"id": "evt_1", "status": "error", "service": "billing-api", "code": 503, "retryable": True}
+    minified = json.dumps(obj, separators=(",", ":"))
+    pretty = json.dumps(obj, indent=2)
+    assert estimate_tokens_v2(minified) < estimate_tokens_v2(pretty)
+    # Separator+short-word merges measured on cl100k/o200k: 'foo-bar' -> 'foo','-bar'.
+    # A space between separator and word blocks the merge and must price higher.
+    assert estimate_tokens_v2("foo-bar") < estimate_tokens_v2("foo- bar")
+    assert estimate_tokens_v2("snake_case") < estimate_tokens_v2("snake_ case")
+    assert estimate_tokens_v2("path/to/file") < estimate_tokens_v2("path/ to/ file")
+    # No merge before digits (measured: 'x-2' -> 'x','-','2'): hyphen is priced
+    # whether or not a space precedes the digit.
+    assert estimate_tokens_v2("x-2") == estimate_tokens_v2("x - 2")
+    with pytest.raises(ValueError, match="unknown estimate:v2 profile"):
+        estimate_tokens_v2("hello", profile="invalid")
+    with pytest.raises(ValueError, match="unknown estimate:v2 profile"):
+        EstimateV2Tokenizer("invalid")
