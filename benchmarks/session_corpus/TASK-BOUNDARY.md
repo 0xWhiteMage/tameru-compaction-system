@@ -50,6 +50,13 @@ path exactly.
 * Registered numbers: [`task-boundary-result.json`](task-boundary-result.json),
   whose `reproduction` block pins the base revision, Python/platform, tiktoken
   version, the sha256 of the pricing table, and the exact scenario ids.
+  **Independent verification**: check out the `base_revision` recorded in the
+  artifact (the harness commit that produced it — necessarily an ancestor of
+  the commit registering it), rerun the same command with the pinned squeez
+  inputs, and compare byte-for-byte; the harness is deterministic and the
+  artifact contains no wall-clock or host-dependent fields. The host-dependent
+  `task-boundary-diagnostics.json` written alongside is explicitly not part of
+  the comparison.
 * Tokenisation is exact cl100k_base when tiktoken is installed (`verified: true`
   in the result), estimate:v2 otherwise; cache blocks are 64 tokens, pricing is
   the replay-only table in `src/tameru/context_planner/v1/prices.json`.
