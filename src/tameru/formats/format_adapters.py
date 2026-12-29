@@ -652,6 +652,8 @@ def _adapt_delimited(
     format_name: str,
     gap_marker: Callable[[int, int], str] | None = None,
 ) -> FormatResult:
+    if not text or not text.strip():
+        return _decline(text, format_name, "empty input", structurally_valid=False)
     records = _split_delimited_records(text, delimiter)
     if records is None:
         return _decline(text, format_name, "unmatched quote", structurally_valid=False)
@@ -708,6 +710,8 @@ def _adapt_delimited_outliers(
     format_name: str,
     gap_marker: Callable[[int, int], str] | None = None,
 ) -> FormatResult:
+    if not text or not text.strip():
+        return _decline(text, format_name, "empty input", structurally_valid=False)
     records = _split_delimited_records(text, delimiter)
     if records is None:
         return _decline(text, format_name, "unmatched quote", structurally_valid=False)

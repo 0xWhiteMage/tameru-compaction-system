@@ -50,3 +50,20 @@ def test_empty_line_formats_are_unchanged_under_small_limits(kind, text, count, 
     result = adapt_format("", "needle", FormatLimits(max_records=1, max_record_chars=1), format_name=kind)
     assert not result.applied
     assert result.text == ""
+
+
+def test_whitespace_only_delimited_input_declines_without_row_scan():
+    """R-0024/R-0025: blank input must decline immediately without invoking
+    CSV parsing per whitespace line (was 565ms on `"   \\t\\n" * 40960`)."""
+    from tameru.compress_context import compress_context
+    from tameru.formats.format_adapters import _adapt_delimited, _adapt_delimited_outliers
+
+    payload = "   \t\n" * 4096
+    for fn in (_adapt_delimited, _adapt_delimited_outliers):
+        res = fn(payload, ("error",), FormatLimits(), "\t", "tsv")
+        assert not res.applied
+        assert res.reason == "empty input"
+    r = compress_context(payload, "check error", ccr=False, citations=False)
+    assert r.fail_open
+    assert r.compressed_text == payload
+    assert r.original_tokens == r.kept_tokens
