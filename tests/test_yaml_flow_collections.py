@@ -138,3 +138,34 @@ def test_adapt_yaml_fails_open_on_unbalanced_flow_collection():
     compressed = compress_context(source, "tokyo", ccr=False, citations=False)
     assert compressed.fail_open
     assert compressed.compressed_text == source
+
+
+def test_restore_preserves_non_yaml_lines_with_unclosed_bracket_after_colon():
+    from tameru import compress_context as cc
+
+    err_line = "ERROR: [connection reset by peer"
+    fact_line = "status: [truncated response from upstream"
+    before = (
+        "step 1: starting worker\n"
+        f"{err_line}\n"
+        f"{fact_line}\n"
+        + "".join(f"info line {i}: steady heartbeat ok\n" for i in range(30))
+        + "step 2: worker finished\n"
+    )
+    after = "step 1: starting worker\nstep 2: worker finished\n"
+
+    err_token = cc._ERR_PROTECTED.set((err_line,))
+    try:
+        restored = cc._restore_fact_lines(before, after)
+        restored_facts = cc._restore_facts(cc._protected_facts(before), after, before)
+    finally:
+        cc._ERR_PROTECTED.reset(err_token)
+
+    assert err_line in restored
+    assert fact_line in restored
+    assert err_line in restored_facts
+    assert fact_line in restored_facts
+
+    compressed = compress_context(before, "worker finished", ccr=False, citations=False)
+    assert err_line in compressed.compressed_text
+    assert fact_line in compressed.compressed_text
