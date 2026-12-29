@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from ..model.authority import Authority
 from ..model.records import (
@@ -73,14 +74,25 @@ class GateResult:
     metrics: tuple[tuple[str, int], ...] = ()
 
 
+# a genuinely immutable empty mapping shared by the dict-typed defaults —
+# the frozen dataclass's contract covers the mapping fields too
+_EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class PreparedTransaction:
-    """A schema-validated delta plus its frozen evaluation context."""
+    """A schema-validated delta plus its frozen evaluation context.
+
+    The mapping fields are read-only views: ``prepare`` wraps them in
+    ``MappingProxyType`` so neither the V5 hook nor any consumer can
+    rewrite authority or payload evidence between gates — the frozen
+    dataclass is only shallowly frozen, and V5 runs before V6 consumes
+    ``target_authorities``."""
 
     delta: StateDelta
     known_targets: frozenset[str]
     known_evidence: frozenset[str]
-    target_authorities: dict[str, Authority | None]
+    target_authorities: Mapping[str, Authority | None]
     pinned_targets: frozenset[str] = frozenset()
     # WP-P1-07 production context — all optional; supplying any of the
     # security inputs (or ``production_gates``) switches ``verify`` to the
@@ -97,8 +109,8 @@ class PreparedTransaction:
     disclosure: DisclosureCheck | None = None
     provenance: ProvenanceCheck | None = None
     policy_digest: str | None = None
-    current_payloads: dict[str, str] = field(default_factory=dict)
-    current_kinds: dict[str, str] = field(default_factory=dict)
+    current_payloads: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
+    current_kinds: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 @dataclass(frozen=True)
@@ -175,7 +187,7 @@ def prepare(
         delta=delta,
         known_targets=frozenset(known_targets),
         known_evidence=frozenset(known_evidence),
-        target_authorities=dict(target_authorities or {}),
+        target_authorities=MappingProxyType(dict(target_authorities or {})),
         pinned_targets=frozenset(pinned_targets),
         production_gates=production_gates,
         v5_hook=v5_hook,
@@ -189,8 +201,8 @@ def prepare(
         disclosure=disclosure,
         provenance=provenance,
         policy_digest=policy_digest,
-        current_payloads=dict(current_payloads or {}),
-        current_kinds=dict(current_kinds or {}),
+        current_payloads=MappingProxyType(dict(current_payloads or {})),
+        current_kinds=MappingProxyType(dict(current_kinds or {})),
     )
 
 
@@ -219,9 +231,14 @@ def _v1_lexical(prep: PreparedTransaction) -> GateResult:
 def _v2_constraint(prep: PreparedTransaction) -> GateResult:
     # pin immutability is a user-level functional constraint: a pinned record
     # may not be mutated, full stop. Functional fail-open class — the mutation
-    # is rejected but the system keeps last valid state.
+    # is rejected but the system keeps last valid state. The `add` exemption
+    # covers genuine creation only: re-adding an existing pinned target is a
+    # mutation of it (V6 models duplicate adds the same way), never a create.
     for op in prep.delta.operations:
-        if op.op not in ("add",) and op.target in prep.pinned_targets:
+        if op.target not in prep.pinned_targets:
+            continue
+        genuine_create = op.op == "add" and op.target not in prep.known_targets
+        if not genuine_create:
             return GateResult("V2", False, "constraint_loss")
     return GateResult("V2", True, "ok")
 
@@ -393,8 +410,8 @@ def to_commit(
                 for t, a in prep.target_authorities.items()
             },
             "pinned_targets": sorted(prep.pinned_targets),
-            "current_payloads": prep.current_payloads,
-            "current_kinds": prep.current_kinds,
+            "current_payloads": dict(prep.current_payloads),
+            "current_kinds": dict(prep.current_kinds),
         },
         "gates": [[g.gate, g.passed, g.reason] for g in outcome.gates],
         "auth_context_digest": auth_context_digest,
