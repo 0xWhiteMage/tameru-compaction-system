@@ -296,7 +296,7 @@ async fn session_op(
         frame_bytes.push(b'"');
         frame_bytes.extend_from_slice(m.key.as_bytes());
         frame_bytes.extend_from_slice(b"\":");
-        frame_bytes.extend_from_slice(member_bytes(&body, m));
+        append_single_line_json_value(&mut frame_bytes, member_bytes(&body, m));
     }
     frame_bytes.push(b'}');
     // Closed-schema gate before the worker sees a byte.
@@ -1186,6 +1186,18 @@ fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
             // adopt it instead of minting divergent ephemeral handles.
             read_signing_key(store).unwrap_or(key)
         }
+    }
+}
+
+/// Copy a validated raw JSON value slice into an NDJSON frame buffer,
+/// flattening inter-token `\n`/`\r` whitespace to ASCII spaces so a
+/// pretty-printed HTTP body can never split the worker's NDJSON line.
+/// `scan_object` already rejected raw controls (`< 0x20`) inside JSON
+/// strings, so string bytes (including `\ud800` escapes) pass through
+/// byte-identical.
+fn append_single_line_json_value(dst: &mut Vec<u8>, raw: &[u8]) {
+    for &b in raw {
+        dst.push(if b == b'\n' || b == b'\r' { b' ' } else { b });
     }
 }
 

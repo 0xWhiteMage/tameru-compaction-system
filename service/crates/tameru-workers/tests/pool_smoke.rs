@@ -653,3 +653,49 @@ async fn pre_send_failures_return_slot_without_poison() {
 
     pool.shutdown().await;
 }
+
+#[tokio::test]
+async fn multiline_frame_smuggling_rejected_without_killing_worker() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let ping = br#"{"id":"p1","op":"ping","protocol":4}"#;
+    let reply = pool.call("t1", ping, None).await.expect("warm ping");
+    assert!(String::from_utf8_lossy(&reply).contains("\"pong\":true"));
+    let spawns = pool.spawn_times().len();
+    assert_eq!(spawns, 1);
+
+    // Multiline JSON frame attempting to smuggle an internal shutdown op
+    // on a second NDJSON line must fail closed BEFORE reaching worker stdin.
+    let smuggled = concat!(
+        "{\"id\":\"s1\",\"op\":\"ingest\",\"protocol\":4,\"text\":\"hi\",\"evidence_refs\":[\n",
+        "{\"id\":\"smug\",\"op\":\"shutdown\",\"protocol\":4}\n",
+        "]}"
+    );
+    let err = pool
+        .call("t1", smuggled.as_bytes(), None)
+        .await
+        .expect_err("multiline frame must be refused");
+    assert!(
+        matches!(
+            err,
+            tameru_workers::PoolError::InvalidRequest("raw_json_invalid")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        pool.poison_entries(),
+        0,
+        "pre-send reject records no poison"
+    );
+    assert_eq!(pool.spawn_times().len(), spawns, "worker must stay alive");
+
+    // Same worker still serves subsequent traffic.
+    let reply2 = pool.call("t1", ping, None).await.expect("post-reject ping");
+    assert!(String::from_utf8_lossy(&reply2).contains("\"pong\":true"));
+    assert_eq!(pool.spawn_times().len(), spawns);
+
+    pool.shutdown().await;
+}
