@@ -370,6 +370,46 @@ CREATE TABLE archive (id int);
         self.assertTrue(compressed.fail_open)
         self.assertEqual(compressed.compressed_text, source)
 
+    def test_trigger_with_end_column_inside_case_and_end_if_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER windows_audit AFTER UPDATE ON windows\n"
+            "BEGIN\n"
+            "  UPDATE windows SET flag = CASE WHEN end > 1 THEN 1 ELSE 0 END;\n"
+            "  UPDATE stock_level SET qty = qty - NEW.qty WHERE sku = NEW.sku;\n"
+            "END;"
+        )
+        fill = "\n".join(
+            f"CREATE TABLE tbl_{i} (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+            for i in range(40)
+        )
+        source = fill + "\n" + trigger + "\n" + fill.replace("tbl_", "aux_")
+
+        result = adapt_format(source, "what updates stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+        compressed = compress_context(source, "what updates stock_level", ccr=False, citations=False)
+        self.assertFalse(compressed.fail_open)
+        self.assertIn("CREATE TRIGGER windows_audit", compressed.compressed_text)
+        self.assertIn("END;", compressed.compressed_text)
+
+        case_with_if = (
+            "CREATE TRIGGER case_if_audit AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  CASE NEW.kind\n"
+            "    WHEN 'a' THEN\n"
+            "      IF NEW.qty > 0 THEN\n"
+            "        UPDATE stock_level SET qty = qty - 1 WHERE sku = NEW.sku;\n"
+            "      END IF;\n"
+            "  END CASE;\n"
+            "  INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "END;"
+        )
+        source_if = f"CREATE TABLE alpha (id INT);\n{case_with_if}\nCREATE TABLE beta (id INT);"
+        result_if = adapt_format(source_if, "audit_log", format_name="sql")
+        self.assertTrue(result_if.applied)
+        self.assertEqual(result_if.text, case_with_if)
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):

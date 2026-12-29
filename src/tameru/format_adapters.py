@@ -1391,6 +1391,10 @@ _SQL_NON_END_AFTER_BLOCK_END = frozenset(
     }
 )
 _SQL_SUBBLOCK_AFTER_END = frozenset({"IF", "LOOP", "WHILE", "REPEAT", "FOR"})
+_SQL_BEFORE_CASE_END_EXCL = _SQL_EXPR_BEFORE_IDENT | frozenset({"CASE", "WHEN", "THEN", "ELSE", "NOT"})
+_SQL_NON_END_AFTER_CASE_END = frozenset(
+    {"=", "<", ">", "!", "WHEN", "THEN", "ELSE", "IS", "IN", "LIKE", "BETWEEN"}
+)
 
 
 def _peek_sql_token(text: str, pos: int) -> tuple[str, int]:
@@ -1579,11 +1583,18 @@ def _split_sql_statements(text: str) -> list[str] | None:
             elif word == "END" and block_stack and prev_sig not in {".", "AS"}:
                 next_tok, next_end = _peek_sql_token(text, word_end)
                 if block_stack[-1] == "CASE":
-                    if next_tok != "=":
+                    if next_tok == "CASE":
                         block_stack.pop()
-                        if next_tok == "CASE":
-                            word_end = next_end
-                            word = "CASE"
+                        word_end = next_end
+                        word = "CASE"
+                    elif next_tok in _SQL_SUBBLOCK_AFTER_END:
+                        word_end = next_end
+                        word = next_tok
+                    elif (
+                        prev_sig not in _SQL_BEFORE_CASE_END_EXCL
+                        and next_tok not in _SQL_NON_END_AFTER_CASE_END
+                    ):
+                        block_stack.pop()
                 elif next_tok in _SQL_SUBBLOCK_AFTER_END:
                     word_end = next_end
                     word = next_tok
