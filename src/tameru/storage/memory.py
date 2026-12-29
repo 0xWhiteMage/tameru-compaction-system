@@ -304,8 +304,14 @@ class MemoryStore:
         if err is not None:
             return err
         sid = _scope_id(scope)
+        required = (
+            "import"
+            if (not auth_context.permits("restore")
+                and auth_context.permits("import"))
+            else "restore"
+        )
         err = self._check_auth(
-            auth_context, sid, scope.tenant, scope.branch, "restore")
+            auth_context, sid, scope.tenant, scope.branch, required)
         if err is not None:
             return err
         st = self._scopes.get(sid)

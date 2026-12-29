@@ -2209,6 +2209,14 @@ class ContextSession:
         raw_refs = bundle.get("refs", ())
         if not isinstance(raw_refs, (list, tuple)):
             return fail("foreign_scope_import", manifest_id)
+        dead_refs = self._effective_dead_payload_refs(auth)
+        if isinstance(dead_refs, Rejected):
+            return fail(
+                "storage_unavailable"
+                if dead_refs.reason == "storage_unavailable"
+                else "unauthorised",
+                manifest_id,
+            )
         # payload bytes the bundle's records claim: only refs whose
         # verified content digest matches a record's payload_digest are
         # retained — every other blob is discarded unread.
@@ -2225,6 +2233,7 @@ class ContextSession:
         # a record payload — candidates for recall registration after the
         # commit lands; unrelated manifest blobs never qualify.
         payload_refs: dict[str, str] = {}
+        dead_ref_digests: set[str] = set()
         for ref in raw_refs:
             ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
@@ -2243,7 +2252,9 @@ class ContextSession:
             data_digest = sha256_bytes(data)
             if not isinstance(ref_digest, str) or data_digest != ref_digest:
                 return fail("foreign_scope_import", manifest_id)
-            if data_digest in needed_digests:
+            if ref_id in dead_refs:
+                dead_ref_digests.add(data_digest)
+            elif data_digest in needed_digests:
                 payload_texts[data_digest] = _stored_payload_text(data)
                 payload_refs[ref_id] = data_digest
             resolved_refs.append(ref_id)
@@ -2272,6 +2283,24 @@ class ContextSession:
                 and (str(p[0]), int(p[1])) not in self._state.parents)
         except (ValueError, KeyError, TypeError, IndexError):
             return fail("manifest_schema_invalid", manifest_id)
+
+        # Withdrawn/tombstoned payloads must never resurface as live records
+        # through manifest import: reject live records claiming a dead
+        # payload digest or citing a dead ref as evidence while still
+        # permitting legitimate post-retraction imports of dead records.
+        local_dead_digests = {
+            digest for ref_id, digest in self._recall_refs.items()
+            if ref_id in dead_refs
+        }
+        blocked_digests = dead_ref_digests | local_dead_digests
+        for rec in imported:
+            if rec.status in _DEAD_STATUSES:
+                continue
+            if (
+                rec.payload_digest in blocked_digests
+                or any(ev in dead_refs for ev in rec.evidence)
+            ):
+                return fail("revoked_or_blocked", manifest_id)
 
         # 6. verified transition — the imported record set must pass the
         # same C09 gates an ingest delta faces (structure, evidence
