@@ -141,3 +141,13 @@ explanation, repeated immediately before the question. Smoke also confirmed
 H1 viability in miniature (3 well-formed calls per iterative task, correct
 answers) and a production-relevant behavior: the combined arm issues zero
 tool calls when upfront content suffices — kept as a measurement, not a bug.
+
+## Amendment 2 — at corpus build time (pre-run)
+
+The corpus construction yields 70 tasks, not the 80 the Corpus section
+targeted: fewer rows than expected pass `length <= 6000` and question-key
+deduplication removes duplicates across the two datasets. The measurement
+ran on all 70 rather than padding the corpus with rows outside the
+pre-registered selection rule — changing the rule post hoc would have been
+the worse deviation. n=70 is fixed for every arm, so all comparisons are
+paired on identical items.
