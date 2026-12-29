@@ -304,8 +304,14 @@ class MemoryStore:
         if err is not None:
             return err
         sid = _scope_id(scope)
+        required = (
+            "import"
+            if (not auth_context.permits("restore")
+                and auth_context.permits("import"))
+            else "restore"
+        )
         err = self._check_auth(
-            auth_context, sid, scope.tenant, scope.branch, "restore")
+            auth_context, sid, scope.tenant, scope.branch, required)
         if err is not None:
             return err
         st = self._scopes.get(sid)
@@ -315,6 +321,21 @@ class MemoryStore:
             ref_id
             for ref_id, dead_epoch in st.dead_ref_epoch.items()
             if dead_epoch >= st.live_ref_epoch.get(ref_id, 0)
+        )
+
+    def scope_dead_digests(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+    ) -> frozenset[str] | Rejected:
+        """Content digests of all currently dead payload refs in scope."""
+        dead_refs = self.scope_dead_refs(auth_context, scope)
+        if isinstance(dead_refs, Rejected):
+            return dead_refs
+        return frozenset(
+            self._blobs[ref_id].digest
+            for ref_id in dead_refs
+            if ref_id in self._blobs
         )
 
     # ----------------------------------------------------------- internals
