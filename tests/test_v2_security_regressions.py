@@ -1388,3 +1388,350 @@ def test_import_manifest_rejects_foreign_receiver_scope_with_empty_refs() -> Non
     assert victim_receiver.state().revision == 0
 
 
+def _seal_manifest_bundle(bundle: dict) -> dict:
+    from tameru.foundation.digest import sha256_canonical
+
+    payload = {
+        k: bundle[k]
+        for k in (
+            "manifest", "records", "refs", "lineage", "parents",
+            "workspace_fingerprint", "source_tenant", "source_branch",
+        )
+    }
+    return {**payload, "integrity_digest": sha256_canonical(payload)}
+
+
+def test_import_manifest_blocks_resurrection_of_scope_tombstoned_payload() -> None:
+    """A manifest import cannot resurrect a scope-tombstoned payload ref into
+    live state, record texts, history, or recall candidates."""
+    from tameru.foundation.digest import sha256_bytes
+
+    store = MemoryStore()
+    auth = mint_auth("alice", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    meta = TrustedIngestMeta(
+        source_authority=Authority.USER,
+        branch="main",
+        tenant="t1",
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(store, auth, policy, session_id="sess-donor")
+    secret_text = "WITHDRAWN_DIRECTIVE_MUST_NOT_RESURFACE"
+    d1 = donor.ingest(
+        IngestEvent(
+            event_id="ev-1",
+            role="user",
+            text=secret_text,
+            record_id="rec-1",
+            op="add",
+        ),
+        meta,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    dead_ref = d1.blob_ref
+    dead_digest = sha256_bytes(secret_text.encode("utf-8"))
+
+    d2 = donor.ingest(
+        IngestEvent(
+            event_id="ev-2",
+            role="user",
+            text="retract rec-1",
+            record_id="rec-1",
+            op="retract",
+        ),
+        meta,
+    )
+    assert d2.committed
+    assert dead_ref in store.scope_dead_refs(auth, donor.scope)
+
+    exported = donor.export_manifest(auth)
+    assert isinstance(exported, dict)
+    manifest = dict(exported["manifest"])
+    manifest["manifest_id"] = "manifest-resurrect-dead-ref"
+    crafted = _seal_manifest_bundle({
+        **exported,
+        "manifest": manifest,
+        "records": [{
+            "record_id": "resurrected-1",
+            "kind": "task",
+            "status": "active",
+            "authority": "user",
+            "payload_digest": dead_digest,
+            "valid_from_revision": 1,
+            "valid_to_revision": None,
+            "pinned": False,
+            "evidence": [],
+            "provenance": "user_authored",
+        }],
+        "refs": [{"ref_id": dead_ref, "digest": dead_digest}],
+    })
+
+    receiver = ContextSession(store, auth, policy, session_id="sess-recv")
+    decision = receiver.import_manifest(auth, crafted)
+    assert decision.committed is False
+    assert decision.security_reject is True
+    assert decision.reject_reason == "revoked_or_blocked"
+    assert receiver.state().revision == 0
+    assert receiver._record_texts == {}
+    assert receiver._recent_messages == []
+    assert receiver._recall_refs == {}
+
+
+def test_import_manifest_blocks_live_record_citing_dead_ref_as_evidence() -> None:
+    """A live imported record cannot cite a tombstoned blob ref in evidence."""
+    from tameru.foundation.digest import sha256_bytes
+
+    store = MemoryStore()
+    auth = mint_auth("alice", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    meta = TrustedIngestMeta(
+        source_authority=Authority.USER,
+        branch="main",
+        tenant="t1",
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(store, auth, policy, session_id="sess-donor")
+    d1 = donor.ingest(
+        IngestEvent(
+            event_id="ev-1",
+            role="user",
+            text="withdrawn evidence text",
+            record_id="rec-1",
+            op="add",
+        ),
+        meta,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    dead_ref = d1.blob_ref
+    dead_digest = sha256_bytes(b"withdrawn evidence text")
+    d2 = donor.ingest(
+        IngestEvent(
+            event_id="ev-2",
+            role="user",
+            text="retract",
+            record_id="rec-1",
+            op="retract",
+        ),
+        meta,
+    )
+    assert d2.committed
+
+    exported = donor.export_manifest(auth)
+    assert isinstance(exported, dict)
+    manifest = dict(exported["manifest"])
+    manifest["manifest_id"] = "manifest-cite-dead-ev"
+    crafted = _seal_manifest_bundle({
+        **exported,
+        "manifest": manifest,
+        "records": [{
+            "record_id": "live-citing-dead",
+            "kind": "task",
+            "status": "active",
+            "authority": "user",
+            "payload_digest": sha256_bytes(b"other payload"),
+            "valid_from_revision": 1,
+            "valid_to_revision": None,
+            "pinned": False,
+            "evidence": [dead_ref],
+            "provenance": "user_authored",
+        }],
+        "refs": [{"ref_id": dead_ref, "digest": dead_digest}],
+    })
+
+    receiver = ContextSession(store, auth, policy, session_id="sess-recv")
+    decision = receiver.import_manifest(auth, crafted)
+    assert decision.committed is False
+    assert decision.security_reject is True
+    assert decision.reject_reason == "revoked_or_blocked"
+    assert dead_ref not in receiver._session_owned_refs()
+
+
+def test_import_manifest_blocks_empty_refs_claim_of_locally_dead_digest() -> None:
+    """Even with an empty refs list, a live imported record cannot claim a
+    digest already tied to a dead payload ref in the receiving session."""
+    from tameru.foundation.digest import sha256_bytes
+
+    store = MemoryStore()
+    auth = mint_auth("alice", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    meta = TrustedIngestMeta(
+        source_authority=Authority.USER,
+        branch="main",
+        tenant="t1",
+        workspace_fingerprint="ws-1",
+    )
+    session = ContextSession(store, auth, policy, session_id="sess-local")
+    d1 = session.ingest(
+        IngestEvent(
+            event_id="ev-1",
+            role="user",
+            text="locally withdrawn directive",
+            record_id="rec-1",
+            op="add",
+        ),
+        meta,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    dead_digest = sha256_bytes(b"locally withdrawn directive")
+    d2 = session.ingest(
+        IngestEvent(
+            event_id="ev-2",
+            role="user",
+            text="retract",
+            record_id="rec-1",
+            op="retract",
+        ),
+        meta,
+    )
+    assert d2.committed
+
+    exported = session.export_manifest(auth)
+    assert isinstance(exported, dict)
+    manifest = dict(exported["manifest"])
+    manifest["manifest_id"] = "manifest-empty-refs-dead-digest"
+    crafted = _seal_manifest_bundle({
+        **exported,
+        "manifest": manifest,
+        "records": [{
+            "record_id": "reclaim-local-dead",
+            "kind": "task",
+            "status": "active",
+            "authority": "user",
+            "payload_digest": dead_digest,
+            "valid_from_revision": 1,
+            "valid_to_revision": None,
+            "pinned": False,
+            "evidence": [],
+            "provenance": "user_authored",
+        }],
+        "refs": [],
+    })
+
+    decision = session.import_manifest(auth, crafted)
+    assert decision.committed is False
+    assert decision.security_reject is True
+    assert decision.reject_reason == "revoked_or_blocked"
+
+
+def test_import_manifest_post_retraction_handoff_and_import_right_enforcement() -> None:
+    """Legitimate post-retraction manifest handoff still succeeds for callers
+    holding import+read without restore (keeping dead text excluded), while
+    resurrection attempts without restore still fail closed and read-only
+    callers cannot query scope_dead_refs."""
+    from tameru.foundation.digest import sha256_bytes
+    from tameru.storage.port import Rejected
+
+    store = MemoryStore()
+    full_auth = mint_auth("alice", tenant="t1", branch="main", rights=ALL_RIGHTS)
+    import_only_auth = mint_auth(
+        "importer",
+        tenant="t1",
+        branch="main",
+        rights=frozenset({"read", "commit", "lease", "import", "journal"}),
+    )
+    read_only_auth = mint_auth(
+        "reader",
+        tenant="t1",
+        branch="main",
+        rights=frozenset({"read"}),
+    )
+    policy = PolicySnapshot(
+        strategy="auto",
+        budget_tokens=4000,
+        pin_count=0,
+        workspace_fingerprint="ws-1",
+    )
+    meta = TrustedIngestMeta(
+        source_authority=Authority.USER,
+        branch="main",
+        tenant="t1",
+        workspace_fingerprint="ws-1",
+    )
+    donor = ContextSession(store, full_auth, policy, session_id="sess-donor")
+    d1 = donor.ingest(
+        IngestEvent(
+            event_id="ev-1",
+            role="user",
+            text="withdrawn text for handoff",
+            record_id="rec-1",
+            op="add",
+        ),
+        meta,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    dead_ref = d1.blob_ref
+    dead_digest = sha256_bytes(b"withdrawn text for handoff")
+    d2 = donor.ingest(
+        IngestEvent(
+            event_id="ev-2",
+            role="user",
+            text="retract",
+            record_id="rec-1",
+            op="retract",
+        ),
+        meta,
+    )
+    assert d2.committed
+
+    # Read-only caller still cannot read scope tombstones.
+    ro_check = store.scope_dead_refs(read_only_auth, donor.scope)
+    assert isinstance(ro_check, Rejected) and ro_check.missing_right == "restore"
+
+    exported = donor.export_manifest(full_auth)
+    assert isinstance(exported, dict)
+
+    # 1. Legitimate post-retraction handoff succeeds without restore right and
+    #    never loads withdrawn bytes into _record_texts, _recent_messages, or
+    #    _recall_refs.
+    receiver = ContextSession(
+        store, import_only_auth, policy, session_id="sess-recv-legit"
+    )
+    legit = receiver.import_manifest(import_only_auth, exported)
+    assert legit.committed is True
+    assert receiver._record_texts.get("rec-1") == ""
+    assert receiver._recent_messages == []
+    assert dead_ref not in receiver._recall_refs
+
+    # 2. Crafted resurrection bundle from the same import-without-restore caller
+    #    still fails closed with revoked_or_blocked.
+    manifest = dict(exported["manifest"])
+    manifest["manifest_id"] = "manifest-resurrect-no-restore"
+    crafted = _seal_manifest_bundle({
+        **exported,
+        "manifest": manifest,
+        "records": [{
+            "record_id": "resurrected-no-restore",
+            "kind": "task",
+            "status": "active",
+            "authority": "user",
+            "payload_digest": dead_digest,
+            "valid_from_revision": 1,
+            "valid_to_revision": None,
+            "pinned": False,
+            "evidence": [],
+            "provenance": "user_authored",
+        }],
+        "refs": [{"ref_id": dead_ref, "digest": dead_digest}],
+    })
+    blocked = receiver.import_manifest(import_only_auth, crafted)
+    assert blocked.committed is False
+    assert blocked.security_reject is True
+    assert blocked.reject_reason == "revoked_or_blocked"
+
+
+
