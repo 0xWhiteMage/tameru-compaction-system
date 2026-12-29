@@ -268,6 +268,13 @@ CREATE TABLE archive (id int);
 
 
 class IniAdapterTests(unittest.TestCase):
+    def _assert_valid_toml(self, text: str) -> dict | None:
+        try:
+            import tomllib  # Python 3.11+
+        except ImportError:
+            return None
+        return tomllib.loads(text)
+
     def test_keeps_matching_section_exactly(self):
         source = """[alpha]
 host=alpha-1
@@ -286,6 +293,214 @@ host=archive-9
         self.assertIn("[production]", result.text)
         self.assertIn("port=5432", result.text)
         self.assertNotIn("[archive]", result.text)
+
+    def test_toml_triple_double_quoted_string_does_not_split_on_bracket_line(self):
+        source = (
+            '[docs]\n'
+            'marker = "docs-hit"\n'
+            'template = """\n'
+            '[fake_section]\n'
+            'needle = "inside-string"\n'
+            '"""\n\n'
+            '[database]\n'
+            'host = "prod-db-01"\n'
+            'port = 5432\n\n'
+            '[cache]\n'
+            'host = "redis-01"\n'
+            'port = 6379\n'
+        )
+        result = adapt_format(source, "inside-string")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertIn("[docs]", result.text)
+        self.assertIn('template = """', result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(list(parsed.keys()), ["docs"])
+            self.assertIn("[fake_section]", parsed["docs"]["template"])
+
+        compressed = compress_context(source, "docs-hit prod-db-01", ccr=False, citations=False)
+        self.assertFalse(compressed.fail_open)
+        format_result = compressed.receipt["industrial"]["format_result"]
+        self.assertTrue(format_result["applied"])
+        self.assertEqual(format_result["total_records"], 3)
+        self.assertEqual(format_result["kept_records"], 2)
+        stripped = "\n".join(
+            ln for ln in compressed.compressed_text.splitlines() if ln.strip() != "[…]"
+        )
+        parsed_c = self._assert_valid_toml(stripped)
+        if parsed_c is not None:
+            self.assertIn("docs", parsed_c)
+            self.assertIn("database", parsed_c)
+            self.assertEqual(parsed_c["database"]["host"], "prod-db-01")
+            self.assertIn("[fake_section]", parsed_c["docs"]["template"])
+
+    def test_toml_triple_single_quoted_literal_with_trailing_backslash(self):
+        source = (
+            "[docs]\n"
+            "template = '''\n"
+            "[fake_literal]\n"
+            "needle = 'inside-literal'\n"
+            "\\'''\n\n"
+            "[database]\n"
+            'host = "prod-db-01"\n\n'
+            "[cache]\n"
+            'host = "redis-01"\n'
+        )
+        result = adapt_format(source, "inside-literal")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertIn("[docs]", result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(list(parsed.keys()), ["docs"])
+
+    def test_toml_escaped_triple_quote_inside_basic_multiline_string(self):
+        source = (
+            '[docs]\n'
+            'template = """\n'
+            '\\"""\n'
+            '[still_inside]\n'
+            'needle = "escaped-hit"\n'
+            '"""\n\n'
+            '[database]\n'
+            'host = "prod-db-01"\n\n'
+            '[cache]\n'
+            'host = "redis-01"\n'
+        )
+        result = adapt_format(source, "escaped-hit")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertIn("[docs]", result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(list(parsed.keys()), ["docs"])
+            self.assertIn("[still_inside]", parsed["docs"]["template"])
+
+    def test_toml_unterminated_triple_quoted_string_fails_open(self):
+        source = (
+            '[alpha]\n'
+            'host = "alpha-1"\n\n'
+            '[beta]\n'
+            'template = """\n'
+            '[fake]\n'
+            'needle = "unclosed"\n'
+        )
+        result = adapt_format(source, "unclosed", format_name="ini")
+        self.assertFalse(result.applied)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.text, source)
+
+        compressed = compress_context(source, "unclosed", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_toml_array_of_tables_splits_each_entry_and_detects_format(self):
+        source = (
+            '[metadata]\n'
+            'env = "prod"\n\n'
+            '[[servers]]\n'
+            'name = "alpha-srv"\n'
+            'ip = "10.0.0.1"\n\n'
+            '[[servers]]\n'
+            'name = "beta-srv"\n'
+            'ip = "10.0.0.2"\n'
+        )
+        self.assertEqual(detect_format(source), "ini")
+        result = adapt_format(source, "beta-srv")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertNotIn("[metadata]", result.text)
+        self.assertNotIn("alpha-srv", result.text)
+        self.assertIn("[[servers]]", result.text)
+        self.assertIn("beta-srv", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(parsed, {"servers": [{"name": "beta-srv", "ip": "10.0.0.2"}]})
+
+    def test_toml_array_of_tables_not_glued_to_preceding_table(self):
+        source = (
+            '[metadata]\n'
+            'env = "prod"\n\n'
+            '[other]\n'
+            'flag = true\n\n'
+            '[[servers]]\n'
+            'name = "alpha-srv"\n'
+            'ip = "10.0.0.1"\n\n'
+            '[[servers]]\n'
+            'name = "beta-srv"\n'
+            'ip = "10.0.0.2"\n'
+        )
+        result = adapt_format(source, "alpha-srv")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.total_records, 4)
+        self.assertEqual(result.kept_records, 1)
+        self.assertNotIn("[other]", result.text)
+        self.assertNotIn("beta-srv", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(parsed, {"servers": [{"name": "alpha-srv", "ip": "10.0.0.1"}]})
+
+    def test_toml_array_of_tables_keeps_subtables_with_owning_element(self):
+        source = (
+            '[[servers]]\n'
+            'name = "alpha-srv"\n\n'
+            '[servers.tls]\n'
+            'cert = "alpha.pem"\n\n'
+            '[[servers]]\n'
+            'name = "beta-srv"\n\n'
+            '[servers.tls]\n'
+            'cert = "beta.pem"\n\n'
+            '[database]\n'
+            'host = "db-01"\n'
+        )
+        result = adapt_format(source, "beta.pem")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertNotIn("alpha-srv", result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(
+                parsed,
+                {"servers": [{"name": "beta-srv", "tls": {"cert": "beta.pem"}}]},
+            )
+
+    def test_toml_preamble_triple_quoted_string_does_not_fabricate_section(self):
+        source = (
+            'banner = """\n'
+            '[not_a_section]\n'
+            'ignored = true\n'
+            '"""\n\n'
+            '[alpha]\n'
+            'host = "alpha-host"\n\n'
+            '[beta]\n'
+            'host = "beta-host"\n'
+        )
+        result = adapt_format(source, "beta-host")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.total_records, 2)
+        self.assertEqual(result.kept_records, 1)
+        self.assertIn("[not_a_section]", result.text)
+        self.assertIn("[beta]", result.text)
+        self.assertNotIn("[alpha]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertIn("banner", parsed)
+            self.assertIn("beta", parsed)
+            self.assertNotIn("alpha", parsed)
 
 
 class HtmlAdapterTests(unittest.TestCase):

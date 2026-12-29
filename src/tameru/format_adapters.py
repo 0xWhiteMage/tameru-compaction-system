@@ -526,8 +526,9 @@ def detect_format(text: str) -> str:
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
     if (
-        len(re.findall(r"(?m)^[^\S\n]*\[[^\]\n]+\]\s*$", value)) >= 2
+        "[" in value
         and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", value)
+        and len(_scan_ini_sections(value.splitlines())[0]) >= 2
     ):
         return "ini"
     if _PROM_TYPE_LINE_RE.search(value) and re.search(r"(?m)^# HELP ", value):
@@ -1443,11 +1444,158 @@ def _adapt_sql(
     )
 
 
+_TOML_AOT_KEY_SEG = r"""(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^\s.\[\]"'#;,=]+)"""
+_INI_AOT_HEADER_RE = re.compile(
+    rf"^[^\S\n]*\[\[[^\S\n]*(?P<name>{_TOML_AOT_KEY_SEG}(?:[^\S\n]*\.[^\S\n]*{_TOML_AOT_KEY_SEG})*)[^\S\n]*\]\][^\S\n]*(?:[#;].*)?$"
+)
+_INI_TABLE_HEADER_RE = re.compile(
+    r"""^[^\S\n]*\[(?P<name>[^\[\]"'\r\n]*(?:(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')[^\[\]"'\r\n]*)*)\][^\S\n]*(?:[#;].*)?$"""
+)
+_TOML_DOTTED_PART_RE = re.compile(
+    r"""[^\S\n]*(?:"(?P<dq>[^"\\]*(?:\\.[^"\\]*)*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s.\[\]"'#;]+))[^\S\n]*"""
+)
+
+
+def _split_toml_key_path(raw: str) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    pos = 0
+    length = len(raw)
+    while pos < length:
+        match = _TOML_DOTTED_PART_RE.match(raw, pos)
+        if match is None:
+            return None
+        segment = match.group("dq")
+        if segment is None:
+            segment = match.group("sq")
+        if segment is None:
+            segment = match.group("bare")
+        parts.append(segment)
+        pos = match.end()
+        if pos == length:
+            return tuple(parts)
+        if raw[pos] != ".":
+            return None
+        pos += 1
+    return None
+
+
+def _parse_ini_header(line: str) -> tuple[bool, tuple[str, ...] | None] | None:
+    aot = _INI_AOT_HEADER_RE.match(line)
+    if aot is not None:
+        return True, _split_toml_key_path(aot.group("name"))
+    table = _INI_TABLE_HEADER_RE.match(line)
+    if table is not None:
+        raw = table.group("name").strip()
+        if not raw:
+            return None
+        return False, _split_toml_key_path(raw)
+    return None
+
+
+def _odd_backslashes(text: str, pos: int) -> bool:
+    count = 0
+    index = pos - 1
+    while index >= 0 and text[index] == "\\":
+        count += 1
+        index -= 1
+    return count % 2 == 1
+
+
+def _toml_triple_state(open_kind: str | None, line: str) -> str | None:
+    """Return the still-open TOML triple-quote delimiter after ``line``, or ``None``.
+
+    ``'''`` toggles unconditionally (TOML literal strings do not escape);
+    ``\"\"\"`` toggles only when not preceded by an odd run of backslashes.
+    Single-line quoted strings and ``#``/``;`` comments outside an open
+    multiline string are skipped so they never open a multiline literal.
+    """
+    index = 0
+    length = len(line)
+    while index < length:
+        if open_kind is not None:
+            found = line.find(open_kind, index)
+            if found < 0:
+                return open_kind
+            if open_kind == '"""' and _odd_backslashes(line, found):
+                index = found + 1
+                continue
+            index = found + 3
+            quote_char = open_kind[0]
+            while index < length and line[index] == quote_char:
+                index += 1
+            open_kind = None
+            continue
+        char = line[index]
+        if char in "#;" and (index == 0 or line[index - 1] in " \t"):
+            return None
+        if line.startswith('"""', index):
+            open_kind = '"""'
+            index += 3
+            continue
+        if line.startswith("'''", index):
+            open_kind = "'''"
+            index += 3
+            continue
+        if char == '"':
+            index += 1
+            while index < length:
+                if line[index] == "\\":
+                    index += 2
+                    continue
+                if line[index] == '"':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "'":
+            close = line.find("'", index + 1)
+            if close < 0:
+                return None
+            index = close + 1
+            continue
+        index += 1
+    return open_kind
+
+
+def _scan_ini_sections(lines: list[str]) -> tuple[list[int], bool]:
+    """Return INI/TOML section start line indices and whether a triple-quoted
+    multiline string remains unterminated at EOF.
+
+    Sub-tables (``[name.sub]`` / ``[[name.sub]]``) under an active ``[[name]]``
+    array-of-tables element stay attached to that element so selective
+    extraction never orphans a sub-table onto another array entry.
+    """
+    starts: list[int] = []
+    tq: str | None = None
+    active_aot: tuple[str, ...] | None = None
+    for index, line in enumerate(lines):
+        if tq is not None:
+            tq = _toml_triple_state(tq, line)
+            continue
+        header = _parse_ini_header(line)
+        if header is not None:
+            is_aot, path = header
+            if (
+                active_aot is not None
+                and path is not None
+                and len(path) > len(active_aot)
+                and path[: len(active_aot)] == active_aot
+            ):
+                continue
+            starts.append(index)
+            active_aot = path if is_aot else None
+        else:
+            tq = _toml_triple_state(None, line)
+    return starts, tq is not None
+
+
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
     lines = text.splitlines()
-    starts = [index for index, line in enumerate(lines) if re.match(r"^\s*\[[^\]]+\]\s*$", line)]
+    starts, unterminated = _scan_ini_sections(lines)
+    if unterminated:
+        return _decline(text, "ini", "unterminated multiline string", structurally_valid=False)
     if len(starts) < 2:
         return _decline(text, "ini", "fewer than two complete sections")
     sections: list[str] = []
