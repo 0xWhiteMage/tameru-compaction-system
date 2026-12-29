@@ -2352,3 +2352,75 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
     assert_eq!(v2["projection"]["digest"], digest_late, "{v2}");
     assert_eq!(v2["projection"]["omitted"], 2, "{v2}");
 }
+
+#[tokio::test]
+async fn multiline_http_json_neither_smuggles_frames_nor_kills_workers() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let pool = Pool::new(worker_config()).expect("pool");
+    let api = build_api_with(pool.clone(), store, auth)
+        .await
+        .expect("api");
+
+    // 1. Legitimate pretty-printed HTTP JSON with multiline array values
+    // must succeed without splitting the worker's NDJSON line.
+    let pretty_compress = concat!(
+        "{\n",
+        "  \"text\": \"alpha\\nbeta\\ngamma\\ndelta\",\n",
+        "  \"query\": \"beta\",\n",
+        "  \"pinned_lines\": [\n",
+        "    \"beta\"\n",
+        "  ]\n",
+        "}"
+    );
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-ml/compress",
+        Some(TOKEN),
+        pretty_compress.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let spawns = pool.spawn_times().len();
+    assert_eq!(spawns, 1, "one worker spawned");
+
+    // 2. Adversarial multiline JSON attempting to smuggle an internal
+    // worker op (shutdown / set_auth) on a second line inside an array
+    // must flatten to a single-line frame and fail schema validation
+    // cleanly (400) — never 502 protocol_violation, never killing the
+    // worker, never recording a poison strike.
+    let smuggle_ingest = concat!(
+        "{\"event_id\":\"ev-smug\",\"text\":\"hi\",\"kind\":\"fact\",\"evidence_refs\":[\n",
+        "{\"id\":\"smug\",\"op\":\"shutdown\",\"protocol\":4}\n",
+        "]}"
+    );
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/sessions/s-ml/ingest",
+        Some(TOKEN),
+        smuggle_ingest.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(pool.poison_entries(), 0, "no poison strike recorded");
+    assert_eq!(pool.spawn_times().len(), spawns, "worker stayed alive");
+
+    // 3. Same worker continues serving the session normally.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-ml/state",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(pool.spawn_times().len(), spawns, "no respawn needed");
+}

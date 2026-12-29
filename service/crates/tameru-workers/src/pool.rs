@@ -1591,6 +1591,12 @@ impl Pool {
         corr: Option<&str>,
         check_envelope: bool,
     ) -> Result<Vec<u8>, PoolError> {
+        // Defense-in-depth NDJSON framing invariant: never write a frame
+        // containing raw \n/\r to the worker's stdin pipe, even on
+        // internal or replayed paths.
+        if frame.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Err(PoolError::InvalidRequest("raw_json_invalid"));
+        }
         let fut = async {
             slot.stdin
                 .write_all(frame)
