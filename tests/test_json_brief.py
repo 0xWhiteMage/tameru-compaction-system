@@ -140,3 +140,50 @@ def test_brief_declines_when_parsed_json_cannot_be_reencoded(monkeypatch):
     monkeypatch.setattr(folding_module, "json", SimpleNamespace(loads=real_loads, dumps=dumps))
     assert json_brief(rows, budget_chars=500) is None
     assert len(brief_context(rows, budget_chars=500)) <= 500
+
+
+def test_notable_keeps_requested_row_when_unrelated_row_is_oversized():
+    rows = [
+        {
+            "id": i,
+            "name": "aurora" if i == 10 else "routine",
+            "payload": "x" * (500 if i == 12 else 4),
+        }
+        for i in range(20)
+    ]
+    out = json_brief(json.dumps(rows), budget_chars=300, query="aurora")
+    assert out is not None and len(out) <= 300
+    b = json.loads(out)
+    assert [r["id"] for r in b["_notable"]] == [10]
+    assert b["_omitted"] == 20 - len(b["_head"]) - len(b["_tail"]) - len(b["_notable"])
+
+
+def test_notable_falls_back_to_single_row_when_two_do_not_fit():
+    rows = [
+        {
+            "id": i,
+            "name": "aurora" if i == 10 else "routine",
+            "status": "error" if i == 12 else "ok",
+            "note": "a" * (60 if i in (10, 12) else 4),
+        }
+        for i in range(20)
+    ]
+    out = json_brief(json.dumps(rows), budget_chars=320, query="aurora")
+    assert out is not None and len(out) <= 320
+    b = json.loads(out)
+    assert [r["id"] for r in b["_notable"]] == [10]
+
+
+def test_oversized_higher_ranked_notable_does_not_drop_smaller_notable():
+    rows = [
+        {
+            "id": i,
+            "name": "aurora" if i in (8, 12) else "routine",
+            "payload": "x" * (500 if i == 8 else 4),
+        }
+        for i in range(20)
+    ]
+    out = json_brief(json.dumps(rows), budget_chars=300, query="aurora")
+    assert out is not None and len(out) <= 300
+    b = json.loads(out)
+    assert [r["id"] for r in b["_notable"]] == [12]
