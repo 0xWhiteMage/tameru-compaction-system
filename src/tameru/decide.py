@@ -32,7 +32,10 @@ _EV_STRENGTHS = ("less", "normal", "more")
 
 @dataclass(frozen=True)
 class EVPolicy:
-    """The expected-value accept rule: accept iff ``p_hat * V - (1 - p_hat) * L > 0``.
+    """The expected-value accept rule: accept iff ``expected_value(p_hat, V, L) > 0`` (which equals
+    ``p_hat * V - (1 - p_hat) * L`` when ``V >= 0`` and ``L >= 0``; when a forced alternative makes
+    ``V < 0`` or ``L < 0``, positive gains scale with ``p_hat``, negative ``V`` costs apply
+    unconditionally, and positive ``L`` losses scale with ``1 - p_hat``).
 
     ``V`` prices the rewrite a prune buys (tokens saved on this and the expected later cached reads, minus the
     suffix rewrite it causes); ``L`` prices a wrong prune (the line turns out to be needed: a read-back, or the
