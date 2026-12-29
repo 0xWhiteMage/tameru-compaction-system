@@ -2789,8 +2789,16 @@ def _classify_zero_rows(lines: list[str]) -> tuple[list[bool], list[int], list[i
     return keep, [0] * len(lines), [0] * len(lines)
 
 
-_PING_REPLY_RE = re.compile(r"^\d+ bytes from .*\bicmp_seq=\d+.*\btime[=<]([\d.]+) ?ms")
+_PING_REPLY_RE = re.compile(
+    r"^\d+ bytes from [^\n]*\bicmp_seq=\d+[^\n]*\btime[=<]([0-9]+(?:\.[0-9]+)?) ?ms$"
+)
 _PING_HEADER_RE = re.compile(r"^PING \S+")
+
+
+def _ping_reply_match(line: str) -> re.Match[str] | None:
+    if "(DUP!)" in line:
+        return None
+    return _PING_REPLY_RE.match(line.rstrip())
 
 
 def _detect_ping(text: str) -> bool:
@@ -2799,25 +2807,29 @@ def _detect_ping(text: str) -> bool:
     lines = text.splitlines()
     if not any(_PING_HEADER_RE.match(line) for line in lines):
         return False
-    return sum(1 for line in lines if _PING_REPLY_RE.match(line)) >= 8
+    return sum(1 for line in lines if _ping_reply_match(line)) >= 8
 
 
 def _classify_ping(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
     keep = [True] * len(lines)
-    reply_indices = [index for index, line in enumerate(lines) if _PING_REPLY_RE.match(line)]
-    if not reply_indices:
+    reply_times: list[tuple[int, float]] = []
+    for index, line in enumerate(lines):
+        match = _ping_reply_match(line)
+        if not match:
+            continue
+        try:
+            time_ms = float(match.group(1))
+        except ValueError:
+            continue
+        reply_times.append((index, time_ms))
+    if not reply_times:
         return keep, [0] * len(lines), [0] * len(lines)
 
-    keep_indices = set(reply_indices[:2])
-    keep_indices.add(reply_indices[-1])
+    keep_indices = {index for index, _ in reply_times[:2]}
+    keep_indices.add(reply_times[-1][0])
+    keep_indices.add(max(reply_times, key=lambda item: item[1])[0])
 
-    def _time_ms(index: int) -> float:
-        match = _PING_REPLY_RE.match(lines[index])
-        return float(match.group(1)) if match else -1.0
-
-    keep_indices.add(max(reply_indices, key=_time_ms))
-
-    for index in reply_indices:
+    for index, _ in reply_times:
         if index not in keep_indices:
             keep[index] = False
 
