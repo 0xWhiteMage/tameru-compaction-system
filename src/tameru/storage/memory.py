@@ -323,6 +323,21 @@ class MemoryStore:
             if dead_epoch >= st.live_ref_epoch.get(ref_id, 0)
         )
 
+    def scope_dead_digests(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+    ) -> frozenset[str] | Rejected:
+        """Content digests of all currently dead payload refs in scope."""
+        dead_refs = self.scope_dead_refs(auth_context, scope)
+        if isinstance(dead_refs, Rejected):
+            return dead_refs
+        return frozenset(
+            self._blobs[ref_id].digest
+            for ref_id in dead_refs
+            if ref_id in self._blobs
+        )
+
     # ----------------------------------------------------------- internals
 
     def _scope_state(self, key: ScopeKey) -> _ScopeState:
