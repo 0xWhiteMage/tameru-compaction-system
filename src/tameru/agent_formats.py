@@ -2964,6 +2964,32 @@ def _detect_ps_table(text: str) -> bool:
     return sum(1 for line in lines[d + 1:] if line.strip()) >= 10
 
 
+def _ps_split_discriminating_columns(
+    lines: list[str], indices: list[int]
+) -> list[list[int]]:
+    row_tokens = [lines[i].split() for i in indices]
+    width = len(row_tokens[0])
+    count = len(indices)
+    split_cols: list[int] = []
+    for col in range(width):
+        freq: dict[str, int] = {}
+        for toks in row_tokens:
+            val = toks[col]
+            freq[val] = freq.get(val, 0) + 1
+        if len(freq) <= 1:
+            continue
+        max_freq = max(freq.values())
+        if max_freq * 2 >= count or (len(freq) <= 5 and max_freq >= 3):
+            split_cols.append(col)
+    if not split_cols:
+        return [indices]
+    subgroups: dict[tuple[str, ...], list[int]] = {}
+    for i, toks in zip(indices, row_tokens):
+        key = tuple(toks[col] for col in split_cols)
+        subgroups.setdefault(key, []).append(i)
+    return list(subgroups.values())
+
+
 def _classify_ps_table(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
     n = len(lines)
     keep = [True] * n
@@ -2977,9 +3003,12 @@ def _classify_ps_table(lines: list[str]) -> tuple[list[bool], list[int], list[in
             groups.setdefault(_ps_row_signature(lines[i]), []).append(i)
 
     for indices in groups.values():
-        if len(indices) >= 5:
-            for i in indices[1:-1]:
-                keep[i] = False
+        if len(indices) < 5:
+            continue
+        for subgroup in _ps_split_discriminating_columns(lines, indices):
+            if len(subgroup) >= 5:
+                for i in subgroup[1:-1]:
+                    keep[i] = False
 
     return keep, [0] * n, [0] * n
 
