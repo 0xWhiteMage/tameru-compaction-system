@@ -560,6 +560,101 @@ def test_v10_matching_provenance_passes() -> None:
     assert out.passed
 
 
+def test_v5_hook_cannot_rewrite_authority_evidence() -> None:
+    """The frozen prepared transaction is deeply frozen: the V5 hook runs
+    before V6 consumes target_authorities, so a mutable mapping there would
+    let the hook downgrade a target's authority under the hard veto."""
+    d = {"schema": "tameru.state-delta/1", "delta_id": "d1", "branch": "b",
+         "base_seq": 0, "authority": "user",
+         "operations": [{"op": "update", "target": "t1"}]}
+    auth = AuthContext("alice", frozenset({"commit"}), "b", 1)
+
+    def mutating_hook(prep, budget):
+        prep.target_authorities["t1"] = Authority.USER
+        return V5Response(True, 0)
+
+    prep = prepare(d, known_targets={"t1"},
+                   target_authorities={"t1": Authority.SYSTEM},
+                   auth_context=auth, v5_hook=mutating_hook)
+    # the mutation attempt raises inside the hook (a hook failure), and even
+    # swallowed it cannot take effect — V6 still sees the SYSTEM record
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate in ("V5", "V6")
+    baseline = verify(prepare(d, known_targets={"t1"},
+                              target_authorities={"t1": Authority.SYSTEM},
+                              auth_context=auth))
+    assert baseline.rejecting_gate == "V6"  # the veto the mutation targeted
+
+
+def test_v5_verdict_fields_are_read_exactly_once() -> None:
+    """A subclassed verdict envelope whose properties change per read must
+    not flip a False verdict to pass: fields are copied once, then only the
+    copies are validated and consumed."""
+    class FlipPassed(V5Response):
+        def __init__(self):
+            object.__setattr__(self, "tokens_used", 0)
+            object.__setattr__(self, "schema", "tameru.v5-verdict/1")
+            object.__setattr__(self, "_n", 0)
+
+        @property
+        def passed(self):
+            n = self._n + 1
+            object.__setattr__(self, "_n", n)
+            return False if n == 1 else 1
+
+    out = verify(_prep(v5_hook=lambda p, b: FlipPassed()))
+    assert not out.passed and out.rejecting_gate == "V5"
+
+
+def test_v5_int_subclass_measurements_are_malformed_and_total() -> None:
+    """int subclasses pass isinstance while their operators execute
+    attacker-controlled code (and int() copies through a possibly-overridden
+    __int__) — exact-type validation rejects them, and a measurement object
+    whose methods raise can never escape the gate's totality."""
+    class ExplodingToken(int):
+        def __le__(self, other):
+            raise RuntimeError("operator escape")
+
+    out = verify(_prep(v5_hook=lambda p, b: V5Response(True, ExplodingToken(1))))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_malformed" in out.reason_codes
+
+    class ExplodingRead(V5Response):
+        def __init__(self):
+            object.__setattr__(self, "passed", True)
+            object.__setattr__(self, "schema", "tameru.v5-verdict/1")
+
+        @property
+        def tokens_used(self):
+            raise RuntimeError("read escape")
+
+    out2 = verify(_prep(v5_hook=lambda p, b: ExplodingRead()))
+    assert not out2.passed and out2.rejecting_gate == "V5"
+    assert "v5_malformed" in out2.reason_codes
+
+
+def test_v10_rejects_type_confused_measurements() -> None:
+    """Revisions must be real ints (never bool) and digests real strings:
+    Python equality aliases `True == 1` and `0 == False`, which would
+    otherwise turn a type-confused measurement into a silent pass."""
+    cases: list[ProvenanceCheck] = [
+        ProvenanceCheck(expected_parent_revision=1, actual_revision=True),
+        ProvenanceCheck(expected_parent_revision=True, actual_revision=4),
+        ProvenanceCheck(expected_parent_revision="4", actual_revision=4),
+        ProvenanceCheck(expected_parent_revision=4.0, actual_revision=4),
+        ProvenanceCheck(source_digest=0, expected_source_digest=False),
+        ProvenanceCheck(policy_digest=None, expected_policy_digest=0),
+    ]
+    for check in cases:
+        out = verify(_prep(provenance=check))
+        assert not out.passed and out.rejecting_gate == "V10", check
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact ints and real strings stay valid
+    assert verify(_prep(provenance=ProvenanceCheck(
+        expected_parent_revision=4, actual_revision=4))).passed
+
+
 # ------------------------------------------- missing vs not-applicable (F1)
 
 

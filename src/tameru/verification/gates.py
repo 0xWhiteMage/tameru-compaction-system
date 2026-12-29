@@ -237,22 +237,29 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         # wrong field types, non-positive attempts, a negative timeout
         # or an out-of-range token cap are all malformed — the hook is
         # never invoked with a budget the host did not actually declare.
-        if not isinstance(budget, V5Budget) \
-                or type(budget.max_attempts) is not int \
-                or type(budget.timeout_ms) is not int \
-                or type(budget.max_tokens) is not int \
-                or budget.max_attempts <= 0 \
-                or budget.timeout_ms < 0 \
-                or not 0 <= budget.max_tokens <= _RESOURCE_VALUE_MAX:
+        # fields are copied exactly once before validation: a subclassed
+        # budget with read-count-dependent properties otherwise validates
+        # one value and enforces another.
+        if not isinstance(budget, V5Budget):
+            return GateResult("V5", False, "v5_malformed")
+        budget_attempts = budget.max_attempts
+        budget_timeout = budget.timeout_ms
+        budget_tokens = budget.max_tokens
+        if type(budget_attempts) is not int \
+                or type(budget_timeout) is not int \
+                or type(budget_tokens) is not int \
+                or budget_attempts <= 0 \
+                or budget_timeout < 0 \
+                or not 0 <= budget_tokens <= _RESOURCE_VALUE_MAX:
             return GateResult("V5", False, "v5_malformed")
         # attempts above the cap clamp to it; a zero token budget still
         # reaches the hook — only measured use can exceed the cap.
-        max_attempts = min(budget.max_attempts, _MAX_V5_ATTEMPTS)
-        timeout_ms = float(budget.timeout_ms)
+        max_attempts = min(budget_attempts, _MAX_V5_ATTEMPTS)
+        timeout_ms = float(budget_timeout)
         if not math.isfinite(timeout_ms) or timeout_ms > _V5_TIMEOUT_MAX_MS:
             raise ValueError("timeout budget out of range")
         timeout_s = timeout_ms / 1000.0
-        max_tokens = budget.max_tokens
+        max_tokens = budget_tokens
     except (TypeError, ValueError, OverflowError, AttributeError):
         return GateResult("V5", False, "v5_malformed")
     deadline = time.monotonic() + timeout_s
@@ -290,7 +297,21 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         if not isinstance(resp, V5Response):
             failure = "v5_malformed"
             continue
-        tokens = resp.tokens_used
+        # every response field is copied exactly once, then only the
+        # copies are validated and consumed: a subclassed verdict whose
+        # properties change per read otherwise passes validation with one
+        # value and decides the gate with another. The copies themselves
+        # can raise through hostile properties — any failure to even READ
+        # the envelope is malformed input, never an escaped exception:
+        # the gate is total.
+        try:
+            tokens = resp.tokens_used
+            schema = resp.schema
+            verdict = resp.passed
+            resp_reason = resp.reason
+        except Exception:
+            failure = "v5_malformed"
+            continue
         # bounded like every other measurement: bools, floats, strings,
         # negatives and values past the resource ceiling are all
         # malformed — an absurd count must never reach a receipt
@@ -302,14 +323,15 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         tokens_spent += tokens
         if tokens_spent > max_tokens:
             return GateResult("V5", False, "v5_budget_exceeded", metrics())
-        if resp.schema != V5_VERDICT_SCHEMA or not isinstance(resp.passed, bool):
+        if type(schema) is not str or schema != V5_VERDICT_SCHEMA \
+                or not isinstance(verdict, bool):
             failure = "v5_malformed"
             continue
-        if not resp.passed:
-            reason = resp.reason \
-                if isinstance(resp.reason, str) \
-                and resp.reason != "ok" \
-                and _V5_REASON_RE.fullmatch(resp.reason) is not None \
+        if not verdict:
+            reason = resp_reason \
+                if type(resp_reason) is str \
+                and resp_reason != "ok" \
+                and _V5_REASON_RE.fullmatch(resp_reason) is not None \
                 else "semantic_rejected"
             return GateResult("V5", False, reason, metrics())
         return GateResult("V5", True, "ok", metrics())
@@ -349,10 +371,13 @@ def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
 
 def _resource_values_valid(*values: object) -> bool:
     """Finite, integral, non-negative and bounded — bools, floats,
-    strings, NaN-like and oversized values are all malformed."""
+    strings, NaN-like and oversized values are all malformed. Exact-type
+    checking: int subclasses pass ``isinstance`` while their comparison
+    and arithmetic operators execute attacker-controlled code, and
+    ``int(x)`` copies through a possibly-overridden ``__int__`` — only a
+    plain ``int`` measurement is a measurement."""
     return all(
-        isinstance(v, int) and not isinstance(v, bool)
-        and 0 <= v <= _RESOURCE_VALUE_MAX
+        type(v) is int and 0 <= v <= _RESOURCE_VALUE_MAX
         for v in values)
 
 
@@ -408,11 +433,27 @@ def _v9_disclosure(prep: "PreparedTransaction") -> GateResult:
     return GateResult("V9", True, "ok")
 
 
+def _provenance_fields_valid(check: "ProvenanceCheck") -> bool:
+    """Type validation for V10 measurements, mirroring V8's posture: numeric
+    revisions must be real ints (never bool) and digests real strings, or the
+    equality comparisons alias (`True == 1`, `0 == False`) into silent passes."""
+    for value in (check.expected_parent_revision, check.actual_revision):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            return False
+    for value in (check.manifest_id, check.source_digest, check.expected_source_digest,
+                  check.policy_digest, check.expected_policy_digest):
+        if value is not None and not isinstance(value, str):
+            return False
+    return True
+
+
 def _v10_provenance(prep: "PreparedTransaction") -> GateResult:
     """Replay, stale-revision and digest binding — fail closed."""
     check = prep.provenance
     if check is None:
         return GateResult("V10", True, NOT_APPLICABLE)
+    if not _provenance_fields_valid(check):
+        return GateResult("V10", False, "provenance_measurement_invalid")
     if prep.delta.delta_id in check.seen_delta_ids:
         return GateResult("V10", False, "replay_detected")
     if check.manifest_id is not None \
