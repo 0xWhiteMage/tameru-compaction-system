@@ -281,7 +281,7 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
         resp, status = _call_hook(
             deadline - now, hook, prep,
             V5Budget(max_attempts=max_attempts,
-                     timeout_ms=budget.timeout_ms,
+                     timeout_ms=budget_timeout,
                      max_tokens=remaining_tokens))
         if status == "unavailable":
             # no runner slot or thread ever existed — zero attempts were
@@ -433,16 +433,26 @@ def _v9_disclosure(prep: "PreparedTransaction") -> GateResult:
     return GateResult("V9", True, "ok")
 
 
-def _provenance_fields_valid(check: "ProvenanceCheck") -> bool:
-    """Type validation for V10 measurements, mirroring V8's posture: numeric
-    revisions must be real ints (never bool) and digests real strings, or the
-    equality comparisons alias (`True == 1`, `0 == False`) into silent passes."""
-    for revision in (check.expected_parent_revision, check.actual_revision):
-        if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
+def _provenance_fields_valid(
+    expected_parent_revision: object,
+    actual_revision: object,
+    manifest_id: object,
+    source_digest: object,
+    expected_source_digest: object,
+    policy_digest: object,
+    expected_policy_digest: object,
+) -> bool:
+    """Exact-type validation for V10 measurements on the copied values,
+    mirroring V8's posture: revisions must be plain ``int`` and digests
+    plain ``str`` — ``type() is`` rejects bool, int/str subclasses and every
+    other alias, so hostile ``__eq__``/``__ne__`` can never launder a
+    type-confused measurement into a silent pass."""
+    for revision in (expected_parent_revision, actual_revision):
+        if revision is not None and type(revision) is not int:
             return False
-    for digest in (check.manifest_id, check.source_digest, check.expected_source_digest,
-                   check.policy_digest, check.expected_policy_digest):
-        if digest is not None and not isinstance(digest, str):
+    for digest in (manifest_id, source_digest, expected_source_digest,
+                   policy_digest, expected_policy_digest):
+        if digest is not None and type(digest) is not str:
             return False
     return True
 
@@ -452,20 +462,41 @@ def _v10_provenance(prep: "PreparedTransaction") -> GateResult:
     check = prep.provenance
     if check is None:
         return GateResult("V10", True, NOT_APPLICABLE)
-    if not _provenance_fields_valid(check):
+    # every consumed field is copied exactly once up front: a subclassed
+    # ProvenanceCheck with read-count-dependent properties otherwise
+    # validates one value and decides the gate with another, and a field
+    # that cannot even be read is malformed context — never an escaped
+    # exception.
+    try:
+        expected_parent = check.expected_parent_revision
+        actual_revision = check.actual_revision
+        manifest_id = check.manifest_id
+        source_digest = check.source_digest
+        expected_source_digest = check.expected_source_digest
+        policy_digest = check.policy_digest
+        expected_policy_digest = check.expected_policy_digest
+        seen_delta_ids = check.seen_delta_ids
+        seen_manifest_ids = check.seen_manifest_ids
+        delta_id = prep.delta.delta_id
+    except Exception:
         return GateResult("V10", False, "provenance_measurement_invalid")
-    if prep.delta.delta_id in check.seen_delta_ids:
-        return GateResult("V10", False, "replay_detected")
-    if check.manifest_id is not None \
-            and check.manifest_id in check.seen_manifest_ids:
-        return GateResult("V10", False, "replay_detected")
-    if check.expected_parent_revision is not None \
-            and check.actual_revision != check.expected_parent_revision:
-        return GateResult("V10", False, "stale_revision")
-    if check.source_digest != check.expected_source_digest:
-        return GateResult("V10", False, "provenance_digest_mismatch")
-    if check.policy_digest != check.expected_policy_digest:
-        return GateResult("V10", False, "policy_digest_mismatch")
+    if not _provenance_fields_valid(
+            expected_parent, actual_revision, manifest_id, source_digest,
+            expected_source_digest, policy_digest, expected_policy_digest):
+        return GateResult("V10", False, "provenance_measurement_invalid")
+    try:
+        if delta_id in seen_delta_ids:
+            return GateResult("V10", False, "replay_detected")
+        if manifest_id is not None and manifest_id in seen_manifest_ids:
+            return GateResult("V10", False, "replay_detected")
+        if expected_parent is not None and actual_revision != expected_parent:
+            return GateResult("V10", False, "stale_revision")
+        if source_digest != expected_source_digest:
+            return GateResult("V10", False, "provenance_digest_mismatch")
+        if policy_digest != expected_policy_digest:
+            return GateResult("V10", False, "policy_digest_mismatch")
+    except Exception:
+        return GateResult("V10", False, "provenance_measurement_invalid")
     return GateResult("V10", True, "ok")
 
 

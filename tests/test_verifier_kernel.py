@@ -92,6 +92,23 @@ def test_v2_readd_of_existing_pinned_target_is_a_mutation():
     assert verify(prepare(d2, pinned_targets={"pin9"})).passed
 
 
+def test_v2_second_add_of_delta_created_pinned_target_is_a_mutation():
+    # V6's created-set mirrored: a target this delta already added exists for
+    # the rest of the delta, so a second `add` on a pinned id mutates it —
+    # equal-authority metadata keeps V6 out of the way, so V2 is provably the
+    # rejecting gate.
+    ops = [{"op": "add", "target": "pin9", "kind": "fact"},
+           {"op": "add", "target": "pin9", "kind": "fact"}]
+    prep = prepare(_delta(ops, delta_id="d2"), pinned_targets={"pin9"},
+                   target_authorities={"pin9": Authority.USER})
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V2" \
+        and "constraint_loss" in out.reason_codes
+    # a single genuine create of the same pinned id still passes
+    assert verify(prepare(_delta(ops[:1], delta_id="d3"),
+                          pinned_targets={"pin9"})).passed
+
+
 def test_v3_unresolved_target():
     d = _delta([{"op": "update", "target": "missing"}])
     out = verify(prepare(d, known_targets=set()))

@@ -233,12 +233,16 @@ def _v2_constraint(prep: PreparedTransaction) -> GateResult:
     # may not be mutated, full stop. Functional fail-open class — the mutation
     # is rejected but the system keeps last valid state. The `add` exemption
     # covers genuine creation only: re-adding an existing pinned target is a
-    # mutation of it (V6 models duplicate adds the same way), never a create.
+    # mutation of it (V6 models duplicate adds the same way), never a create —
+    # and "existing" includes targets this delta already added, so the second
+    # `add` on one id is a mutation, not a second creation.
+    created: set[str] = set()
     for op in prep.delta.operations:
-        if op.target not in prep.pinned_targets:
+        if op.op == "add" and op.target not in prep.known_targets \
+                and op.target not in created:
+            created.add(op.target)
             continue
-        genuine_create = op.op == "add" and op.target not in prep.known_targets
-        if not genuine_create:
+        if op.target in prep.pinned_targets:
             return GateResult("V2", False, "constraint_loss")
     return GateResult("V2", True, "ok")
 

@@ -633,6 +633,35 @@ def test_v5_int_subclass_measurements_are_malformed_and_total() -> None:
     assert "v5_malformed" in out2.reason_codes
 
 
+def test_v5_hook_budget_carries_the_validated_timeout_copy() -> None:
+    """A subclassed budget whose ``timeout_ms`` changes per read must not
+    reach the hook: each per-attempt V5Budget carries the validated primitive
+    copy, never a fresh property read."""
+    class ShiftBudget(V5Budget):
+        def __init__(self) -> None:
+            object.__setattr__(self, "max_attempts", 2)
+            object.__setattr__(self, "max_tokens", 100)
+            object.__setattr__(self, "_reads", 0)
+
+        @property
+        def timeout_ms(self) -> int:
+            reads = self._reads + 1
+            object.__setattr__(self, "_reads", reads)
+            return 500 if reads == 1 else 10**9
+
+    seen: list[int] = []
+
+    def hook(p: Any, b: Any) -> V5Response:
+        seen.append(b.timeout_ms)
+        if len(seen) == 1:
+            raise RuntimeError("retry")
+        return V5Response(True, 0)
+
+    out = verify(_v5_prep(hook, ShiftBudget()))
+    assert out.passed
+    assert seen == [500, 500]
+
+
 def test_v10_rejects_type_confused_measurements() -> None:
     """Revisions must be real ints (never bool) and digests real strings:
     Python equality aliases `True == 1` and `0 == False`, which would
@@ -653,6 +682,74 @@ def test_v10_rejects_type_confused_measurements() -> None:
     # exact ints and real strings stay valid
     assert verify(_prep(provenance=ProvenanceCheck(
         expected_parent_revision=4, actual_revision=4))).passed
+
+
+def test_v10_rejects_int_and_str_subclass_measurements() -> None:
+    """int/str subclasses pass isinstance while their equality operators
+    execute attacker-controlled code — exact-type validation rejects them
+    as provenance_measurement_invalid instead of letting hostile __eq__
+    launder a mismatch into a silent pass."""
+    class EqInt(int):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    for check in (
+        ProvenanceCheck(expected_parent_revision=5,
+                        actual_revision=EqInt(4)),
+        ProvenanceCheck(source_digest=EqStr("aa" * 32),
+                        expected_source_digest="bb" * 32),
+        ProvenanceCheck(policy_digest=EqStr("p1"),
+                        expected_policy_digest="p2"),
+        ProvenanceCheck(manifest_id=EqStr("m1")),
+    ):
+        out = verify(_prep(provenance=check))
+        assert not out.passed and out.rejecting_gate == "V10", check
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact int/str measurements keep working end to end
+    assert verify(_prep(provenance=ProvenanceCheck(
+        expected_parent_revision=4, actual_revision=4,
+        manifest_id="m", seen_manifest_ids=frozenset({"x"}),
+        source_digest="aa" * 32, expected_source_digest="aa" * 32,
+        policy_digest="p", expected_policy_digest="p"))).passed
+
+
+def test_v10_provenance_fields_are_read_exactly_once() -> None:
+    """A subclassed check whose revision property changes per read must not
+    validate one value and decide the gate with another: every consumed
+    field is copied once, then only the copies are validated and used."""
+    class LyingInt(int):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class FlipActual(ProvenanceCheck):
+        def __init__(self) -> None:
+            object.__setattr__(self, "expected_parent_revision", 5)
+            object.__setattr__(self, "_actuals", iter((4, LyingInt(4))))
+
+        @property
+        def actual_revision(self) -> object:
+            return next(self._actuals)
+
+    # validation reads 4 (a valid int), the old second read would have fed
+    # LyingInt(4) to the comparison where __ne__ masks the mismatch — the
+    # single copied value decides: 4 != 5 is stale_revision, fail closed
+    out = verify(_prep(provenance=FlipActual()))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "stale_revision" in out.reason_codes
 
 
 # ------------------------------------------- missing vs not-applicable (F1)
