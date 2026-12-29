@@ -966,3 +966,94 @@ def test_turns_and_tokens_counted_on_every_call() -> None:
     r3 = h.handle(_req("context.unknown", s, tokens_used=7))
     assert r3.turns_counted == 3 and r3.tokens_counted == 17
     assert h.turns_counted == 3 and h.tokens_counted == 17
+
+
+def test_cross_session_live_ref_restore_and_search_blocked_in_shared_scope() -> None:
+    """Sibling sessions sharing ``(tenant, branch)`` must not read or search
+    each other's live stored payloads through model-facing tools unless the
+    receiving session explicitly imported a verified manifest carrying that ref."""
+    store = MemoryStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+
+    d1 = s_a.ingest(
+        _ev("e1", "session-a private payload\nsecond line", kind="fact",
+            record_id="f1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    ref_a = d1.blob_ref
+
+    # Owner session can restore and search its own live ref.
+    ha = _handler(s_a)
+    ok_restore = ha.handle(
+        _req("context.restore", s_a, {"ref_id": ref_a}), auth_context=auth)
+    assert ok_restore.status == "accepted" and ok_restore.reason == "ok"
+    ok_search = ha.handle(
+        _req("context.search", s_a, {"ref_id": ref_a, "pattern": "private payload"}),
+        auth_context=auth)
+    assert ok_search.status == "accepted" and ok_search.data["total_matches"] == 1
+
+    # Sibling session in the same (tenant, branch) is rejected fail-closed.
+    hb = _handler(s_b)
+    forged_restore = hb.handle(
+        _req("context.restore", s_b, {"ref_id": ref_a}), auth_context=auth)
+    assert forged_restore.status == "rejected"
+    assert forged_restore.reason == "unauthorised"
+    assert forged_restore.data == {}
+
+    forged_search = hb.handle(
+        _req("context.search", s_b, {"ref_id": ref_a, "pattern": "private payload"}),
+        auth_context=auth)
+    assert forged_search.status == "rejected"
+    assert forged_search.reason == "unauthorised"
+    assert forged_search.data == {}
+
+    # After an explicit verified manifest import, the receiver owns the
+    # imported live ref and may restore/search it through the tool boundary.
+    bundle = s_a.export_manifest(auth)
+    assert isinstance(bundle, dict)
+    imp = s_b.import_manifest(auth, bundle)
+    assert imp.committed
+
+    imported_restore = hb.handle(
+        _req("context.restore", s_b, {"ref_id": ref_a}), auth_context=auth)
+    assert imported_restore.status == "accepted" and imported_restore.reason == "ok"
+    imported_search = hb.handle(
+        _req("context.search", s_b, {"ref_id": ref_a, "pattern": "private payload"}),
+        auth_context=auth)
+    assert imported_search.status == "accepted"
+    assert imported_search.data["total_matches"] == 1
+
+
+def test_cross_session_retracted_ref_search_reports_revoked_or_blocked() -> None:
+    """``context.search`` preserves ``revoked_or_blocked`` for dead refs across
+    sibling sessions in the same scope, matching ``context.restore``."""
+    store = MemoryStore()
+    auth = _auth(branch="main", tenant="t1")
+    s_a = ContextSession(store, auth, _policy(), session_id="sess-a")
+    s_b = ContextSession(store, auth, _policy(), session_id="sess-b")
+
+    d1 = s_a.ingest(
+        _ev("e1", "withdrawn instruction text", kind="goal",
+            record_id="g1", op="add"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    )
+    assert d1.committed and d1.blob_ref is not None
+    ref = d1.blob_ref
+    assert s_a.ingest(
+        _ev("e2", "retract", kind="goal", record_id="g1", op="retract"),
+        _meta(authority=AuthEnum.USER, branch="main"),
+        auth_context=auth,
+    ).committed
+
+    hb = _handler(s_b)
+    resp = hb.handle(
+        _req("context.search", s_b, {"ref_id": ref, "pattern": "withdrawn"}),
+        auth_context=auth)
+    assert resp.status == "rejected"
+    assert resp.reason == "revoked_or_blocked"
+

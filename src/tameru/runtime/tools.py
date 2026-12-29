@@ -391,8 +391,12 @@ class ContextToolHandler:
         if ref_id in dead_refs:
             return self._respond(
                 "rejected", "context.restore", "revoked_or_blocked")
+        if ref_id not in self._session._session_owned_refs():
+            return self._respond(
+                "rejected", "context.restore", "unauthorised")
         result = self._session.restore(
-            ref_id, start, effective_end, auth_context=auth_context)
+            ref_id, start, effective_end, auth_context=auth_context,
+            allow_dead=False)
         if (
             isinstance(result, Rejected)
             and result.detail == "bad_range"
@@ -401,7 +405,8 @@ class ContextToolHandler:
             # Blob shorter than the default window: the remainder is
             # still below max_restore_bytes, so read it open-ended.
             result = self._session.restore(
-                ref_id, start, None, auth_context=auth_context)
+                ref_id, start, None, auth_context=auth_context,
+                allow_dead=False)
         if isinstance(result, Rejected):
             return self._respond(
                 "rejected", "context.restore", "unauthorised")
@@ -514,6 +519,23 @@ class ContextToolHandler:
         if ref_id in self._blocked_refs:
             return self._respond(
                 "rejected", "context.search", "revoked_or_blocked")
+        effective_auth = (
+            auth_context if auth_context is not None else self._session._auth)
+        if not effective_auth.permits("restore"):
+            return self._respond(
+                "rejected", "context.search", "unauthorised")
+        dead_refs = self._session._effective_dead_payload_refs(effective_auth)
+        if isinstance(dead_refs, Rejected):
+            reason = (
+                "unauthorised" if dead_refs.reason == "unauthorised"
+                else "storage_unavailable")
+            return self._respond("rejected", "context.search", reason)
+        if ref_id in dead_refs:
+            return self._respond(
+                "rejected", "context.search", "revoked_or_blocked")
+        if ref_id not in self._session._session_owned_refs():
+            return self._respond(
+                "rejected", "context.search", "unauthorised")
         try:
             outcome = self._session.search_original(
                 ref_id,
