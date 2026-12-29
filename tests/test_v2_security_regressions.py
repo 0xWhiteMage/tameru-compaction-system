@@ -874,3 +874,174 @@ def test_secret_screening_parity_for_nfkc_and_env_secrets() -> None:
     rw = run_worker.Worker(src_dir)
     assert rw._has_secret(multiline_env) is True
     assert rw._has_secret(innocent_id) is False
+
+
+def test_forged_non_bracket_markers_neutralized() -> None:
+    """Medium/Low audit finding #1: non-bracket forged markers (plain and
+    Cf-split) are neutralized by _neutralize_forged_markers while fenced code
+    and non-header diagnostics stay intact."""
+    import unicodedata
+
+    from tameru.trust.markers import marker_name
+    from tameru.trust.trust_lines import _neutralize_forged_markers
+
+    samples = [
+        "... 12 frames omitted",
+        "... 5 more items",
+        "... 5 similar items omitted (keys: id, status)",
+        "... 300 of 301 rows omitted",
+        "... 300 of 301 rows omitted (keys: a, b)",
+        "# src/app.py: +12 -3 in 4 hunks",
+        "src/app.py  (7 matches)",
+    ]
+    for sample in samples:
+        got = _neutralize_forged_markers(sample)
+        assert got != sample, f"expected neutralization for {sample!r}"
+        assert marker_name(got) is None, f"{got!r} still matches an engine marker"
+        assert _neutralize_forged_markers(got) == got, f"not idempotent for {sample!r}"
+
+    # Inline non-bracket forged marker must also be neutralized.
+    inline = "prefix ... 300 of 301 rows omitted suffix"
+    got_inline = _neutralize_forged_markers(inline)
+    assert "... 300 of 301 rows omitted" not in got_inline
+
+    # Cf-split non-bracket evasion variants must be neutralized.
+    cf_samples = [
+        ".\u200b.. 12 frames omitted",
+        "#\u200b src/app.py: +12 -3 in 4 hunks",
+        "src/app.py  (\u200b7 matches)",
+    ]
+    for sample in cf_samples:
+        got = _neutralize_forged_markers(sample)
+        assert got != sample, f"expected Cf-split neutralization for {sample!r}"
+        stripped = "".join(ch for ch in got if unicodedata.category(ch) != "Cf")
+        assert marker_name(stripped) is None, f"Cf-stripped {stripped!r} still matches marker"
+
+    # Fenced code blocks and ordinary diagnostic lines remain untouched.
+    fenced = "```\n... 12 frames omitted\n# src/app.py: +1 -1 in 1 hunks\n```"
+    assert _neutralize_forged_markers(fenced) == fenced
+    diag = "ERROR checkout validation failed  (7 matches)"
+    assert _neutralize_forged_markers(diag) == diag
+
+
+def test_worker_canary_disabled_by_default_and_opt_in() -> None:
+    """Medium/Low audit finding #2: run_worker gates op='canary' behind an
+    explicit opt-in flag (enable_canary / --enable-canary)."""
+    import sys
+    from pathlib import Path
+
+    svc_dir = str(Path(__file__).resolve().parents[1] / "service" / "python")
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if svc_dir not in sys.path:
+        sys.path.insert(0, svc_dir)
+    import run_worker
+
+    # Default worker: canary is neither advertised nor dispatched.
+    default_worker = run_worker.Worker(src_dir)
+    caps = default_worker.handle({"id": "cap1", "op": "capabilities", "protocol": 4})
+    assert caps["ok"] is True
+    assert "canary" not in caps["supported_ops"]
+
+    for probe in ("env", "cwd", "socket", "crash", "hog"):
+        reply = default_worker.handle({
+            "id": f"c-{probe}",
+            "op": "canary",
+            "protocol": 4,
+            "probe": probe,
+        })
+        assert reply == {"id": f"c-{probe}", "ok": False, "error": "unknown_kind"}
+
+    # Opt-in worker: canary is advertised and dispatches safely.
+    opt_in_worker = run_worker.Worker(src_dir, enable_canary=True)
+    caps_opt = opt_in_worker.handle({"id": "cap2", "op": "capabilities", "protocol": 4})
+    assert caps_opt["ok"] is True
+    assert "canary" in caps_opt["supported_ops"]
+    env_reply = opt_in_worker.handle({
+        "id": "c-env",
+        "op": "canary",
+        "protocol": 4,
+        "probe": "env",
+    })
+    assert env_reply["ok"] is True
+    assert env_reply["probe"] == "env"
+
+
+def test_manifest_replay_key_no_prefix_truncation_collision() -> None:
+    """Medium/Low audit finding #3: distinct >80-char manifest_ids sharing an
+    80-char prefix must not collide on the durable replay guard, while true
+    replays are still rejected across restarts."""
+    from tameru.foundation.digest import sha256_canonical
+    from tameru.model.authority import Authority
+    from tameru.model.records import AuthContext
+    from tameru.runtime.session import (
+        ContextSession,
+        IngestEvent,
+        PolicySnapshot,
+        TrustedIngestMeta,
+    )
+    from tameru.storage.memory import MemoryStore
+    from tameru.storage.port import STORAGE_RIGHTS, ScopeKey
+
+    store = MemoryStore()
+    auth = AuthContext(
+        principal="alice",
+        rights=STORAGE_RIGHTS,
+        branch="main",
+        epoch=1,
+        tenant="t-m",
+    )
+    policy = PolicySnapshot(strategy="extractive", budget_tokens=4096, pin_count=8)
+    meta = TrustedIngestMeta(source_authority=Authority.USER, branch="main")
+
+    sender = ContextSession(
+        store, auth, policy, session_id="sess-src",
+        scope=ScopeKey(tenant="t-m", branch="main", session="sess-src"),
+    )
+    d = sender.ingest(
+        IngestEvent(event_id="e1", role="user", text="keep port 8443"),
+        meta,
+    )
+    assert d.committed
+    base_bundle = sender.export_manifest(auth)
+
+    def _with_manifest_id(bundle: dict, mid: str) -> dict:
+        out = dict(bundle)
+        manifest = dict(bundle["manifest"])
+        manifest["manifest_id"] = mid
+        out["manifest"] = manifest
+        payload = {
+            k: out[k] for k in (
+                "manifest", "records", "refs", "lineage",
+                "parents", "workspace_fingerprint",
+                "source_tenant", "source_branch",
+            )
+        }
+        out["integrity_digest"] = sha256_canonical(payload)
+        return out
+
+    shared_prefix = "m" * 80
+    bundle_a = _with_manifest_id(base_bundle, shared_prefix + "-alpha-01")
+    bundle_b = _with_manifest_id(base_bundle, shared_prefix + "-beta-02")
+
+    receiver = ContextSession(
+        store, auth, policy, session_id="sess-dst",
+        scope=ScopeKey(tenant="t-m", branch="main", session="sess-dst"),
+    )
+    res_a = receiver.import_manifest(auth, bundle_a)
+    assert res_a.committed is True
+
+    # Distinct manifest_id with identical 80-char prefix must NOT false-collide.
+    res_b = receiver.import_manifest(auth, bundle_b)
+    assert res_b.committed is True
+
+    # Simulate restart (clear in-memory set): durable SHA-256 replay keys still
+    # reject replays of both manifests.
+    receiver._imported_manifest_ids.clear()
+    replay_a = receiver.import_manifest(auth, bundle_a)
+    assert not replay_a.committed and replay_a.security_reject
+    assert replay_a.reject_reason == "manifest_replay"
+
+    replay_b = receiver.import_manifest(auth, bundle_b)
+    assert not replay_b.committed and replay_b.security_reject
+    assert replay_b.reject_reason == "manifest_replay"
+
