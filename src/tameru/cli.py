@@ -104,6 +104,11 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         # the explicit guard.
         if path.is_dir() or not os.access(path, os.R_OK):
             p.error(f"argument context_file: cannot read '{args.context_file}'")
+    if args.decision_cache and Path(args.decision_cache).is_dir():
+        p.error(
+            f"argument --decision-cache: '{args.decision_cache}' is a "
+            "directory; pass a JSON file path"
+        )
 
     from .industrial import IndustrialLimits
 

@@ -17364,6 +17364,13 @@ def _run_cli(args) -> int:
     decision_cache = None
     if args.decision_cache:
         dc_path = Path(args.decision_cache)
+        if dc_path.is_dir():
+            print(
+                f"tameru-compress: error: cannot use decision cache "
+                f"'{args.decision_cache}': path is a directory; pass a JSON file path",
+                file=_sys.stderr,
+            )
+            return 2
         if dc_path.is_file():
             try:
                 decision_cache = json.loads(dc_path.read_text(encoding="utf-8-sig"))
@@ -17389,19 +17396,28 @@ def _run_cli(args) -> int:
         derive_query=args.derive_query,
         limits=limits,
     )
+    # Persist decision cache before printing output so a cache write error
+    # never leaves compressed output on stdout before exiting non-zero.
+    if args.decision_cache and decision_cache is not None:
+        dc_path = Path(args.decision_cache)
+        try:
+            _write_private_atomic(
+                dc_path,
+                json.dumps(decision_cache, ensure_ascii=False),
+            )
+        except OSError as exc:
+            print(
+                f"tameru-compress: error: cannot write decision cache "
+                f"'{args.decision_cache}': {exc}",
+                file=_sys.stderr,
+            )
+            return 2
     if args.stats:
         stats = out.to_dict()
         stats.pop("compressed_text", None)
         print(json.dumps(stats, indent=2))
         print("---")
     print(out.compressed_text)
-    # Persist decision cache if provided
-    if args.decision_cache and decision_cache is not None:
-        dc_path = Path(args.decision_cache)
-        _write_private_atomic(
-            dc_path,
-            json.dumps(decision_cache, ensure_ascii=False),
-        )
     return 0
 if __name__ == "__main__":
     raise SystemExit(main())
