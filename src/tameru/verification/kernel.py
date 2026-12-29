@@ -147,6 +147,38 @@ class VerificationOutcome:
                 f"v5:llm_calls={self.v5_llm_calls}")
 
 
+def _frozen_provenance(check: "ProvenanceCheck | None") -> "ProvenanceCheck | None":
+    """Snapshot provenance context into an exact immutable check at the
+    preparation boundary, before the V5 hook can observe it.
+
+    ``seen_delta_ids``/``seen_manifest_ids`` are copied into fresh
+    ``frozenset`` objects so a mutable or subclassed container passed by
+    the caller cannot change between preparation and V10's consumption —
+    and the hook receives only the frozen copy. Every field is read
+    exactly once into a plain ``ProvenanceCheck``, so subclassed checks
+    with read-count-dependent properties yield one consistent snapshot.
+    Any failure keeps the original object: V10's own exact-type
+    validation fails closed on whatever arrives.
+    """
+    if check is None:
+        return None
+    try:
+        from .gates import ProvenanceCheck
+        return ProvenanceCheck(
+            expected_parent_revision=check.expected_parent_revision,
+            actual_revision=check.actual_revision,
+            seen_delta_ids=frozenset(check.seen_delta_ids),
+            seen_manifest_ids=frozenset(check.seen_manifest_ids),
+            manifest_id=check.manifest_id,
+            source_digest=check.source_digest,
+            expected_source_digest=check.expected_source_digest,
+            policy_digest=check.policy_digest,
+            expected_policy_digest=check.expected_policy_digest,
+        )
+    except Exception:
+        return check
+
+
 def prepare(
     delta_data: dict[str, Any],
     *,
@@ -199,7 +231,7 @@ def prepare(
         resource_budget=resource_budget,
         resource_usage=resource_usage,
         disclosure=disclosure,
-        provenance=provenance,
+        provenance=_frozen_provenance(provenance),
         policy_digest=policy_digest,
         current_payloads=MappingProxyType(dict(current_payloads or {})),
         current_kinds=MappingProxyType(dict(current_kinds or {})),

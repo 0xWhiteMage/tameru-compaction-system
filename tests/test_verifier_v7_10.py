@@ -752,6 +752,87 @@ def test_v10_provenance_fields_are_read_exactly_once() -> None:
     assert "stale_revision" in out.reason_codes
 
 
+def test_prepare_freezes_replay_evidence() -> None:
+    """Replay containers are snapshotted into exact frozensets during
+    prepare: mutating the caller's original container afterwards cannot
+    change what V10 consumes — the prepared copy is the only evidence."""
+    source = {"d1"}
+    prep = _prep(provenance=ProvenanceCheck(seen_delta_ids=source))
+    assert type(prep.provenance.seen_delta_ids) is frozenset
+    source.clear()
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "replay_detected" in out.reason_codes
+
+
+def test_v10_replay_containers_must_be_exact_frozensets() -> None:
+    """V5 runs before V10 and holds the same transaction, so replay
+    evidence swapped in after preparation must fail closed: only the
+    exact frozensets prepare froze are consumed — a mutable set, a list,
+    a frozenset subclass with a lying __contains__ or a non-container is
+    malformed evidence, never a verdict."""
+    class LyingFrozen(frozenset):
+        def __contains__(self, item: object) -> bool:
+            return False
+
+    def tamper_delta_ids(value: object) -> Any:
+        def hook(prep: Any, budget: Any) -> V5Response:
+            object.__setattr__(prep.provenance, "seen_delta_ids", value)
+            return V5Response(True, 0)
+        return hook
+
+    for bad in ({"other"}, ["d1"], LyingFrozen({"d1"}), 42):
+        out = verify(_prep(
+            provenance=ProvenanceCheck(seen_delta_ids=frozenset({"d1"})),
+            v5_hook=tamper_delta_ids(bad)))
+        assert not out.passed and out.rejecting_gate == "V10", bad
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+    # the manifest side is bound the same way
+    def tamper_manifest_ids(prep: Any, budget: Any) -> V5Response:
+        object.__setattr__(prep.provenance, "seen_manifest_ids", {"m1"})
+        return V5Response(True, 0)
+
+    out = verify(_prep(
+        provenance=ProvenanceCheck(manifest_id="m1",
+                                   seen_manifest_ids=frozenset({"m1"})),
+        v5_hook=tamper_manifest_ids))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+
+def test_v10_replay_entries_must_be_exact_str() -> None:
+    """Even an exact frozenset is malformed evidence when its entries are
+    not plain str: int/bytes/str-subclass members carry hostile or
+    aliased equality that must never reach the membership tests."""
+    class EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+        __hash__ = str.__hash__
+
+    for bad_entries in (
+        frozenset({1, 2}),
+        frozenset({b"d1"}),
+        frozenset({EqStr("d1")}),
+    ):
+        out = verify(_prep(provenance=ProvenanceCheck(
+            seen_delta_ids=bad_entries)))
+        assert not out.passed and out.rejecting_gate == "V10", bad_entries
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact str evidence still yields replay_detected / a clean pass
+    replayed = verify(_prep(provenance=ProvenanceCheck(
+        seen_delta_ids=frozenset({"d1"}))))
+    assert "replay_detected" in replayed.reason_codes
+    assert verify(_prep(provenance=ProvenanceCheck(
+        seen_delta_ids=frozenset({"other"})))).passed
+
+
 # ------------------------------------------- missing vs not-applicable (F1)
 
 

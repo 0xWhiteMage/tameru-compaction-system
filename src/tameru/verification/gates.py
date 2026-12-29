@@ -484,6 +484,19 @@ def _v10_provenance(prep: "PreparedTransaction") -> GateResult:
             expected_parent, actual_revision, manifest_id, source_digest,
             expected_source_digest, policy_digest, expected_policy_digest):
         return GateResult("V10", False, "provenance_measurement_invalid")
+    # replay evidence is consumed only as the exact immutable containers
+    # prepare froze: a mutable set/list, a frozenset subclass with a
+    # hostile __contains__, or a non-container swapped in after
+    # preparation (V5 already ran) is malformed context, never a verdict.
+    if type(seen_delta_ids) is not frozenset \
+            or type(seen_manifest_ids) is not frozenset:
+        return GateResult("V10", False, "provenance_measurement_invalid")
+    try:
+        if any(type(entry) is not str for entry in seen_delta_ids) \
+                or any(type(entry) is not str for entry in seen_manifest_ids):
+            return GateResult("V10", False, "provenance_measurement_invalid")
+    except Exception:
+        return GateResult("V10", False, "provenance_measurement_invalid")
     try:
         if delta_id in seen_delta_ids:
             return GateResult("V10", False, "replay_detected")
