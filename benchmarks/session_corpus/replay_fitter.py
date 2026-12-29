@@ -411,6 +411,81 @@ def _arm_worker(job: tuple) -> tuple:
     return arm, result, seconds, peak
 
 
+def _scenario_row(scenario: dict, result: dict) -> dict:
+    return {
+        "id": scenario["id"], "family": scenario["family"], "index": scenario["index"],
+        "digest": hashlib.sha256(
+            json.dumps(scenario["steps"], ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()[:16],
+        "final_tokens": result["final_tokens"], "input_tokens": result["input_tokens"],
+        "prefix_breaks": result["prefix_breaks"],
+        "facts_held": result["facts_held"], "facts_total": result["facts_total"],
+        "facts_held_pct": round(100 * result["facts_held"] / max(1, result["facts_total"]), 2),
+        "over_window": result["over_window"],
+    }
+
+
+def _shard_worker(job: tuple) -> tuple:
+    """Pool worker for one (arm, strided position subset) shard. Scenario
+    replays are independent — FitSession and the ledger reset per scenario —
+    so sharding changes execution layout, never results."""
+    arm, squeez, window, turn_len, first_per_family, positions = job
+    scenarios = select_scenarios("dev", squeez, window, first_per_family)
+    prices = load_prices()
+    start = time.perf_counter()
+    tracemalloc.start()
+    ledger = TokenLedger()
+    out = []
+    for pos in positions:
+        scenario = scenarios[pos]
+        result = replay(scenario, arm, window=window, turn_len=turn_len, ledger=ledger, prices=prices)
+        out.append((pos, _scenario_row(scenario, result), result))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    return arm, out, time.perf_counter() - start, peak
+
+
+def merge_arm_shards(arm: str, shards: list[tuple]) -> tuple[ArmResult, float, int]:
+    """Merge strided shard outputs in canonical scenario order. Integer totals
+    are order-exact; per-scenario costs sum in the same order the serial loop
+    would use, so cross-mode results are byte-identical."""
+    entries = sorted((entry for _a, out, _s, _p in shards for entry in out), key=lambda e: e[0])
+    totals = {"final_tokens": 0, "input_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0,
+              "prefix_breaks": 0, "boundary_compressions": 0,
+              "facts_total": 0, "facts_held": 0, "facts_archived": 0, "over_window": 0}
+    cost = {p: 0.0 for p in PRICE_PROFILES}
+    max_scenario = 0
+    per_scenario = []
+    for _pos, row, result in entries:
+        for key in totals:
+            totals[key] += result[key]
+        max_scenario = max(max_scenario, result["final_tokens"])
+        for profile in PRICE_PROFILES:
+            cost[profile] += result["cost_usd"][profile]
+        per_scenario.append(row)
+    spread = {
+        "facts_held_pct": _spread([r["facts_held_pct"] for r in per_scenario]),
+        "input_tokens": _spread([float(r["input_tokens"]) for r in per_scenario]),
+        "prefix_breaks": _spread([float(r["prefix_breaks"]) for r in per_scenario]),
+    }
+    result = ArmResult(arm=arm, scenarios=len(per_scenario), final_tokens=totals["final_tokens"],
+                       max_scenario_tokens=max_scenario, over_window=totals["over_window"],
+                       input_tokens=totals["input_tokens"],
+                       cache_write_tokens=totals["cache_write_tokens"],
+                       cache_read_tokens=totals["cache_read_tokens"],
+                       prefix_breaks=totals["prefix_breaks"],
+                       boundary_compressions=totals["boundary_compressions"], facts_total=totals["facts_total"],
+                       facts_held=totals["facts_held"], facts_archived=totals["facts_archived"],
+                       indicative_cost_usd={k: round(v, 4) for k, v in cost.items()},
+                       per_scenario=tuple(per_scenario), spread=spread)
+    seconds = max((s for _a, _o, s, _p in shards), default=0.0)
+    peak = max((p for _a, _o, _s, p in shards), default=0)
+    return result, seconds, peak
+
+
+SHARDS_PER_ARM = 6
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--squeez", type=Path, required=True, help="squeez test-output checkout for real texts")
@@ -426,13 +501,25 @@ def main(argv=None) -> int:
     ledger_probe = TokenLedger()
     rows = []
     diagnostics = {}
-    jobs = [(a, args.squeez, args.window, args.turn_len, args.first_per_family) for a in args.arms]
-    if len(jobs) > 1:
+    if len(args.arms) > 1:
         import multiprocessing as mp
-        with mp.Pool(min(len(jobs), 6)) as pool:
-            outcomes = pool.map(_arm_worker, jobs)
+        jobs = []
+        for a in args.arms:
+            for shard in range(SHARDS_PER_ARM):
+                positions = list(range(shard, len(scenarios), SHARDS_PER_ARM))
+                if positions:
+                    jobs.append((a, args.squeez, args.window, args.turn_len, args.first_per_family, positions))
+        with mp.Pool(min(len(jobs), 15)) as pool:
+            shard_outcomes = pool.map(_shard_worker, jobs)
+        by_arm: dict[str, list] = {}
+        for arm_name, out, seconds, peak in shard_outcomes:
+            by_arm.setdefault(arm_name, []).append((arm_name, out, seconds, peak))
+        outcomes = []
+        for a in args.arms:
+            result, seconds, peak = merge_arm_shards(a, by_arm[a])
+            outcomes.append((a, result, seconds, peak))
     else:
-        outcomes = [_arm_worker(jobs[0])]
+        outcomes = [_arm_worker((args.arms[0], args.squeez, args.window, args.turn_len, args.first_per_family))]
     for _arm_name, result, seconds, peak in outcomes:
         rows.append(result.row())
         diagnostics[result.arm] = {"seconds": round(seconds, 1), "python_heap_peak_bytes": peak}
