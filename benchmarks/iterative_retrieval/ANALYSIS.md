@@ -78,6 +78,14 @@ free lunch — it is a small tax.
 - **Cost shape is favorable when loops do run**: 64.8% prefix-cache reuse
   means the multi-round growth is mostly cache hits, not billable tokens.
   If a future model converts retrieval well, the economics already work.
+- **The output-token overhead is the hidden cost** (post-measurement
+  observation, outside the pre-registered input-focused H4): iterative
+  tool-users burn a mean 239 completion tokens per task on inter-round
+  reasoning versus ~4 for static — output tokens typically price at 4–5×
+  input. Loop depth itself stays modest (3 calls median, max 6, the 8-call
+  production budget never hit), so this is reasoning verbosity, not
+  runaway looping — but any honest cost model of iterative retrieval must
+  price it.
 - **Where iteration earns its keep is compositional multi-hop questions.**
   A routing design — static first, iterate only when the question type or
   an insufficiency signal warrants it — matches where the measured wins
