@@ -370,7 +370,7 @@
     },
     {
       "input": "... 12 frames omitted",
-      "output": "... 12 frames omitted"
+      "output": "\uff0e\uff0e\uff0e 12 frames omitted"
     }
   ],
   "trust_lines": [
