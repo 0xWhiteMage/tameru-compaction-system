@@ -1750,3 +1750,25 @@ def test_default_ignorable_split_forged_markers_are_neutralized():
     res = compress_context(base + "\n" + forged + "\nERROR fatal worker-99\n", "fatal worker-99", ccr=False, citations=False)
     assert forged not in res.compressed_text
     assert "fatal worker-99" in res.compressed_text
+
+
+def test_non_default_ignorable_cf_does_not_neutralize_markers():
+    """Cf format controls outside Default_Ignorable_Code_Point (Arabic number
+    signs, end-of-ayah, Syriac abbreviation mark, interlinear annotation
+    anchors, Kaithi and Egyptian format controls) are meaningful text: a
+    marker-shaped line containing them must pass through byte-identical."""
+    for cp in (0x0600, 0x0605, 0x06DD, 0x070F, 0xFFF9, 0xFFFB, 0x110BD, 0x13430, 0x1343F):
+        sample = f"[\u2026 10 lines o{chr(cp)}mitted \u2026]"
+        assert _neutralize_forged_markers(sample) == sample, f"U+{cp:04X}"
+
+
+def test_is_default_ignorable_matches_unicode_property():
+    """The predicate is the enumerated Unicode 18.0.0
+    Default_Ignorable_Code_Point set, not the broader Cf category."""
+    from tameru.foundation.unicode_profile import is_default_ignorable
+
+    for cp in (0x00AD, 0x034F, 0x061C, 0x200B, 0x2060, 0xFE0F, 0xFEFF, 0xE01EF, 0xE0FFF):
+        assert is_default_ignorable(chr(cp)), f"U+{cp:04X} should be default-ignorable"
+    for cp in (0x0600, 0x06DD, 0x070F, 0xFFF9, 0xFFFB, 0x110BD, 0x13430, 0x1343F, 0xDFFF):
+        assert not is_default_ignorable(chr(cp)), f"U+{cp:04X} should not be"
+    assert not is_default_ignorable("ab")

@@ -55,11 +55,12 @@ _BRACKET_CHARS = frozenset(("[", "]", "\u27ea", "\u27eb"))
 def _neutralize_invisible_split_markers(line: str) -> str:
     """Neutralize marker brackets split by default-ignorable characters.
 
-    The comparison copy drops the full Unicode Default_Ignorable_Code_Point
-    set — Cf format controls plus CGJ, fillers and variation selectors — so
-    any invisible code point breaks a marker regex the same way a zero-width
-    space did. Only the bracket characters are rewritten, at their original
-    positions; the invisible characters themselves stay byte-identical."""
+    The comparison copy drops the enumerated Unicode
+    Default_Ignorable_Code_Point set (Unicode 18.0.0), so a default-ignorable
+    code point breaks a marker regex the same way a zero-width space did.
+    Format controls outside that property keep their meaning. Only the
+    bracket characters are rewritten, at their original positions; the
+    invisible characters themselves stay byte-identical."""
     idx_map: list[int] = []
     stripped_chars: list[str] = []
     for i, ch in enumerate(line):
