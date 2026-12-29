@@ -16066,10 +16066,11 @@ def _compress_context_impl(
         no_table = True
     # 1.10.0 (S5, E5): the industrial and payload adapters above ran before detection could see
     # the original — any protected fact line they deleted goes back now, verbatim. Record-
-    # structured reports (LCOV's TN:/SF: … end_of_record) are exempt: a lone SF:/TN: line
-    # without its coverage data would open an incomplete record — the record adapter owns
-    # keep/drop for those, not the line-level floor.
-    if not protected_source.lstrip().startswith(("TN:", "SF:")):
+    # structured reports (LCOV's TN:/SF: … end_of_record) and section-selected Markdown are
+    # exempt: splicing a bare line from an omitted section onto the end of a kept heading
+    # misattributes that line to the wrong section — the section adapter owns keep/drop.
+    markdown_section_cut = industrial.applied and industrial.profile.format == "markdown"
+    if not markdown_section_cut and not protected_source.lstrip().startswith(("TN:", "SF:")):
         text = _restore_facts(fact_lines, text, before=protected_source)
     # v1.4.0 (E5): diff and grep/rg output get their own adapters (whole hunks,
     # grouped matches) ahead of generic segmentation. The adapter's output is
@@ -16084,7 +16085,7 @@ def _compress_context_impl(
     # adapter (diff hunks, grep groups, whole YAML documents, report formats) claimed the text
     # its whole-record cut stands: splicing a single fact line back would corrupt the records,
     # so only the still line-structured outcomes get the line-level restore.
-    if adapter_info is None or adapter_info.get("name") == "test_output":
+    if not markdown_section_cut and (adapter_info is None or adapter_info.get("name") == "test_output"):
         text = _restore_facts(fact_lines, text, before=protected_source)
     if not text.strip():
         if caller_text.strip():
