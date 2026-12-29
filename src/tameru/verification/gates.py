@@ -437,12 +437,12 @@ def _provenance_fields_valid(check: "ProvenanceCheck") -> bool:
     """Type validation for V10 measurements, mirroring V8's posture: numeric
     revisions must be real ints (never bool) and digests real strings, or the
     equality comparisons alias (`True == 1`, `0 == False`) into silent passes."""
-    for value in (check.expected_parent_revision, check.actual_revision):
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+    for revision in (check.expected_parent_revision, check.actual_revision):
+        if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
             return False
-    for value in (check.manifest_id, check.source_digest, check.expected_source_digest,
-                  check.policy_digest, check.expected_policy_digest):
-        if value is not None and not isinstance(value, str):
+    for digest in (check.manifest_id, check.source_digest, check.expected_source_digest,
+                   check.policy_digest, check.expected_policy_digest):
+        if digest is not None and not isinstance(digest, str):
             return False
     return True
 
