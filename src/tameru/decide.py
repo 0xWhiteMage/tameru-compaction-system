@@ -227,6 +227,20 @@ def ev_terms(
     return p_hat, V, L
 
 
+def expected_value(p_hat: float, V: float, L: float) -> float:
+    """Expected value of accepting over the baseline (or forced alternative).
+
+    Positive ``V`` is a token-saving gain realized when the extract is good (``p_hat``);
+    negative ``V`` is a marginal token or suffix-rewrite cost paid either way. Positive ``L``
+    is a fact-loss risk suffered when the extract is wrong (``1 - p_hat``); negative ``L`` is
+    a fact-preservation gain over a forced alternative, realized only when the extract is good
+    (``p_hat``). Reduces to ``p_hat * V - (1 - p_hat) * L`` whenever ``V >= 0`` and ``L >= 0``."""
+    gain = max(V, 0.0) + max(-L, 0.0)
+    cost = min(V, 0.0)
+    loss = max(L, 0.0)
+    return p_hat * gain + cost - (1.0 - p_hat) * loss
+
+
 def _ev_basis(p_hat: float, V: float, L: float, stratum: str | None,
               alternative: ForcedAlternative | None = None) -> str:
     base = f"p={p_hat:.4g},V={V:.4g},L={L:.4g},stratum={stratum or 'default'}"
@@ -305,7 +319,7 @@ def decide(
         if terms is None:
             return Decision(False, "low_confidence", "confidence=None")
         p_hat, V, L = terms
-        if p_hat * V - (1 - p_hat) * L <= 0:
+        if expected_value(p_hat, V, L) <= 0:
             return Decision(False, "negative_ev", _ev_basis(p_hat, V, L, stratum, alternative))
         ev_basis = _ev_basis(p_hat, V, L, stratum, alternative)
     else:

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
-from .decide import ForcedAlternative, Policy, decide, ev_terms
+from .decide import ForcedAlternative, Policy, decide, ev_terms, expected_value
 
 EVENTS = ("trigger", "cache_cold", "prefix_rewritten", "step")
 """Moments a plan may be asked for. The first three are cache-broken: the suffix is rewritten anyway."""
@@ -199,7 +199,7 @@ def _evaluate(item: PlanItem, policy: Policy, *, n_eff: float, suffix_tokens: fl
             return "low_confidence", (None, None, None, None)
         p_hat, V, L = terms
         alt_name = "stub" if host_mode == "prune" else "header"
-        if p_hat * V - (1 - p_hat) * L <= 0:
+        if expected_value(p_hat, V, L) <= 0:
             return "negative_ev", (p_hat, V, L, alt_name)
         verdict = decide(result, replace(policy, ev=None, min_confidence=None), fingerprints={})
         return verdict.reason, (p_hat, V, L, alt_name)
@@ -352,7 +352,7 @@ def _score_demote(inp: PlanInput):
         verdict, (p_hat, V, L, alt) = _evaluate(item, inp.policy, n_eff=inp.cache.n_eff,
                                                 suffix_tokens=S, cache_broken=cache_broken,
                                                 host_mode=inp.host_mode)
-        scored[item.id] = (verdict, (p_hat * V - (1 - p_hat) * L) / max(1, item.candidate.compressed_chars)
+        scored[item.id] = (verdict, expected_value(p_hat, V, L) / max(1, item.candidate.compressed_chars)
                            if p_hat is not None else float("-inf"), p_hat, V, L, alt)
     return scored, demote
 

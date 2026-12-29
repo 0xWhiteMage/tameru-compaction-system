@@ -497,3 +497,36 @@ def test_plan_action_p_hat_comes_from_calibration():
     assert action.p_hat == pytest.approx(
         cal_p_hat("lexical", True, 0, 0.99, quantile=EV.quantile)
     )
+
+
+def test_compact_forced_event_monotone_in_confidence_when_v_and_l_negative():
+    """At a forced compact event with V < 0 and L < 0, higher confidence must accept, not decline."""
+    ev_policy = Policy(ev=EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21"))
+    # stock_kept_chars=200 out of 4000 => remnant saves 950 of 1000 tokens; extract saves 800
+    lo_cand = Candidate(compressed_chars=800, tokens_saved=800, confidence=0.05, fail_open=False,
+                        risk="low", fingerprints_ok=True, fact_lines_dropped=0)
+    hi_cand = replace(lo_cand, confidence=0.99)
+    base_item = dict(stock_action="demote", tokens=1000, chars=4000, stock_kept_chars=200, fact_lines=5)
+    lo_plan = plan(inp([item(0, candidate=lo_cand, **base_item)],
+                       host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=5000))
+    hi_plan = plan(inp([item(0, candidate=hi_cand, **base_item)],
+                       host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=5000))
+    lo_act = by_id(lo_plan)["i0"]
+    hi_act = by_id(hi_plan)["i0"]
+    assert lo_act.V < 0 and lo_act.L < 0
+    assert lo_act.action == "brief" and lo_act.reason == "negative_ev"
+    assert hi_act.action == "extract" and hi_act.reason == "ok"
+
+
+def test_compact_ev_per_char_ranks_higher_confidence_first_when_l_negative():
+    """When two fact-preserving candidates have L < 0, the higher-confidence one must win budget."""
+    ev_policy = Policy(ev=EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21"))
+    lo_cand = Candidate(compressed_chars=800, tokens_saved=800, confidence=0.50, fail_open=False,
+                        risk="low", fingerprints_ok=True, fact_lines_dropped=0)
+    hi_cand = replace(lo_cand, confidence=0.95)
+    base = dict(stock_action="demote", tokens=1000, chars=4000, stock_kept_chars=200, fact_lines=5)
+    # Put lo at position 0 (tie-breaker advantage) and hi at position 1; budget fits only one
+    items = [item(0, candidate=lo_cand, **base), item(1, candidate=hi_cand, **base)]
+    p = plan(inp(items, host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=800))
+    acts = by_id(p)
+    assert acts["i1"].action == "extract" and acts["i0"].action == "brief"
