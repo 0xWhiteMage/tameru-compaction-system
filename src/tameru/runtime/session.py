@@ -2196,8 +2196,10 @@ class ContextSession:
         # 4. destination authority + scope binding
         if not auth.permits("import"):
             return fail("unauthorised", manifest_id)
-        if bundle.get("source_tenant") != auth.tenant \
-                or bundle.get("source_branch") != auth.branch:
+        if (bundle.get("source_tenant") != auth.tenant
+                or bundle.get("source_branch") != auth.branch
+                or auth.tenant != self._scope.tenant
+                or auth.branch != self._scope.branch):
             return fail("foreign_scope_import", manifest_id)
         resolved_refs: list[str] = []
         raw_refs = bundle.get("refs", ())
@@ -2235,8 +2237,7 @@ class ContextSession:
                     "unauthorised" if data.reason == "unauthorised"
                     else "foreign_scope_import", manifest_id)
             data_digest = sha256_bytes(data)
-            if (isinstance(ref_digest, str) and len(ref_digest) == 64
-                    and data_digest != ref_digest):
+            if not isinstance(ref_digest, str) or data_digest != ref_digest:
                 return fail("foreign_scope_import", manifest_id)
             if data_digest in needed_digests:
                 payload_texts[data_digest] = _stored_payload_text(data)
