@@ -60,7 +60,7 @@ from .error_lines import (
     _outcome_is_frame_line as _outcome_is_frame_line,
 )
 from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS
+from .format_adapters import FILLER_WORDS, _yaml_flow_spans
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER
 from .industrial import (
@@ -4691,6 +4691,7 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
             for i, pos, ln, must in pending
             if not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
             and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))
+            and not (("[" in ln or "{" in ln) and _yaml_flow_spans([ln])[1])
             and _restore_scope_represented(ln, scope_of, kept)
         ]
     else:
@@ -4779,6 +4780,7 @@ def _restore_fact_lines(before: str, after: str) -> str:
                if ln != before and ln not in after
                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
+               and not (("[" in ln or "{" in ln) and _yaml_flow_spans([ln])[1])
                and _restore_scope_represented(ln, scope_of, kept)]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
@@ -4786,7 +4788,8 @@ def _restore_fact_lines(before: str, after: str) -> str:
     for pos, ln in enumerate(extra):
         if (ln in before and ln not in after
                 and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
-                and not _fact_variant_present(ln, kept)):
+                and not _fact_variant_present(ln, kept)
+                and not (("[" in ln or "{" in ln) and _yaml_flow_spans([ln])[1])):
             missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
     return _restored_block(
         after, _missing_in_original_order(missing), line_headers, index,
