@@ -780,6 +780,30 @@ def _select_table_outliers(
             for row_index, _, number in parsed_values:
                 if number >= threshold:
                     outlier_flags[row_index] = True
+        elif median == 0:
+            positives = [number for number in numbers if number > 0]
+            flagged = False
+            if positives:
+                pos_mid = len(positives) // 2
+                if len(positives) % 2:
+                    pos_median = positives[pos_mid]
+                else:
+                    pos_median = (positives[pos_mid - 1] + positives[pos_mid]) / 2
+                threshold = 5 * pos_median
+                for row_index, _, number in parsed_values:
+                    if number >= threshold:
+                        outlier_flags[row_index] = True
+                        flagged = True
+            if not flagged:
+                zero_count = sum(1 for number in numbers if number == 0)
+                if zero_count * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number != 0:
+                            outlier_flags[row_index] = True
+                elif positives and (len(parsed_values) - len(positives)) * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number > 0:
+                            outlier_flags[row_index] = True
         for row_index, value, number in parsed_values:
             if value.endswith("%") and number >= 90:
                 outlier_flags[row_index] = True
