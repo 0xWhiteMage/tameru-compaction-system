@@ -780,6 +780,30 @@ def _select_table_outliers(
             for row_index, _, number in parsed_values:
                 if number >= threshold:
                     outlier_flags[row_index] = True
+        elif median == 0:
+            positives = [number for number in numbers if number > 0]
+            flagged = False
+            if positives:
+                pos_mid = len(positives) // 2
+                if len(positives) % 2:
+                    pos_median = positives[pos_mid]
+                else:
+                    pos_median = (positives[pos_mid - 1] + positives[pos_mid]) / 2
+                threshold = 5 * pos_median
+                for row_index, _, number in parsed_values:
+                    if number >= threshold:
+                        outlier_flags[row_index] = True
+                        flagged = True
+            if not flagged:
+                zero_count = sum(1 for number in numbers if number == 0)
+                if zero_count * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number != 0:
+                            outlier_flags[row_index] = True
+                elif positives and (len(parsed_values) - len(positives)) * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number > 0:
+                            outlier_flags[row_index] = True
         for row_index, value, number in parsed_values:
             if value.endswith("%") and number >= 90:
                 outlier_flags[row_index] = True
@@ -1092,6 +1116,25 @@ def _yaml_flow_spans(lines: list[str]) -> tuple[list[tuple[int, int] | None], bo
     return flow_span, False
 
 
+def _yaml_document_bounds(lines: list[str]) -> list[tuple[int, int]]:
+    starts = [0]
+    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
+    bounds = [
+        (start, starts[i + 1] if i + 1 < len(starts) else len(lines))
+        for i, start in enumerate(starts)
+    ]
+    return [
+        (start, end)
+        for start, end in bounds
+        if any(
+            line.strip()
+            and not line.lstrip().startswith("#")
+            and not _YAML_EMPTY_START_RE.fullmatch(line)
+            for line in lines[start:end]
+        )
+    ]
+
+
 def _adapt_yaml_documents(
     text: str, selectors: tuple[str, ...], limits: FormatLimits,
     gap_marker: Callable[[int, int], str] | None = None,
@@ -1099,12 +1142,7 @@ def _adapt_yaml_documents(
     lines = text.splitlines()
     if any(line.startswith("%") for line in lines):
         return _decline(text, "yaml", "document directives require the original stream")
-    starts = [0]
-    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
-    bounds = [(start, starts[i + 1] if i + 1 < len(starts) else len(lines))
-              for i, start in enumerate(starts)]
-    bounds = [(start, end) for start, end in bounds
-              if any(line.strip() and not _YAML_EMPTY_START_RE.fullmatch(line) for line in lines[start:end])]
+    bounds = _yaml_document_bounds(lines)
     if len(bounds) > limits.max_records:
         return _decline(text, "yaml", "document count exceeds format limit", total_records=len(bounds))
     documents = ["\n".join(lines[start:end]) for start, end in bounds]
@@ -1488,6 +1526,138 @@ _SQL_CLIENT_LINE_RE = re.compile(
     r"(?:go(?:[ \t]+[1-9][0-9]*)?[ \t]*(?:--[^\r\n]*)?|delimiter[ \t]+[^ \t\r\n]+[^\r\n]*)(?=[\r\n]|$)",
     re.IGNORECASE,
 )
+_SQL_TXN_AFTER_BEGIN = frozenset(
+    {
+        "",
+        ";",
+        "TRANSACTION",
+        "TRAN",
+        "WORK",
+        "DEFERRED",
+        "IMMEDIATE",
+        "EXCLUSIVE",
+        "ISOLATION",
+        "READ",
+        "DEFERRABLE",
+        "DISTRIBUTED",
+    }
+)
+_SQL_NON_BLOCK_AFTER_BEGIN = frozenset(
+    {
+        ";",
+        ",",
+        ")",
+        "=",
+        ".",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "JOIN",
+        "ON",
+        "UNION",
+        "AND",
+        "OR",
+        "AS",
+    }
+)
+_SQL_EXPR_BEFORE_IDENT = frozenset(
+    {
+        ".",
+        ",",
+        "(",
+        "=",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        "SELECT",
+        "WHERE",
+        "AND",
+        "OR",
+        "SET",
+        "BY",
+        "ON",
+        "HAVING",
+        "INTO",
+        "VALUES",
+        "FROM",
+        "JOIN",
+    }
+)
+_SQL_NON_END_AFTER_BLOCK_END = frozenset(
+    {
+        "=",
+        ",",
+        ".",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        ")",
+        "FROM",
+        "WHERE",
+        "AND",
+        "OR",
+        "AS",
+    }
+)
+_SQL_SUBBLOCK_AFTER_END = frozenset({"IF", "LOOP", "WHILE", "REPEAT", "FOR"})
+_SQL_BEFORE_CASE_END_EXCL = _SQL_EXPR_BEFORE_IDENT | frozenset({"CASE", "WHEN", "THEN", "ELSE", "NOT"})
+_SQL_NON_END_AFTER_CASE_END = frozenset(
+    {"=", "<", ">", "!", "WHEN", "THEN", "ELSE", "IS", "IN", "LIKE", "BETWEEN"}
+)
+
+
+def _peek_sql_token(text: str, pos: int) -> tuple[str, int]:
+    """Return the next significant uppercase word or punctuation char and its end offset."""
+    n = len(text)
+    while pos < n:
+        char = text[pos]
+        if char in " \t\r\n\v\f":
+            pos += 1
+            continue
+        if text.startswith("--", pos):
+            if pos + 2 >= n or text[pos + 2] not in " \t\r\n\v\f":
+                return ("?", pos)
+            newline = text.find("\n", pos + 2)
+            cr = text.find("\r", pos + 2)
+            if newline < 0:
+                pos = cr + 1 if cr >= 0 else n
+            elif cr < 0:
+                pos = newline + 1
+            else:
+                pos = min(newline, cr) + 1
+            continue
+        if text.startswith("/*", pos):
+            if text.startswith(("/*!", "/*M!"), pos):
+                return ("?", pos)
+            close = text.find("*/", pos + 2)
+            if close < 0:
+                return ("?", pos)
+            if text.find("/*", pos + 2, close) >= 0:
+                return ("?", pos)
+            pos = close + 2
+            continue
+        if char.isascii() and (char.isalpha() or char == "_"):
+            end = pos + 1
+            while end < n and text[end].isascii() and (text[end].isalnum() or text[end] == "_"):
+                end += 1
+            return (text[pos:end].upper(), end)
+        return (char, pos + 1)
+    return ("", n)
 
 
 def _split_sql_statements(text: str) -> list[str] | None:
@@ -1497,6 +1667,9 @@ def _split_sql_statements(text: str) -> list[str] | None:
     quote = ""
     line_comment = False
     block_comment = False
+    paren_depth = 0
+    block_stack: list[str] = []
+    prev_sig = ""
     while index < len(text):
         if line_comment:
             if text[index] in "\r\n":
@@ -1531,6 +1704,7 @@ def _split_sql_statements(text: str) -> list[str] | None:
                     index += 2
                     continue
                 quote = ""
+                prev_sig = "LITERAL"
             index += 1
             continue
         if text.startswith("--", index):
@@ -1548,6 +1722,9 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 2
             continue
         char = text[index]
+        if char in " \t\r\n\v\f":
+            index += 1
+            continue
         if char == "#":
             # ``#`` starts a MySQL comment but also starts SQL Server
             # temporary-table identifiers. The boundary grammar is therefore
@@ -1568,6 +1745,7 @@ def _split_sql_statements(text: str) -> list[str] | None:
             # bracketed identifier — quote it like ``[…]``.
             marker = _NEUTRAL_MARKER_RE.match(text, index)
             if marker:
+                prev_sig = "LITERAL"
                 index = marker.end()
                 continue
             quote = "］" if char == "［" else "》"
@@ -1588,15 +1766,91 @@ def _split_sql_statements(text: str) -> list[str] | None:
                 close = text.find(tag, match.end())
                 if close < 0:
                     return None
+                prev_sig = "LITERAL"
                 index = close + len(tag)
                 continue
+        if char == "(":
+            paren_depth += 1
+            prev_sig = "("
+            index += 1
+            continue
+        if char == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            prev_sig = ")"
+            index += 1
+            continue
+        if char.isascii() and (char.isalpha() or char == "_"):
+            word_end = index + 1
+            while (
+                word_end < len(text)
+                and text[word_end].isascii()
+                and (text[word_end].isalnum() or text[word_end] == "_")
+            ):
+                word_end += 1
+            word = text[index:word_end].upper()
+            if word == "BEGIN" and paren_depth == 0 and prev_sig not in _SQL_EXPR_BEFORE_IDENT:
+                next_tok, next_end = _peek_sql_token(text, word_end)
+                is_txn = False
+                if not block_stack and prev_sig == "":
+                    if next_tok in _SQL_TXN_AFTER_BEGIN:
+                        is_txn = True
+                    elif next_tok == "NOT":
+                        after_not, _ = _peek_sql_token(text, next_end)
+                        is_txn = after_not == "DEFERRABLE"
+                if not is_txn and next_tok not in _SQL_NON_BLOCK_AFTER_BEGIN:
+                    block_stack.append("BEGIN")
+            elif word == "CASE" and block_stack and prev_sig not in {".", "AS"}:
+                next_tok, _ = _peek_sql_token(text, word_end)
+                if next_tok not in {",", ")", ";", "=", ".", "FROM", "WHERE"}:
+                    block_stack.append("CASE")
+            elif word == "END" and block_stack and prev_sig not in {".", "AS"}:
+                next_tok, next_end = _peek_sql_token(text, word_end)
+                if block_stack[-1] == "CASE":
+                    if next_tok == "CASE":
+                        block_stack.pop()
+                        word_end = next_end
+                        word = "CASE"
+                    elif next_tok in _SQL_SUBBLOCK_AFTER_END:
+                        word_end = next_end
+                        word = next_tok
+                    elif (
+                        prev_sig not in _SQL_BEFORE_CASE_END_EXCL
+                        and next_tok not in _SQL_NON_END_AFTER_CASE_END
+                    ):
+                        block_stack.pop()
+                elif next_tok in _SQL_SUBBLOCK_AFTER_END:
+                    word_end = next_end
+                    word = next_tok
+                elif next_tok == "CASE":
+                    return None  # Unbalanced END CASE without an open CASE.
+                elif next_tok in {"TRY", "CATCH"}:
+                    block_stack.pop()
+                    word_end = next_end
+                    word = next_tok
+                elif (
+                    paren_depth == 0
+                    and prev_sig not in _SQL_EXPR_BEFORE_IDENT
+                    and next_tok not in _SQL_NON_END_AFTER_BLOCK_END
+                ):
+                    block_stack.pop()
+            prev_sig = word
+            index = word_end
+            continue
         if char == ";":
-            statement = text[start : index + 1].strip()
-            if statement:
-                statements.append(statement)
-            start = index + 1
+            if not block_stack and paren_depth == 0:
+                statement = text[start : index + 1].strip()
+                if statement:
+                    statements.append(statement)
+                start = index + 1
+                prev_sig = ""
+            else:
+                prev_sig = ";"
+            index += 1
+            continue
+        prev_sig = char
         index += 1
-    if quote or block_comment:
+    if quote or block_comment or block_stack:
         return None
     tail = text[start:].strip()
     if tail:
@@ -1965,9 +2219,12 @@ def adapt_format(
     if resolved_format == "yaml" and "---" in value and any(
         _YAML_DOCUMENT_START_RE.match(line) for line in value.splitlines()
     ):
+        resolved_limits = limits or FormatLimits()
         if not selectors:
-            return _adapt_yaml_documents_outliers(value, gap_marker, limits or FormatLimits())
-        return _adapt_yaml_documents(value, selectors, limits or FormatLimits(), gap_marker)
+            return _adapt_yaml_documents_outliers(value, gap_marker, resolved_limits)
+        lines = value.splitlines()
+        if any(line.startswith("%") for line in lines) or len(_yaml_document_bounds(lines)) != 1:
+            return _adapt_yaml_documents(value, selectors, resolved_limits, gap_marker)
     if not selectors:
         return _decline(value, resolved_format, "query has no distinctive selectors")
     adapter = _ADAPTERS.get(resolved_format)
