@@ -1419,6 +1419,173 @@ _SQL_BEFORE_CASE_END_EXCL = _SQL_EXPR_BEFORE_IDENT | frozenset({"CASE", "WHEN", 
 _SQL_NON_END_AFTER_CASE_END = frozenset(
     {"=", "<", ">", "!", "WHEN", "THEN", "ELSE", "IS", "IN", "LIKE", "BETWEEN"}
 )
+_SQL_STRING_PREFIXES = frozenset({"E", "B", "X", "N", "R", "RB", "BR"})
+
+
+def _is_sql_quote_start(text: str, quote_pos: int, open_pos: int, quote_char: str) -> bool:
+    """Return True if ``quote_char`` at ``quote_pos`` can start a SQL quoted literal/identifier."""
+    if quote_pos <= open_pos + 1:
+        return True
+    prev = text[quote_pos - 1]
+    if quote_char == "'":
+        if prev == "&" and quote_pos - 2 > open_pos and text[quote_pos - 2] in "uU":
+            before_u = quote_pos - 3
+            return before_u <= open_pos or not (text[before_u].isalnum() or text[before_u] == "_")
+        if prev.isalnum() or prev == "_":
+            word_start = quote_pos - 1
+            while word_start > open_pos + 1 and (
+                text[word_start - 1].isalnum() or text[word_start - 1] == "_"
+            ):
+                word_start -= 1
+            return text[word_start:quote_pos].upper() in _SQL_STRING_PREFIXES
+        return True
+    return not (prev.isalnum() or prev == "_")
+
+
+def _scan_tsql_bracket_ident(text: str, start: int) -> int | None:
+    """Scan a T-SQL ``[ident]`` span (with ``]]`` escapes) and return the end offset."""
+    pos = start + 1
+    n = len(text)
+    while pos < n:
+        if text[pos] == "]":
+            if pos + 1 < n and text[pos + 1] == "]":
+                pos += 2
+                continue
+            return pos + 1
+        pos += 1
+    return None
+
+
+def _scan_sql_bracket(text: str, start: int, prev_sig: str) -> int | None:
+    """Scan a SQL ``[...]`` array/subscript expression or T-SQL bracketed identifier."""
+    n = len(text)
+    pos = start + 1
+    depth = 1
+    paren_depth = 0
+    saw_expr_syntax = prev_sig == "ARRAY"
+
+    while pos < n:
+        if text.startswith("--", pos):
+            if pos + 2 >= n or text[pos + 2] not in " \t\r\n\v\f":
+                return None
+            saw_expr_syntax = True
+            pos += 2
+            while pos < n and text[pos] not in "\r\n":
+                pos += 1
+            continue
+        if text.startswith("/*", pos):
+            if text.startswith(("/*!", "/*M!"), pos):
+                return None
+            saw_expr_syntax = True
+            pos += 2
+            closed = False
+            while pos < n:
+                if text.startswith("/*", pos):
+                    return None
+                if text.startswith("*/", pos):
+                    pos += 2
+                    closed = True
+                    break
+                pos += 1
+            if not closed:
+                return None
+            continue
+        char = text[pos]
+        if char in " \t\r\n\v\f":
+            pos += 1
+            continue
+        if char in {"#", "\\"}:
+            return None
+        if char in "gGdD" and _SQL_CLIENT_LINE_RE.match(text, pos):
+            before = pos
+            while before and text[before - 1] in " \t":
+                before -= 1
+            if not before or text[before - 1] in "\r\n":
+                return None
+        if char in {"［", "《"}:
+            marker = _NEUTRAL_MARKER_RE.match(text, pos)
+            if marker:
+                pos = marker.end()
+                continue
+            close_marker = "］" if char == "［" else "》"
+            pos += 1
+            while pos < n:
+                if text[pos] == close_marker:
+                    if pos + 1 < n and text[pos + 1] == close_marker:
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                pos += 1
+            else:
+                return None
+            continue
+        if char in {"'", '"', "`"}:
+            if not _is_sql_quote_start(text, pos, start, char):
+                return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+            q = char
+            pos += 1
+            closed = False
+            while pos < n:
+                if text[pos] == q:
+                    backslashes = 0
+                    probe = pos - 1
+                    while probe >= 0 and text[probe] == "\\":
+                        backslashes += 1
+                        probe -= 1
+                    if backslashes % 2:
+                        return None
+                    if pos + 1 < n and text[pos + 1] == q:
+                        pos += 2
+                        continue
+                    if pos + 1 < n and (text[pos + 1].isalnum() or text[pos + 1] == "_"):
+                        return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+                    pos += 1
+                    closed = True
+                    break
+                pos += 1
+            if not closed:
+                return None
+            saw_expr_syntax = True
+            continue
+        if char == "$":
+            match = _SQL_DOLLAR_TAG_RE.match(text, pos)
+            if match:
+                if pos and text[pos - 1] not in " \t\r\n(,[:":
+                    return None
+                tag = match.group(0)
+                close = text.find(tag, match.end())
+                if close < 0:
+                    return None
+                saw_expr_syntax = True
+                pos = close + len(tag)
+                continue
+        if char == "(":
+            paren_depth += 1
+            pos += 1
+            continue
+        if char == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            pos += 1
+            continue
+        if char == "[":
+            depth += 1
+            saw_expr_syntax = True
+            pos += 1
+            continue
+        if char == "]":
+            if depth == 1:
+                if paren_depth != 0 or (pos + 1 < n and text[pos + 1] == "]"):
+                    return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+                return pos + 1
+            depth -= 1
+            pos += 1
+            continue
+        if char == ";":
+            return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+        pos += 1
+    return None
 
 
 def _peek_sql_token(text: str, pos: int) -> tuple[str, int]:
@@ -1488,7 +1655,7 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if quote:
             char = text[index]
             if char == quote:
-                if quote not in {"]", "］", "》"}:
+                if quote not in {"］", "》"}:
                     backslashes = 0
                     probe = index - 1
                     while probe >= 0 and text[probe] == "\\":
@@ -1551,8 +1718,15 @@ def _split_sql_statements(text: str) -> list[str] | None:
             quote = "］" if char == "［" else "》"
             index += 1
             continue
-        if char in {"'", '"', "`", "["}:
-            quote = "]" if char == "[" else char
+        if char == "[":
+            bracket_end = _scan_sql_bracket(text, index, prev_sig)
+            if bracket_end is None:
+                return None
+            prev_sig = "]"
+            index = bracket_end
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
             index += 1
             continue
         if char == "$":
