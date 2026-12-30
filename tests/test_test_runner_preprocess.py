@@ -333,6 +333,86 @@ def test_pytest_equals_rule_in_captured_output_does_not_end_the_failure_section(
     assert "tests/test_a.py:30: ValueError" in out
 
 
+def test_pytest_captured_warning_and_timing_banners_do_not_drop_failures():
+    """Captured output banners mentioning 'warning(s)' or 'in <N>s' inside
+    === FAILURES === must not flip section='drop' and lose later tracebacks."""
+    banners = [
+        "=== Warning: cache mismatch ===",
+        "===== 3 warnings detected =====",
+        "=== Done in 1.2s ===",
+        "=== Retried step in 0.05s (ok) ===",
+        "=== no tests ran: skipped by flag ===",
+    ]
+    for banner in banners:
+        text = "\n".join(
+            [
+                "=" * 25 + " test session starts " + "=" * 25,
+                "collected 30 items",
+                "",
+                "tests/test_a.py " + "." * 28 + "FF [100%]",
+                "",
+                "=" * 33 + " FAILURES " + "=" * 33,
+                "_" * 20 + " test_one " + "_" * 20,
+                "    def test_one():",
+                ">       assert actual == expected",
+                "E       assert 1 == 2",
+                "tests/test_a.py:10: AssertionError",
+                "----------------------------- Captured stdout call -----------------------------",
+                banner,
+                "_" * 20 + " test_two " + "_" * 20,
+                "    def test_two():",
+                "        x = compute_value()",
+                ">       assert x == 42",
+                "E       assert 41 == 42",
+                "tests/test_a.py:30: AssertionError",
+                "=" * 20 + " short test summary info " + "=" * 20,
+                "FAILED tests/test_a.py::test_one - assert 1 == 2",
+                "FAILED tests/test_a.py::test_two - assert 41 == 42",
+                "=" * 20 + " 2 failed, 28 passed in 1.23s " + "=" * 20,
+            ]
+        )
+        out = preprocess_test_output(text, "")
+        assert out is not None, banner
+        assert banner in out, banner
+        assert "test_two" in out, banner
+        assert "def test_two():" in out, banner
+        assert "x = compute_value()" in out, banner
+        assert ">       assert x == 42" in out, banner
+        assert "E       assert 41 == 42" in out, banner
+        assert "tests/test_a.py:30: AssertionError" in out, banner
+
+
+def test_pytest_real_post_failure_sections_still_drop_noise():
+    """Real pytest section headers after FAILURES still end the kept section."""
+    text = "\n".join(
+        [
+            "=" * 25 + " test session starts " + "=" * 25,
+            "collected 30 items",
+            "",
+            "tests/test_a.py " + "." * 29 + "F [100%]",
+            "",
+            "=" * 33 + " FAILURES " + "=" * 33,
+            "_" * 20 + " test_one " + "_" * 20,
+            "E       assert 1 == 2",
+            "tests/test_a.py:10: AssertionError",
+            "=" * 22 + " warnings summary (final) " + "=" * 22,
+            "tests/test_a.py::test_ok",
+            "  /work/tests/test_a.py:5: DeprecationWarning: old api",
+            "=" * 25 + " slowest 10 durations " + "=" * 25,
+            "0.42s call     tests/test_a.py::test_ok",
+            "=" * 20 + " short test summary info " + "=" * 20,
+            "FAILED tests/test_a.py::test_one - assert 1 == 2",
+            "=" * 20 + " 1 failed, 29 passed, 1 warning in 1.23s " + "=" * 20,
+        ]
+    )
+    out = preprocess_test_output(text, "")
+    assert out is not None
+    assert "E       assert 1 == 2" in out
+    assert "DeprecationWarning" not in out
+    assert "0.42s call" not in out
+    assert "FAILED tests/test_a.py::test_one - assert 1 == 2" in out
+
+
 def test_errors_printed_around_a_run_survive():
     """``make test`` / ``tox`` / a compiler wrap the runner and say why it failed."""
     pytest_run = [
