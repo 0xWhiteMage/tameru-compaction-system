@@ -316,6 +316,12 @@ pub struct StoreCommitRequest {
     pub is_fork: bool,
     pub fork_parent_branch: Option<String>,
     pub merged_branches: Vec<String>,
+    /// Payload refs whose scope tombstone markers move with this commit
+    /// (memory.py `StoreCommitRequest.dead_refs`/`live_refs`): applied at
+    /// the commit's own revision inside the commit transaction and
+    /// persisted with it, so a restart keeps the markers.
+    pub dead_refs: Vec<String>,
+    pub live_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

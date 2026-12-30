@@ -264,17 +264,18 @@ fn bytes_of(v: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
-fn commit_request(d: &Value) -> Result<StoreCommitRequest, String> {
+fn commit_request(d: &Value) -> Result<StoreCommitRequest, StoreError> {
     let cp_d = {
         let mut m = d["checkpoint"]
             .as_object()
             .cloned()
-            .ok_or("bad checkpoint")?;
+            .ok_or_else(|| StoreError::Io("bad checkpoint".into()))?;
         m.entry("schema".to_string())
             .or_insert(Value::String("tameru.checkpoint/1".into()));
         Value::Object(m)
     };
-    let checkpoint = Checkpoint::from_dict(&cp_d).map_err(|e| format!("checkpoint: {e}"))?;
+    let checkpoint =
+        Checkpoint::from_dict(&cp_d).map_err(|e| StoreError::Io(format!("checkpoint: {e}")))?;
     let payload = d
         .get("payload_digest_override")
         .and_then(|x| x.as_str())
@@ -317,7 +318,43 @@ fn commit_request(d: &Value) -> Result<StoreCommitRequest, String> {
                     .collect()
             })
             .unwrap_or_default(),
+        dead_refs: tombstone_vec(d.get("dead_refs"))?,
+        live_refs: tombstone_vec(d.get("live_refs"))?,
     })
+}
+
+fn str_vec(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bad_tombstone_refs() -> StoreError {
+    StoreError::Rejected(Rejected::detail("malformed", "bad_tombstone_refs"))
+}
+
+/// Commit-carried tombstone fields are validated by the store as
+/// non-empty strings (memory.py `bad_tombstone_refs`): a non-array field
+/// or a non-string element is the same malformed rejection, never a
+/// silently dropped marker.
+fn tombstone_vec(v: Option<&Value>) -> Result<Vec<String>, StoreError> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(bad_tombstone_refs());
+    };
+    arr.iter()
+        .map(|x| {
+            x.as_str()
+                .map(str::to_string)
+                .ok_or_else(bad_tombstone_refs)
+        })
+        .collect()
 }
 
 /// Save an outcome as a JSON Value for `$name`/`$name.field` refs.
@@ -350,6 +387,7 @@ enum Outcome {
     Usage(Usage),
     GC(GCReport),
     Retention(RetentionPolicy),
+    DeadRefs(BTreeSet<String>),
     Ok,
 }
 
@@ -423,6 +461,7 @@ impl Outcome {
                 "grace_window_seconds": p.grace_window_seconds,
                 "policy_epoch": p.policy_epoch,
             }),
+            Outcome::DeadRefs(s) => json!(s.iter().collect::<Vec<_>>()),
             Outcome::Ok => json!({"ok": true}),
         }
     }
@@ -652,6 +691,24 @@ fn expect_check(result: &OpResult<Outcome>, expect: &Value) -> Result<(), String
                 }
             }
         }
+        "dead_refs" => {
+            let Outcome::DeadRefs(s) = outcome else {
+                return Err("not dead_refs".into());
+            };
+            let want: BTreeSet<String> = expect["refs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if *s != want {
+                let got: Vec<&str> = s.iter().map(String::as_str).collect();
+                let w: Vec<&str> = want.iter().map(String::as_str).collect();
+                return Err(format!("dead refs {got:?} != {w:?}"));
+            }
+        }
         "bool" => {
             let Outcome::Bool(b) = outcome else {
                 return Err("not bool".into());
@@ -722,9 +779,23 @@ fn run_step(ctx: &mut Ctx, step: &Value) -> Result<(), String> {
                 )
                 .map(Outcome::Bytes),
             "commit" => {
-                let req = commit_request(&resolved["request"]).map_err(StoreError::Io)?;
+                let req = commit_request(&resolved["request"])?;
                 ctx.store.commit(&auth, &req).map(Outcome::Committed)
             }
+            "record_dead_refs" => ctx
+                .store
+                .record_dead_refs(
+                    &auth,
+                    &scope_of(&resolved["scope"]),
+                    &str_vec(resolved.get("dead_refs")),
+                    &str_vec(resolved.get("live_refs")),
+                    resolved.get("revision").and_then(|x| x.as_i64()),
+                )
+                .map(Outcome::Bool),
+            "scope_dead_refs" => ctx
+                .store
+                .scope_dead_refs(&auth, &scope_of(&resolved["scope"]))
+                .map(Outcome::DeadRefs),
             "get_checkpoint" => ctx
                 .store
                 .get_checkpoint(
