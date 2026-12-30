@@ -1452,7 +1452,8 @@ _LINE_CAP = 400  # test-runner structure lines are short; a longer line is data
 
 
 _SUREFIRE_RUN_RE = re.compile(r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: \d+")
-_SUREFIRE_RUNNING_RE = re.compile(r"^(?:\[INFO\] )?Running \S+$")
+_SUREFIRE_RUNNING_RE = re.compile(r"^(?:\[INFO\] )?Running (\S+)$")
+_SUREFIRE_IN_RE = re.compile(r" --? in (\S+)$")
 # Every runner detect_test_runner can return needs at least one of these literals somewhere in the text.
 _RUNNER_HINT_RE = re.compile(
     r"test result: |Test Suites:|--- (?:PASS|FAIL):|=== RUN |^(?:ok|FAIL)\s|==="
@@ -3965,18 +3966,44 @@ def _classify_maven(lines):
     keep = [True] * len(lines)
     tests = [0] * len(lines)
     suites = [0] * len(lines)
+    pending_by_cls: dict[str, list[int]] = {}
+    pending_stack: list[tuple[str, int]] = []
+    consumed: set[int] = set()
     for i, ln in enumerate(lines):
-        if _SUREFIRE_RUNNING_RE.match(ln):
-            keep[i] = False
-            suites[i] = 1
+        rm = _SUREFIRE_RUNNING_RE.match(ln)
+        if rm:
+            cls = rm.group(1)
+            pending_by_cls.setdefault(cls, []).append(i)
+            pending_stack.append((cls, i))
             continue
         m = _SUREFIRE_RUN_RE.match(ln)
         if m:
-            failures = m.group(2)
-            errors = m.group(3)
-            if failures == "0" and errors == "0" and "Time elapsed" in ln:
-                keep[i] = False
-                tests[i] = int(m.group(1))
+            if "Time elapsed" in ln:
+                in_m = _SUREFIRE_IN_RE.search(ln)
+                run_idx: int | None = None
+                if in_m:
+                    idxs = pending_by_cls.get(in_m.group(1))
+                    if idxs:
+                        run_idx = idxs.pop()
+                        consumed.add(run_idx)
+                else:
+                    while pending_stack:
+                        cls, idx = pending_stack.pop()
+                        if idx not in consumed:
+                            consumed.add(idx)
+                            idxs = pending_by_cls.get(cls)
+                            if idxs and idxs[-1] == idx:
+                                idxs.pop()
+                            run_idx = idx
+                            break
+                failures = m.group(2)
+                errors = m.group(3)
+                if failures == "0" and errors == "0":
+                    keep[i] = False
+                    tests[i] = int(m.group(1))
+                    if run_idx is not None:
+                        keep[run_idx] = False
+                        suites[run_idx] = 1
             continue
         if ln in ("[INFO]", "[INFO] "):
             keep[i] = False
