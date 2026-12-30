@@ -24,14 +24,17 @@ def _adapt_yaml_reference(
         match_indent = _indent(lines[match])
         anchor = match
         list_anchor_found = False
+        list_indent_limit = match_indent + 1
         for index in range(match, -1, -1):
             if not lines[index].strip() or lines[index].lstrip().startswith("#"):
                 continue
             indent = _indent(lines[index])
-            if indent <= match_indent and re.match(r"^\s*-\s+", lines[index]):
-                anchor = index
-                list_anchor_found = True
-                break
+            if indent < list_indent_limit:
+                if re.match(r"^\s*-\s+", lines[index]):
+                    anchor = index
+                    list_anchor_found = True
+                    break
+                list_indent_limit = indent
         for index in range(match - 1, -1, -1):
             if list_anchor_found:
                 break
