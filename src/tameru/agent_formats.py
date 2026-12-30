@@ -1802,9 +1802,8 @@ def _detect_terraform_plan(text: str) -> bool:
     return header_count >= 6 and has_plan_marker
 
 
-def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+def _terraform_plan_blocks(lines: list[str]) -> list[tuple[int, int, str, str]]:
     n = len(lines)
-    keep = [True] * n
 
     def resource_type(address: str) -> str:
         addr = re.sub(r"^(?:module\.[^.]+)+\.", "", address)
@@ -1839,6 +1838,13 @@ def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], l
             close_block(i)
 
     close_block(n)
+    return blocks
+
+
+def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    n = len(lines)
+    keep = [True] * n
+    blocks = _terraform_plan_blocks(lines)
 
     groups: dict[tuple[str, str], list[int]] = {}
     for idx, (_, _, block_action, block_type) in enumerate(blocks):
@@ -4734,6 +4740,14 @@ def preprocess_test_output(
             end = starts[index + 1] if index + 1 < len(starts) else len(lines)
             if any(keep[start:end]):
                 keep[start:end] = [True] * (end - start)
+    elif runner == "terraform_plan" and requirement_hits:
+        hit_idx = 0
+        num_hits = len(requirement_hits)
+        for block_start, block_end, _, _ in _terraform_plan_blocks(lines):
+            while hit_idx < num_hits and requirement_hits[hit_idx] < block_start:
+                hit_idx += 1
+            if hit_idx < num_hits and requirement_hits[hit_idx] < block_end:
+                keep[block_start:block_end] = [True] * (block_end - block_start)
     if runner == "requirements" and not requirement_hits:
         return None
     if all(keep):
