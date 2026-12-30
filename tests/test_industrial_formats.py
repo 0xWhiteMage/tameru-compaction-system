@@ -266,6 +266,150 @@ CREATE TABLE archive (id int);
         self.assertTrue(result.applied)
         self.assertEqual(result.text, "select 'target';")
 
+    def test_trigger_body_stays_whole_across_inner_semicolons(self):
+        fill = "\n".join(
+            f"CREATE TABLE tbl_{i} (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+            for i in range(40)
+        )
+        trigger = (
+            "CREATE TRIGGER orders_audit AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  INSERT INTO audit_log(order_id) VALUES (new.id);\n"
+            "  UPDATE stock_level SET qty = qty - new.qty WHERE sku = new.sku;\n"
+            "END;\n"
+        )
+        source = fill + "\n" + trigger + fill.replace("tbl_", "aux_")
+
+        by_body = adapt_format(source, "what updates stock_level", format_name="sql")
+        self.assertTrue(by_body.applied)
+        self.assertEqual(by_body.text, trigger.strip())
+
+        by_name = adapt_format(source, "show the orders_audit trigger", format_name="sql")
+        self.assertTrue(by_name.applied)
+        self.assertEqual(by_name.text, trigger.strip())
+
+        c_body = compress_context(source, "what updates stock_level", ccr=False, citations=False)
+        self.assertFalse(c_body.fail_open)
+        self.assertIn("CREATE TRIGGER orders_audit", c_body.compressed_text)
+        self.assertIn("END;", c_body.compressed_text)
+
+        c_name = compress_context(source, "show the orders_audit trigger", ccr=False, citations=False)
+        self.assertFalse(c_name.fail_open)
+        self.assertIn("CREATE TRIGGER orders_audit", c_name.compressed_text)
+        self.assertIn("END;", c_name.compressed_text)
+
+    def test_trigger_with_case_expression_and_end_if_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER orders_audit AFTER UPDATE ON orders\n"
+            "FOR EACH ROW\n"
+            "BEGIN\n"
+            "  IF NEW.qty > 0 THEN\n"
+            "    UPDATE stock_level\n"
+            "    SET qty = CASE WHEN NEW.qty > 10 THEN qty - NEW.qty ELSE qty - 1 END,\n"
+            "        note = 'END; BEGIN;'\n"
+            "    WHERE sku = NEW.sku;\n"
+            "  END IF;\n"
+            "  -- END;\n"
+            "  /* END; */\n"
+            "  INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "END;"
+        )
+        source = f"CREATE TABLE alpha (id INT);\n{trigger}\nCREATE TABLE beta (id INT);"
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+    def test_trigger_with_nested_begin_and_case_statement_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER orders_nested AFTER INSERT ON orders\n"
+            "BEGIN\n"
+            "  BEGIN\n"
+            "    CASE NEW.kind\n"
+            "      WHEN 'a' THEN UPDATE stock_level SET qty = qty - 1 WHERE sku = NEW.sku;\n"
+            "      ELSE INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "    END CASE;\n"
+            "  END;\n"
+            "  UPDATE windows SET end = NEW.end, begin = NEW.begin WHERE id = NEW.id;\n"
+            "END;"
+        )
+        source = f"CREATE TABLE alpha (id INT);\n{trigger}\nCREATE TABLE beta (id INT);"
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+    def test_transaction_begin_and_column_names_still_split_normally(self):
+        source = (
+            "BEGIN TRANSACTION;\n"
+            "CREATE TABLE intervals (id INT, begin INT, end INT);\n"
+            "SELECT begin, end FROM intervals WHERE id = 77;\n"
+            "COMMIT;\n"
+            "BEGIN;\n"
+            "INSERT INTO other VALUES (1);\n"
+            "END;"
+        )
+        result = adapt_format(source, "intervals", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertIn("CREATE TABLE intervals", result.text)
+        self.assertIn("SELECT begin, end FROM intervals", result.text)
+        self.assertNotIn("INSERT INTO other", result.text)
+
+    def test_unclosed_trigger_begin_declines_fail_open(self):
+        source = (
+            "CREATE TABLE alpha (id INT);\n"
+            "CREATE TRIGGER broken AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  UPDATE stock_level SET qty = qty - new.qty WHERE sku = new.sku;\n"
+        )
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+        compressed = compress_context(source, "stock_level", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_trigger_with_end_column_inside_case_and_end_if_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER windows_audit AFTER UPDATE ON windows\n"
+            "BEGIN\n"
+            "  UPDATE windows SET flag = CASE WHEN end > 1 THEN 1 ELSE 0 END;\n"
+            "  UPDATE stock_level SET qty = qty - NEW.qty WHERE sku = NEW.sku;\n"
+            "END;"
+        )
+        fill = "\n".join(
+            f"CREATE TABLE tbl_{i} (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+            for i in range(40)
+        )
+        source = fill + "\n" + trigger + "\n" + fill.replace("tbl_", "aux_")
+
+        result = adapt_format(source, "what updates stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+        compressed = compress_context(source, "what updates stock_level", ccr=False, citations=False)
+        self.assertFalse(compressed.fail_open)
+        self.assertIn("CREATE TRIGGER windows_audit", compressed.compressed_text)
+        self.assertIn("END;", compressed.compressed_text)
+
+        case_with_if = (
+            "CREATE TRIGGER case_if_audit AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  CASE NEW.kind\n"
+            "    WHEN 'a' THEN\n"
+            "      IF NEW.qty > 0 THEN\n"
+            "        UPDATE stock_level SET qty = qty - 1 WHERE sku = NEW.sku;\n"
+            "      END IF;\n"
+            "  END CASE;\n"
+            "  INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "END;"
+        )
+        source_if = f"CREATE TABLE alpha (id INT);\n{case_with_if}\nCREATE TABLE beta (id INT);"
+        result_if = adapt_format(source_if, "audit_log", format_name="sql")
+        self.assertTrue(result_if.applied)
+        self.assertEqual(result_if.text, case_with_if)
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
