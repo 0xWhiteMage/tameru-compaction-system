@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from ..model.authority import Authority
 from ..model.records import (
@@ -73,14 +74,25 @@ class GateResult:
     metrics: tuple[tuple[str, int], ...] = ()
 
 
+# a genuinely immutable empty mapping shared by the dict-typed defaults —
+# the frozen dataclass's contract covers the mapping fields too
+_EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class PreparedTransaction:
-    """A schema-validated delta plus its frozen evaluation context."""
+    """A schema-validated delta plus its frozen evaluation context.
+
+    The mapping fields are read-only views: ``prepare`` wraps them in
+    ``MappingProxyType`` so neither the V5 hook nor any consumer can
+    rewrite authority or payload evidence between gates — the frozen
+    dataclass is only shallowly frozen, and V5 runs before V6 consumes
+    ``target_authorities``."""
 
     delta: StateDelta
     known_targets: frozenset[str]
     known_evidence: frozenset[str]
-    target_authorities: dict[str, Authority | None]
+    target_authorities: Mapping[str, Authority | None]
     pinned_targets: frozenset[str] = frozenset()
     # WP-P1-07 production context — all optional; supplying any of the
     # security inputs (or ``production_gates``) switches ``verify`` to the
@@ -97,8 +109,8 @@ class PreparedTransaction:
     disclosure: DisclosureCheck | None = None
     provenance: ProvenanceCheck | None = None
     policy_digest: str | None = None
-    current_payloads: dict[str, str] = field(default_factory=dict)
-    current_kinds: dict[str, str] = field(default_factory=dict)
+    current_payloads: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
+    current_kinds: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 @dataclass(frozen=True)
@@ -133,6 +145,49 @@ class VerificationOutcome:
         return (f"v5:attempts={self.v5_attempts}",
                 f"v5:tokens={self.v5_tokens_used}",
                 f"v5:llm_calls={self.v5_llm_calls}")
+
+
+def _frozen_provenance(check: "ProvenanceCheck | None") -> "ProvenanceCheck | None":
+    """Snapshot provenance context into an exact immutable check at the
+    preparation boundary, before the V5 hook can observe it.
+
+    ``seen_delta_ids``/``seen_manifest_ids`` are copied into fresh
+    ``frozenset`` objects when they are exact ``set``/``frozenset``
+    instances, so a mutable or subclassed container passed by the caller
+    cannot change between preparation and V10's consumption — and the
+    hook receives only the frozen copy. Anything else (a plain ``str``
+    is iterable and would otherwise explode into characters, a
+    subclassed set with a lying ``__contains__``, a list, bytes) is
+    passed through unchanged: V10's exact-type validation rejects it
+    closed. Every field is read exactly once into a plain
+    ``ProvenanceCheck``, so subclassed checks with read-count-dependent
+    properties yield one consistent snapshot. Any failure keeps the
+    original object: V10's own exact-type validation fails closed on
+    whatever arrives.
+    """
+    if check is None:
+        return None
+    try:
+        from .gates import ProvenanceCheck
+
+        def _exact_frozen(value: Any) -> Any:
+            if type(value) in (set, frozenset):
+                return frozenset(value)
+            return value
+
+        return ProvenanceCheck(
+            expected_parent_revision=check.expected_parent_revision,
+            actual_revision=check.actual_revision,
+            seen_delta_ids=_exact_frozen(check.seen_delta_ids),
+            seen_manifest_ids=_exact_frozen(check.seen_manifest_ids),
+            manifest_id=check.manifest_id,
+            source_digest=check.source_digest,
+            expected_source_digest=check.expected_source_digest,
+            policy_digest=check.policy_digest,
+            expected_policy_digest=check.expected_policy_digest,
+        )
+    except Exception:
+        return check
 
 
 def prepare(
@@ -175,7 +230,7 @@ def prepare(
         delta=delta,
         known_targets=frozenset(known_targets),
         known_evidence=frozenset(known_evidence),
-        target_authorities=dict(target_authorities or {}),
+        target_authorities=MappingProxyType(dict(target_authorities or {})),
         pinned_targets=frozenset(pinned_targets),
         production_gates=production_gates,
         v5_hook=v5_hook,
@@ -187,10 +242,10 @@ def prepare(
         resource_budget=resource_budget,
         resource_usage=resource_usage,
         disclosure=disclosure,
-        provenance=provenance,
+        provenance=_frozen_provenance(provenance),
         policy_digest=policy_digest,
-        current_payloads=dict(current_payloads or {}),
-        current_kinds=dict(current_kinds or {}),
+        current_payloads=MappingProxyType(dict(current_payloads or {})),
+        current_kinds=MappingProxyType(dict(current_kinds or {})),
     )
 
 
@@ -219,9 +274,18 @@ def _v1_lexical(prep: PreparedTransaction) -> GateResult:
 def _v2_constraint(prep: PreparedTransaction) -> GateResult:
     # pin immutability is a user-level functional constraint: a pinned record
     # may not be mutated, full stop. Functional fail-open class — the mutation
-    # is rejected but the system keeps last valid state.
+    # is rejected but the system keeps last valid state. The `add` exemption
+    # covers genuine creation only: re-adding an existing pinned target is a
+    # mutation of it (V6 models duplicate adds the same way), never a create —
+    # and "existing" includes targets this delta already added, so the second
+    # `add` on one id is a mutation, not a second creation.
+    created: set[str] = set()
     for op in prep.delta.operations:
-        if op.op not in ("add",) and op.target in prep.pinned_targets:
+        if op.op == "add" and op.target not in prep.known_targets \
+                and op.target not in created:
+            created.add(op.target)
+            continue
+        if op.target in prep.pinned_targets:
             return GateResult("V2", False, "constraint_loss")
     return GateResult("V2", True, "ok")
 
@@ -393,8 +457,8 @@ def to_commit(
                 for t, a in prep.target_authorities.items()
             },
             "pinned_targets": sorted(prep.pinned_targets),
-            "current_payloads": prep.current_payloads,
-            "current_kinds": prep.current_kinds,
+            "current_payloads": dict(prep.current_payloads),
+            "current_kinds": dict(prep.current_kinds),
         },
         "gates": [[g.gate, g.passed, g.reason] for g in outcome.gates],
         "auth_context_digest": auth_context_digest,
