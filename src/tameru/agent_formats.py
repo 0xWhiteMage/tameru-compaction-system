@@ -1430,6 +1430,12 @@ _GRADLE_END_RE = re.compile(r"^(?:BUILD (?:SUCCESSFUL|FAILED)\b|FAILURE: Build f
 _GRADLE_TEST_RE = re.compile(r"^\S.* > \S.*\b(PASSED|FAILED|SKIPPED)$")
 _RSPEC_SUMMARY_RE = re.compile(r"^\d+ examples?, \d+ failures?")
 _RSPEC_PROGRESS_RE = re.compile(r"^[.F*]+$")
+_RSPEC_ERROR_HEADER_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*(?:Error|Exception):$"
+)
+_RSPEC_EXCEPTION_CLASS_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*:$"
+)
 _PHPUNIT_HEAD_RE = re.compile(r"^PHPUnit \d[\w.]* by Sebastian Bergmann")
 _PHPUNIT_PROGRESS_RE = re.compile(r"^([.FEWRSIND]+)(?:\s+\d+\s*/\s*\d+\s*\(\s*\d+%\))?$")
 _DOTNET_SUMMARY_RE = re.compile(r"^\s*(?:Passed|Failed)!\s+-\s+Failed:\s+\d+")
@@ -4007,17 +4013,56 @@ def _classify_rspec(lines):
     tests = [0] * len(lines)
     suites = [0] * len(lines)
     failures = False
+    in_error = False
+    saw_backtrace = False
     for i, ln in enumerate(lines):
-        if not failures and ln.strip() == "Failures:":
+        stripped = ln.strip()
+        if not failures and stripped == "Failures:":
             failures = True
+            in_error = False
+            saw_backtrace = False
             continue
         if failures:
             continue
+        if (
+            stripped.startswith("An error occurred ")
+            or stripped.startswith("Failure/Error:")
+            or _RSPEC_ERROR_HEADER_RE.match(stripped)
+        ):
+            in_error = True
+            saw_backtrace = False
+            continue
+        if in_error:
+            if not stripped:
+                if saw_backtrace:
+                    in_error = False
+                    saw_backtrace = False
+                continue
+            if stripped.startswith("# ") or stripped == "#":
+                saw_backtrace = True
+                continue
+            if _RSPEC_PROGRESS_RE.match(ln):
+                in_error = False
+                saw_backtrace = False
+            elif ln.startswith(" ") or (
+                not saw_backtrace and _RSPEC_EXCEPTION_CLASS_RE.match(stripped)
+            ):
+                continue
+            else:
+                in_error = False
+                saw_backtrace = False
         m = _RSPEC_PROGRESS_RE.match(ln)
         if m and "F" not in ln:
             keep[i] = False
             tests[i] = ln.count(".")
-        elif ln.startswith(" ") and ln.strip() and "FAILED" not in ln and "PENDING" not in ln and "Error" not in ln:
+        elif (
+            ln.startswith(" ")
+            and stripped
+            and not stripped.startswith("# ")
+            and "FAILED" not in ln
+            and "PENDING" not in ln
+            and "Error" not in ln
+        ):
             keep[i] = False
             tests[i] = 1
     return keep, tests, suites
