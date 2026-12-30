@@ -152,23 +152,34 @@ def _frozen_provenance(check: "ProvenanceCheck | None") -> "ProvenanceCheck | No
     preparation boundary, before the V5 hook can observe it.
 
     ``seen_delta_ids``/``seen_manifest_ids`` are copied into fresh
-    ``frozenset`` objects so a mutable or subclassed container passed by
-    the caller cannot change between preparation and V10's consumption —
-    and the hook receives only the frozen copy. Every field is read
-    exactly once into a plain ``ProvenanceCheck``, so subclassed checks
-    with read-count-dependent properties yield one consistent snapshot.
-    Any failure keeps the original object: V10's own exact-type
-    validation fails closed on whatever arrives.
+    ``frozenset`` objects when they are exact ``set``/``frozenset``
+    instances, so a mutable or subclassed container passed by the caller
+    cannot change between preparation and V10's consumption — and the
+    hook receives only the frozen copy. Anything else (a plain ``str``
+    is iterable and would otherwise explode into characters, a
+    subclassed set with a lying ``__contains__``, a list, bytes) is
+    passed through unchanged: V10's exact-type validation rejects it
+    closed. Every field is read exactly once into a plain
+    ``ProvenanceCheck``, so subclassed checks with read-count-dependent
+    properties yield one consistent snapshot. Any failure keeps the
+    original object: V10's own exact-type validation fails closed on
+    whatever arrives.
     """
     if check is None:
         return None
     try:
         from .gates import ProvenanceCheck
+
+        def _exact_frozen(value: Any) -> Any:
+            if type(value) in (set, frozenset):
+                return frozenset(value)
+            return value
+
         return ProvenanceCheck(
             expected_parent_revision=check.expected_parent_revision,
             actual_revision=check.actual_revision,
-            seen_delta_ids=frozenset(check.seen_delta_ids),
-            seen_manifest_ids=frozenset(check.seen_manifest_ids),
+            seen_delta_ids=_exact_frozen(check.seen_delta_ids),
+            seen_manifest_ids=_exact_frozen(check.seen_manifest_ids),
             manifest_id=check.manifest_id,
             source_digest=check.source_digest,
             expected_source_digest=check.expected_source_digest,

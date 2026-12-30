@@ -802,6 +802,42 @@ def test_v10_replay_containers_must_be_exact_frozensets() -> None:
     assert "provenance_measurement_invalid" in out.reason_codes
 
 
+def test_prepare_passes_non_set_replay_containers_through_for_rejection() -> None:
+    """A plain str is iterable, so snapshotting it blindly would explode
+    the delta id into characters — exact-str entries V10 then accepts,
+    with the full id absent: a replay that used to match silently
+    passes. prepare must snapshot only exact set/frozenset containers
+    and pass everything else through unchanged, so V10's exact-type
+    validation rejects it closed instead."""
+    for bad in ("d1", b"d1", ["d1"], 42):
+        prep = _prep(provenance=ProvenanceCheck(seen_delta_ids=bad))
+        # untouched at the preparation boundary — never exploded, never frozen
+        assert prep.provenance.seen_delta_ids is bad
+        out = verify(prep)
+        assert not out.passed and out.rejecting_gate == "V10", bad
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+    # the manifest side passes non-set containers through untouched too
+    prep = _prep(provenance=ProvenanceCheck(seen_manifest_ids="m1", manifest_id="m1"))
+    assert prep.provenance.seen_manifest_ids == "m1"
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+    # an exact set still snapshots into an exact frozenset, and a
+    # subclassed set passes through for rejection rather than being laundered
+    exact = verify(_prep(provenance=ProvenanceCheck(seen_delta_ids={"d1"})))
+    assert not exact.passed and "replay_detected" in exact.reason_codes
+
+    class SetSubclass(set):
+        pass
+
+    out = verify(_prep(provenance=ProvenanceCheck(seen_delta_ids=SetSubclass({"d1"}))))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+
 def test_v10_replay_entries_must_be_exact_str() -> None:
     """Even an exact frozenset is malformed evidence when its entries are
     not plain str: int/bytes/str-subclass members carry hostile or
