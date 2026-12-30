@@ -227,6 +227,106 @@ def test_plan_totals():
     assert p.predicted_V > 0 and p.predicted_L < 0
 
 
+def test_prune_totals_exclude_declined_candidates():
+    # Declined extract candidates fall back to stub (the forced alternative itself, marginal V=L=0).
+    too_long = item(0, fact_lines=2, candidate=replace(GOOD, compressed_chars=5000))
+    neg_ev = item(1, fact_lines=0, candidate=replace(GOOD, tokens_saved=100))
+    accepted = item(2, fact_lines=2)
+
+    all_declined = plan(inp([too_long, neg_ev]))
+    acts = by_id(all_declined)
+    assert acts["i0"].action == "stub" and acts["i0"].reason == "longer_than_stock_cut"
+    assert acts["i0"].V is not None and acts["i0"].V > 0
+    assert acts["i1"].action == "stub" and acts["i1"].reason == "negative_ev"
+    assert acts["i1"].V is not None and acts["i1"].V < 0
+    assert all_declined.predicted_V == 0.0
+    assert all_declined.predicted_L == 0.0
+
+    mixed = plan(inp([too_long, neg_ev, accepted]))
+    m_acts = by_id(mixed)
+    assert m_acts["i2"].action == "extract"
+    assert mixed.predicted_V == pytest.approx(m_acts["i2"].V)
+    assert mixed.predicted_L == pytest.approx(m_acts["i2"].L)
+
+    # Numeric gate decline (min_tokens_saved) also excludes declined candidate from totals.
+    gated = plan(inp([item(0, fact_lines=2)], policy=Policy(ev=EV, min_tokens_saved=60_000)))
+    assert gated.actions[0].action == "stub" and gated.actions[0].reason == "not_enough_tokens"
+    assert gated.actions[0].V is not None
+    assert gated.predicted_V == 0.0 and gated.predicted_L == 0.0
+
+
+def test_compact_totals_exclude_declined_brief_and_header_candidates():
+    # Compact mode: over_budget and negative_ev fall back to brief; only extracts contribute to totals.
+    fact_winner = item(0, stock_action="demote", fact_lines=2)
+    over_budget = item(1, stock_action="demote", fact_lines=0)
+    neg_ev = item(2, stock_action="demote", candidate=replace(GOOD, tokens_saved=100))
+
+    all_declined = compact([over_budget, neg_ev], budget=1000)
+    d_acts = by_id(all_declined)
+    assert d_acts["i1"].action == "brief" and d_acts["i1"].reason == "over_budget"
+    assert d_acts["i1"].V is not None and d_acts["i1"].V > 0
+    assert d_acts["i2"].action == "brief" and d_acts["i2"].reason == "negative_ev"
+    assert d_acts["i2"].V is not None and d_acts["i2"].V < 0
+    assert all_declined.predicted_V == 0.0
+    assert all_declined.predicted_L == 0.0
+
+    mixed = compact([fact_winner, over_budget, neg_ev], budget=GOOD.compressed_chars)
+    m_acts = by_id(mixed)
+    assert m_acts["i0"].action == "extract"
+    assert m_acts["i1"].action == "brief" and m_acts["i1"].reason == "over_budget"
+    assert m_acts["i2"].action == "brief" and m_acts["i2"].reason == "negative_ev"
+    assert mixed.predicted_V == pytest.approx(m_acts["i0"].V)
+    assert mixed.predicted_L == pytest.approx(m_acts["i0"].L)
+
+    # Warm forecast step: negative_ev decline into brief contributes 0 to totals.
+    weak = replace(GOOD, tokens_saved=10_000, confidence=0.99)
+    warm = plan(inp([item(0, stock_action="demote", candidate=weak),
+                     item(1, stock_action="keep", tokens=50_000)],
+                    event="step", host_mode="compact", warm=True, H=4, steps_to_trigger=1,
+                    prompt_tokens=60_000, trigger_tokens=180_000, growth_tokens_per_step=1000,
+                    retained_budget_chars=50_000))
+    assert warm.acted and warm.actions[0].action == "brief" and warm.actions[0].reason == "negative_ev"
+    assert warm.actions[0].V is not None and warm.actions[0].V < 0
+    assert warm.predicted_V == 0.0 and warm.predicted_L == 0.0
+
+
+def test_replace_compaction_totals_exclude_declined_header_candidates():
+    plain = item(0, stock_action="demote", stock_kept_chars=200)
+    fact = item(1, stock_action="demote", stock_kept_chars=200, fact_lines=3,
+                candidate=replace(GOOD, tokens_saved=15_000))
+    neg = item(2, stock_action="demote", stock_kept_chars=200,
+               candidate=replace(GOOD, tokens_saved=100))
+    # 3 demote rows drop floor by 3 * 9_950 = 29_850 -> floor 180_150 vs target 180_800 (slack 650).
+    p = replace_inp([plain, fact, neg], prompt_tokens=210_000, trigger_tokens=190_000,
+                    growth_tokens_per_step=920, margin_steps=10)
+    acts = by_id(p)
+    assert p.reaches_target
+    assert acts["i1"].action == "extract"
+    assert acts["i0"].action == "header" and acts["i0"].reason == "no_runway"
+    assert acts["i0"].V is not None and acts["i0"].V > 0
+    assert acts["i2"].action == "header" and acts["i2"].reason == "negative_ev"
+    assert acts["i2"].V is not None and acts["i2"].V < 0
+    assert p.predicted_V == pytest.approx(acts["i1"].V)
+    assert p.predicted_L == pytest.approx(acts["i1"].L)
+
+
+def test_plan_totals_match_accepted_extract_actions_invariant():
+    items = big_items(100, seed=42)
+    plans = [
+        plan(inp(items, event="trigger", host_mode="prune", warm=False)),
+        plan(inp(items, event="cache_cold", host_mode="prune", warm=False)),
+        plan(inp(items, event="trigger", host_mode="compact", warm=True, retained_budget_chars=20_000)),
+        plan(inp(items, event="trigger", host_mode="compact", warm=False, retained_budget_chars=20_000,
+                 replace_compaction=True, growth_tokens_per_step=1_000, margin_steps=2)),
+        plan(inp(items, event="step", host_mode="compact", warm=True, H=0)),  # stand-down
+    ]
+    for p in plans:
+        expected_V = sum(a.V for a in p.actions if a.action == "extract" and a.V is not None)
+        expected_L = sum(a.L or 0.0 for a in p.actions if a.action == "extract" and a.V is not None)
+        assert p.predicted_V == pytest.approx(expected_V)
+        assert p.predicted_L == pytest.approx(expected_L)
+
+
 # --- P5: EV at forced events — the stock remnant is the alternative ----------
 
 def test_prune_actions_report_the_stub_alternative():
