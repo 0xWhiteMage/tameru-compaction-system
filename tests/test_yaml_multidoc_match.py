@@ -1,4 +1,5 @@
 from tameru.compress_context import compress_context
+from tameru.format_adapters import adapt_format
 
 
 def test_yaml_multidoc_secret_match_keeps_enclosing_document() -> None:
@@ -60,3 +61,111 @@ def test_absent_pod_query_keeps_original_stream():
     result = compress_context(source, "missing-pod-999", ccr=False, citations=False)
     assert result.fail_open
     assert result.compressed_text == source
+
+
+def test_yaml_single_doc_with_leading_separator_falls_back_to_adapt_yaml() -> None:
+    source = (
+        "---\n"
+        "services:\n"
+        "  billing:\n"
+        "    host: billing.internal\n"
+        "    port: 8080\n"
+        "  database:\n"
+        "    host: db.internal\n"
+        "    port: 5432\n"
+        "    timeout_ms: 3000\n"
+        "  cache:\n"
+        "    host: redis.internal\n"
+        "    port: 6379\n"
+        "  logging:\n"
+        "    level: info\n"
+        "    format: json\n"
+    )
+    adapted = adapt_format(source, "timeout_ms", format_name="yaml")
+    assert adapted.applied
+    assert adapted.reason == "matching subtree with parent keys"
+    assert "timeout_ms: 3000" in adapted.text
+    assert "billing.internal" not in adapted.text
+    assert "redis.internal" not in adapted.text
+
+    result = compress_context(source, "timeout_ms", ccr=False, citations=False)
+    assert "timeout_ms: 3000" in result.compressed_text
+    assert "billing.internal" not in result.compressed_text
+    assert len(result.compressed_text) < len(source)
+
+
+def test_yaml_single_doc_large_with_leading_separator_compacts() -> None:
+    lines = ["---"]
+    for i in range(25):
+        lines.append(f"section_{i}:")
+        lines.append(f"  host: svc-{i}.internal")
+        lines.append(f"  port: {8000 + i}")
+    source = "\n".join(lines) + "\n"
+    result = compress_context(source, "section_7", ccr=False, citations=False)
+    assert "section_7:" in result.compressed_text
+    assert "svc-7.internal" in result.compressed_text
+    assert "svc-1.internal" not in result.compressed_text
+    assert len(result.compressed_text) < 0.5 * len(source)
+
+
+def test_yaml_single_doc_with_leading_comment_and_separator_falls_back() -> None:
+    source = (
+        "# Application config\n"
+        "---\n"
+        "services:\n"
+        "  billing:\n"
+        "    host: billing.internal\n"
+        "  database:\n"
+        "    host: db.internal\n"
+        "    timeout_ms: 3000\n"
+        "  cache:\n"
+        "    host: redis.internal\n"
+    )
+    adapted = adapt_format(source, "timeout_ms", format_name="yaml")
+    assert adapted.applied
+    assert adapted.reason == "matching subtree with parent keys"
+    assert "timeout_ms: 3000" in adapted.text
+    assert "billing.internal" not in adapted.text
+
+
+def test_yaml_single_doc_with_directive_still_declines() -> None:
+    source = (
+        "%YAML 1.2\n"
+        "---\n"
+        "services:\n"
+        "  billing:\n"
+        "    host: billing.internal\n"
+        "  database:\n"
+        "    host: db.internal\n"
+        "    timeout_ms: 3000\n"
+    )
+    adapted = adapt_format(source, "timeout_ms", format_name="yaml")
+    assert not adapted.applied
+    assert adapted.reason == "document directives require the original stream"
+
+
+def test_yaml_multidoc_all_matching_still_declines_without_fallback() -> None:
+    source = (
+        "---\n"
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-0\n"
+        "---\n"
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-1\n"
+    )
+    adapted = adapt_format(source, "ConfigMap", format_name="yaml")
+    assert not adapted.applied
+    assert adapted.reason == "no selective document match"
+    assert adapted.total_records == 2
+
+
+def test_yaml_single_doc_with_leading_separator_and_block_scalar_declines() -> None:
+    source = (
+        "---\n"
+        "services:\n"
+        "  database:\n"
+        "    timeout_ms: 3000\n"
+        "    script: |\n"
+        "      echo hello\n"
+    )
+    adapted = adapt_format(source, "timeout_ms", format_name="yaml")
+    assert not adapted.applied
+    assert adapted.reason == "block scalars require whole-document selection"
