@@ -6,7 +6,10 @@ be caught. Each test feeds the scripts synthetic JSON/text so no GitHub API call
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -156,6 +159,113 @@ def test_secret_scan_flags_seeded_literal():
 
 def test_secret_scan_clean_line():
     assert check_no_secrets.scan_line("totally ordinary log line") == []
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    return repo
+
+
+def _commit(repo: Path, filename: str, content: str, message: str) -> str:
+    (repo / filename).write_text(content, encoding="utf-8", newline="\n")
+    _git(repo, "add", filename)
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_secret_scan_rev_range_finds_literal_in_non_head_commit(tmp_path):
+    repo = _init_repo(tmp_path)
+    base = _commit(repo, "app.txt", "clean\n", "base")
+    secret_commit = _commit(repo, "app.txt", "token = 'AKIAZZZZZZZZZZZZZZZZ'\n", "add fake secret")
+    head = _commit(repo, "app.txt", "clean again\n", "remove fake secret")
+    baseline = tmp_path / "baseline.json"
+
+    hits = check_no_secrets.scan_range(repo, f"{base}..{head}")
+    assert hits is not None
+    assert [(rev, path, pat) for rev, path, _, pat, _ in hits] == [
+        (secret_commit[:12], "app.txt", "aws-access-key")
+    ]
+
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        rc = check_no_secrets.main(
+            ["--root", str(repo), "--baseline", str(baseline), "--rev-range", f"{base}..{head}"]
+        )
+    assert rc == 1
+    output = stderr.getvalue()
+    assert f"history:{secret_commit[:12]}:app.txt:1 pattern=aws-access-key" in output
+    assert "AKIAZZZZZZZZZZZZZZZZ" not in output
+
+
+def test_secret_scan_rev_range_ignores_revisions_outside_range(tmp_path):
+    repo = _init_repo(tmp_path)
+    _commit(repo, "old.txt", "token = 'AKIAZZZZZZZZZZZZZZZZ'\n", "old fake secret")
+    base = _commit(repo, "old.txt", "clean\n", "remove old fake secret")
+    head = _commit(repo, "new.txt", "hello\n", "new file")
+    baseline = tmp_path / "baseline.json"
+
+    assert check_no_secrets.scan_range(repo, f"{base}..{head}") == []
+    assert any(hit[3] == "aws-access-key" for hit in check_no_secrets.scan_history(repo))
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        rc = check_no_secrets.main(
+            ["--root", str(repo), "--baseline", str(baseline), "--rev-range", f"{base}..{head}"]
+        )
+    assert rc == 0
+    assert "secret-scan: clean (0 tree + 0 history" in stdout.getvalue()
+
+
+def test_secret_scan_rev_range_all_zero_before_scans_worktree_and_fails_closed(tmp_path):
+    repo = _init_repo(tmp_path)
+    head = _commit(repo, "app.txt", "token = 'AKIAZZZZZZZZZZZZZZZZ'\n", "add fake secret")
+    baseline = tmp_path / "baseline.json"
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        rc = check_no_secrets.main(
+            ["--root", str(repo), "--baseline", str(baseline), "--rev-range", f"{'0' * 40}..{head}"]
+        )
+    assert rc == 1
+    output = stderr.getvalue()
+    assert "worktree:app.txt:1 pattern=aws-access-key" in output
+    assert "fail closed" in output
+    assert "AKIAZZZZZZZZZZZZZZZZ" not in output
+
+
+def test_secret_scan_rev_range_unresolvable_fails_closed(tmp_path):
+    repo = _init_repo(tmp_path)
+    head = _commit(repo, "app.txt", "clean\n", "base")
+    baseline = tmp_path / "baseline.json"
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        rc = check_no_secrets.main(
+            ["--root", str(repo), "--baseline", str(baseline), "--rev-range", f"{'f' * 40}..{head}"]
+        )
+    assert rc == 1
+    assert "fail closed" in stderr.getvalue()
+
+
+def test_secret_scan_workflow_uses_rev_range_and_schedule_is_separate():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "python scripts/check_no_secrets.py --rev-range" in ci
+    assert "--worktree-only" not in ci
+    scheduled = (ROOT / ".github" / "workflows" / "secret-scan-history.yml").read_text(encoding="utf-8")
+    assert "schedule:" in scheduled
+    assert "python scripts/check_no_secrets.py\n" in scheduled
+    assert "--rev-range" not in scheduled
 
 
 def test_ci_all_job_enumerates_pr_head_check_runs():
