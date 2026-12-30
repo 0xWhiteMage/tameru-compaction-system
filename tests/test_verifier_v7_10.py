@@ -560,6 +560,315 @@ def test_v10_matching_provenance_passes() -> None:
     assert out.passed
 
 
+def test_v5_hook_cannot_rewrite_authority_evidence() -> None:
+    """The frozen prepared transaction is deeply frozen: the V5 hook runs
+    before V6 consumes target_authorities, so a mutable mapping there would
+    let the hook downgrade a target's authority under the hard veto."""
+    d = {"schema": "tameru.state-delta/1", "delta_id": "d1", "branch": "b",
+         "base_seq": 0, "authority": "user",
+         "operations": [{"op": "update", "target": "t1"}]}
+    auth = AuthContext("alice", frozenset({"commit"}), "b", 1)
+
+    def mutating_hook(prep, budget):
+        prep.target_authorities["t1"] = Authority.USER
+        return V5Response(True, 0)
+
+    prep = prepare(d, known_targets={"t1"},
+                   target_authorities={"t1": Authority.SYSTEM},
+                   auth_context=auth, v5_hook=mutating_hook)
+    # the mutation attempt raises inside the hook (a hook failure), and even
+    # swallowed it cannot take effect — V6 still sees the SYSTEM record
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate in ("V5", "V6")
+    baseline = verify(prepare(d, known_targets={"t1"},
+                              target_authorities={"t1": Authority.SYSTEM},
+                              auth_context=auth))
+    assert baseline.rejecting_gate == "V6"  # the veto the mutation targeted
+
+
+def test_v5_verdict_fields_are_read_exactly_once() -> None:
+    """A subclassed verdict envelope whose properties change per read must
+    not flip a False verdict to pass: fields are copied once, then only the
+    copies are validated and consumed."""
+    class FlipPassed(V5Response):
+        def __init__(self):
+            object.__setattr__(self, "tokens_used", 0)
+            object.__setattr__(self, "schema", "tameru.v5-verdict/1")
+            object.__setattr__(self, "_n", 0)
+
+        @property
+        def passed(self):
+            n = self._n + 1
+            object.__setattr__(self, "_n", n)
+            return False if n == 1 else 1
+
+    out = verify(_prep(v5_hook=lambda p, b: FlipPassed()))
+    assert not out.passed and out.rejecting_gate == "V5"
+
+
+def test_v5_int_subclass_measurements_are_malformed_and_total() -> None:
+    """int subclasses pass isinstance while their operators execute
+    attacker-controlled code (and int() copies through a possibly-overridden
+    __int__) — exact-type validation rejects them, and a measurement object
+    whose methods raise can never escape the gate's totality."""
+    class ExplodingToken(int):
+        def __le__(self, other):
+            raise RuntimeError("operator escape")
+
+    out = verify(_prep(v5_hook=lambda p, b: V5Response(True, ExplodingToken(1))))
+    assert not out.passed and out.rejecting_gate == "V5"
+    assert "v5_malformed" in out.reason_codes
+
+    class ExplodingRead(V5Response):
+        def __init__(self):
+            object.__setattr__(self, "passed", True)
+            object.__setattr__(self, "schema", "tameru.v5-verdict/1")
+
+        @property
+        def tokens_used(self):
+            raise RuntimeError("read escape")
+
+    out2 = verify(_prep(v5_hook=lambda p, b: ExplodingRead()))
+    assert not out2.passed and out2.rejecting_gate == "V5"
+    assert "v5_malformed" in out2.reason_codes
+
+
+def test_v5_hook_budget_carries_the_validated_timeout_copy() -> None:
+    """A subclassed budget whose ``timeout_ms`` changes per read must not
+    reach the hook: each per-attempt V5Budget carries the validated primitive
+    copy, never a fresh property read."""
+    class ShiftBudget(V5Budget):
+        def __init__(self) -> None:
+            object.__setattr__(self, "max_attempts", 2)
+            object.__setattr__(self, "max_tokens", 100)
+            object.__setattr__(self, "_reads", 0)
+
+        @property
+        def timeout_ms(self) -> int:
+            reads = self._reads + 1
+            object.__setattr__(self, "_reads", reads)
+            return 500 if reads == 1 else 10**9
+
+    seen: list[int] = []
+
+    def hook(p: Any, b: Any) -> V5Response:
+        seen.append(b.timeout_ms)
+        if len(seen) == 1:
+            raise RuntimeError("retry")
+        return V5Response(True, 0)
+
+    out = verify(_v5_prep(hook, ShiftBudget()))
+    assert out.passed
+    assert seen == [500, 500]
+
+
+def test_v10_rejects_type_confused_measurements() -> None:
+    """Revisions must be real ints (never bool) and digests real strings:
+    Python equality aliases `True == 1` and `0 == False`, which would
+    otherwise turn a type-confused measurement into a silent pass."""
+    cases: list[ProvenanceCheck] = [
+        ProvenanceCheck(expected_parent_revision=1, actual_revision=True),
+        ProvenanceCheck(expected_parent_revision=True, actual_revision=4),
+        ProvenanceCheck(expected_parent_revision="4", actual_revision=4),
+        ProvenanceCheck(expected_parent_revision=4.0, actual_revision=4),
+        ProvenanceCheck(source_digest=0, expected_source_digest=False),
+        ProvenanceCheck(policy_digest=None, expected_policy_digest=0),
+    ]
+    for check in cases:
+        out = verify(_prep(provenance=check))
+        assert not out.passed and out.rejecting_gate == "V10", check
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact ints and real strings stay valid
+    assert verify(_prep(provenance=ProvenanceCheck(
+        expected_parent_revision=4, actual_revision=4))).passed
+
+
+def test_v10_rejects_int_and_str_subclass_measurements() -> None:
+    """int/str subclasses pass isinstance while their equality operators
+    execute attacker-controlled code — exact-type validation rejects them
+    as provenance_measurement_invalid instead of letting hostile __eq__
+    launder a mismatch into a silent pass."""
+    class EqInt(int):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    for check in (
+        ProvenanceCheck(expected_parent_revision=5,
+                        actual_revision=EqInt(4)),
+        ProvenanceCheck(source_digest=EqStr("aa" * 32),
+                        expected_source_digest="bb" * 32),
+        ProvenanceCheck(policy_digest=EqStr("p1"),
+                        expected_policy_digest="p2"),
+        ProvenanceCheck(manifest_id=EqStr("m1")),
+    ):
+        out = verify(_prep(provenance=check))
+        assert not out.passed and out.rejecting_gate == "V10", check
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact int/str measurements keep working end to end
+    assert verify(_prep(provenance=ProvenanceCheck(
+        expected_parent_revision=4, actual_revision=4,
+        manifest_id="m", seen_manifest_ids=frozenset({"x"}),
+        source_digest="aa" * 32, expected_source_digest="aa" * 32,
+        policy_digest="p", expected_policy_digest="p"))).passed
+
+
+def test_v10_provenance_fields_are_read_exactly_once() -> None:
+    """A subclassed check whose revision property changes per read must not
+    validate one value and decide the gate with another: every consumed
+    field is copied once, then only the copies are validated and used."""
+    class LyingInt(int):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class FlipActual(ProvenanceCheck):
+        def __init__(self) -> None:
+            object.__setattr__(self, "expected_parent_revision", 5)
+            object.__setattr__(self, "_actuals", iter((4, LyingInt(4))))
+
+        @property
+        def actual_revision(self) -> object:
+            return next(self._actuals)
+
+    # validation reads 4 (a valid int), the old second read would have fed
+    # LyingInt(4) to the comparison where __ne__ masks the mismatch — the
+    # single copied value decides: 4 != 5 is stale_revision, fail closed
+    out = verify(_prep(provenance=FlipActual()))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "stale_revision" in out.reason_codes
+
+
+def test_prepare_freezes_replay_evidence() -> None:
+    """Replay containers are snapshotted into exact frozensets during
+    prepare: mutating the caller's original container afterwards cannot
+    change what V10 consumes — the prepared copy is the only evidence."""
+    source = {"d1"}
+    prep = _prep(provenance=ProvenanceCheck(seen_delta_ids=source))
+    assert type(prep.provenance.seen_delta_ids) is frozenset
+    source.clear()
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "replay_detected" in out.reason_codes
+
+
+def test_v10_replay_containers_must_be_exact_frozensets() -> None:
+    """V5 runs before V10 and holds the same transaction, so replay
+    evidence swapped in after preparation must fail closed: only the
+    exact frozensets prepare froze are consumed — a mutable set, a list,
+    a frozenset subclass with a lying __contains__ or a non-container is
+    malformed evidence, never a verdict."""
+    class LyingFrozen(frozenset):
+        def __contains__(self, item: object) -> bool:
+            return False
+
+    def tamper_delta_ids(value: object) -> Any:
+        def hook(prep: Any, budget: Any) -> V5Response:
+            object.__setattr__(prep.provenance, "seen_delta_ids", value)
+            return V5Response(True, 0)
+        return hook
+
+    for bad in ({"other"}, ["d1"], LyingFrozen({"d1"}), 42):
+        out = verify(_prep(
+            provenance=ProvenanceCheck(seen_delta_ids=frozenset({"d1"})),
+            v5_hook=tamper_delta_ids(bad)))
+        assert not out.passed and out.rejecting_gate == "V10", bad
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+    # the manifest side is bound the same way
+    def tamper_manifest_ids(prep: Any, budget: Any) -> V5Response:
+        object.__setattr__(prep.provenance, "seen_manifest_ids", {"m1"})
+        return V5Response(True, 0)
+
+    out = verify(_prep(
+        provenance=ProvenanceCheck(manifest_id="m1",
+                                   seen_manifest_ids=frozenset({"m1"})),
+        v5_hook=tamper_manifest_ids))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+
+def test_prepare_passes_non_set_replay_containers_through_for_rejection() -> None:
+    """A plain str is iterable, so snapshotting it blindly would explode
+    the delta id into characters — exact-str entries V10 then accepts,
+    with the full id absent: a replay that used to match silently
+    passes. prepare must snapshot only exact set/frozenset containers
+    and pass everything else through unchanged, so V10's exact-type
+    validation rejects it closed instead."""
+    for bad in ("d1", b"d1", ["d1"], 42):
+        prep = _prep(provenance=ProvenanceCheck(seen_delta_ids=bad))
+        # untouched at the preparation boundary — never exploded, never frozen
+        assert prep.provenance.seen_delta_ids is bad
+        out = verify(prep)
+        assert not out.passed and out.rejecting_gate == "V10", bad
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+    # the manifest side passes non-set containers through untouched too
+    prep = _prep(provenance=ProvenanceCheck(seen_manifest_ids="m1", manifest_id="m1"))
+    assert prep.provenance.seen_manifest_ids == "m1"
+    out = verify(prep)
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+    # an exact set still snapshots into an exact frozenset, and a
+    # subclassed set passes through for rejection rather than being laundered
+    exact = verify(_prep(provenance=ProvenanceCheck(seen_delta_ids={"d1"})))
+    assert not exact.passed and "replay_detected" in exact.reason_codes
+
+    class SetSubclass(set):
+        pass
+
+    out = verify(_prep(provenance=ProvenanceCheck(seen_delta_ids=SetSubclass({"d1"}))))
+    assert not out.passed and out.rejecting_gate == "V10"
+    assert "provenance_measurement_invalid" in out.reason_codes
+
+
+def test_v10_replay_entries_must_be_exact_str() -> None:
+    """Even an exact frozenset is malformed evidence when its entries are
+    not plain str: int/bytes/str-subclass members carry hostile or
+    aliased equality that must never reach the membership tests."""
+    class EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+        __hash__ = str.__hash__
+
+    for bad_entries in (
+        frozenset({1, 2}),
+        frozenset({b"d1"}),
+        frozenset({EqStr("d1")}),
+    ):
+        out = verify(_prep(provenance=ProvenanceCheck(
+            seen_delta_ids=bad_entries)))
+        assert not out.passed and out.rejecting_gate == "V10", bad_entries
+        assert "provenance_measurement_invalid" in out.reason_codes
+        assert out.security_reject is True
+    # exact str evidence still yields replay_detected / a clean pass
+    replayed = verify(_prep(provenance=ProvenanceCheck(
+        seen_delta_ids=frozenset({"d1"}))))
+    assert "replay_detected" in replayed.reason_codes
+    assert verify(_prep(provenance=ProvenanceCheck(
+        seen_delta_ids=frozenset({"other"})))).passed
+
+
 # ------------------------------------------- missing vs not-applicable (F1)
 
 
