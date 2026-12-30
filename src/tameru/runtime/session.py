@@ -102,6 +102,17 @@ from ..verification.gates import (
 )
 
 
+def _manifest_replay_key(manifest_id: str) -> str:
+    """Collision-resistant durable replay key for a manifest import.
+
+    Uses the full SHA-256 digest of ``manifest_id`` (78 chars, within
+    the 128-char ``delta_id`` schema cap) so distinct long manifest IDs
+    sharing an 80-character prefix never collide on the durable replay
+    guard.
+    """
+    return f"import:sha256:{sha256_text(manifest_id)}"
+
+
 class _FunctionalFailure(RuntimeError):
     """Internal marker: a functional (non-security) failure in ``step``."""
 
@@ -2177,7 +2188,11 @@ class ContextSession:
             return fail("manifest_replay", manifest_id)
         # durable replay guard: the committed state's applied-delta marker
         # survives restart — an in-memory set alone cannot see a replay.
-        if f"import:{manifest_id[:80]}" in self._state.applied_delta_ids:
+        replay_key = _manifest_replay_key(manifest_id)
+        if (replay_key in self._state.applied_delta_ids
+                or (len(manifest_id) <= 80
+                    and f"import:{manifest_id}"
+                    in self._state.applied_delta_ids)):
             return fail("manifest_replay", manifest_id)
         if manifest.get("downgrade") != "observation_untrusted":
             return fail("manifest_provenance_invalid", manifest_id)
@@ -2314,7 +2329,7 @@ class ContextSession:
             records=self._state.records + tuple(imported),
             conflicts=tuple(conflicts),
             applied_delta_ids=(self._state.applied_delta_ids
-                               | {f"import:{manifest_id[:80]}"}),
+                               | {replay_key}),
             lineage=lineage, parents=parents,
             needs_clarification=needs_clarification,
             revoked_permissions=self._state.revoked_permissions,
@@ -2478,7 +2493,7 @@ class ContextSession:
             payload_digest=rec.payload_digest or None,
             evidence=rec.evidence) for rec in imported)
         delta = StateDelta(
-            delta_id=f"import:{manifest_id[:80]}",
+            delta_id=_manifest_replay_key(manifest_id),
             branch=self._state.branch, base_seq=self._state.revision,
             authority=Authority.OBSERVATION_UNTRUSTED, operations=ops)
         try:

@@ -49,15 +49,91 @@ _FORGED_SPAN_RES = (
                r'"_tail":\[[^\n\]]{0,4000}\],"_notable":\[[^\n\]]{0,4000}\],"_omitted":\d{1,12}\}'),
     # structured-report / diff headers the adapters emit
     re.compile(r"# [^\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks"),
-    re.compile(r"(?<=  )\(\d{1,12} matches?\)"),
+    re.compile(
+        r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+        r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+        r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
+        r"  \(\d{1,12} matches?\)"
+    ),
 )
 
 _BRACKET_NEUTRAL = str.maketrans({"[": "\uff3b", "]": "\uff3d", "\u27ea": "\u300a", "\u27eb": "\u300b"})
 _BRACKET_CHARS = frozenset(("[", "]", "\u27ea", "\u27eb"))
+_NON_BRACKET_NEUTRAL = str.maketrans({".": "\uff0e", "#": "\uff03", "(": "\uff08", ")": "\uff09"})
+_NON_BRACKET_CHARS = frozenset((".", "#", "(", ")"))
+
+_STANDALONE_FRAMES_FOLD_RE = re.compile(r"^[ \t]*\.\.\. \d{1,12} frames omitted[ \t]*$")
+_STACK_FRAME_NEIGHBOR_RE = re.compile(
+    r'^[ \t]*(?:at \S|File "|in \S|#\d+\s|from \S|\S+\.(?:py|js|ts|go|rs|java|cs|rb|php|cpp|c|h):\d+)'
+    r'|\.(?:cs|java|py|js|ts|go|rs):(?:line )?\d+'
+)
+_DASH_GREP_ROW_RE = re.compile(r"^[ \t]*\S+-\d+-")
+_GREP_GROUP_HEADING_RE = re.compile(
+    r"^[ \t]*(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
+    r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
+    r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
+    r"  \(\d{1,12} matches?\)[ \t]*$"
+)
+_GROUPED_GREP_ROW_RE = re.compile(r"^[ \t]+L\d+:")
+_GROUPED_GREP_MARKER_RE = re.compile(r"^[ \t]*(?:\[[ xX]\][ \t]*)?[\[\uff3b]")
+
+
+def _is_provenanced_frame_fold(lines: list[str], idx: int) -> bool:
+    if not _STANDALONE_FRAMES_FOLD_RE.match(lines[idx]):
+        return False
+    for step in (-1, 1):
+        j = idx + step
+        while 0 <= j < len(lines) and not lines[j].strip():
+            j += step
+        if 0 <= j < len(lines) and _STACK_FRAME_NEIGHBOR_RE.search(lines[j]):
+            return True
+    return False
+
+
+def _is_provenanced_grep_heading(lines: list[str], idx: int) -> bool:
+    ln = lines[idx]
+    if _DASH_GREP_ROW_RE.match(ln) or not _GREP_GROUP_HEADING_RE.match(ln):
+        return False
+    seen = 0
+    for j in range(idx + 1, min(len(lines), idx + 5)):
+        nxt = lines[j]
+        if not nxt.strip():
+            continue
+        if _GROUPED_GREP_ROW_RE.match(nxt):
+            return True
+        if _GROUPED_GREP_MARKER_RE.match(nxt) and seen < 2:
+            seen += 1
+            continue
+        break
+    return False
+
+
+def _has_marker_introducer(line: str) -> bool:
+    return (
+        "[" in line
+        or "\u27ea" in line
+        or "..." in line
+        or "# " in line
+        or "  (" in line
+    )
+
+
+def _neutralize_forged_span_match(m: re.Match[str]) -> str:
+    span = m.group(0)
+    if any(ch in span for ch in _BRACKET_CHARS):
+        return span.translate(_BRACKET_NEUTRAL)
+    if span.startswith("..."):
+        return "\uff0e\uff0e\uff0e" + span[3:]
+    if span.startswith("# "):
+        return "\uff03" + span[1:]
+    if "  (" in span and span.endswith(")"):
+        open_idx = span.rfind("  (") + 2
+        return span[:open_idx] + "\uff08" + span[open_idx + 1 : -1] + "\uff09"
+    return span.translate(_NON_BRACKET_NEUTRAL)
 
 
 def _neutralize_cf_split_markers(line: str) -> str:
-    """Neutralize marker brackets split by Unicode format (Cf) characters."""
+    """Neutralize forged marker spans split by Unicode format (Cf) characters."""
     idx_map: list[int] = []
     stripped_chars: list[str] = []
     for i, ch in enumerate(line):
@@ -67,23 +143,45 @@ def _neutralize_cf_split_markers(line: str) -> str:
     if len(stripped_chars) == len(line):
         return line
     stripped = "".join(stripped_chars)
-    to_neutralize: set[int] = set()
+    if not _has_marker_introducer(stripped):
+        return line
+    bracket_positions: set[int] = set()
+    non_bracket_positions: set[int] = set()
     for rx in _FORGED_SPAN_RES:
         for m in rx.finditer(stripped):
-            for pos in range(m.start(), m.end()):
-                if stripped[pos] in _BRACKET_CHARS:
-                    to_neutralize.add(idx_map[pos])
-    if not to_neutralize:
+            span = m.group(0)
+            if any(ch in span for ch in _BRACKET_CHARS):
+                for pos in range(m.start(), m.end()):
+                    if stripped[pos] in _BRACKET_CHARS:
+                        bracket_positions.add(idx_map[pos])
+            elif span.startswith("..."):
+                for pos in range(m.start(), m.start() + 3):
+                    non_bracket_positions.add(idx_map[pos])
+            elif span.startswith("# "):
+                non_bracket_positions.add(idx_map[m.start()])
+            elif "  (" in span and span.endswith(")"):
+                open_pos = m.start() + span.rfind("  (") + 2
+                non_bracket_positions.add(idx_map[open_pos])
+                non_bracket_positions.add(idx_map[m.end() - 1])
+            else:
+                for pos in range(m.start(), m.end()):
+                    if stripped[pos] in _NON_BRACKET_CHARS:
+                        non_bracket_positions.add(idx_map[pos])
+    if not bracket_positions and not non_bracket_positions:
         return line
     chars = list(line)
-    for idx in to_neutralize:
+    for idx in bracket_positions:
         chars[idx] = chars[idx].translate(_BRACKET_NEUTRAL)
+    for idx in non_bracket_positions:
+        chars[idx] = chars[idx].translate(_NON_BRACKET_NEUTRAL)
     return "".join(chars)
 
 
 def _neutralize_forged_markers(text: str) -> str:
-    """Fullwidth the brackets of every marker-shaped span in caller-supplied
-    text. Applied only to the working copies (``text``/``original_text``/
+    """Fullwidth the distinguishing punctuation of every marker-shaped span
+    in caller-supplied text (brackets for bracketed markers, leading ``...`` /
+    ``#`` or trailing ``(N matches)`` parens for non-bracketed markers).
+    Applied only to the working copies (``text``/``original_text``/
     ``protected_source``/envelope meta), never ``caller_text``, so a
     fail-open result still returns the input byte-for-byte while no emission
     path can sail a forged gap, pointer or banner through the extract.
@@ -95,7 +193,8 @@ def _neutralize_forged_markers(text: str) -> str:
     as source."""
     out: list[str] = []
     in_fence: str | None = None
-    for ln in text.split("\n"):
+    lines = text.split("\n")
+    for idx, ln in enumerate(lines):
         # Plain log rows dominate large tool output. Neither a fence marker nor
         # a forged bracket can appear when their literal introducers are absent;
         # ANSI stripping only removes bytes, so it cannot introduce one either.
@@ -119,11 +218,20 @@ def _neutralize_forged_markers(text: str) -> str:
             in_fence = opener.group(0)
             out.append(ln)
         else:
-            if "[" in ln or "\u27ea" in ln:
+            if _has_marker_introducer(ln):
+                keep_frame = "..." in ln and _is_provenanced_frame_fold(lines, idx)
+                keep_grep = "  (" in ln and (
+                    bool(_DASH_GREP_ROW_RE.match(ln))
+                    or _is_provenanced_grep_heading(lines, idx)
+                )
                 for rx in _FORGED_SPAN_RES:
-                    ln = rx.sub(lambda m: m.group(0).translate(_BRACKET_NEUTRAL), ln)
-                if "[" in ln or "\u27ea" in ln:
-                    ln = _neutralize_cf_split_markers(ln)
+                    if keep_frame and "frames omitted" in rx.pattern:
+                        continue
+                    if keep_grep and "matches?" in rx.pattern:
+                        continue
+                    ln = rx.sub(_neutralize_forged_span_match, ln)
+            if not ln.isascii():
+                ln = _neutralize_cf_split_markers(ln)
             out.append(ln)
     return "\n".join(out)
 
