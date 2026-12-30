@@ -30,6 +30,7 @@ from .regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
 from .structured_reports import (
+    _decoded_match,
     _iter_json_records,
     _json_hex_array_shape,
     _json_literal_array_shape,
@@ -583,13 +584,17 @@ def _adapt_ndjson(
     def reject_constant(value):
         raise ValueError("non-finite JSON constant")
 
+    def matches(value: str) -> bool:
+        return _contains_selector(value, selectors)
+
     for line in lines:
         try:
             if len(line) > limits.max_record_chars:
                 raise ValueError("record size limit exceeded")
             # A leading record separator is RFC 7464 framing, not content.
             parseable = line[1:] if line.startswith("\x1e") else line
-            if json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
+            parsed = json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant)
+            if parsed is None:
                 raise ValueError("null record is not selectable")
         except (ValueError, RecursionError):
             return _decline(
@@ -599,7 +604,10 @@ def _adapt_ndjson(
                 total_records=len(lines),
                 structurally_valid=False,
             )
-        flags.append(_contains_selector(line, selectors))
+        hit = bool(selectors) and (
+            matches(line) or ("\\" in parseable and _decoded_match(parsed, matches))
+        )
+        flags.append(hit)
     flags = _include_error_context(lines, flags)
     kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):

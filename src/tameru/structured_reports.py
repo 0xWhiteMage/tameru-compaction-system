@@ -92,13 +92,19 @@ def _fields(text: str, start: int, limit: int) -> dict[str, tuple[int, int, Any]
 def _decoded_match(value: Any, matches: Callable[[str], bool]) -> bool:
     """True when ``matches`` hits anywhere in the decoded value: selectors see
     escaped strings while output keeps the original raw span."""
-    if isinstance(value, str):
-        return matches(value)
-    if isinstance(value, list):
-        return any(_decoded_match(item, matches) for item in value)
-    if isinstance(value, dict):
-        return any(matches(key) or _decoded_match(item, matches)
-                   for key, item in value.items())
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if matches(current):
+                return True
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if matches(key):
+                    return True
+                stack.append(item)
     return False
 
 
