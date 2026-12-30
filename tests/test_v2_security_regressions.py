@@ -711,6 +711,108 @@ def test_restore_rejects_retracted_payload_and_cross_session_raw_ref() -> None:
     assert blocked_handle == {"id": "dead2", "ok": False, "error": "unauthorised"}
 
 
+def test_imported_empty_evidence_payload_restores_while_live_and_blocks_after_withdrawal() -> None:
+    """Authorised manifest handoff makes an imported payload with empty record
+    evidence visible to both recall and WorkerV4 raw ref_id restore while live,
+    while unrelated siblings stay denied and withdrawal blocks restore."""
+    import base64
+
+    from tameru.model.authority import Authority
+    from tameru.model.records import AuthContext
+    from tameru.protocol.worker import WorkerV4
+    from tameru.runtime.session import (
+        ContextSession,
+        IngestEvent,
+        PolicySnapshot,
+        TrustedIngestMeta,
+    )
+    from tameru.storage.memory import MemoryStore
+    from tameru.storage.port import STORAGE_RIGHTS, ScopeKey
+
+    store = MemoryStore()
+    auth = AuthContext(
+        principal="alice",
+        rights=STORAGE_RIGHTS,
+        branch="main",
+        epoch=1,
+        tenant="t-handoff",
+    )
+    policy = PolicySnapshot(strategy="extractive", budget_tokens=4096, pin_count=8)
+    meta = TrustedIngestMeta(source_authority=Authority.USER, branch="main")
+
+    donor = ContextSession(
+        store, auth, policy, session_id="sess-donor",
+        scope=ScopeKey(tenant="t-handoff", branch="main", session="sess-donor"),
+    )
+    recv = ContextSession(
+        store, auth, policy, session_id="sess-recv",
+        scope=ScopeKey(tenant="t-handoff", branch="main", session="sess-recv"),
+    )
+    sibling = ContextSession(
+        store, auth, policy, session_id="sess-sibling",
+        scope=ScopeKey(tenant="t-handoff", branch="main", session="sess-sibling"),
+    )
+    w_recv = WorkerV4(recv, auth, trusted_meta=meta, handle_key=b"d" * 32)
+    w_sibling = WorkerV4(sibling, auth, trusted_meta=meta, handle_key=b"e" * 32)
+
+    dec = donor.ingest(
+        IngestEvent(
+            event_id="ev-export",
+            role="user",
+            kind="goal",
+            record_id="g-export",
+            text="handoff recoverable payload alpha",
+        ),
+        meta,
+    )
+    assert dec.committed and dec.blob_ref is not None
+    ref_id = dec.blob_ref
+    rec = donor.state().record("g-export")
+    assert rec is not None and rec.evidence == ()
+
+    # Unrelated sibling without import stays denied.
+    assert w_sibling.handle_request(
+        {"id": "sib1", "op": "restore", "protocol": 4, "ref_id": ref_id}
+    ) == {"id": "sib1", "ok": False, "error": "unauthorised"}
+
+    # Export from donor and import into receiving session.
+    bundle = donor.export_manifest(auth)
+    assert isinstance(bundle, dict)
+    imp = recv.import_manifest(auth, bundle)
+    assert imp.committed, imp.reject_reason
+
+    # Recall sees the imported payload, and wire raw ref_id restore succeeds.
+    recalled = recv.recall("recoverable payload alpha", auth_context=auth)
+    assert any(hit.ref_id == ref_id for hit in recalled.hits)
+
+    live_restore = w_recv.handle_request(
+        {"id": "imp-ok", "op": "restore", "protocol": 4, "ref_id": ref_id}
+    )
+    assert live_restore["ok"] is True
+    assert base64.b64decode(live_restore["data_b64"]) == b"handoff recoverable payload alpha"
+
+    # Withdrawing the imported record in the receiving session publishes the
+    # dead-payload tombstone and blocks wire raw ref_id restore.
+    imported_rec = next(r for r in recv.state().records if r.current)
+    wd = recv.ingest(
+        IngestEvent(
+            event_id="ev-retract",
+            role="user",
+            kind=imported_rec.kind,
+            record_id=imported_rec.record_id,
+            op="retract",
+            text="withdrawn",
+        ),
+        meta,
+    )
+    assert wd.committed, wd.reject_reason
+
+    blocked = w_recv.handle_request(
+        {"id": "imp-dead", "op": "restore", "protocol": 4, "ref_id": ref_id}
+    )
+    assert blocked == {"id": "imp-dead", "ok": False, "error": "unauthorised"}
+
+
 def test_lossy_compress_quarantines_untrusted_instruction_lines() -> None:
     """Finding #2: ContextSession._lossy_compress() and step() quarantine
     instruction-imitating lines under untrusted authority instead of hardcoding

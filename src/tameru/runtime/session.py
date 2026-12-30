@@ -1692,9 +1692,13 @@ class ContextSession:
     # ------------------------------------------------------------- restore
 
     def _session_owned_refs(self) -> frozenset[str]:
-        """Blob refs known to this session's own state or pinned originals."""
-        return frozenset(self._blob_refs) | frozenset(
-            ev for r in self._state.records for ev in r.evidence)
+        """Blob refs known to this session's own state, recall visibility,
+        or pinned originals."""
+        return (
+            frozenset(self._blob_refs)
+            | frozenset(self._recall_refs)
+            | frozenset(ev for r in self._state.records for ev in r.evidence)
+        )
 
     def restore(
         self,
