@@ -960,6 +960,25 @@ def _ends_yaml_mapping_key(line: str) -> bool:
     return line.rstrip().endswith(":") or bool(_YAML_MAPPING_COMMENT_RE.match(line))
 
 
+def _yaml_document_bounds(lines: list[str]) -> list[tuple[int, int]]:
+    starts = [0]
+    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
+    bounds = [
+        (start, starts[i + 1] if i + 1 < len(starts) else len(lines))
+        for i, start in enumerate(starts)
+    ]
+    return [
+        (start, end)
+        for start, end in bounds
+        if any(
+            line.strip()
+            and not line.lstrip().startswith("#")
+            and not _YAML_EMPTY_START_RE.fullmatch(line)
+            for line in lines[start:end]
+        )
+    ]
+
+
 def _adapt_yaml_documents(
     text: str, selectors: tuple[str, ...], limits: FormatLimits,
     gap_marker: Callable[[int, int], str] | None = None,
@@ -967,12 +986,7 @@ def _adapt_yaml_documents(
     lines = text.splitlines()
     if any(line.startswith("%") for line in lines):
         return _decline(text, "yaml", "document directives require the original stream")
-    starts = [0]
-    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
-    bounds = [(start, starts[i + 1] if i + 1 < len(starts) else len(lines))
-              for i, start in enumerate(starts)]
-    bounds = [(start, end) for start, end in bounds
-              if any(line.strip() and not _YAML_EMPTY_START_RE.fullmatch(line) for line in lines[start:end])]
+    bounds = _yaml_document_bounds(lines)
     if len(bounds) > limits.max_records:
         return _decline(text, "yaml", "document count exceeds format limit", total_records=len(bounds))
     documents = ["\n".join(lines[start:end]) for start, end in bounds]
@@ -2019,9 +2033,12 @@ def adapt_format(
     if resolved_format == "yaml" and "---" in value and any(
         _YAML_DOCUMENT_START_RE.match(line) for line in value.splitlines()
     ):
+        resolved_limits = limits or FormatLimits()
         if not selectors:
-            return _adapt_yaml_documents_outliers(value, gap_marker, limits or FormatLimits())
-        return _adapt_yaml_documents(value, selectors, limits or FormatLimits(), gap_marker)
+            return _adapt_yaml_documents_outliers(value, gap_marker, resolved_limits)
+        lines = value.splitlines()
+        if any(line.startswith("%") for line in lines) or len(_yaml_document_bounds(lines)) != 1:
+            return _adapt_yaml_documents(value, selectors, resolved_limits, gap_marker)
     if not selectors:
         return _decline(value, resolved_format, "query has no distinctive selectors")
     adapter = _ADAPTERS.get(resolved_format)
