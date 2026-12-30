@@ -276,4 +276,3 @@ def test_terraform_plan_broad_query_still_respects_selectivity_cap() -> None:
     assert "aws_s3_bucket.b7 will be created" not in reduced
     assert "my-app-bucket-7" not in reduced
     assert len(reduced) < 0.5 * len(text)
-
