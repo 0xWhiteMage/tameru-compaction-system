@@ -10556,7 +10556,7 @@
   ]
  },
  "reproduction": {
-  "base_revision": "93705b6bec0203b156f5e4044c7ff74e7ae0e067",
+  "base_revision": "bb92273e1641ab0e64a289b591c90afbf609ebce",
   "command": "python -m benchmarks.session_corpus.replay_fitter --squeez D:\\Development Projects\\Tameru\\build\\session_corpus\\squeez  # full dev split (default)",
   "platform": "Windows-11-10.0.26300-SP0",
   "prices_sha256": "070dcfa3551e875c310334781f534346817c3d73008299d872a432c17543faa0",
