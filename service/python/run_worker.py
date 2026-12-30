@@ -297,9 +297,12 @@ class Worker:
         identifiers like ``build=01234567890123456789`` and breaks
         replay of persisted sessions."""
         probe = s if s.isascii() else unicodedata.normalize("NFKC", s)
-        return (self._contains_secret(s)
-                or self._contains_secret(probe)
-                or self._env_key_is_sensitive(probe))
+        if self._contains_secret(s) or self._contains_secret(probe):
+            return True
+        if "=" in probe:
+            return any(self._env_key_is_sensitive(line)
+                       for line in probe.splitlines())
+        return False
 
     def _redact_value(self, val):
         """Deep-redact credential-shaped strings for durable replay.

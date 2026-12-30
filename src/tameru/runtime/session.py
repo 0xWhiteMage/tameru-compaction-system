@@ -604,10 +604,7 @@ class ContextSession:
         # receipt identifiers are durable: screen credentials exactly like
         # ingest payloads before any part of them reaches a blob or the
         # in-memory ledger.
-        cid = correlation_id
-        if contains_secret(cid):
-            cid = redact_secrets_in(cid)
-        cid = cid[:100]
+        cid = redact_secrets_in(correlation_id)[:100]
         return Receipt(
             receipt_id=f"rcpt:{cid}:{seq}"[:128],
             correlation_id=cid[:128],
@@ -852,9 +849,7 @@ class ContextSession:
         # content never rides inside a part labelled with higher authority.
         source = trusted_meta.source_authority.name.lower()
         labelled = label_lines(event.text.splitlines(), source_authority=source)
-        screened = event.text
-        if contains_secret(screened):
-            screened = redact_secrets_in(screened)
+        screened = redact_secrets_in(event.text)
         any_quarantined = any(line.quarantined for line in labelled)
 
         # 3. Preflight size BEFORE any durable write — an over-limit
@@ -1245,6 +1240,7 @@ class ContextSession:
         lossy_compress: bool = False,
         original_input: str | None = None,
         query: str = "",
+        source_authority: str = "observation",
         projection_fits: Callable[[Projection], bool] | None = None,
         cost_profile: CostProfile = CLOUD_CACHED,
         _inject_functional_failure: bool = False,
@@ -1274,12 +1270,14 @@ class ContextSession:
                     auth, event_kind=event_kind, cache_state=cache_state,
                     lossy_compress=lossy_compress,
                     original_input=original_input, query=query,
+                    source_authority=source_authority,
                     projection_fits=projection_fits,
                     cost_profile=cost_profile)
             except RuntimeError:
                 # _FunctionalFailure subclasses RuntimeError — one catch.
                 return self._functional_fallback(
                     auth, original_input=original_input,
+                    source_authority=source_authority,
                     projection_fits=projection_fits)
 
     def _step_locked(
@@ -1291,6 +1289,7 @@ class ContextSession:
         lossy_compress: bool,
         original_input: str | None,
         query: str,
+        source_authority: str,
         projection_fits: Callable[[Projection], bool] | None,
         cost_profile: CostProfile,
     ) -> SessionDecision:
@@ -1325,9 +1324,11 @@ class ContextSession:
         # original input itself cannot be persisted as a durable reference.
         extra: tuple[Message, ...] = ()
         original_ref: str | None = None
-        lossy: tuple[str, str] | None = None
+        lossy: tuple[str, str, bool] | None = None
         if lossy_compress and original_input is not None:
-            compressed = self._lossy_compress(auth, original_input, query)
+            compressed = self._lossy_compress(
+                auth, original_input, query,
+                source_authority=source_authority)
             if compressed is None:
                 receipt = self._mint_receipt(
                     correlation_id=cid, input_digest=input_digest,
@@ -1341,9 +1342,15 @@ class ContextSession:
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
             lossy = compressed
+            part_authority = (
+                "observation_untrusted" if lossy[2] else source_authority)
+            part_provenance = (
+                "user_authored"
+                if (not lossy[2] and source_authority == "user")
+                else "tool_output")
             extra = (Message("user", (Part.text_part(
-                lossy[0], provenance="user_authored",
-                authority="user",
+                lossy[0], provenance=part_provenance,
+                authority=part_authority,
                 wire_meta=(("tameru.step_result", "1"),)),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
@@ -1513,9 +1520,14 @@ class ContextSession:
             for m in current.messages[:same])
 
     def _lossy_compress(
-        self, auth: AuthContext, text: str, query: str
-    ) -> tuple[str, str] | None:
-        """Fail-open lossy compaction → ``(compressed, screened_original)``.
+        self,
+        auth: AuthContext,
+        text: str,
+        query: str,
+        *,
+        source_authority: str = "observation",
+    ) -> tuple[str, str, bool] | None:
+        """Fail-open lossy compaction → ``(compressed, screened_original, quarantined)``.
 
         ``None`` means the caller must keep the original untouched: an
         evidence ref the compression could drop does not resolve. The
@@ -1526,8 +1538,7 @@ class ContextSession:
         """
         # the pinned original is durable storage: screen credentials
         # exactly like ingest payloads before any bytes reach the store.
-        if contains_secret(text):
-            text = redact_secrets_in(text)
+        text = redact_secrets_in(text)
         # every evidence ref the state cites must resolve before anything
         # derived from it may be dropped
         refs = {ev for r in self._state.records for ev in r.evidence}
@@ -1539,16 +1550,17 @@ class ContextSession:
             # empty pinned original is still resolvable evidence.
             if isinstance(res, Rejected) and res.detail != "bad_range":
                 return None
-        labelled = label_lines(text.splitlines(), source_authority="user")
+        labelled = label_lines(
+            text.splitlines(), source_authority=source_authority)
         if lossy_transform_permitted(labelled):
             result = compress_context(text, query or "", ccr=False)
-            return result.compressed_text, text
+            return result.compressed_text, text, False
         # quarantined lines survive verbatim; only permitted lines compress
         safe = "\n".join(line.text for line in strip_quarantined(labelled))
         held = [line.text for line in labelled if line.quarantined]
         result = compress_context(safe, query or "", ccr=False)
         return (result.compressed_text + (
-            "\n" + "\n".join(held) if held else ""), text)
+            "\n" + "\n".join(held) if held else ""), text, True)
 
     # ------------------------------------------------------------- fallback
 
@@ -1569,6 +1581,7 @@ class ContextSession:
         auth: AuthContext,
         *,
         original_input: str | None,
+        source_authority: str = "observation",
         projection_fits: Callable[[Projection], bool] | None,
     ) -> SessionDecision:
         """Degrade to last verified state — NEVER a security accept.
@@ -1633,13 +1646,20 @@ class ContextSession:
         # prompt, tool schemas, pins, notes and history included — fits
         # both budgets. Nothing is pinned on this path.
         if original_input is not None:
-            screened = original_input
-            if contains_secret(screened):
-                screened = redact_secrets_in(screened)
+            screened = redact_secrets_in(original_input)
+            fb_labelled = label_lines(
+                screened.splitlines(), source_authority=source_authority)
+            fb_quarantined = any(line.quarantined for line in fb_labelled)
+            fb_authority = (
+                "observation_untrusted" if fb_quarantined else source_authority)
+            fb_provenance = (
+                "user_authored"
+                if (not fb_quarantined and source_authority == "user")
+                else "tool_output")
             projection = self._render_current((Message(
                 "user", (Part.text_part(
-                    screened, provenance="user_authored",
-                    authority="user",
+                    screened, provenance=fb_provenance,
+                    authority=fb_authority,
                     wire_meta=(("tameru.step_result", "1"),)),)),))
             count = self._projection_count(projection)
             if (count.value <= self._policy.budget_tokens
@@ -1671,6 +1691,15 @@ class ContextSession:
 
     # ------------------------------------------------------------- restore
 
+    def _session_owned_refs(self) -> frozenset[str]:
+        """Blob refs known to this session's own state, recall visibility,
+        or pinned originals."""
+        return (
+            frozenset(self._blob_refs)
+            | frozenset(self._recall_refs)
+            | frozenset(ev for r in self._state.records for ev in r.evidence)
+        )
+
     def restore(
         self,
         ref_id: str,
@@ -1678,18 +1707,28 @@ class ContextSession:
         end: int | None = None,
         *,
         auth_context: AuthContext | None = None,
+        allow_dead: bool = True,
     ) -> tuple[bytes, tuple[LabelledLine, ...]] | Rejected:
         """Read-only restore: raw bytes plus C04 re-screened lines.
 
         Restored content is NEVER trusted — every line is re-labelled as
         ``observation``-sourced so instruction-imitating payloads stay
-        quarantined.
+        quarantined. Pass ``allow_dead=False`` at untrusted/wire boundaries
+        to fail closed on retracted, invalidated or superseded payload refs
+        before any bytes are read (the host-level exact restore default
+        keeps ``allow_dead=True``).
         """
         auth = auth_context if auth_context is not None else self._auth
         # the documented recovery right gates the boundary BEFORE any
         # protected blob bytes are read; storage authz stays as depth.
         if not auth.permits("restore"):
             return Rejected("unauthorised", missing_right="restore")
+        if not allow_dead:
+            dead = self._effective_dead_payload_refs(auth)
+            if isinstance(dead, Rejected):
+                return dead
+            if ref_id in dead:
+                return Rejected("unauthorised", detail="revoked_or_blocked")
         data = self._store_call("read_range", auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
