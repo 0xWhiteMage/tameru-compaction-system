@@ -53,10 +53,14 @@ path exactly.
   **Independent verification**: check out the `base_revision` recorded in the
   artifact (the harness commit that produced it — necessarily an ancestor of
   the commit registering it), rerun the same command with the pinned squeez
-  inputs, and compare byte-for-byte; the harness is deterministic and the
-  artifact contains no wall-clock or host-dependent fields. The host-dependent
-  `task-boundary-diagnostics.json` written alongside is explicitly not part of
-  the comparison.
+  inputs, and compare the measurement fields: arm rows, token counts,
+  scenario ids, the prices-file sha256, and `base_revision` itself. Those
+  fields are deterministic and host-independent. `reproduction.command`,
+  `platform`, `python`, and the tiktoken version are recorded *provenance*,
+  not comparison fields — a correct rerun on a different machine or Python
+  reports its own environment there while the measurements still match
+  exactly. The host-dependent `task-boundary-diagnostics.json` written
+  alongside is explicitly not part of the comparison either.
 * Tokenisation is exact cl100k_base when tiktoken is installed (`verified: true`
   in the result), estimate:v2 otherwise; cache blocks are 64 tokens, pricing is
   the replay-only table in `src/tameru/context_planner/v1/prices.json`.
@@ -135,12 +139,12 @@ hides: capacity 10.5/71.4/35.1, admit+capacity 5.0/85.7/35.2, tb phase
    tb arms keep more facts verbatim in context (77% vs 35%) precisely because
    they fail to compact — they pay for it in overflow and dollars. Every
    dropped fact in the capacity arms remains verbatim in the archive
-   (`archived` column), which is what scoped retrieval exists to serve. The
-   retrieval-inclusive comparison is no longer hypothetical: RB-2's
-   live-model measurement (iterative-retrieval benchmark) shows static
-   one-shot retrieval over the archive nearly matches full-context answering
-   at a fraction of the tokens, which is the production posture these
-   capacity arms feed.
+   (`archived` column), which is what scoped retrieval exists to serve. What
+   this replay measures ends there: it counts verbatim recoverability, not
+   retrieval quality. Whether a live model actually finds and uses archived
+   facts is a separate question with its own harness and model
+   configuration — it is outside this replay, and no finding above relies
+   on it.
 
 ## Limitations
 

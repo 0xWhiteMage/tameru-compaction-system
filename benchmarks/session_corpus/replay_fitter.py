@@ -11,7 +11,7 @@ the measured prompt.  DEV SPLIT ONLY: the holdout is never read here (no code
 path loads it).
 
     python -m benchmarks.session_corpus.replay_fitter --squeez PATH/TO/squeez
-    python -m benchmarks.session_corpus.replay_fitter --squeez PATH --all-scenarios --out DIR
+    python -m benchmarks.session_corpus.replay_fitter --squeez PATH --first-per-family   # quick iteration only
 
 Arms:
   stock             no compaction (upper-bound cost, 100% fact visibility)
