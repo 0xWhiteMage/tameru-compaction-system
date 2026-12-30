@@ -3668,9 +3668,9 @@ def _render_kept(
 # inside a failure block that is NOT one of these is the test's own captured
 # output ("===== Report ====="), not a section boundary.
 _PYTEST_KNOWN_HDR_RE = re.compile(
-    r"test session starts|warnings? summary|passes|xfailures|xpasses"
+    r"test session starts|warnings? summary(?: \(final\))?|passes|xfailures|xpasses"
     r"|slowest(?: \d+)? durations|rerun test summary info|short test summary info"
-    r"|failures|errors|.*\bin [\d.]+s\b.*|no tests ran.*|.*\bwarnings?\b.*",
+    r"|failures|errors|no tests ran(?: in [\d.]+s(?:\s*\([^)]+\))?)?",
     re.IGNORECASE,
 )
 # Lines of a dropped pytest section that still name a failure ("collected 3
