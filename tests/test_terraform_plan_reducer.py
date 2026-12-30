@@ -270,7 +270,7 @@ def test_terraform_plan_multiple_query_hits_expand_each_enclosing_block() -> Non
 def test_terraform_plan_broad_query_still_respects_selectivity_cap() -> None:
     text = _s3_bucket_create_fixture()
 
-    reduced = preprocess_test_output(text, "bucket resource created")
+    reduced = preprocess_test_output(text, "aws_s3_bucket")
     assert reduced is not None
     assert "aws_s3_bucket.b0 will be created" in reduced
     assert "aws_s3_bucket.b7 will be created" not in reduced
