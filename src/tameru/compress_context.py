@@ -60,7 +60,7 @@ from .error_lines import (
     _outcome_is_frame_line as _outcome_is_frame_line,
 )
 from .folding import fold_lossless, json_brief, mask_template
-from .format_adapters import FILLER_WORDS
+from .format_adapters import FILLER_WORDS, _yaml_flow_spans
 from .gap_kind import call_gap_marker, gap_accepts_kind
 from .markers import REDACTED_MARKER
 from .industrial import (
@@ -4629,6 +4629,21 @@ def _restored_block(
 _RECORD_BOUNDARY_RE = re.compile(r"^\s*(?:TN:|SF:|end_of_record\b)")
 
 
+def _multiline_flow_openers(before_lines: list[str] | None) -> frozenset[int]:
+    """Line indices in ``before_lines`` that open a balanced multiline YAML flow
+    collection (``[...]`` / ``{...}``). Restoring one of those opener lines on
+    its own would leave an unclosed delimiter; unbalanced lines in plain logs
+    (e.g. ``ERROR: [connection reset by peer``) are never suppressed."""
+    if not before_lines:
+        return frozenset()
+    spans, unbalanced = _yaml_flow_spans(before_lines)
+    if unbalanced:
+        return frozenset()
+    return frozenset(
+        idx for idx, span in enumerate(spans) if span is not None and span[0] == idx
+    )
+
+
 def _restore_facts(protected, after: str, before: str | None = None) -> str:
     """Append whole protected fact lines a stage deleted from ``after`` (the same mechanism
     ``_restore_fact_lines`` uses, taking the pre-computed protected set of the original text
@@ -4686,11 +4701,17 @@ def _restore_facts(protected, after: str, before: str | None = None) -> str:
             and "end_of_record" in before
             and re.search(r"(?m)^" + _leader + r"end_of_record\b", before)
         )
+        flow_openers = (
+            _multiline_flow_openers(before_lines)
+            if before_lines is not None and any("[" in ln or "{" in ln for _, _, ln, _ in pending)
+            else frozenset()
+        )
         missing = [
             (i, pos, _bound_fact_line(ln, must=must))
             for i, pos, ln, must in pending
             if not _fact_superseded_in(ln, marked, orig_index, scopes, bounded, scope_of, confirmed_scopes, orig_first_index)
             and not (record_doc and _RECORD_BOUNDARY_RE.match(ln))
+            and i not in flow_openers
             and _restore_scope_represented(ln, scope_of, kept)
         ]
     else:
@@ -4768,17 +4789,25 @@ def _restore_fact_lines(before: str, after: str) -> str:
     kept = after.split("\n")
     marked = _marked_lines(kept)
     extra = list(err) + sorted(out.difference(err))
-    index = {ln: i for i, ln in enumerate(before.split("\n"))}
+    before_lines = before.split("\n")
+    index = {ln: i for i, ln in enumerate(before_lines)}
     first_index = _first_line_index(before)
     bounded = _bounded_orig_index(kept, index)
     confirmed_scopes = _confirmed_settings_scopes([before])
     scope_of = _document_scopes(before, confirmed_scopes)
     line_headers: dict[str, str] = {}
     scopes = _line_scopes(before, line_headers)
+    flow_openers = (
+        _multiline_flow_openers(before_lines)
+        if any("[" in ln or "{" in ln for _, _, _, ln in protected)
+        or any("[" in ln or "{" in ln for ln in extra)
+        else frozenset()
+    )
     missing = [(i, -1, _bound_fact_line(ln, must=(_k, _v))) for i, _k, _v, ln in protected
                if ln != before and ln not in after
                and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
                and not _fact_variant_present(ln, kept, tuple(s for s in (_k, _v) if s))
+               and i not in flow_openers
                and _restore_scope_represented(ln, scope_of, kept)]
     # E6: an error exemplar the stage saw in ``before`` and lost goes back too —
     # independent of fact density, same supersession guard, same original order.
@@ -4786,11 +4815,12 @@ def _restore_fact_lines(before: str, after: str) -> str:
     for pos, ln in enumerate(extra):
         if (ln in before and ln not in after
                 and not _fact_superseded_in(ln, marked, index, scopes, bounded, scope_of, confirmed_scopes, first_index)
-                and not _fact_variant_present(ln, kept)):
+                and not _fact_variant_present(ln, kept)
+                and index.get(ln, -1) not in flow_openers):
             missing.append((index.get(ln, float("inf")), pos, _bound_fact_line(ln)))
     return _restored_block(
         after, _missing_in_original_order(missing), line_headers, index,
-        before.split("\n"),
+        before_lines,
     )
 
 
