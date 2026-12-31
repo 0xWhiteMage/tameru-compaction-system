@@ -1,4 +1,4 @@
-from tameru.agent_formats import detect_test_runner
+from tameru.agent_formats import detect_test_runner, preprocess_test_output
 from tameru.compress_context import compress_context
 
 
@@ -175,3 +175,104 @@ def test_prose_with_tainted_or_replaced_not_detected() -> None:
         "more text"
     )
     assert detect_test_runner(text) != "terraform_plan"
+
+
+def _s3_bucket_create_fixture(count: int = 10) -> str:
+    lines: list[str] = ["Terraform will perform the following actions:", ""]
+    for i in range(count):
+        lines.extend(
+            [
+                f"  # aws_s3_bucket.b{i} will be created",
+                f'  + resource "aws_s3_bucket" "b{i}" {{',
+                f'      + bucket = "my-app-bucket-{i}"',
+                f'      + acl    = "private-{i}"',
+                "      + tags   = {",
+                f'          + "env" = "stage-{i}"',
+                "        }",
+                "    }",
+            ]
+        )
+    lines.extend(["", f"Plan: {count} to add, 0 to change, 0 to destroy."])
+    return "\n".join(lines)
+
+
+def test_terraform_plan_header_query_hit_preserves_enclosing_resource_block() -> None:
+    text = _s3_bucket_create_fixture()
+
+    reduced = preprocess_test_output(text, "what happens to aws_s3_bucket.b7")
+    assert reduced is not None
+    expected_block = "\n".join(
+        [
+            "  # aws_s3_bucket.b7 will be created",
+            '  + resource "aws_s3_bucket" "b7" {',
+            '      + bucket = "my-app-bucket-7"',
+            '      + acl    = "private-7"',
+            "      + tags   = {",
+            '          + "env" = "stage-7"',
+            "        }",
+            "    }",
+        ]
+    )
+    assert expected_block in reduced
+    assert "aws_s3_bucket.b0 will be created" in reduced
+    assert "aws_s3_bucket.b4 will be created" not in reduced
+    assert "aws_s3_bucket.b8 will be created" not in reduced
+    assert "Plan: 10 to add, 0 to change, 0 to destroy." in reduced
+
+    compressed = compress_context(
+        text, "what happens to aws_s3_bucket.b7", ccr=False, citations=False
+    ).compressed_text
+    assert expected_block in compressed
+    assert "aws_s3_bucket.b4 will be created" not in compressed
+
+
+def test_terraform_plan_attribute_query_hit_preserves_enclosing_resource_block() -> None:
+    text = _s3_bucket_create_fixture()
+
+    reduced = preprocess_test_output(text, "my-app-bucket-7")
+    assert reduced is not None
+    expected_block = "\n".join(
+        [
+            "  # aws_s3_bucket.b7 will be created",
+            '  + resource "aws_s3_bucket" "b7" {',
+            '      + bucket = "my-app-bucket-7"',
+            '      + acl    = "private-7"',
+            "      + tags   = {",
+            '          + "env" = "stage-7"',
+            "        }",
+            "    }",
+        ]
+    )
+    assert expected_block in reduced
+    assert "aws_s3_bucket.b5 will be created" not in reduced
+
+    compressed = compress_context(
+        text, "my-app-bucket-7", ccr=False, citations=False
+    ).compressed_text
+    assert expected_block in compressed
+    assert "aws_s3_bucket.b5 will be created" not in compressed
+
+
+def test_terraform_plan_multiple_query_hits_expand_each_enclosing_block() -> None:
+    text = _s3_bucket_create_fixture()
+
+    reduced = preprocess_test_output(text, "compare b3 and stage-7")
+    assert reduced is not None
+    assert "  # aws_s3_bucket.b3 will be created" in reduced
+    assert '      + bucket = "my-app-bucket-3"' in reduced
+    assert '      + acl    = "private-3"' in reduced
+    assert "  # aws_s3_bucket.b7 will be created" in reduced
+    assert '      + bucket = "my-app-bucket-7"' in reduced
+    assert '      + acl    = "private-7"' in reduced
+    assert "aws_s3_bucket.b5 will be created" not in reduced
+
+
+def test_terraform_plan_broad_query_still_respects_selectivity_cap() -> None:
+    text = _s3_bucket_create_fixture()
+
+    reduced = preprocess_test_output(text, "aws_s3_bucket")
+    assert reduced is not None
+    assert "aws_s3_bucket.b0 will be created" in reduced
+    assert "aws_s3_bucket.b7 will be created" not in reduced
+    assert "my-app-bucket-7" not in reduced
+    assert len(reduced) < 0.5 * len(text)
