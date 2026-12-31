@@ -1563,19 +1563,8 @@ def _detect_slowlog(text: str) -> bool:
     return False
 
 
-def _classify_slowlog(lines):
+def _slowlog_entry_starts(lines: list[str]) -> list[int]:
     total = len(lines)
-    if any(
-        len(line) > _LINE_CAP and line.startswith(("# Query_time:", "# Time:", "# User@Host:"))
-        for line in lines
-    ):
-        return [True] * total, [0] * total, [0] * total
-    keep = [False] * total
-    tests = [0] * total
-    suites = [0] * total
-    if total == 0:
-        return keep, tests, suites
-
     prev_nonblank = [-1] * total
     last = -1
     for i, line in enumerate(lines):
@@ -1583,7 +1572,7 @@ def _classify_slowlog(lines):
         if line.strip():
             last = i
 
-    starts = []
+    starts: list[int] = []
     for i, line in enumerate(lines):
         if not line.strip():
             continue
@@ -1597,6 +1586,23 @@ def _classify_slowlog(lines):
             p = prev_nonblank[i]
             if p == -1 or (not lines[p].startswith("# User@Host:") and not lines[p].startswith("# Time:")):
                 starts.append(i)
+    return starts
+
+
+def _classify_slowlog(lines):
+    total = len(lines)
+    if any(
+        len(line) > _LINE_CAP and line.startswith(("# Query_time:", "# Time:", "# User@Host:"))
+        for line in lines
+    ):
+        return [True] * total, [0] * total, [0] * total
+    keep = [False] * total
+    tests = [0] * total
+    suites = [0] * total
+    if total == 0:
+        return keep, tests, suites
+
+    starts = _slowlog_entry_starts(lines)
 
     if not starts:
         for j, line in enumerate(lines):
@@ -2418,22 +2424,28 @@ def _detect_npm_audit(text: str) -> bool:
     return sum(1 for line in text.splitlines() if _NPM_AUDIT_SEVERITY_RE.match(line.strip())) >= 3
 
 
-def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
-    keep = [True] * len(lines)
-    first_header_seen = False
+def _npm_audit_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    blocks: list[tuple[int, int]] = []
     i = 0
     n = len(lines)
-
     while i < n:
         if lines[i].strip() == "":
             i += 1
             continue
-
         start = i
         while i < n and lines[i].strip() != "":
             i += 1
-        end = i - 1
-        block = lines[start : end + 1]
+        blocks.append((start, i))
+    return blocks
+
+
+def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    keep = [True] * len(lines)
+    first_header_seen = False
+    n = len(lines)
+
+    for start, end in _npm_audit_blocks(lines):
+        block = lines[start:end]
 
         severities = [
             match.group(1).lower()
@@ -2443,10 +2455,10 @@ def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[i
         is_low_block = severities == ["low"]
 
         if is_low_block:
-            for idx in range(start, end + 1):
+            for idx in range(start, end):
                 keep[idx] = False
-            if end + 1 < n and lines[end + 1].strip() == "":
-                keep[end + 1] = False
+            if end < n and lines[end].strip() == "":
+                keep[end] = False
 
         for idx, line in enumerate(block, start=start):
             if line.strip() == "# npm audit report":
@@ -4774,6 +4786,30 @@ def preprocess_test_output(
             end = starts[index + 1] if index + 1 < len(starts) else len(lines)
             if any(keep[start:end]):
                 keep[start:end] = [True] * (end - start)
+    elif runner == "slowlog" and requirement_hits:
+        starts = _slowlog_entry_starts(lines)
+        hit_set = set(requirement_hits)
+        for index, start in enumerate(starts):
+            end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+            if any(j in hit_set for j in range(start, end)):
+                for j in range(start, end):
+                    if lines[j].strip():
+                        keep[j] = True
+    elif runner == "npm_audit" and requirement_hits:
+        hit_set = set(requirement_hits)
+        n_lines = len(lines)
+        for start, end in _npm_audit_blocks(lines):
+            if any(j in hit_set for j in range(start, end)):
+                severities = [
+                    match.group(1).lower()
+                    for line in lines[start:end]
+                    if (match := _NPM_AUDIT_SEVERITY_RE.match(line.strip()))
+                ]
+                if severities == ["low"]:
+                    for j in range(start, end):
+                        keep[j] = True
+                    if end < n_lines and lines[end].strip() == "":
+                        keep[end] = True
     if runner == "requirements" and not requirement_hits:
         return None
     if all(keep):
