@@ -1418,6 +1418,7 @@ def _adapt_yaml_documents_outliers(text, gap_marker, limits: FormatLimits) -> Fo
         group_size = len(idxs)
         positions = len(docs[idxs[0]]["template"])
         dominant = {}
+        has_non_dominant = False
         for pos in range(positions):
             counts = {}
             for idx in idxs:
@@ -1433,6 +1434,14 @@ def _adapt_yaml_documents_outliers(text, gap_marker, limits: FormatLimits) -> Fo
                     best_count = count
             if best_count * 5 >= group_size * 3:
                 dominant[pos] = best_value
+            else:
+                has_non_dominant = True
+                break
+
+        if has_non_dominant:
+            for idx in idxs:
+                keep[idx] = True
+            continue
 
         for idx in idxs[1:]:
             for pos, value in dominant.items():
