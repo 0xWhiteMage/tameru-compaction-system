@@ -2601,19 +2601,17 @@ def _detect_npm_tree(text: str) -> bool:
     return len(tree_after) * 5 >= len(non_empty_after) * 3
 
 
-def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+def _npm_tree_parents(lines: list[str]) -> dict[int, int | None]:
+    """Map each tree line's index to its parent's, ``None`` at the top level."""
+
     def _prefix(line: str) -> str:
         for i, ch in enumerate(line):
             if ch in "├└+`":
                 return line[:i]
         return line
 
-    keep = [not _NPM_TREE_LINE_RE.match(line) for line in lines]
-    first_tree = None
-    problem_indices = []
     ancestors: list[tuple[int, int]] = []
     parents: dict[int, int | None] = {}
-
     for i, line in enumerate(lines):
         if _NPM_TREE_LINE_RE.match(line):
             depth = len(_prefix(line))
@@ -2621,21 +2619,26 @@ def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[in
                 ancestors.pop()
             parents[i] = ancestors[-1][1] if ancestors else None
             ancestors.append((depth, i))
-            if first_tree is None:
-                first_tree = i
-            if _NPM_TREE_PROBLEM_RE.search(line):
-                problem_indices.append(i)
+    return parents
 
-    if first_tree is not None:
-        keep[first_tree] = True
 
-    for problem in problem_indices:
-        keep[problem] = True
-        parent = parents[problem]
+def _keep_npm_tree_paths(keep: list[bool], parents: dict[int, int | None], indices: list[int]) -> None:
+    """Keep each tree line in ``indices`` and the dependency chain above it."""
+    for index in indices:
+        keep[index] = True
+        parent = parents.get(index)
         while parent is not None and not keep[parent]:
             keep[parent] = True
             parent = parents[parent]
 
+
+def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    parents = _npm_tree_parents(lines)
+    keep = [i not in parents for i in range(len(lines))]
+    first_tree = next(iter(parents), None)
+    if first_tree is not None:
+        keep[first_tree] = True
+    _keep_npm_tree_paths(keep, parents, [i for i in parents if _NPM_TREE_PROBLEM_RE.search(lines[i])])
     return keep, [0] * len(lines), [0] * len(lines)
 
 
@@ -4764,8 +4767,11 @@ def preprocess_test_output(
         hits = matcher.selective_hits(candidates, len(dropped))
         if hits:
             requirement_hits = hits
-            for i in hits:
-                keep[i] = True
+            if runner == "npm_tree":
+                _keep_npm_tree_paths(keep, _npm_tree_parents(lines), hits)
+            else:
+                for i in hits:
+                    keep[i] = True
     if runner == 'git_log':
         starts = [i for i, line in enumerate(lines) if re.match(_GIT_COMMIT_RE, line)]
         if not starts:
