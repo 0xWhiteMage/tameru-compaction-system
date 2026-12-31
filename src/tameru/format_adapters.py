@@ -960,6 +960,162 @@ def _ends_yaml_mapping_key(line: str) -> bool:
     return line.rstrip().endswith(":") or bool(_YAML_MAPPING_COMMENT_RE.match(line))
 
 
+def _yaml_skip_tag(line: str, pos: int) -> int:
+    m = len(line)
+    if pos < m and line[pos] == "!":
+        while pos < m and line[pos] not in " \t":
+            pos += 1
+        while pos < m and line[pos] in " \t":
+            pos += 1
+    return pos
+
+
+def _yaml_block_flow_start(line: str, start: int = 0) -> int | None:
+    """Return the index where a block-level YAML line enters a flow collection (``[`` or ``{``), or None."""
+    m = len(line)
+    pos = start
+    while pos < m and line[pos] in " \t":
+        pos += 1
+    if pos >= m or line[pos] == "#":
+        return None
+    while pos < m and line[pos] in "-?" and (pos + 1 == m or line[pos + 1] in " \t"):
+        pos += 1
+        while pos < m and line[pos] in " \t":
+            pos += 1
+    pos = _yaml_skip_tag(line, pos)
+    if pos < m and line[pos] in "[{":
+        return pos
+    if pos < m and line[pos] in ('"', "'"):
+        q = line[pos]
+        pos += 1
+        while pos < m:
+            ch = line[pos]
+            if q == '"':
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == '"':
+                    pos += 1
+                    break
+            else:
+                if ch == "'":
+                    if pos + 1 < m and line[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+            pos += 1
+        else:
+            return None
+        while pos < m and line[pos] in " \t":
+            pos += 1
+        if pos < m and line[pos] == ":" and (pos + 1 == m or line[pos + 1] in " \t"):
+            pos += 1
+            while pos < m and line[pos] in " \t":
+                pos += 1
+            pos = _yaml_skip_tag(line, pos)
+            if pos < m and line[pos] in "[{":
+                return pos
+        return None
+    j = pos
+    while j < m:
+        ch = line[j]
+        if ch == "#" and j > pos and line[j - 1] in " \t":
+            return None
+        if ch == ":" and (j + 1 == m or line[j + 1] in " \t"):
+            v = j + 1
+            while v < m and line[v] in " \t":
+                v += 1
+            v = _yaml_skip_tag(line, v)
+            if v < m and line[v] in "[{":
+                return v
+            return None
+        j += 1
+    return None
+
+
+def _yaml_flow_spans(lines: list[str]) -> tuple[list[tuple[int, int] | None], bool]:
+    """Identify multiline YAML flow collection spans ``(start, end)`` (half-open).
+
+    Returns ``(flow_span, unbalanced)``. Each line ``i`` belonging to a multiline
+    flow sequence ``[...]`` or mapping ``{...}`` maps to its enclosing atomic
+    ``(start, end)`` span; single-line flow collections are left as ``None``.
+    """
+    n = len(lines)
+    flow_span: list[tuple[int, int] | None] = [None] * n
+    stack: list[str] = []
+    quote: str | None = None
+    open_line = -1
+    for idx, line in enumerate(lines):
+        m = len(line)
+        if stack:
+            pos = 0
+        else:
+            start_pos = _yaml_block_flow_start(line)
+            if start_pos is None:
+                continue
+            pos = start_pos
+        while pos < m:
+            ch = line[pos]
+            if quote is not None:
+                if quote == '"':
+                    if ch == "\\":
+                        pos += 2
+                        continue
+                    if ch == '"':
+                        quote = None
+                else:
+                    if ch == "'":
+                        if pos + 1 < m and line[pos + 1] == "'":
+                            pos += 2
+                            continue
+                        quote = None
+                pos += 1
+                continue
+            if ch == "#" and (pos == 0 or line[pos - 1] in " \t"):
+                break
+            if ch in ('"', "'") and (pos == 0 or line[pos - 1] in " \t,[{:"):
+                quote = ch
+                pos += 1
+                continue
+            if ch == "[":
+                if not stack:
+                    open_line = idx
+                stack.append("]")
+            elif ch == "{":
+                if not stack:
+                    open_line = idx
+                stack.append("}")
+            elif ch in "]}":
+                if not stack or stack[-1] != ch:
+                    return flow_span, True
+                stack.pop()
+                if not stack:
+                    if idx > open_line:
+                        prev = flow_span[open_line]
+                        span_start = prev[0] if prev is not None else open_line
+                        span = (span_start, idx + 1)
+                        for line_i in range(span_start, idx + 1):
+                            flow_span[line_i] = span
+                    open_line = -1
+                    rest = pos + 1
+                    while rest < m and line[rest] in " \t":
+                        rest += 1
+                    if rest < m and line[rest] == ":" and (rest + 1 == m or line[rest + 1] in " \t"):
+                        rest += 1
+                        while rest < m and line[rest] in " \t":
+                            rest += 1
+                        rest = _yaml_skip_tag(line, rest)
+                        if rest < m and line[rest] in "[{":
+                            pos = rest
+                            continue
+                    break
+            pos += 1
+    if stack or quote is not None:
+        return flow_span, True
+    return flow_span, False
+
+
 def _yaml_document_bounds(lines: list[str]) -> list[tuple[int, int]]:
     starts = [0]
     starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
@@ -1033,15 +1189,36 @@ def _adapt_yaml(
     limited = _record_limit_result(text, "yaml", [lines[index] for index in nonblank], limits)
     if limited is not None:
         return limited
+    flow_span, flow_unbalanced = _yaml_flow_spans(lines)
+    if flow_unbalanced:
+        return _decline(
+            text,
+            "yaml",
+            "unbalanced YAML flow collection",
+            total_records=len(nonblank),
+            structurally_valid=False,
+        )
     matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
     has_document_separator = any(line.rstrip() == "---" for line in lines)
     indents = [_indent(line) for line in lines]
     # content lines (what the backward scans look at): non-blank and not a comment
     content = [index for index in nonblank if not lines[index].lstrip().startswith("#")]
-    is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
-    is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
-    colon_nonblank = [index for index in nonblank
-                     if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
+    is_flow_interior = [
+        flow_span[index] is not None and flow_span[index][0] < index for index in range(n)
+    ]
+    is_list = {
+        index: (not is_flow_interior[index]) and re.match(r"^\s*-\s+", lines[index]) is not None
+        for index in content
+    }
+    is_colon = {
+        index: (not is_flow_interior[index]) and _ends_yaml_mapping_key(lines[index])
+        for index in content
+    }
+    colon_nonblank = [
+        index for index in nonblank
+        if not is_flow_interior[index]
+        and (is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":")))
+    ]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
     # next nonblank line (strictly after i) whose indent is <= indents[i]; n when none
     next_le = [n] * n
@@ -1062,8 +1239,10 @@ def _adapt_yaml(
     lpos = 0                            # next entry of `content` not yet pushed on the list stack
     cpos = 0                            # next entry of `content` not yet pushed on the colon stack
     for match in matches:
-        match_indent = indents[match]
-        while lpos < len(content) and content[lpos] <= match:
+        match_flow = flow_span[match]
+        match_line = match_flow[0] if match_flow is not None else match
+        match_indent = indents[match_line]
+        while lpos < len(content) and content[lpos] <= match_line:
             line_index = content[lpos]
             lpos += 1
             if is_list[line_index]:
@@ -1073,7 +1252,7 @@ def _adapt_yaml(
                     list_stack.pop()
                 list_stack.append(line_index)
                 list_indents.append(d)
-        while cpos < len(content) and content[cpos] < match:
+        while cpos < len(content) and content[cpos] < match_line:
             line_index = content[cpos]
             cpos += 1
             if is_colon[line_index]:
@@ -1083,7 +1262,7 @@ def _adapt_yaml(
                     colon_stack.pop()
                 colon_stack.append(line_index)
                 colon_indents.append(d)
-        anchor = match
+        anchor = match_line
         list_anchor_found = False
         # nearest list item at or before the match with indent <= match_indent
         k = bisect.bisect_right(list_indents, match_indent) - 1
@@ -1097,16 +1276,23 @@ def _adapt_yaml(
                 anchor = colon_stack[k]
         anchor_indent = indents[anchor]
         if anchor_indent == 0 and has_document_separator:
-            at = bisect.bisect_left(separators, match)
+            at = bisect.bisect_left(separators, match_line)
             doc_start = separators[at - 1] + 1 if at > 0 else 0
-            at = bisect.bisect_right(separators, match)
+            at = bisect.bisect_right(separators, match_line)
             doc_end = separators[at] if at < len(separators) else n
             if doc_end - doc_start <= 60:
                 selected.update(range(doc_start, doc_end))
                 continue
         if prefix_anchor.get(anchor_indent, -1) < anchor:
             prefix_anchor[anchor_indent] = anchor
-        spans.append((anchor, max(anchor + 1, next_le[anchor])))
+        span_end = max(anchor + 1, next_le[anchor], match_flow[1] if match_flow is not None else anchor + 1)
+        while span_end < n:
+            tail_flow = flow_span[span_end]
+            if tail_flow is not None and tail_flow[0] < span_end:
+                span_end = tail_flow[1]
+            else:
+                break
+        spans.append((anchor, span_end))
     if prefix_anchor:
         anchor_indents = sorted(prefix_anchor)
         latest = [prefix_anchor[depth] for depth in anchor_indents]
