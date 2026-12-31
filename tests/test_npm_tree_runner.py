@@ -1,4 +1,4 @@
-from tameru.agent_formats import detect_test_runner, _classify_npm_tree
+from tameru.agent_formats import detect_test_runner, preprocess_test_output, _classify_npm_tree
 from tameru.compress_context import compress_context
 
 
@@ -57,3 +57,80 @@ def test_npm_tree_negatives():
         f"├── pkg-{i}@1.0.0\n" for i in range(5)
     )
     assert detect_test_runner(small_tree) != "npm_tree"
+
+
+def _tree_with_transitive_packages() -> str:
+    return (
+        "shop@1.0.0 /srv/shop\n"
+        + "".join(f"├── plain-{i}@1.0.{i}\n" for i in range(12))
+        + "├─┬ express@4.18.2\n"
+        + "│ ├── accepts@1.3.8\n"
+        + "│ ├─┬ body-parser@1.20.1\n"
+        + "│ │ ├── bytes@3.1.2\n"
+        + "│ │ └─┬ raw-body@2.5.1\n"
+        + "│ │   └── unpipe@1.0.0\n"
+        + "│ └── cookie@0.5.0\n"
+        + "".join(f"├── tail-{i}@2.0.{i}\n" for i in range(12))
+        + "└─┬ finalhandler@1.2.0\n"
+        + "  └── statuses@2.0.1\n"
+    )
+
+
+def _kept_tree_lines(out: str | None) -> list[str]:
+    assert out is not None
+    return [line for line in out.splitlines() if "@" in line]
+
+
+UNPIPE_PATH = [
+    "├─┬ express@4.18.2",
+    "│ ├─┬ body-parser@1.20.1",
+    "│ │ └─┬ raw-body@2.5.1",
+    "│ │   └── unpipe@1.0.0",
+]
+ALWAYS_KEPT = ["shop@1.0.0 /srv/shop", "├── plain-0@1.0.0"]
+
+
+def test_npm_tree_query_hit_keeps_ancestor_chain():
+    text = _tree_with_transitive_packages()
+    query = "which dependency pulls in unpipe?"
+
+    assert _kept_tree_lines(preprocess_test_output(text, query)) == ALWAYS_KEPT + UNPIPE_PATH
+    compressed = compress_context(text, query, ccr=False, citations=False).compressed_text
+    assert _kept_tree_lines(compressed) == ALWAYS_KEPT + UNPIPE_PATH
+
+
+def test_npm_tree_query_hits_keep_every_chain():
+    text = _tree_with_transitive_packages()
+
+    # express is both a hit and an ancestor of the unpipe hit.
+    out = preprocess_test_output(text, "unpipe express statuses")
+    assert _kept_tree_lines(out) == ALWAYS_KEPT + UNPIPE_PATH + [
+        "└─┬ finalhandler@1.2.0",
+        "  └── statuses@2.0.1",
+    ]
+
+
+def test_npm_tree_query_hit_keeps_ascii_ancestor_chain():
+    text = _tree_with_transitive_packages().translate(
+        str.maketrans({"├": "+", "└": "`", "─": "-", "┬": "-", "│": "|"})
+    )
+
+    assert _kept_tree_lines(preprocess_test_output(text, "unpipe")) == [
+        "shop@1.0.0 /srv/shop",
+        "+-- plain-0@1.0.0",
+        "+-- express@4.18.2",
+        "| +-- body-parser@1.20.1",
+        "| | `-- raw-body@2.5.1",
+        "| |   `-- unpipe@1.0.0",
+    ]
+
+
+def test_npm_tree_top_level_query_hit_keeps_no_other_package():
+    text = _tree_with_transitive_packages()
+    out = preprocess_test_output(text, "tail-7")
+    assert _kept_tree_lines(out) == ALWAYS_KEPT + ["├── tail-7@2.0.7"]
+
+
+def test_npm_tree_broad_query_still_selects_nothing():
+    text = _tree_with_transitive_packages()
+    assert preprocess_test_output(text, "tail") == preprocess_test_output(text, "")
