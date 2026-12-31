@@ -410,6 +410,91 @@ CREATE TABLE archive (id int);
         self.assertTrue(result_if.applied)
         self.assertEqual(result_if.text, case_with_if)
 
+    def test_array_literal_with_bracket_and_semicolon_in_string_stays_whole(self):
+        # Previously silently emitted mid-string-truncated SQL ("needle'];\n-- don't\nSELECT 2;")
+        # with applied=True when a later comment contained an apostrophe.
+        target = "SELECT ARRAY['a]b; needle'];"
+        source = f"SELECT 1;\n{target}\n-- don't\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+        for stmt in (
+            "SELECT ARRAY['a]b', 'c; needle'];",
+            "SELECT ARRAY['a''b]c; needle'];",
+            "SELECT ARRAY[E'a]b; needle']::text[];",
+            "SELECT ARRAY[$$a]b; needle$$];",
+            "SELECT ARRAY[$tag$a]b; needle$tag$];",
+        ):
+            src = f"SELECT 1;\n{stmt}\nSELECT 2;"
+            res = adapt_format(src, "needle", format_name="sql")
+            self.assertTrue(res.applied, stmt)
+            self.assertEqual(res.text, stmt, stmt)
+
+    def test_subscript_bare_list_and_nested_arrays_with_quoted_brackets_stay_whole(self):
+        # Previously silently truncated mid-string when followed by /* user's comment */.
+        target = "SELECT m['k]1; needle'] FROM t;"
+        source = f"SELECT 1;\n{target}\n/* user's comment */\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+        for stmt in (
+            "SELECT m['a]b']['c; needle'] FROM t;",
+            "SELECT ['a]b', 'c; needle'];",
+            'SELECT m["col]1; needle"] FROM t;',
+            "SELECT m[`col]1; needle`] FROM t;",
+            "SELECT ARRAY[['a]b; needle'], ['c]d']];",
+            "SELECT ARRAY[ARRAY[1], ARRAY[2]] AS needle;",
+        ):
+            src = f"SELECT 1;\n{stmt}\nSELECT 2;"
+            res = adapt_format(src, "needle", format_name="sql")
+            self.assertTrue(res.applied, stmt)
+            self.assertEqual(res.text, stmt, stmt)
+
+    def test_multiline_array_with_comments_containing_brackets_stays_whole(self):
+        target = (
+            "SELECT ARRAY[\n"
+            "  -- comment with ] and ;\n"
+            "  'a]b; needle',\n"
+            "  /* block comment with ] and ; */\n"
+            "  'c'\n"
+            "];"
+        )
+        source = f"SELECT 1;\n{target}\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+    def test_tsql_bracketed_identifiers_with_escapes_and_apostrophes_stay_whole(self):
+        for target in (
+            "SELECT [prefix; needle-42]]suffix] FROM logs;",
+            "SELECT [a]]b] AS needle FROM logs;",
+            "SELECT [bob's; needle] FROM logs;",
+        ):
+            source = f"SELECT 1;\n{target}\nSELECT 2;"
+            result = adapt_format(source, "needle", format_name="sql")
+            self.assertTrue(result.applied, target)
+            self.assertEqual(result.text, target, target)
+
+        two_apostrophes = "SELECT [bob's] FROM t;\nSELECT [alice's; needle] FROM u;\nSELECT 2;"
+        res = adapt_format(two_apostrophes, "needle", format_name="sql")
+        self.assertTrue(res.applied)
+        self.assertEqual(res.text, "SELECT [alice's; needle] FROM u;")
+
+    def test_malformed_or_ambiguous_bracket_expressions_fail_open(self):
+        for source in (
+            "SELECT 1;\nSELECT ARRAY['a]b; needle';\n-- don't\nSELECT 2;",
+            "SELECT 1;\nSELECT ARRAY['unterminated] FROM t;\nSELECT 'needle';",
+            "SELECT 1;\nSELECT ARRAY['a\\'];\nSELECT 'needle';",
+            "SELECT 1;\nSELECT ARRAY['a]b']] FROM t;\nSELECT 'needle';",
+        ):
+            result = adapt_format(source, "needle", format_name="sql")
+            self.assertFalse(result.applied, source)
+            self.assertFalse(result.structurally_valid, source)
+            self.assertEqual(result.text, source, source)
+            self.assertEqual(result.reason, "unsafe SQL statement boundaries", source)
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):
