@@ -143,3 +143,14 @@ def test_direct_sweep_still_reads_recent_mtime_records(tmp_path):
     assert c.sweep_ccr_cache(tmp_path) == 10
     remaining = {fp.stem for fp in tmp_path.glob("*.json")}
     assert remaining == {_name(100)}
+
+
+def test_sweep_leaves_unrelated_json_untouched(tmp_path):
+    unrelated = tmp_path / "settings.json"
+    unrelated.write_text("{}", encoding="utf-8")
+    invalid = tmp_path / ("a" * 24 + ".json")
+    invalid.write_text("{}", encoding="utf-8")
+    assert c.sweep_ccr_cache(tmp_path) == 1
+    assert unrelated.exists()
+    assert not invalid.exists()
+    assert c.sweep_ccr_cache(tmp_path) == 0
