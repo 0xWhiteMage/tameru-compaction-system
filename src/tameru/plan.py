@@ -320,11 +320,11 @@ def _plan_prune(inp: PlanInput) -> Plan:
         verdict, (p_hat, V, L, alt) = _evaluate(item, inp.policy, n_eff=inp.cache.n_eff,
                                                 suffix_tokens=S, cache_broken=cache_broken,
                                                 host_mode=inp.host_mode)
-        if V is not None:
-            V_total += V
-            L_total += L or 0.0
         if verdict == "ok" and c.compressed_chars <= stub_chars:
             chars_after += c.compressed_chars
+            if V is not None:
+                V_total += V
+                L_total += L or 0.0
             actions.append(PlanAction(item.id, inp.event, "extract", "ok", p_hat, V, L, alt))
             continue
         chars_after += stub_chars
@@ -382,11 +382,11 @@ def _assemble_compact(inp: PlanInput, decisions: dict[str, PlanAction], *, reach
             continue
         if action.action == "extract":
             chars_after += item.candidate.compressed_chars
+            if action.V is not None:
+                V_total += action.V
+                L_total += action.L or 0.0
         else:
             chars_after += min(item.stock_kept_chars, item.chars)
-        if action.V is not None:
-            V_total += action.V
-            L_total += action.L or 0.0
         actions.append(action)
     return Plan(inp.event, inp.host_mode, True, "acted", tuple(actions), chars_after,
                 _stock_chars(inp.items, inp.host_mode), V_total, L_total, reaches_target)
