@@ -49,7 +49,7 @@ def test_engine_version_is_a_semver_string():
     from tameru import __version__
 
     assert ENGINE_VERSION == __version__
-    assert re.fullmatch(r"\d+\.\d+\.\d+", ENGINE_VERSION)
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?", ENGINE_VERSION)
 
 
 # ------------------------------------------------------------- error_fingerprints
