@@ -859,6 +859,9 @@ def _selector_is_distinctive(selector: str) -> bool:
     return any(ch.isdigit() or ch in "._:/-" or ord(ch) > 127 for ch in selector)
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+")
+
+
 def _adapt_markdown(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
@@ -889,7 +892,7 @@ def _adapt_markdown(
                 in_fence = False
             current.append(line)
             continue
-        heading = None if in_fence else re.match(r"^(#{1,6})\s+", line)
+        heading = None if in_fence else _MD_HEADING_RE.match(line)
         if heading:
             flush()
             level = len(heading.group(1))
@@ -908,6 +911,16 @@ def _adapt_markdown(
     if limited is not None:
         return limited
     flags = [_contains_selector(record, selectors) for record in records]
+    matched_headings = {
+        start
+        for (_, body, start), hit in zip(sections, flags)
+        if hit and body and _MD_HEADING_RE.match(body[0])
+    }
+    if matched_headings:
+        flags = [
+            hit or any(parent_id in matched_headings for parent_id, _ in parents)
+            for (parents, _, _), hit in zip(sections, flags)
+        ]
     selected = [section for section, hit in zip(sections, flags) if hit]
     if not selected or len(selected) == len(sections):
         return _decline(text, "markdown", "no selective section match", total_records=len(sections))
