@@ -2,7 +2,7 @@ name: OpenBot review ping
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize, edited]
+    types: [opened, reopened, ready_for_review, synchronize]
   issues:
     types: [opened, reopened, edited]
 
