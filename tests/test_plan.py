@@ -497,3 +497,33 @@ def test_plan_action_p_hat_comes_from_calibration():
     assert action.p_hat == pytest.approx(
         cal_p_hat("lexical", True, 0, 0.99, quantile=EV.quantile)
     )
+
+
+def test_ev_policy_quantile_one_prices_calibrated_results():
+    """EVPolicy(quantile=1.0) must price calibrated results instead of failing open as low_confidence."""
+    from tameru.decide import decide, ev_terms
+    ev_one = EVPolicy(EV.price_profile, EV.loss_profile, quantile=1.0)
+    result = _ev_result(confidence=0.95, confidence_basis="lexical", query_specific=True)
+    terms = ev_terms(result, ev_one, 50_000, n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert terms is not None
+    p_hat, V, L = terms
+    assert p_hat == 1.0 and V > 0 and L > 0
+
+    decision = decide(result, Policy(ev=ev_one), tokens_saved=50_000,
+                      n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert decision.accept and decision.reason == "ok"
+
+    dropped = _ev_result(confidence=0.95, confidence_basis="lexical", query_specific=True,
+                         fact_lines_dropped=2)
+    dropped_terms = ev_terms(dropped, ev_one, 50_000, n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert dropped_terms is not None and dropped_terms[0] == 0.0
+    dropped_decision = decide(dropped, Policy(ev=ev_one), tokens_saved=50_000,
+                              n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert not dropped_decision.accept and dropped_decision.reason == "negative_ev"
+
+    c = Candidate(compressed_chars=2000, tokens_saved=50_000, confidence=0.95, fail_open=False,
+                  risk="low", fingerprints_ok=True,
+                  confidence_basis="lexical", query_specific=True)
+    p = plan(inp([item(0, candidate=c)], policy=Policy(ev=ev_one)))
+    action = by_id(p)["i0"]
+    assert action.action == "extract" and action.reason == "ok" and action.p_hat == 1.0

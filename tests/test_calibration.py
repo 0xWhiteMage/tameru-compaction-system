@@ -61,6 +61,21 @@ class PHatTests(unittest.TestCase):
             places=9,
         )
 
+    def test_quantile_one_endpoint_and_invalid_quantiles(self):
+        self.assertEqual(p_hat("lexical", True, quantile=1.0, table=self.table), 1.0)
+        self.assertEqual(p_hat("lexical", False, quantile=1.0, table=self.table), self.table.cap)
+        self.assertEqual(p_hat("structural", True, quantile=1.0, table=self.table), self.table.cap)
+        self.assertEqual(p_hat("lexical", True, fact_lines_dropped=1, quantile=1.0, table=self.table), 0.0)
+        iso = Stratum(alpha=9.6, beta=0.4, iso=((0.80, 0.70), (0.90, 0.85), (1.0, 0.97)))
+        table = _table({"lexical|specific": iso})
+        self.assertAlmostEqual(
+            p_hat("lexical", True, raw_confidence=0.90, quantile=1.0, table=table),
+            0.85 + (1.0 - iso.mean),
+        )
+        for bad in (0.0, -0.1, 1.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                p_hat("lexical", True, quantile=bad, table=self.table)
+
     def test_isotonic_lookup_at_between_and_beyond_edges(self):
         iso = Stratum(alpha=9.6, beta=0.4, iso=((0.80, 0.70), (0.90, 0.85), (1.0, 0.97)))
         table = _table({"lexical|specific": iso})
@@ -92,6 +107,16 @@ class BetaFunctionTests(unittest.TestCase):
     def test_ppf_inverts_cdf(self):
         for q in (0.05, 0.5, 0.95):
             self.assertAlmostEqual(beta_cdf(beta_ppf(q, 9.6, 0.4), 9.6, 0.4), q, places=9)
+
+    def test_beta_ppf_endpoints_and_invalid_inputs(self):
+        self.assertEqual(beta_ppf(0.0, 9.6, 0.4), 0.0)
+        self.assertEqual(beta_ppf(1.0, 9.6, 0.4), 1.0)
+        for bad_q in (-0.1, 1.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                beta_ppf(bad_q, 9.6, 0.4)
+        for bad_a, bad_b in ((0.0, 1.0), (1.0, 0.0), (-1.0, 1.0), (float("nan"), 1.0), (1.0, float("inf"))):
+            with self.assertRaises(ValueError):
+                beta_ppf(0.5, bad_a, bad_b)
 
 
 class ShippedTableTests(unittest.TestCase):
