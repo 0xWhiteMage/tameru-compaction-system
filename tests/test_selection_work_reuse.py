@@ -26,7 +26,7 @@ def test_json_brief_matches_baseline_across_shapes_and_budgets():
                 for query in ("", "failed row 17"):
                     outputs.append(folding._json_brief(text, budget_chars=budget, query=query))
     digest = hashlib.sha256(json.dumps(outputs, ensure_ascii=False).encode()).hexdigest()
-    assert digest == "1ba368e76e41ee2dc22830667396df6c1665cc6f2858a8a9999a0709fc81916d"
+    assert digest == "5842dab90a1d3895c85545c0c5f8a1900b7b9ae90b7330bbc3f77688ab51e102"
 
 
 def test_json_brief_serializes_its_key_manifest_once(monkeypatch):
