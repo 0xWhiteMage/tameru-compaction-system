@@ -34,6 +34,8 @@ from .families_build import (
     _classify_docker_build,
     _classify_npm_audit,
     _classify_npm_tree,
+    _keep_npm_tree_paths,
+    _npm_tree_parents,
     _classify_package_install,
     _classify_pip_install,
     _classify_requirements,
@@ -51,6 +53,7 @@ from .families_build import (
     _detect_requirements,
     _detect_rust_build,
     _detect_terraform_plan,
+    _terraform_plan_blocks,
 )
 from .families_network import (
     _classify_curl_verbose,
@@ -610,9 +613,9 @@ def _render_kept(
     return "\n".join(out)
 
 _PYTEST_KNOWN_HDR_RE = re.compile(
-    r"test session starts|warnings? summary|passes|xfailures|xpasses"
+    r"test session starts|warnings? summary(?: \(final\))?|passes|xfailures|xpasses"
     r"|slowest(?: \d+)? durations|rerun test summary info|short test summary info"
-    r"|failures|errors|.*\bin [\d.]+s\b.*|no tests ran.*|.*\bwarnings?\b.*",
+    r"|failures|errors|no tests ran(?: in [\d.]+s(?:\s*\([^)]+\))?)?",
     re.IGNORECASE,
 )
 
@@ -1556,18 +1559,23 @@ def preprocess_test_output(
     requirement_hits = []
     if not matcher.empty:
         dropped = [i for i, ln in enumerate(lines) if not keep[i] and ln.strip()]
-        hits = [
-            i
+        candidates = [
+            (i, lines[i])
             for i in dropped
-            if matcher.hit(lines[i])
-            and not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
+            if not (runner == "npm_audit" and _NPM_AUDIT_SEVERITY_RE.search(lines[i].strip()))
         ]
         # A query word that appears on a large share of the dropped lines
-        # ("test" in "test tests::ok_17 ... ok") selects nothing: ignore it.
-        if hits and len(hits) <= 0.2 * len(dropped):
+        # ("test" in "test tests::ok_17 ... ok") selects nothing: evaluate the
+        # 20% cap per selector so a saturated term is ignored without vetoing
+        # selective identifiers in the same query.
+        hits = matcher.selective_hits(candidates, len(dropped))
+        if hits:
             requirement_hits = hits
-            for i in hits:
-                keep[i] = True
+            if runner == "npm_tree":
+                _keep_npm_tree_paths(keep, _npm_tree_parents(lines), hits)
+            else:
+                for i in hits:
+                    keep[i] = True
     if runner == 'git_log':
         starts = [i for i, line in enumerate(lines) if re.match(_GIT_COMMIT_RE, line)]
         if not starts:
@@ -1576,6 +1584,14 @@ def preprocess_test_output(
             end = starts[index + 1] if index + 1 < len(starts) else len(lines)
             if any(keep[start:end]):
                 keep[start:end] = [True] * (end - start)
+    elif runner == "terraform_plan" and requirement_hits:
+        hit_idx = 0
+        num_hits = len(requirement_hits)
+        for block_start, block_end, _, _ in _terraform_plan_blocks(lines):
+            while hit_idx < num_hits and requirement_hits[hit_idx] < block_start:
+                hit_idx += 1
+            if hit_idx < num_hits and requirement_hits[hit_idx] < block_end:
+                keep[block_start:block_end] = [True] * (block_end - block_start)
     if runner == "requirements" and not requirement_hits:
         return None
     if all(keep):
