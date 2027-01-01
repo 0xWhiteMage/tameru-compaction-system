@@ -1245,11 +1245,11 @@ def _adapt_yaml(
         while lpos < len(content) and content[lpos] <= match_line:
             line_index = content[lpos]
             lpos += 1
+            d = indents[line_index]
+            while list_indents and list_indents[-1] >= d:
+                list_indents.pop()
+                list_stack.pop()
             if is_list[line_index]:
-                d = indents[line_index]
-                while list_indents and list_indents[-1] >= d:
-                    list_indents.pop()
-                    list_stack.pop()
                 list_stack.append(line_index)
                 list_indents.append(d)
         while cpos < len(content) and content[cpos] < match_line:
