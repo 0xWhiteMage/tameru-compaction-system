@@ -66,6 +66,44 @@ class _Matcher:
             return True
         return any(sel in shadow for sel in self._plain)
 
+    def selective_hits(
+        self, candidates: list[tuple[int, str]], total: int,
+    ) -> list[int]:
+        """Return candidate indices matched by selectors hitting <=20% of ``total``."""
+        max_hits = total // 5
+        if self.empty or not candidates or max_hits <= 0:
+            return []
+        shadows = [
+            (idx, text if text.isascii() else matching_shadow(text))
+            for idx, text in candidates
+        ]
+        matched: set[int] = set()
+        for rx in self._rx:
+            hits: list[int] = []
+            saturated = False
+            for idx, shadow in shadows:
+                if rx.search(shadow):
+                    hits.append(idx)
+                    if len(hits) > max_hits:
+                        saturated = True
+                        break
+            if hits and not saturated:
+                matched.update(hits)
+        for sel in self._plain:
+            hits = []
+            saturated = False
+            for idx, shadow in shadows:
+                if sel in shadow:
+                    hits.append(idx)
+                    if len(hits) > max_hits:
+                        saturated = True
+                        break
+            if hits and not saturated:
+                matched.update(hits)
+        if not matched:
+            return []
+        return [idx for idx, _ in candidates if idx in matched]
+
 def _matcher_for(query: str) -> _Matcher:
     from .format_adapters import _query_selectors
 
