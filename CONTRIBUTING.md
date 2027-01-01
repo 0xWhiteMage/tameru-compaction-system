@@ -8,7 +8,7 @@ belongs, how to run everything, the rules every pull request must follow, and ho
 [the known host restrictions](docs/HOST-RESTRICTIONS.md). Say only what you have measured.
 
 ```bash
-python -m pytest -q                              # the test suite (about two minutes)
+python -m pytest -q                              # the test suite (several minutes; CI runs the golden corpus with -n auto)
 python scripts/check_host_rules.py               # the host restrictions
 python scripts/check_attribution.py --base origin/main   # substitute your PR's target branch; accepts noreply addresses or local mappings in contributors/emails/
 ```
