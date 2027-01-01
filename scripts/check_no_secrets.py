@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Scan the working tree and full git history for committed secrets.
+"""Scan the working tree and git history for committed secrets.
 
-    python scripts/check_no_secrets.py                  # tree + full history (CI)
+    python scripts/check_no_secrets.py                  # tree + full history (scheduled)
+    python scripts/check_no_secrets.py --rev-range A..B # tree + commits in A..B (CI)
     python scripts/check_no_secrets.py --worktree-only  # tracked files at HEAD only
     python scripts/check_no_secrets.py --write-baseline # maintainer: record current literals
+
+``--rev-range`` scans only the commits reachable from ``B`` but not ``A``. If either endpoint
+is all zeros or cannot be resolved, the worktree is still scanned and the script exits
+non-zero (fail closed) instead of passing or falling back to all history.
 
 The pattern set is small and high-precision on purpose (complete PEM private-key blocks, cloud
 and platform access tokens). A bare PEM header is only a search hint, not the baselined secret:
@@ -107,9 +112,8 @@ def scan_worktree(root: Path) -> list[tuple[str, int, str, str]]:
     return hits
 
 
-def scan_history(root: Path) -> list[tuple[str, str, int, str, str]]:
-    """All revs: returns (rev, path, lineno, pattern_id, literal)."""
-    revs = _git(["rev-list", "--all"], root).split()
+def _scan_revs(root: Path, revs: list[str]) -> list[tuple[str, str, int, str, str]]:
+    """Scan the given revisions: returns (rev, path, lineno, pattern_id, literal)."""
     hits: list[tuple[str, str, int, str, str]] = []
     pem_scanned: set[tuple[str, str]] = set()
     for name, pat in PATTERNS.items():
@@ -133,6 +137,35 @@ def scan_history(root: Path) -> list[tuple[str, str, int, str, str]]:
     return hits
 
 
+def scan_history(root: Path) -> list[tuple[str, str, int, str, str]]:
+    """All revs: returns (rev, path, lineno, pattern_id, literal)."""
+    return _scan_revs(root, _git(["rev-list", "--all"], root).split())
+
+
+def _resolvable_commit(root: Path, rev: str) -> bool:
+    if not rev or rev.startswith("-") or set(rev) == {"0"}:
+        return False
+    try:
+        out = _git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], root).strip()
+    except RuntimeError:
+        return False
+    return bool(out)
+
+
+def scan_range(root: Path, rev_range: str) -> list[tuple[str, str, int, str, str]] | None:
+    """Scan only revisions in ``BASE..HEAD``; return None if the range cannot be resolved."""
+    base, sep, head = rev_range.partition("..")
+    if not sep or not base or not head or ".." in head:
+        return None
+    if not _resolvable_commit(root, base) or not _resolvable_commit(root, head):
+        return None
+    try:
+        revs = _git(["rev-list", rev_range], root).split()
+    except RuntimeError:
+        return None
+    return _scan_revs(root, revs)
+
+
 def load_baseline(path: Path) -> set[tuple[str, str]]:
     if not path.is_file():
         return set()
@@ -144,12 +177,29 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--baseline", type=Path, default=BASELINE)
-    parser.add_argument("--worktree-only", action="store_true", help="skip the full-history scan")
+    scan_mode = parser.add_mutually_exclusive_group()
+    scan_mode.add_argument("--worktree-only", action="store_true", help="skip the history scan")
+    scan_mode.add_argument(
+        "--rev-range",
+        metavar="BASE..HEAD",
+        help="scan the worktree plus only commits in BASE..HEAD; fail closed if the range cannot be resolved",
+    )
     parser.add_argument("--write-baseline", action="store_true", help="record current literals as allowed (maintainer only)")
     args = parser.parse_args(argv)
 
     tree_hits = scan_worktree(args.root)
-    hist_hits = [] if args.worktree_only else scan_history(args.root)
+    hist_hits: list[tuple[str, str, int, str, str]] = []
+    range_unresolved = False
+    if args.worktree_only:
+        pass
+    elif args.rev_range:
+        ranged_hits = scan_range(args.root, args.rev_range)
+        if ranged_hits is None:
+            range_unresolved = True
+        else:
+            hist_hits = ranged_hits
+    else:
+        hist_hits = scan_history(args.root)
     seen_literals: set[tuple[str, str]] = set()
     findings: list[str] = []
     for path, num, pat, lit in tree_hits:
@@ -158,6 +208,17 @@ def main(argv: list[str] | None = None) -> int:
     for rev, path, num, pat, lit in hist_hits:
         seen_literals.add((pat, literal_digest(lit)))
         findings.append(f"history:{rev}:{path}:{num} pattern={pat} sha256={literal_digest(lit)[:16]}")
+
+    allowed_prefixes = {digest[:16] for _, digest in load_baseline(args.baseline)}
+    bad = [f for f in findings if _digest_of(f) not in allowed_prefixes]
+    if range_unresolved:
+        for line in sorted(set(bad)):
+            print(f"secret-scan: FAIL: {line}", file=sys.stderr)
+        print(
+            "secret-scan: FAIL: revision range could not be resolved; scanned the worktree only (fail closed).",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.write_baseline:
         data = {
@@ -172,8 +233,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"secret-scan: wrote {len(seen_literals)} baseline entr(ies) to {args.baseline}")
         return 0
 
-    allowed_prefixes = {digest[:16] for _, digest in load_baseline(args.baseline)}
-    bad = [f for f in findings if _digest_of(f) not in allowed_prefixes]
     for line in sorted(set(bad)):
         print(f"secret-scan: FAIL: {line}", file=sys.stderr)
     if bad:
