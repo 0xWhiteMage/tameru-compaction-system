@@ -4320,11 +4320,66 @@ def _classify_kubectl_events(lines):
     return [i in keep for i in range(len(lines))], [0] * len(lines), [0] * len(lines)
 
 
+_STATUS_TABLE_NUM_RE = re.compile(
+    r"(\d+(?:\.\d+)?)(KiB|MiB|GiB|TiB|PiB|Ki|Mi|Gi|Ti|Pi|KB|kB|MB|GB|TB|PB|ms|us|µs|μs|ns|B|K|k|M|G|T|P|%|m|s|h|d)?"
+)
+
+_STATUS_TABLE_TIME_SCALES = {
+    "ns": 1.0,
+    "us": 1_000.0,
+    "µs": 1_000.0,
+    "μs": 1_000.0,
+    "ms": 1_000_000.0,
+    "s": 1_000_000_000.0,
+    "h": 3_600_000_000_000.0,
+    "d": 86_400_000_000_000.0,
+}
+
+_STATUS_TABLE_BYTE_SCALES = {
+    "B": 1.0,
+    "K": 1024.0,
+    "k": 1024.0,
+    "Ki": 1024.0,
+    "KiB": 1024.0,
+    "KB": 1000.0,
+    "kB": 1000.0,
+    "M": float(1024 ** 2),
+    "Mi": float(1024 ** 2),
+    "MiB": float(1024 ** 2),
+    "MB": float(1000 ** 2),
+    "G": float(1024 ** 3),
+    "Gi": float(1024 ** 3),
+    "GiB": float(1024 ** 3),
+    "GB": float(1000 ** 3),
+    "T": float(1024 ** 4),
+    "Ti": float(1024 ** 4),
+    "TiB": float(1024 ** 4),
+    "TB": float(1000 ** 4),
+    "P": float(1024 ** 5),
+    "Pi": float(1024 ** 5),
+    "PiB": float(1024 ** 5),
+    "PB": float(1000 ** 5),
+}
+
+
 def _status_table_numeric(value):
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)(m|Mi|Gi|Ki|G|M|K|T|%|ms|s)?", value)
+    m = _STATUS_TABLE_NUM_RE.fullmatch(value)
     if not m:
         return None
     return float(m.group(1)), m.group(2) or ""
+
+
+def _status_table_unit_scales(numeric):
+    units = {item[1] for item in numeric if item is not None and item[1]}
+    if not units or units == {"%"}:
+        return {"": 1.0, "%": 1.0}
+    if units == {"m"}:
+        return {"m": 1.0, "": 1000.0}
+    if units <= (_STATUS_TABLE_TIME_SCALES.keys() | {"m"}) and (units & _STATUS_TABLE_TIME_SCALES.keys()):
+        return {**_STATUS_TABLE_TIME_SCALES, "m": 60_000_000_000.0, "": 1_000_000_000.0}
+    if units <= _STATUS_TABLE_BYTE_SCALES.keys():
+        return {**_STATUS_TABLE_BYTE_SCALES, "": 1.0}
+    return None
 
 def _status_table_median(values):
     values = sorted(values)
@@ -4493,16 +4548,28 @@ def _classify_status_table(lines):
                         outliers.add(i)
         numeric = [_status_table_numeric(v) for v in values]
         if sum(1 for x in numeric if x is not None) >= 0.9 * len(values):
-            nums = [x[0] for x in numeric if x is not None]
-            if nums:
-                med = _status_table_median(nums)
+            scales = _status_table_unit_scales(numeric)
+            if scales is not None:
+                nums = [
+                    v * scales[unit]
+                    for item in numeric
+                    if item is not None
+                    for v, unit in (item,)
+                ]
+                if nums:
+                    med = _status_table_median(nums)
+                    for (i, _), item in zip(parsed, numeric):
+                        if item is None:
+                            continue
+                        v, unit = item
+                        norm_v = v * scales[unit]
+                        # Snap squashfs loop devices are always 100% full; exclude them
+                        # from the high-usage outlier rule so real disks remain visible.
+                        if (med > 0 and norm_v >= 5 * med) or (unit == "%" and v >= 90 and i not in loop_rows):
+                            outliers.add(i)
+            else:
                 for (i, _), item in zip(parsed, numeric):
-                    if item is None:
-                        continue
-                    v, unit = item
-                    # Snap squashfs loop devices are always 100% full; exclude them
-                    # from the high-usage outlier rule so real disks remain visible.
-                    if (med > 0 and v >= 5 * med) or (unit == "%" and v >= 90 and i not in loop_rows):
+                    if item is not None and item[1] == "%" and item[0] >= 90 and i not in loop_rows:
                         outliers.add(i)
     if not outliers or len(outliers) > 0.2 * len(rows):
         return [True] * n, [0] * n, [0] * n
