@@ -313,7 +313,7 @@ class CliTests(unittest.TestCase):
     def test_check_version_cli(self):
         code, out, _ = _run("check-version")
         self.assertEqual(code, 0, out)
-        code, out, _ = _run("check-version", "--tag", "v1.10.0")
+        code, out, _ = _run("check-version", "--tag", "v2.0.0-rc.1")
         self.assertEqual(code, 0, out)
         code, out, _ = _run("check-version", "--tag", "v9.9.9")
         self.assertEqual(code, 1)

@@ -102,7 +102,7 @@ def __dir__() -> list[str]:
         _DECIDE_EXPORTS, _LOSS_EXPORTS, _PLAN_EXPORTS,
     ))
 
-__version__ = "1.10.0"
+__version__ = "2.0.0rc1"
 
 __all__ = [
     "ACTIONS",
