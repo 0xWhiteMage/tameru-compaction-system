@@ -125,3 +125,61 @@ def test_cli_invalid_utf8_input_errors_cleanly(tmp_path):
     assert done.returncode == 2, done.stderr
     assert "cannot read" in done.stderr
     assert "Traceback" not in done.stderr
+
+
+def test_cli_decision_cache_directory_errors_cleanly(tmp_path):
+    cache_dir = tmp_path / "cache_dir"
+    cache_dir.mkdir()
+    done = _run_cli(
+        """
+        import sys
+        from tameru.cli import main
+
+        try:
+            raise SystemExit(main())
+        except SystemExit:
+            assert "tameru.compress_context" not in sys.modules
+            assert "tameru.industrial" not in sys.modules
+            raise
+        """,
+        ["-", "alpha", "--no-ccr", "--decision-cache", str(cache_dir)],
+        input="alpha\nbeta\ngamma\n" * 20,
+    )
+    assert done.returncode == 2, done.stderr
+    assert done.stdout == ""
+    assert "--decision-cache" in done.stderr
+    assert "directory" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_cli_decision_cache_unwritable_parent_errors_before_stdout(tmp_path):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    bad_cache = blocker / "cache.json"
+    done = _run_cli(
+        "from tameru.cli import main; raise SystemExit(main())",
+        ["-", "alpha", "--no-ccr", "--decision-cache", str(bad_cache)],
+        input="alpha\nbeta\ngamma\n" * 20,
+    )
+    assert done.returncode == 2, done.stderr
+    assert done.stdout == ""
+    assert "cannot write decision cache" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_run_cli_direct_decision_cache_directory_errors_cleanly(tmp_path, capsys):
+    from tameru.compress_context import _run_cli as run_cli
+
+    ctx = tmp_path / "ctx.txt"
+    ctx.write_text("alpha\nbeta\ngamma\n" * 20, encoding="utf-8")
+    cache_dir = tmp_path / "cache_dir"
+    cache_dir.mkdir()
+    args = _parse_args([str(ctx), "alpha", "--no-ccr"])
+    args.decision_cache = str(cache_dir)
+
+    rc = run_cli(args)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "directory" in captured.err
+    assert "Traceback" not in captured.err
