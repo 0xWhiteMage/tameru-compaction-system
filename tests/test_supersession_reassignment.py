@@ -2309,6 +2309,76 @@ def test_example_only_survivor_does_not_veto_the_live_setting():
     )
 
 
+def test_multi_section_live_and_fenced_example_does_not_supersede_omitted_section():
+    from tameru.compress_context import _fact_superseded_in, _marked_lines
+
+    doc = "\n".join([
+        "[production]",
+        "worker_mode = sequential",
+        "[staging]",
+        "worker_mode = parallel",
+        "[production]",
+        "worker_mode = parallel",
+        "```toml",
+        "worker_mode = parallel",
+        "```",
+    ])
+    lines = doc.split("\n")
+    scope_of = supersession._document_scopes(doc)
+    orig_last = {}
+    orig_first = {}
+    for pos, ln in enumerate(lines):
+        orig_first.setdefault(ln, pos)
+        orig_last[ln] = pos
+    line_scopes = supersession._line_scopes(doc)
+
+    # Two copies survive (staging live + fenced example), omitting [production]'s
+    # live update. Surviving copies outnumber examples, yet cannot prove that
+    # [production]'s live update survived — must NOT fall back to collapsed scope.
+    marked_partial = _marked_lines(["[staging]", "worker_mode = parallel", "worker_mode = parallel"])
+    assert not _fact_superseded_in(
+        "worker_mode = sequential", marked_partial, orig_last, line_scopes, None, scope_of, None, orig_first
+    )
+
+    # Control: when all three copies survive, [production]'s live update is proven.
+    marked_all = _marked_lines([
+        "[staging]", "worker_mode = parallel",
+        "[production]", "worker_mode = parallel",
+        "worker_mode = parallel",
+    ])
+    assert _fact_superseded_in(
+        "worker_mode = sequential", marked_all, orig_last, line_scopes, None, scope_of, None, orig_first
+    )
+
+    # Live-only multi-section case: only one copy survives across [staging] and
+    # [production], so [production]'s update is unproven.
+    doc_live = "\n".join([
+        "[production]",
+        "worker_mode = sequential",
+        "[staging]",
+        "worker_mode = parallel",
+        "[production]",
+        "worker_mode = parallel",
+    ])
+    lines_live = doc_live.split("\n")
+    scope_live = supersession._document_scopes(doc_live)
+    orig_last_live = {}
+    orig_first_live = {}
+    for pos, ln in enumerate(lines_live):
+        orig_first_live.setdefault(ln, pos)
+        orig_last_live[ln] = pos
+    line_scopes_live = supersession._line_scopes(doc_live)
+
+    marked_one = _marked_lines(["[staging]", "worker_mode = parallel"])
+    assert not _fact_superseded_in(
+        "worker_mode = sequential", marked_one, orig_last_live, line_scopes_live, None, scope_live, None, orig_first_live
+    )
+    marked_two = _marked_lines(["[staging]", "worker_mode = parallel", "[production]", "worker_mode = parallel"])
+    assert _fact_superseded_in(
+        "worker_mode = sequential", marked_two, orig_last_live, line_scopes_live, None, scope_live, None, orig_first_live
+    )
+
+
 def test_fenced_boolean_log_example_does_not_hide_later_settings_updates():
     from tameru.compress_context import compress_context
     old = "connect_timeout_ms = 30000"

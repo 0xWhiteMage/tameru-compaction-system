@@ -25,6 +25,7 @@ from ..trust.trust_lines import _FENCE_RUN_RE, _is_trust_risk_line
 from .supersession import (
     _ASSIGN_RE,
     _FUNC_DEF_RE,
+    _PROSE_SEQUENCE_PARENT,
     _SUPERSESSION_MARKERS,
     _assignments,
     _comment_only_value,
@@ -230,7 +231,7 @@ def _fact_superseded_in(
             return len(e) < 6 or (len(e) > 6 and e[6])
 
         data_count = sum(1 for e in occurrences if _is_data(e))
-        if data_count == 0 or data_count == len(occurrences):
+        if data_count == len(occurrences):
             return entry, None
         surviving = sum(1 for m in marked if m == o)
         if surviving <= data_count:
@@ -251,15 +252,20 @@ def _fact_superseded_in(
             # which section they came from — unless every copy survived: then each
             # section's own replacement provably reached the output, so the occurrence
             # matching the candidate's own section is proven evidence for it.
+            # Declining instead of falling back to the collapsed scope prevents an
+            # omitted live update from superseding its section via another section's
+            # surviving copy or a surviving fenced example.
             if line is None or surviving < len(occurrences):
-                return entry, None
+                return None, -1
             candidate_section = _occurrence_section(scope_of.get(line))
             matches = [
                 (i, e) for i, e in live if _occurrence_section(e) == candidate_section
             ]
             if len(matches) != 1:
-                return entry, None
+                return None, -1
             return matches[0][1], matches[0][0]
+        if data_count == 0:
+            return entry, None
         return live[0][1], live[0][0]
 
     def _check(o: str) -> bool:
@@ -1670,7 +1676,7 @@ def _restore_facts(protected: Any, after: str, before: str | None = None) -> str
     )
 def _restore_scope_represented(ln: str, scope_of: Any, kept_lines: list[str]) -> bool:
     """A restore lands bare — or under its INI/TOML header — so a fact nested
-    under YAML bullets/mappings whose nearest ancestor frame is absent from
+    under YAML bullets/mappings whose ancestor chain is absent from
     the output would read as the wrong section's setting. Owner ruling:
     decline the restore rather than misattribute the fact."""
     bare = re.sub(r"^\s*[-*+]\s+", "", ln).strip()
@@ -1679,23 +1685,76 @@ def _restore_scope_represented(ln: str, scope_of: Any, kept_lines: list[str]) ->
     entry = scope_of.get(ln)
     if not entry or len(entry) < 2 or not entry[1]:
         return True
-    labels = []
-    for parent in entry[1]:
-        label = parent if isinstance(parent, str) else (parent[1] if len(parent) >= 2 else "")
-        if label and not label.startswith("") and not label.startswith("```"):
-            labels.append(label)
-    if not labels:
+    seq_prefix = _PROSE_SEQUENCE_PARENT + " "
+    def _parent_ancestors(parents: Any, line: str | None = None) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        s_indent = (len(line) - len(line.lstrip(" \t"))) if line is not None else None
+        s_norm = " ".join(line.strip().split())[:80] if line is not None else None
+        for parent in parents:
+            if isinstance(parent, str):
+                p_indent: int | None = None
+                label = parent
+            elif len(parent) >= 2:
+                p_indent = parent[0]
+                label = parent[1]
+            else:
+                continue
+            if not label or label.startswith("```"):
+                continue
+            if label.startswith(seq_prefix):
+                seq_label = label[len(seq_prefix):]
+                if s_norm is not None and seq_label == s_norm and (p_indent is None or p_indent == s_indent):
+                    continue
+                out.append(("seq", seq_label))
+                continue
+            if label.startswith("\x1f"):
+                continue
+            if label.startswith(("fn ", "cls ")):
+                out.append(("code", label))
+            else:
+                out.append(("yaml", label))
+        return out
+
+    ancestors = _parent_ancestors(entry[1], ln)
+    if not ancestors:
         return True
-    want = labels[-1] + ":"
-    if any(kept_ln.strip() == want for kept_ln in kept_lines):
-        return True
-    frame = labels[-1]
-    if not frame.startswith(("fn ", "cls ")):
+
+    def _matches(kind: str, want: str, kept_ln: str) -> bool:
+        if kind == "seq":
+            return " ".join(kept_ln.strip().split())[:80] == want
+        if kind == "code":
+            # Code scopes carry internal ``fn``/``cls`` labels, not the literal
+            # ``def foo():``/``class Foo:`` line — the frame counts as represented
+            # when a kept declaration normalizes to the same scope label.
+            return _code_frame_label(kept_ln) == want
+        stripped = kept_ln.strip()
+        target = want + ":"
+        return stripped == target or (
+            stripped.startswith(target) and stripped[len(target):].lstrip().startswith("#")
+        )
+
+    pos = 0
+    for kept_ln in kept_lines:
+        if _matches(ancestors[pos][0], ancestors[pos][1], kept_ln):
+            pos += 1
+            if pos == len(ancestors):
+                return True
+    leaf_kind, leaf_want = ancestors[-1]
+    if not any(_matches(leaf_kind, leaf_want, kept_ln) for kept_ln in kept_lines):
         return False
-    # Code scopes carry internal ``fn``/``cls`` labels, not the literal
-    # ``def foo():``/``class Foo:`` line — the frame counts as represented
-    # when a kept declaration normalizes to the same scope label.
-    return any(_code_frame_label(kept_ln) == frame for kept_ln in kept_lines)
+    if len(ancestors) == 1:
+        return True
+    # The leaf frame survived, but an outer ancestor was omitted. Accept it only
+    # when the leaf frame uniquely identifies this ancestor chain in the document;
+    # a shared leaf name under another parent (e.g. ``cluster_a/env`` vs
+    # ``cluster_b/env``) is ambiguous and would misattribute the restored setting.
+    for other_ln, other_entry in scope_of.items():
+        if not other_entry or len(other_entry) < 2 or not other_entry[1]:
+            continue
+        other_anc = _parent_ancestors(other_entry[1], other_ln)
+        if other_anc and other_anc[-1] == ancestors[-1] and other_anc != ancestors:
+            return False
+    return True
 def _code_frame_label(line: str) -> str:
     """The ``fn``/``cls`` scope label a declaration line mints — the same
     normalization ``_document_scopes`` applies to code parents (it reads
