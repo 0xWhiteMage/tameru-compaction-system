@@ -105,12 +105,14 @@ def transaction_cost(
 ) -> int:
     """One joint transaction's cost in µtok (ADT02 discipline).
 
-    ``cache_state`` of ``"unknown"`` or ``"cold"`` prices everything as
-    uncached: unknown is never silently free and a cold prefix earns no
-    reuse credit. The suffix reconstruction charge applies once —
-    callers pass the deduplicated joint suffix total, never per-candidate.
+    Only verified ``"warm"`` and ``"partial"`` cache states earn reuse
+    credit. Every other state — including ``"unknown"``, ``"cold"``,
+    unrecognized, or empty values — prices all reused tokens as uncached:
+    reuse is never silently free. The suffix reconstruction charge applies
+    once — callers pass the deduplicated joint suffix total, never
+    per-candidate.
     """
-    if cache_state in ("unknown", "cold"):
+    if cache_state not in ("warm", "partial"):
         reused = 0
         reprocessed = reprocessed_tokens + reused_tokens
     else:

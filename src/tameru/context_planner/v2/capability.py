@@ -75,6 +75,13 @@ def full_attention_bytes_per_position(profile: ArchitectureProfile) -> int:
     positions x layers x kv_heads x (head_dim*bits_key + head_dim*bits_value)/8
     is the KV08 identity; this is the per-position per-layer kernel of it.
     """
+    if profile.attention_class in ("latent_attention", "unknown"):
+        raise LatentGeometryForbidden(
+            f"generic KV formula forbidden for {profile.attention_class}"
+        )
+    for name in ("kv_heads", "head_dim", "bits_key", "bits_value"):
+        if getattr(profile, name) <= 0:
+            raise ValueError(f"incomplete full-attention geometry: {name} must be positive")
     bits = profile.head_dim * profile.bits_key + profile.head_dim * profile.bits_value
     if bits % 8 != 0:
         raise ValueError("head geometry must be byte-aligned")
@@ -93,18 +100,42 @@ def kv_payload_bytes(positions: int, profile: ArchitectureProfile) -> int:
     * unknown: FORBIDDEN as well — callers must degrade conservatively
       upstream, never silently apply a guessed geometry.
     """
-    if positions < 0:
-        raise ValueError("positions must be non-negative")
+    if isinstance(positions, bool) or not isinstance(positions, int) or positions < 0:
+        raise ValueError("positions must be a non-negative int")
     if profile.attention_class in ("latent_attention", "unknown"):
         raise LatentGeometryForbidden(
             f"generic KV formula forbidden for {profile.attention_class}"
         )
-    per_pos = full_attention_bytes_per_position(profile)
     if profile.attention_class == "full_attention":
+        if profile.layers_full_attention <= 0:
+            raise ValueError(
+                "incomplete full-attention geometry: layers_full_attention must be positive"
+            )
+        per_pos = full_attention_bytes_per_position(profile)
         return positions * profile.layers_full_attention * per_pos
     if profile.attention_class == "sliding_window":
+        if profile.layers_full_attention <= 0:
+            raise ValueError(
+                "incomplete sliding-window geometry: layers_full_attention must be positive"
+            )
+        if profile.sliding_window_tokens <= 0:
+            raise ValueError(
+                "incomplete sliding-window geometry: sliding_window_tokens must be positive"
+            )
+        per_pos = full_attention_bytes_per_position(profile)
         cap = min(positions, profile.sliding_window_tokens)
         return cap * profile.layers_full_attention * per_pos
     # hybrid_recurrent: full-attention portion scales, recurrent state fixed
+    if profile.layers_full_attention < 0:
+        raise ValueError(
+            "incomplete hybrid_recurrent geometry: layers_full_attention must be nonnegative"
+        )
+    if profile.layers_full_attention == 0:
+        if profile.recurrent_state_bytes <= 0:
+            raise ValueError(
+                "incomplete hybrid_recurrent geometry: recurrent_state_bytes must be positive"
+            )
+        return profile.recurrent_state_bytes
+    per_pos = full_attention_bytes_per_position(profile)
     scaled = positions * profile.layers_full_attention * per_pos
     return scaled + profile.recurrent_state_bytes
