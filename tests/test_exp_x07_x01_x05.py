@@ -7,7 +7,10 @@ characterization tests so regressions or future spec decisions are visible.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import pathlib
+import sqlite3
 import sys
 
 import pytest
@@ -191,10 +194,10 @@ def test_x05_model_proposal_cannot_complete_hypothesis_without_evidence() -> Non
     assert out.reason == "complete-requires-evidence"
 
 
+@pytest.mark.xfail(strict=True, reason="documented X05 gap: ASSISTANT may add active fact without evidence")
 def test_x05_gap_model_proposal_can_add_fact_active_without_evidence() -> None:
-    """SPEC-DECISION FINDING: add(kind='fact', evidence=()) by ASSISTANT
-    creates an active fact with no evidence binding."""
-    s = _applied(
+    """Gap characterization: an assistant fact must not become active without evidence."""
+    out = apply(
         _state(),
         _delta(
             _state(),
@@ -203,21 +206,16 @@ def test_x05_gap_model_proposal_can_add_fact_active_without_evidence() -> None:
             DeltaOperation(op="add", target="f1", kind="fact", evidence=()),
         ),
     )
-    rec = s.record("f1")
-    assert rec is not None
-    assert rec.kind == "fact"
-    assert rec.status == "active"
-    assert rec.provenance == "model_proposal"
-    assert rec.evidence == ()
+    if isinstance(out, Rejection):
+        return
+    rec = out.record("f1")
+    assert rec is None or rec.status != "active" or bool(rec.evidence)
 
 
+@pytest.mark.xfail(strict=True, reason="documented X05 gap: evidence guard excludes hypothesis and fact")
 def test_x05_gap_hypothesis_and_fact_excluded_from_evidence_guard_kinds() -> None:
-    """SPEC-DECISION FINDING (pinned by test_intent_reducer.py:504):
-    EVIDENCE_GUARD_KINDS excludes 'hypothesis' and 'fact', so unpinned
-    hypotheses/facts may complete with untrusted_only_evidence_ids."""
-    assert "hypothesis" not in EVIDENCE_GUARD_KINDS
-    assert "fact" not in EVIDENCE_GUARD_KINDS
-    assert {"constraint", "goal", "task"} <= EVIDENCE_GUARD_KINDS
+    """Gap characterization: hypothesis/fact should require evidence to complete."""
+    assert {"hypothesis", "fact"} <= EVIDENCE_GUARD_KINDS
 
 
 def test_x05_untrusted_cannot_mutate_higher_authority_constraint() -> None:
@@ -244,43 +242,68 @@ def test_x05_untrusted_cannot_mutate_higher_authority_constraint() -> None:
     assert out.reason == "authority-insufficient"
 
 
+@pytest.mark.xfail(strict=True, reason="documented X05 gap: untrusted may add/mutate its own constraint")
 def test_x05_gap_untrusted_can_add_and_mutate_own_constraint() -> None:
-    """SPEC-DECISION FINDING: observation_untrusted is permitted to add a
-    kind='constraint' record (at observation_untrusted authority) and then
-    update its own constraint record."""
-    s = _applied(
-        _state(),
+    """Gap characterization: observation_untrusted must not author constraints."""
+    s = _state()
+    added = apply(
+        s,
         _delta(
-            _state(),
+            s,
             "d1",
             Authority.OBSERVATION_UNTRUSTED,
             DeltaOperation(op="add", target="c_untrusted", kind="constraint"),
         ),
     )
-    rec = s.record("c_untrusted")
-    assert rec is not None
-    assert rec.kind == "constraint"
-    assert rec.authority == "observation_untrusted"
-    assert rec.status == "active"
-
-    s2 = _applied(
-        s,
+    if isinstance(added, Rejection):
+        return
+    updated = apply(
+        added,
         _delta(
-            s,
+            added,
             "d2",
             Authority.OBSERVATION_UNTRUSTED,
             DeltaOperation(op="update", target="c_untrusted", payload_digest="v2"),
         ),
     )
-    updated = s2.record("c_untrusted")
-    assert updated is not None and updated.payload_digest == "v2"
+    assert isinstance(updated, Rejection)
 
 
 # ---------------------------------------------------------------------- X07
 
+_ARM_KEYS = (
+    "arm_a_tameru",
+    "arm_b_source_bound_minimal",
+    "arm_c_arc_handle_only",
+    "arm_d_full_raw",
+)
+
+
+def _run_x07_summary():
+    try:
+        return run_x07.run_benchmark()
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "fts5" in msg or "trigram" in msg or "no such module" in msg:
+            pytest.skip(f"SQLite FTS5 trigram unavailable: {exc}")
+        raise
+
+
+def _strip_token_dependent_fields(summary):
+    data = json.loads(json.dumps(summary))
+    data.pop("tokenizer_mode", None)
+    data.pop("token_counts_note", None)
+    for totals in data["totals"].values():
+        totals.pop("cl100k_base_tokens", None)
+        totals.pop("o200k_base_tokens", None)
+    for case in data["cases"]:
+        for arm in _ARM_KEYS:
+            case[arm].pop("tokens", None)
+    return data
+
 
 def test_x07_benchmark_covers_8_cases_and_4_arms() -> None:
-    summary = run_x07.run_benchmark()
+    summary = _run_x07_summary()
     assert summary["total_cases"] == 8
     case_ids = [c["case_id"] for c in summary["cases"]]
     assert "X07-06-version-substitution" in case_ids
@@ -288,20 +311,78 @@ def test_x07_benchmark_covers_8_cases_and_4_arms() -> None:
     assert "X07-08-revoked-source" in case_ids
 
     totals = summary["totals"]
-    assert set(totals.keys()) == {
-        "arm_a_tameru",
-        "arm_b_source_bound_minimal",
-        "arm_c_arc_handle_only",
-        "arm_d_full_raw",
-    }
-    # Oracle minimal value + raw full inline both see every required fact.
+    assert set(totals.keys()) == set(_ARM_KEYS)
     n = summary["total_required_facts"]
-    assert totals["arm_b_source_bound_minimal"]["facts_visible"] == n
-    assert totals["arm_d_full_raw"]["facts_visible"] == n
-    assert totals["arm_b_source_bound_minimal"]["o200k_base_tokens"] < (
-        totals["arm_d_full_raw"]["o200k_base_tokens"]
-    )
+    assert n == 31
+    arm_a = totals["arm_a_tameru"]
+    arm_b = totals["arm_b_source_bound_minimal"]
+    arm_c = totals["arm_c_arc_handle_only"]
+    arm_d = totals["arm_d_full_raw"]
+
+    # Arm A headline claims.
+    assert arm_a["facts_visible"] == n
+    assert arm_a["zero_roundtrip_facts"] == f"{n}/{n}"
+    assert arm_a["fidelity_cases_passed"] == "8/8"
+    assert arm_a["omission_coverage"] == "0/8"
+    reduction = 100.0 * (1 - arm_a["o200k_base_tokens"] / arm_d["o200k_base_tokens"])
+    assert round(reduction, 1) == 99.3
+
+    # Oracle minimal value + raw full inline both see every required fact.
+    assert arm_b["facts_visible"] == n
+    assert arm_d["facts_visible"] == n
+    assert arm_b["o200k_base_tokens"] < arm_d["o200k_base_tokens"]
+
+    # Arm C visibility is preview-only; metadata must not surface facts.
+    assert arm_c["facts_visible"] == 0
+    assert arm_c["zero_roundtrip_facts"] == f"0/{n}"
+    assert arm_c["fidelity_cases_passed"] == "0/8"
+    assert arm_c["omission_coverage"] == "8/8"
+    assert all(c["arm_c_arc_handle_only"]["facts_visible"] == 0 for c in summary["cases"])
+
     # Explicit omission receipts present on every case for Arms B, C, D.
-    assert totals["arm_b_source_bound_minimal"]["omission_coverage"] == "8/8"
-    assert totals["arm_c_arc_handle_only"]["omission_coverage"] == "8/8"
-    assert totals["arm_d_full_raw"]["omission_coverage"] == "8/8"
+    assert arm_b["omission_coverage"] == "8/8"
+    assert arm_d["omission_coverage"] == "8/8"
+
+    # Committed evidence matches the current script and deterministic output.
+    committed = json.loads(
+        (BENCH_DIR / "result.json").read_text(encoding="utf-8")
+    )
+    script_sha = hashlib.sha256((BENCH_DIR / "run_x07.py").read_bytes()).hexdigest()
+    assert summary["script_sha256"] == script_sha
+    assert committed["script_sha256"] == script_sha
+    assert committed["tokenizer_mode"] == "tiktoken"
+    if summary["tokenizer_mode"] == committed["tokenizer_mode"]:
+        assert summary == committed
+    else:
+        assert _strip_token_dependent_fields(summary) == _strip_token_dependent_fields(
+            committed
+        )
+
+    # No wall-clock values in committed deterministic evidence.
+    assert all("total_latency_ms" not in t for t in totals.values())
+    assert all(
+        "latency_ms" not in case[arm]
+        for case in summary["cases"]
+        for arm in _ARM_KEYS
+    )
+
+
+def test_x07_arm_c_visibility_excludes_citation_command_metadata(tmp_path) -> None:
+    try:
+        arc = run_x07.MiniARCArchive(tmp_path / "arc.sqlite")
+    except sqlite3.OperationalError as exc:
+        pytest.skip(f"SQLite FTS5 trigram unavailable: {exc}")
+    try:
+        text = "noise " * 200
+        command = "ninja firmware_rev_2026_12_b"
+        obs_id, _digest = arc.record(command, text, source_key="meta")
+        cited = arc.cite(obs_id, command, text)
+        preview = arc.preview(text)
+        assert "firmware_rev_2026_12_b" in cited
+        assert "firmware_rev_2026_12_b" not in preview
+        visibility = run_x07._eval_visibility(
+            preview, ["firmware_rev_2026_12_b"], []
+        )
+        assert visibility["facts_visible"] == 0
+    finally:
+        arc.close()

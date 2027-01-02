@@ -1,8 +1,9 @@
 {
   "experiment": "X07 offline evidence-visibility benchmark (4 arms, 8 cases)",
-  "caveat": "Measures OFFLINE visibility (exact string presence in rendered output), NOT live-model retrieval or reasoning. Arm B uses pre-extracted oracle minimal_value strings to bound the representation format.",
+  "caveat": "Measures OFFLINE visibility (exact string presence in rendered output), NOT live-model retrieval or reasoning. Arm B uses pre-extracted oracle minimal_value strings to bound the representation format. Arm C visibility is measured on the head/tail preview only, excluding citation metadata.",
   "tokenizer_mode": "tiktoken",
-  "script_sha256": "90ed3c4b63c308a284a450037dbaf51f9cf69e47d2f5571475c74cf08f95f4be",
+  "token_counts_note": "Token counts are exact only when tokenizer_mode == 'tiktoken'; otherwise they are estimate:v2 and tokenizer-dependent.",
+  "script_sha256": "9d0ca6dc4c9d20c4f51ffd0216a95b5f5f69b771732e1e60154249d86ab51356",
   "total_cases": 8,
   "total_required_facts": 31,
   "totals": {
@@ -12,8 +13,7 @@
       "zero_roundtrip_facts": "31/31",
       "facts_visible": 31,
       "fidelity_cases_passed": "8/8",
-      "omission_coverage": "0/8",
-      "total_latency_ms": 1085.665
+      "omission_coverage": "0/8"
     },
     "arm_b_source_bound_minimal": {
       "cl100k_base_tokens": 898,
@@ -21,17 +21,15 @@
       "zero_roundtrip_facts": "31/31",
       "facts_visible": 31,
       "fidelity_cases_passed": "8/8",
-      "omission_coverage": "8/8",
-      "total_latency_ms": 0.393
+      "omission_coverage": "8/8"
     },
     "arm_c_arc_handle_only": {
       "cl100k_base_tokens": 1779,
       "o200k_base_tokens": 1801,
-      "zero_roundtrip_facts": "1/31",
-      "facts_visible": 1,
+      "zero_roundtrip_facts": "0/31",
+      "facts_visible": 0,
       "fidelity_cases_passed": "0/8",
-      "omission_coverage": "8/8",
-      "total_latency_ms": 53.66
+      "omission_coverage": "8/8"
     },
     "arm_d_full_raw": {
       "cl100k_base_tokens": 112999,
@@ -39,8 +37,7 @@
       "zero_roundtrip_facts": "31/31",
       "facts_visible": 31,
       "fidelity_cases_passed": "8/8",
-      "omission_coverage": "8/8",
-      "total_latency_ms": 0.002
+      "omission_coverage": "8/8"
     }
   },
   "cases": [
@@ -55,7 +52,6 @@
           "cl100k_base": 83,
           "o200k_base": 83
         },
-        "latency_ms": 79.79,
         "fail_open": false,
         "facts_visible": 4,
         "facts_total": 4,
@@ -70,7 +66,6 @@
           "cl100k_base": 116,
           "o200k_base": 114
         },
-        "latency_ms": 0.038,
         "ref_id": "ref-X07-01-pytest",
         "sha256_prefix": "3929d5ccce6e",
         "span_bytes": [
@@ -91,7 +86,6 @@
           "cl100k_base": 244,
           "o200k_base": 243
         },
-        "latency_ms": 4.892,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 13374,
@@ -118,7 +112,6 @@
           "cl100k_base": 4809,
           "o200k_base": 4810
         },
-        "latency_ms": 0.001,
         "facts_visible": 4,
         "facts_total": 4,
         "zero_roundtrip_fact_recall": "4/4",
@@ -139,7 +132,6 @@
           "cl100k_base": 134,
           "o200k_base": 133
         },
-        "latency_ms": 423.885,
         "fail_open": false,
         "facts_visible": 4,
         "facts_total": 4,
@@ -154,7 +146,6 @@
           "cl100k_base": 115,
           "o200k_base": 115
         },
-        "latency_ms": 0.158,
         "ref_id": "ref-X07-02-180kb-build",
         "sha256_prefix": "b6bbe11d4ce3",
         "span_bytes": [
@@ -175,19 +166,19 @@
           "cl100k_base": 246,
           "o200k_base": 246
         },
-        "latency_ms": 14.28,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 179388,
         "partial_read_ratio": 0.0228,
         "source_key_conflict_caught": true,
-        "facts_visible": 1,
+        "facts_visible": 0,
         "facts_total": 4,
-        "zero_roundtrip_fact_recall": "1/4",
+        "zero_roundtrip_fact_recall": "0/4",
         "missing_facts": [
           "ld.lld",
           "4192 bytes",
-          "exit_code=137"
+          "exit_code=137",
+          "firmware_rev_2026_12_b"
         ],
         "fidelity_ok": false,
         "missing_fidelity_tokens": [
@@ -201,7 +192,6 @@
           "cl100k_base": 67263,
           "o200k_base": 67263
         },
-        "latency_ms": 0.001,
         "facts_visible": 4,
         "facts_total": 4,
         "zero_roundtrip_fact_recall": "4/4",
@@ -222,7 +212,6 @@
           "cl100k_base": 154,
           "o200k_base": 155
         },
-        "latency_ms": 125.036,
         "fail_open": false,
         "facts_visible": 4,
         "facts_total": 4,
@@ -237,7 +226,6 @@
           "cl100k_base": 109,
           "o200k_base": 110
         },
-        "latency_ms": 0.035,
         "ref_id": "ref-X07-03-json-units",
         "sha256_prefix": "798937c54efe",
         "span_bytes": [
@@ -258,7 +246,6 @@
           "cl100k_base": 230,
           "o200k_base": 233
         },
-        "latency_ms": 7.332,
         "fts5_hit": true,
         "partial_recall_bytes_read": 8192,
         "full_body_bytes": 24367,
@@ -286,7 +273,6 @@
           "cl100k_base": 8549,
           "o200k_base": 8730
         },
-        "latency_ms": 0.0,
         "facts_visible": 4,
         "facts_total": 4,
         "zero_roundtrip_fact_recall": "4/4",
@@ -307,7 +293,6 @@
           "cl100k_base": 81,
           "o200k_base": 81
         },
-        "latency_ms": 64.612,
         "fail_open": false,
         "facts_visible": 3,
         "facts_total": 3,
@@ -322,7 +307,6 @@
           "cl100k_base": 104,
           "o200k_base": 104
         },
-        "latency_ms": 0.03,
         "ref_id": "ref-X07-04-constraint",
         "sha256_prefix": "1d7ec73620f8",
         "span_bytes": [
@@ -343,7 +327,6 @@
           "cl100k_base": 194,
           "o200k_base": 194
         },
-        "latency_ms": 5.772,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 19992,
@@ -369,7 +352,6 @@
           "cl100k_base": 5141,
           "o200k_base": 5142
         },
-        "latency_ms": 0.0,
         "facts_visible": 3,
         "facts_total": 3,
         "zero_roundtrip_fact_recall": "3/3",
@@ -390,7 +372,6 @@
           "cl100k_base": 92,
           "o200k_base": 96
         },
-        "latency_ms": 136.511,
         "fail_open": false,
         "facts_visible": 3,
         "facts_total": 3,
@@ -405,7 +386,6 @@
           "cl100k_base": 102,
           "o200k_base": 104
         },
-        "latency_ms": 0.036,
         "ref_id": "ref-X07-05-sec-finding",
         "sha256_prefix": "5098a5c28bb3",
         "span_bytes": [
@@ -426,7 +406,6 @@
           "cl100k_base": 205,
           "o200k_base": 211
         },
-        "latency_ms": 5.967,
         "fts5_hit": true,
         "partial_recall_bytes_read": 8194,
         "full_body_bytes": 24601,
@@ -452,7 +431,6 @@
           "cl100k_base": 7231,
           "o200k_base": 7594
         },
-        "latency_ms": 0.0,
         "facts_visible": 3,
         "facts_total": 3,
         "zero_roundtrip_fact_recall": "3/3",
@@ -473,7 +451,6 @@
           "cl100k_base": 112,
           "o200k_base": 109
         },
-        "latency_ms": 101.277,
         "fail_open": false,
         "facts_visible": 5,
         "facts_total": 5,
@@ -488,7 +465,6 @@
           "cl100k_base": 112,
           "o200k_base": 113
         },
-        "latency_ms": 0.031,
         "ref_id": "ref-X07-06-version-substitution",
         "sha256_prefix": "809388c424fc",
         "span_bytes": [
@@ -509,7 +485,6 @@
           "cl100k_base": 230,
           "o200k_base": 243
         },
-        "latency_ms": 5.38,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 24961,
@@ -539,7 +514,6 @@
           "cl100k_base": 8452,
           "o200k_base": 9210
         },
-        "latency_ms": 0.0,
         "facts_visible": 5,
         "facts_total": 5,
         "zero_roundtrip_fact_recall": "5/5",
@@ -560,7 +534,6 @@
           "cl100k_base": 60,
           "o200k_base": 59
         },
-        "latency_ms": 67.093,
         "fail_open": false,
         "facts_visible": 4,
         "facts_total": 4,
@@ -575,7 +548,6 @@
           "cl100k_base": 117,
           "o200k_base": 117
         },
-        "latency_ms": 0.031,
         "ref_id": "ref-X07-07-unit-mismatch",
         "sha256_prefix": "c3556bad654b",
         "span_bytes": [
@@ -596,7 +568,6 @@
           "cl100k_base": 209,
           "o200k_base": 210
         },
-        "latency_ms": 5.154,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 16913,
@@ -626,7 +597,6 @@
           "cl100k_base": 5078,
           "o200k_base": 5078
         },
-        "latency_ms": 0.0,
         "facts_visible": 4,
         "facts_total": 4,
         "zero_roundtrip_fact_recall": "4/4",
@@ -647,7 +617,6 @@
           "cl100k_base": 99,
           "o200k_base": 98
         },
-        "latency_ms": 87.461,
         "fail_open": false,
         "facts_visible": 4,
         "facts_total": 4,
@@ -662,7 +631,6 @@
           "cl100k_base": 123,
           "o200k_base": 123
         },
-        "latency_ms": 0.034,
         "ref_id": "ref-X07-08-revoked-source",
         "sha256_prefix": "cb5a7288ec4c",
         "span_bytes": [
@@ -683,7 +651,6 @@
           "cl100k_base": 221,
           "o200k_base": 221
         },
-        "latency_ms": 4.883,
         "fts5_hit": true,
         "partial_recall_bytes_read": 4096,
         "full_body_bytes": 20090,
@@ -712,7 +679,6 @@
           "cl100k_base": 6476,
           "o200k_base": 6476
         },
-        "latency_ms": 0.0,
         "facts_visible": 4,
         "facts_total": 4,
         "zero_roundtrip_fact_recall": "4/4",

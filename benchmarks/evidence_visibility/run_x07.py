@@ -32,7 +32,6 @@ import re
 import sqlite3
 import sys
 import tempfile
-import time
 from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -172,19 +171,23 @@ class MiniARCArchive:
             self.con.rollback()
             raise
 
+    @staticmethod
+    def preview(text: str, head: int = 220, tail: int = 220) -> str:
+        """Head/tail preview returned to the model, without citation metadata."""
+        if len(text) <= head + tail + 40:
+            return text
+        omitted = len(text) - head - tail
+        return (
+            f"{text[:head]}\n"
+            f"...[omitted {omitted} chars; non-authoritative preview]...\n"
+            f"{text[-tail:]}"
+        )
+
     def cite(
         self, obs_id: str, command: str, text: str, head: int = 220, tail: int = 220
     ) -> str:
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-        if len(text) <= head + tail + 40:
-            preview = text
-        else:
-            omitted = len(text) - head - tail
-            preview = (
-                f"{text[:head]}\n"
-                f"...[omitted {omitted} chars; non-authoritative preview]...\n"
-                f"{text[-tail:]}"
-            )
+        preview = self.preview(text, head=head, tail=tail)
         return (
             f"[ARC citation \u00a7{obs_id} cmd={command!r} chars={len(text)} sha256={digest}]\n"
             f"Use `_recall_range \u00a7{obs_id} start:end` or `_catalog find <term>` for exact values.\n"
@@ -571,23 +574,18 @@ def run_benchmark() -> dict[str, Any]:
             fid = c["fidelity_tokens"]
 
             # Arm D: full raw inline (baseline)
-            t0 = time.perf_counter()
             arm_d_text = text
-            t_d_ms = round((time.perf_counter() - t0) * 1000, 3)
 
             # Arm A: incumbent compress_context
-            t0 = time.perf_counter()
             res = compress_context(
                 text, c["query"], ccr=True, ccr_dir=ccr_dir, citations=False
             )
-            t_a_ms = round((time.perf_counter() - t0) * 1000, 3)
             arm_a_text = res.compressed_text
 
             # Arm C: ARC-style handle-only citation + SQLite FTS5 + sparse block-hash
-            t0 = time.perf_counter()
             obs_id, digest = arc.record(c["command"], text, source_key=c["id"])
             arm_c_text = arc.cite(obs_id, c["command"], text)
-            t_c_ms = round((time.perf_counter() - t0) * 1000, 3)
+            arm_c_preview = arc.preview(text)
 
             # Verify idempotent source_key retry & conflict detection
             obs_id_retry, _ = arc.record(c["command"], text, source_key=c["id"])
@@ -612,7 +610,6 @@ def run_benchmark() -> dict[str, Any]:
                 raise AssertionError(f"range recall mismatch for {c['id']}")
 
             # Arm B: source-bound minimal value using EvidenceRef + EvidenceSnippet format
-            t0 = time.perf_counter()
             span_start, span_end = _byte_span(text, c["span_anchor"])
             ref = EvidenceRef(
                 ref_id=f"ref-{c['id']}",
@@ -629,7 +626,6 @@ def run_benchmark() -> dict[str, Any]:
                 minimal_value=c["minimal_value"],
             )
             arm_b_text = _snippet_text(snippet)
-            t_b_ms = round((time.perf_counter() - t0) * 1000, 3)
 
             results.append(
                 {
@@ -640,13 +636,11 @@ def run_benchmark() -> dict[str, Any]:
                     "required_facts_count": len(req),
                     "arm_a_tameru": {
                         "tokens": counter.count(arm_a_text),
-                        "latency_ms": t_a_ms,
                         "fail_open": res.fail_open,
                         **_eval_visibility(arm_a_text, req, fid),
                     },
                     "arm_b_source_bound_minimal": {
                         "tokens": counter.count(arm_b_text),
-                        "latency_ms": t_b_ms,
                         "ref_id": ref.ref_id,
                         "sha256_prefix": ref.evidence_digest[:12],
                         "span_bytes": [span_start, span_end],
@@ -655,17 +649,18 @@ def run_benchmark() -> dict[str, Any]:
                     },
                     "arm_c_arc_handle_only": {
                         "tokens": counter.count(arm_c_text),
-                        "latency_ms": t_c_ms,
                         "fts5_hit": fts_hit,
                         "partial_recall_bytes_read": bytes_read,
                         "full_body_bytes": len(raw_bytes),
                         "partial_read_ratio": round(bytes_read / len(raw_bytes), 4),
                         "source_key_conflict_caught": conflict_caught,
-                        **_eval_visibility(arm_c_text, req, fid),
+                        # Visibility is measured on the head/tail preview only;
+                        # citation metadata (cmd=, sha256=) is never shown to
+                        # the model and must not count as a visible fact.
+                        **_eval_visibility(arm_c_preview, req, fid),
                     },
                     "arm_d_full_raw": {
                         "tokens": counter.count(arm_d_text),
-                        "latency_ms": t_d_ms,
                         **_eval_visibility(
                             arm_d_text, req, fid, is_full_raw=True
                         ),
@@ -685,7 +680,6 @@ def run_benchmark() -> dict[str, Any]:
         hits = sum(r[arm_key]["facts_visible"] for r in results)
         fid_ok = sum(1 for r in results if r[arm_key]["fidelity_ok"])
         omit_ok = sum(1 for r in results if r[arm_key]["omission_receipt_present"])
-        lat = round(sum(r[arm_key]["latency_ms"] for r in results), 3)
         return {
             "cl100k_base_tokens": cl100k,
             "o200k_base_tokens": o200k,
@@ -693,7 +687,6 @@ def run_benchmark() -> dict[str, Any]:
             "facts_visible": hits,
             "fidelity_cases_passed": f"{fid_ok}/{n_cases}",
             "omission_coverage": f"{omit_ok}/{n_cases}",
-            "total_latency_ms": lat,
         }
 
     return {
@@ -701,9 +694,15 @@ def run_benchmark() -> dict[str, Any]:
         "caveat": (
             "Measures OFFLINE visibility (exact string presence in rendered output), "
             "NOT live-model retrieval or reasoning. Arm B uses pre-extracted oracle "
-            "minimal_value strings to bound the representation format."
+            "minimal_value strings to bound the representation format. Arm C "
+            "visibility is measured on the head/tail preview only, excluding "
+            "citation metadata."
         ),
         "tokenizer_mode": counter.mode,
+        "token_counts_note": (
+            "Token counts are exact only when tokenizer_mode == 'tiktoken'; "
+            "otherwise they are estimate:v2 and tokenizer-dependent."
+        ),
         "script_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
         "total_cases": n_cases,
         "total_required_facts": tot_req,
@@ -731,8 +730,7 @@ def main() -> None:
             f"o200k={stats['o200k_base_tokens']:6d} "
             f"facts={stats['zero_roundtrip_facts']:5s} "
             f"fidelity={stats['fidelity_cases_passed']:3s} "
-            f"omission={stats['omission_coverage']:3s} "
-            f"lat={stats['total_latency_ms']:.1f}ms"
+            f"omission={stats['omission_coverage']:3s}"
         )
     print("\nPer-case:")
     for r in summary["cases"]:
