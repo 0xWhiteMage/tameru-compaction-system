@@ -863,6 +863,77 @@ _BIDI_ISOLATE_OPEN = frozenset({0x2066, 0x2067, 0x2068})
 _BIDI_PDF = 0x202C
 _BIDI_PDI = 0x2069
 _PARAGRAPH_BREAKS = frozenset("\n\r\x85\u2028\u2029")
+_EXTENDED_COLOR_CODES = frozenset({38, 48, 58})
+_EXTENDED_COLOR_MODES = {2: 3, 5: 1}
+
+
+def _apply_sgr_params(params: str, active: bool) -> bool | None:
+    """Apply one complete SGR parameter string to ``active``.
+
+    Returns the resulting styling state, or ``None`` when the parameter
+    grammar is unsupported so callers fail closed.  Empty and ``0``
+    parameters reset styling; every other top-level code activates it.
+    Extended-colour arguments (``38``/``48``/``58`` with ``5;n`` or
+    ``2;r;g;b``) are consumed as part of their code so zero colour
+    components never act as resets; colon subparameters form one
+    non-reset parameter."""
+    tokens = params.split(";")
+    pos = 0
+    while pos < len(tokens):
+        token = tokens[pos]
+        if ":" in token:
+            parts = token.split(":")
+            if (
+                not parts[0].isascii()
+                or not parts[0].isdigit()
+                or int(parts[0]) == 0
+                or any(
+                    part and (not part.isascii() or not part.isdigit())
+                    for part in parts[1:]
+                )
+            ):
+                return None
+            active = True
+            pos += 1
+            continue
+        if token == "":
+            active = False
+            pos += 1
+            continue
+        if not token.isascii() or not token.isdigit():
+            return None
+        value = int(token)
+        if value == 0:
+            active = False
+            pos += 1
+            continue
+        if value in _EXTENDED_COLOR_CODES:
+            pos += 1
+            if pos >= len(tokens):
+                return None
+            mode_token = tokens[pos]
+            if not mode_token.isascii() or not mode_token.isdigit():
+                return None
+            arg_count = _EXTENDED_COLOR_MODES.get(int(mode_token))
+            if arg_count is None:
+                return None
+            pos += 1
+            for _ in range(arg_count):
+                if pos >= len(tokens):
+                    return None
+                arg = tokens[pos]
+                if (
+                    not arg.isascii()
+                    or not arg.isdigit()
+                    or int(arg) > 255
+                ):
+                    return None
+                pos += 1
+            active = True
+            continue
+        active = True
+        pos += 1
+    return active
 
 
 def _is_span_flank_hostile(ch: str) -> bool:
@@ -883,18 +954,16 @@ def _is_span_flank_hostile(ch: str) -> bool:
 
 
 def _span_prefix_context_hostile(text: str, end: int) -> bool:
-    """Whether the paragraph prefix ``text[:end]`` leaves an active
-    display state at ``end``: an unclosed bidi embedding/override/isolate,
-    active ANSI SGR styling, or an unterminated/non-SGR escape sequence.
-    This catches non-adjacent flanks such as RLO + "x" + value."""
-    start = 0
-    for pos in range(end - 1, -1, -1):
-        if text[pos] in _PARAGRAPH_BREAKS:
-            start = pos + 1
-            break
+    """Whether the prefix ``text[:end]`` leaves an active display state
+    at ``end``: an unclosed bidi embedding/override/isolate within the
+    current paragraph, active ANSI SGR styling, or an unterminated,
+    non-SGR or malformed escape sequence.  This catches non-adjacent
+    flanks such as RLO + "x" + value.  ANSI styling persists across
+    newlines until an actual SGR reset; only bidi state is paragraph
+    scoped."""
     bidi_stack: list[str] = []
     ansi_active = False
-    pos = start
+    pos = 0
     while pos < end:
         code = ord(text[pos])
         if code == 0x1B:
@@ -902,20 +971,25 @@ def _span_prefix_context_hostile(text: str, end: int) -> bool:
                 scan = pos + 2
                 while scan < end and 0x30 <= ord(text[scan]) <= 0x3F:
                     scan += 1
+                param_end = scan
                 while scan < end and 0x20 <= ord(text[scan]) <= 0x2F:
                     scan += 1
-                if scan < end and 0x40 <= ord(text[scan]) <= 0x7E:
-                    if text[scan] == "m":
-                        for part in text[pos + 2 : scan].split(";"):
-                            try:
-                                value = int(part) if part else 0
-                            except ValueError:
-                                value = 0
-                            ansi_active = value != 0
+                if (
+                    scan < end
+                    and scan == param_end
+                    and text[scan] == "m"
+                ):
+                    applied = _apply_sgr_params(
+                        text[pos + 2 : scan], ansi_active)
+                    if applied is None:
+                        return True
+                    ansi_active = applied
                     pos = scan + 1
                     continue
             return True
-        if code in _BIDI_EMBED_OPEN:
+        if text[pos] in _PARAGRAPH_BREAKS:
+            bidi_stack.clear()
+        elif code in _BIDI_EMBED_OPEN:
             bidi_stack.append("e")
         elif code in _BIDI_ISOLATE_OPEN:
             bidi_stack.append("i")

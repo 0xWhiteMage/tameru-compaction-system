@@ -773,6 +773,48 @@ def test_verify_flanks_reject_controls_esc_ansi_joiners_and_active_bidi() -> Non
     assert verify_verbatim_spans(RLO + "x" + PDF + " pin", spans) == ()
 
 
+def test_verify_sgr_state_handles_color_arguments_colon_forms_and_newlines() -> None:
+    """Post-comment finding: SGR parameters use real state semantics.
+    Zero extended-colour components do not reset, colon subparameters
+    are one non-reset parameter, ANSI state survives newlines until an
+    actual reset, non-SGR CSI and unsupported SGR grammar fail closed,
+    and a closed reset leaves a clean occurrence."""
+    spans = (VerbatimSpan("exact_pin", "pin"),)
+    # extended colours: zero components are colour args, not resets
+    for prefix in (
+        "\x1b[38;2;255;0;0m",
+        "\x1b[48;2;0;0;0m",
+        "\x1b[38;5;0m",
+        "\x1b[8;38;2;0;0;0m",
+        "\x1b[38:2::255:0:0m",
+        "\x1b[4:3m",
+    ):
+        assert verify_verbatim_spans(prefix + "pin", spans) == ("exact_pin",)
+    # ANSI state is not reset by a newline
+    assert verify_verbatim_spans("\x1b[8m\npin", spans) == ("exact_pin",)
+    assert verify_verbatim_spans("\x1b[31m\npin", spans) == ("exact_pin",)
+    # only an actual SGR reset clears styling, including across lines
+    assert verify_verbatim_spans("\x1b[31m\x1b[0m pin", spans) == ()
+    assert verify_verbatim_spans("\x1b[38;2;255;0;0m\x1b[0m pin", spans) == ()
+    assert verify_verbatim_spans("\x1b[8m\n\x1b[0m\npin", spans) == ()
+    # a reset after extended-colour components still clears styling
+    assert verify_verbatim_spans("\x1b[38;2;255;0;0;0mpin", spans) == ()
+    # complete non-SGR CSI and unsupported SGR grammar fail closed
+    for hostile in (
+        "\x1b[2Kpin",
+        "\x1b[1A pin",
+        "\x1b[31m\x1b[2Kpin",
+        "\x1b[38;5mpin",
+        "\x1b[38;2;1;2mpin",
+        "\x1b[38;7;1mpin",
+        "\x1b[38;2;256;0;0mpin",
+        "\x1b[38:2:x:0:0mpin",
+        "\x1b[?25m pin",
+        "\x1b[1$m pin",
+    ):
+        assert verify_verbatim_spans(hostile, spans) == ("exact_pin",)
+
+
 # ------------------------------------------------------------ benign proof
 
 
