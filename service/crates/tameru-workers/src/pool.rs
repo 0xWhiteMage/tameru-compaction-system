@@ -81,6 +81,10 @@ pub struct WorkerConfig {
     /// bound there.
     #[cfg(unix)]
     pub rlimit_as_bytes: Option<usize>,
+    /// Opt-in flag to pass `--enable-canary` to spawned Python workers.
+    /// Defaults to `false` so production workers never expose diagnostic or
+    /// fault-injection canary probes.
+    pub enable_canary: bool,
 }
 
 impl Default for WorkerConfig {
@@ -107,6 +111,7 @@ impl Default for WorkerConfig {
             temp_root: std::env::temp_dir(),
             #[cfg(unix)]
             rlimit_as_bytes: Some(1024 * 1024 * 1024),
+            enable_canary: false,
         }
     }
 }
@@ -1350,8 +1355,11 @@ impl Pool {
             .arg("-B")
             .arg(&self.cfg.run_worker)
             .arg("--engine-src")
-            .arg(&self.cfg.engine_src)
-            .env_clear()
+            .arg(&self.cfg.engine_src);
+        if self.cfg.enable_canary {
+            cmd.arg("--enable-canary");
+        }
+        cmd.env_clear()
             .env("PATH", &path)
             .env("TEMP", &temp)
             .env("TMP", &temp)
@@ -1583,6 +1591,12 @@ impl Pool {
         corr: Option<&str>,
         check_envelope: bool,
     ) -> Result<Vec<u8>, PoolError> {
+        // Defense-in-depth NDJSON framing invariant: never write a frame
+        // containing raw \n/\r to the worker's stdin pipe, even on
+        // internal or replayed paths.
+        if frame.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Err(PoolError::InvalidRequest("raw_json_invalid"));
+        }
         let fut = async {
             slot.stdin
                 .write_all(frame)

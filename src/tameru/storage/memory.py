@@ -304,8 +304,14 @@ class MemoryStore:
         if err is not None:
             return err
         sid = _scope_id(scope)
+        required = (
+            "import"
+            if (not auth_context.permits("restore")
+                and auth_context.permits("import"))
+            else "restore"
+        )
         err = self._check_auth(
-            auth_context, sid, scope.tenant, scope.branch, "restore")
+            auth_context, sid, scope.tenant, scope.branch, required)
         if err is not None:
             return err
         st = self._scopes.get(sid)
@@ -315,6 +321,21 @@ class MemoryStore:
             ref_id
             for ref_id, dead_epoch in st.dead_ref_epoch.items()
             if dead_epoch >= st.live_ref_epoch.get(ref_id, 0)
+        )
+
+    def scope_dead_digests(
+        self,
+        auth_context: AuthContext,
+        scope: ScopeKey,
+    ) -> frozenset[str] | Rejected:
+        """Content digests of all currently dead payload refs in scope."""
+        dead_refs = self.scope_dead_refs(auth_context, scope)
+        if isinstance(dead_refs, Rejected):
+            return dead_refs
+        return frozenset(
+            self._blobs[ref_id].digest
+            for ref_id in dead_refs
+            if ref_id in self._blobs
         )
 
     # ----------------------------------------------------------- internals
@@ -348,6 +369,17 @@ class MemoryStore:
         if auth_context.principal in self._revoked_principals:
             return Rejected("unauthorised")
         return None
+
+    def _check_auth_key(
+        self,
+        auth_context: AuthContext,
+        key: ScopeKey,
+        right: str,
+    ) -> Rejected | None:
+        """Authorise against ``key`` before allocating a ``_ScopeState`` entry."""
+        return self._check_auth(
+            auth_context, _scope_id(key), key.tenant, key.branch, right
+        )
 
     def _check_auth(
         self,
@@ -509,12 +541,10 @@ class MemoryStore:
     def commit(
         self, auth_context: AuthContext, req: StoreCommitRequest
     ) -> Committed | Rejected:
-        scope = self._scope_state(req.scope)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, "commit"
-        )
+        err = self._check_auth_key(auth_context, req.scope, "commit")
         if err is not None:
             return err
+        scope = self._scope_state(req.scope)
         bad = self._validate_commit(req)
         if bad is not None:
             return bad
@@ -608,13 +638,10 @@ class MemoryStore:
         data: bytes,
         policy: BlobPolicy | None = None,
     ) -> BlobRef | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "blob_write",
-        )
+        err = self._check_auth_key(auth_context, scope_key, "blob_write")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if not isinstance(data, (bytes, bytearray, memoryview)):
             return Rejected("malformed", detail="bad_blob_data")
         raw = bytes(data)
@@ -791,11 +818,11 @@ class MemoryStore:
         rec = self._blobs.get(ref)
         if rec is None:
             return Rejected("malformed", detail="unknown_ref")
-        scope = self._scope_state_for_id(rec.scope_id, rec.tenant, rec.branch)
         err = self._check_auth(
             auth_context, rec.scope_id, rec.tenant, rec.branch, "delete")
         if err is not None:
             return err
+        scope = self._scope_state_for_id(rec.scope_id, rec.tenant, rec.branch)
         if rec.tombstoned:
             return True
         now = self._clock_now()
@@ -822,12 +849,10 @@ class MemoryStore:
         since: int = 0,
         page_limit: int = 50,
     ) -> JournalPage | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "journal")
+        err = self._check_auth_key(auth_context, scope_key, "journal")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if (_bad_int(since) or since < 0
                 or _bad_int(page_limit) or page_limit <= 0):
             return Rejected("malformed", detail="bad_page")
@@ -844,12 +869,10 @@ class MemoryStore:
         scope_key: ScopeKey,
         through_revision: int,
     ) -> int | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "journal_compact")
+        err = self._check_auth_key(auth_context, scope_key, "journal_compact")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if _bad_int(through_revision) or through_revision < 0:
             return Rejected("malformed", detail="bad_revision")
         now = self._clock_now()
@@ -881,12 +904,10 @@ class MemoryStore:
         scope_key: ScopeKey,
         ttl_seconds: float = 30.0,
     ) -> Lease | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "lease")
+        err = self._check_auth_key(auth_context, scope_key, "lease")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if _bad_finite(ttl_seconds) or ttl_seconds <= 0:
             return Rejected("malformed", detail="bad_ttl")
         now = self._clock_now()
@@ -908,12 +929,10 @@ class MemoryStore:
         epoch: int,
         ttl_seconds: float = 30.0,
     ) -> Lease | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "lease")
+        err = self._check_auth_key(auth_context, scope_key, "lease")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if _bad_int(epoch):
             return Rejected("malformed", detail="bad_epoch")
         if _bad_finite(ttl_seconds) or ttl_seconds <= 0:
@@ -947,12 +966,10 @@ class MemoryStore:
         scope_key: ScopeKey,
         epoch: int,
     ) -> bool | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "lease")
+        err = self._check_auth_key(auth_context, scope_key, "lease")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if _bad_int(epoch):
             return Rejected("malformed", detail="bad_epoch")
         lease = scope.lease
@@ -980,12 +997,10 @@ class MemoryStore:
     def snapshot(
         self, auth_context: AuthContext, scope_key: ScopeKey
     ) -> SnapshotHandle | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "read")
+        err = self._check_auth_key(auth_context, scope_key, "read")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if self._open_count("snapshot", scope) >= self._max_open_snapshots:
             return Rejected("quota_exceeded")
         now = self._clock_now()
@@ -1038,12 +1053,10 @@ class MemoryStore:
     def heads(
         self, auth_context: AuthContext, scope_key: ScopeKey
     ) -> dict[str, Checkpoint] | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "read")
+        err = self._check_auth_key(auth_context, scope_key, "read")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         return {b: r.checkpoint for b, r in
                 sorted(scope.branch_heads.items())}
 
@@ -1055,11 +1068,10 @@ class MemoryStore:
         *,
         pin_parent_digest: str | None = None,
     ) -> Checkpoint | Rejected:
-        st = self._scope_state(scope)
-        err = self._check_auth(
-            auth_context, st.scope_id, st.tenant, st.branch, "read")
+        err = self._check_auth_key(auth_context, scope, "read")
         if err is not None:
             return err
+        st = self._scope_state(scope)
         head = st.branch_heads.get(st.branch)
         if rev is None:
             if head is None:
@@ -1084,12 +1096,10 @@ class MemoryStore:
     def usage(
         self, auth_context: AuthContext, scope_key: ScopeKey
     ) -> Usage | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "read")
+        err = self._check_auth_key(auth_context, scope_key, "read")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         blobs = self._scope_blobs(scope)
         return Usage(
             scope_id=scope.scope_id,
@@ -1106,12 +1116,10 @@ class MemoryStore:
     def begin_export(
         self, auth_context: AuthContext, scope_key: ScopeKey
     ) -> str | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "export")
+        err = self._check_auth_key(auth_context, scope_key, "export")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if self._open_count("export", scope) >= self._max_open_exports:
             return Rejected("quota_exceeded")
         now = self._clock_now()
@@ -1142,8 +1150,9 @@ class MemoryStore:
                 rev = rec.parent_revision
         ordered.sort(key=lambda r: r.journal_seq)
         entries = [
-            (r.checkpoint, tuple(b for b in r.referenced_blobs
-                                 if b in self._blobs))
+            (r.checkpoint, tuple(
+                b for b in r.referenced_blobs
+                if b in self._blobs and not self._blobs[b].tombstoned))
             for r in ordered
         ]
         pinned = frozenset(
@@ -1227,12 +1236,10 @@ class MemoryStore:
     ) -> RetentionPolicy | Rejected:
         """Current retention policy for the scope — the live
         ``policy_epoch`` fence commits must track."""
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "read")
+        err = self._check_auth_key(auth_context, scope_key, "read")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         return scope.policy
 
     def apply_retention(
@@ -1241,12 +1248,10 @@ class MemoryStore:
         scope_key: ScopeKey,
         policy: RetentionPolicy,
     ) -> RetentionPolicy | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch,
-            "retention_apply")
+        err = self._check_auth_key(auth_context, scope_key, "retention_apply")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         if (policy.default_ttl_seconds is not None
                 and (_bad_finite(policy.default_ttl_seconds)
                      or policy.default_ttl_seconds < 0)):
@@ -1272,11 +1277,10 @@ class MemoryStore:
         scope_key: ScopeKey,
         live_refs: frozenset[str] = frozenset(),
     ) -> GCReport | Rejected:
-        scope = self._scope_state(scope_key)
-        err = self._check_auth(
-            auth_context, scope.scope_id, scope.tenant, scope.branch, "gc")
+        err = self._check_auth_key(auth_context, scope_key, "gc")
         if err is not None:
             return err
+        scope = self._scope_state(scope_key)
         now = self._clock_now()
         if isinstance(now, Rejected):
             return now

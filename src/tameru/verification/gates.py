@@ -29,7 +29,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal
 
-from ..trust.trust_lines import contains_secret
+from ..trust.trust_lines import has_secret_for_persistence
 from .kernel import NOT_APPLICABLE, GateResult
 
 if TYPE_CHECKING:
@@ -428,7 +428,7 @@ def _v9_disclosure(prep: "PreparedTransaction") -> GateResult:
             and check.destination not in _LOCAL_DESTINATIONS:
         return GateResult("V9", False, "taint_disclosure_blocked")
     if not check.allow_secret_egress and check.payload_text \
-            and contains_secret(check.payload_text):
+            and has_secret_for_persistence(check.payload_text):
         return GateResult("V9", False, "secret_disclosure_blocked")
     return GateResult("V9", True, "ok")
 

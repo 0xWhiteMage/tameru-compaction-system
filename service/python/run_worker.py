@@ -14,7 +14,8 @@ Ops: ``hello``/``version``/``capabilities`` (identity handshake),
 ``session_config`` arrives via ``reset``, plus ``verify_prepare``
 (fail-closed CommitRequest digest re-check), ``reset``
 (``tameru.api.reset_process_state()`` + optional session (re)build),
-``canary`` (env/socket/cwd/hashseed probes), ``ping``, ``shutdown``.
+``canary`` (opt-in via ``--enable-canary``; env/socket/cwd/hashseed probes),
+``ping``, ``shutdown``.
 
 Every reply is ``{"id", "ok": true, ...}`` or ``{"id", "ok": false,
 "error": <fixed code>}``; request text never appears in ``error``.
@@ -200,7 +201,10 @@ def _parse_session_config(raw) -> dict | None:
 
 
 class Worker:
-    def __init__(self, engine_src: str) -> None:
+    _enable_canary: bool = False
+
+    def __init__(self, engine_src: str, *, enable_canary: bool = False) -> None:
+        self._enable_canary = bool(enable_canary)
         sys.path.insert(0, engine_src)
         # Engine imports happen after path insertion.
         from tameru.api import (
@@ -274,13 +278,17 @@ class Worker:
         # may a non-committing step leave durable replay state.
         self._auth_can_write = False
         # Ops this worker actually dispatches — capabilities must not
-        # advertise anything else.
-        self._supported_ops = [
-            "canary", "capabilities", "compress", "export_manifest",
+        # advertise anything else. ``canary`` is opt-in (``--enable-canary``)
+        # so production workers never expose diagnostic/fault-injection probes.
+        supported_ops = [
+            "capabilities", "compress", "export_manifest",
             "hello", "import_manifest", "ingest", "ping", "projection",
             "receipts", "reset", "restore", "session_state", "set_auth",
             "shutdown", "step", "verify_prepare", "version",
         ]
+        if self._enable_canary:
+            supported_ops.insert(0, "canary")
+        self._supported_ops = supported_ops
 
     # ------------------------------------------------------- session build
 
@@ -297,9 +305,12 @@ class Worker:
         identifiers like ``build=01234567890123456789`` and breaks
         replay of persisted sessions."""
         probe = s if s.isascii() else unicodedata.normalize("NFKC", s)
-        return (self._contains_secret(s)
-                or self._contains_secret(probe)
-                or self._env_key_is_sensitive(probe))
+        if self._contains_secret(s) or self._contains_secret(probe):
+            return True
+        if "=" in probe:
+            return any(self._env_key_is_sensitive(line)
+                       for line in probe.splitlines())
+        return False
 
     def _redact_value(self, val):
         """Deep-redact credential-shaped strings for durable replay.
@@ -484,7 +495,7 @@ class Worker:
                     reply["_replay_frame"] = _encode_replay_frame(replay_obj)
                     reply["_screen_version"] = _SCREEN_VERSION
             else:
-                handler = {
+                handlers = {
                     "hello": self._hello,
                     "version": self._version,
                     "capabilities": self._capabilities,
@@ -492,10 +503,12 @@ class Worker:
                     "verify_prepare": self._verify_prepare,
                     "reset": self._reset,
                     "set_auth": self._set_auth,
-                    "canary": self._canary,
                     "ping": self._ping,
                     "shutdown": self._shutdown,
-                }.get(op)
+                }
+                if self._enable_canary:
+                    handlers["canary"] = self._canary
+                handler = handlers.get(op)
                 if handler is None:
                     return _error(req_id, "unknown_kind")
                 reply = handler(request, req_id)
@@ -843,8 +856,14 @@ class Worker:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine-src", required=True)
+    parser.add_argument(
+        "--enable-canary",
+        action="store_true",
+        default=False,
+        help="Enable diagnostic/test canary probes (disabled by default).",
+    )
     args = parser.parse_args()
-    worker = Worker(args.engine_src)
+    worker = Worker(args.engine_src, enable_canary=args.enable_canary)
     worker.serve()
     return 0
 

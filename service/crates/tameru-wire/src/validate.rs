@@ -242,6 +242,12 @@ pub fn validate_frame(frame: &[u8]) -> Result<Validated<'_>, ValidateError> {
         }
         .into());
     }
+    // NDJSON framing invariant (parity with encode_frame and v4.py
+    // decode_raw_json_frame): raw line breaks inside a frame would split
+    // it across lines on the worker's stdin pipe (NDJSON frame smuggling).
+    if frame.iter().any(|&b| b == b'\n' || b == b'\r') {
+        return Err(WireError::Malformed("embedded_newline").into());
+    }
     if exceeds_json_depth(frame, MAX_V4_JSON_DEPTH) {
         return Err(ValidateError::InvalidRequest);
     }
@@ -447,6 +453,28 @@ mod tests {
         assert!(matches!(
             validate_frame(br#"{"op":"ping","o\u0070":"compress","protocol":4}"#),
             Err(ValidateError::InvalidRequest)
+        ));
+    }
+
+    #[test]
+    fn embedded_newlines_rejected() {
+        // Raw \n or \r inside inter-token JSON whitespace would split a
+        // single frame into multiple NDJSON lines on worker stdin.
+        let smuggled_lf =
+            b"{\"op\":\"ingest\",\"protocol\":4,\"evidence_refs\":[\n{\"id\":\"smug\",\"op\":\"shutdown\",\"protocol\":4}\n]}";
+        let err = validate_frame(smuggled_lf).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidateError::Wire(WireError::Malformed("embedded_newline"))
+        ));
+        assert_eq!(err.code(), "raw_json_invalid");
+
+        let smuggled_cr = b"{\"op\":\"ping\",\"protocol\":4,\r\"id\":\"1\"}";
+        assert!(matches!(
+            validate_frame(smuggled_cr),
+            Err(ValidateError::Wire(WireError::Malformed(
+                "embedded_newline"
+            )))
         ));
     }
 }

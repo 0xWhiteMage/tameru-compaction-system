@@ -92,7 +92,7 @@ from ..trust.quarantine import (
     strip_quarantined,
 )
 from ..trust.secrets import redact_secrets_in
-from ..trust.trust_lines import contains_secret
+from ..trust.trust_lines import has_secret_for_persistence
 from ..verification import kernel as verification
 from ..verification.gates import (
     ResourceBudget,
@@ -100,6 +100,17 @@ from ..verification.gates import (
     V5Budget,
     V5Response,
 )
+
+
+def _manifest_replay_key(manifest_id: str) -> str:
+    """Collision-resistant durable replay key for a manifest import.
+
+    Uses the full SHA-256 digest of ``manifest_id`` (78 chars, within
+    the 128-char ``delta_id`` schema cap) so distinct long manifest IDs
+    sharing an 80-character prefix never collide on the durable replay
+    guard.
+    """
+    return f"import:sha256:{sha256_text(manifest_id)}"
 
 
 class _FunctionalFailure(RuntimeError):
@@ -605,7 +616,7 @@ class ContextSession:
         # ingest payloads before any part of them reaches a blob or the
         # in-memory ledger.
         cid = correlation_id
-        if contains_secret(cid):
+        if has_secret_for_persistence(cid):
             cid = redact_secrets_in(cid)
         cid = cid[:100]
         return Receipt(
@@ -853,7 +864,7 @@ class ContextSession:
         source = trusted_meta.source_authority.name.lower()
         labelled = label_lines(event.text.splitlines(), source_authority=source)
         screened = event.text
-        if contains_secret(screened):
+        if has_secret_for_persistence(screened):
             screened = redact_secrets_in(screened)
         any_quarantined = any(line.quarantined for line in labelled)
 
@@ -1245,6 +1256,7 @@ class ContextSession:
         lossy_compress: bool = False,
         original_input: str | None = None,
         query: str = "",
+        source_authority: str = "observation",
         projection_fits: Callable[[Projection], bool] | None = None,
         cost_profile: CostProfile = CLOUD_CACHED,
         _inject_functional_failure: bool = False,
@@ -1274,12 +1286,14 @@ class ContextSession:
                     auth, event_kind=event_kind, cache_state=cache_state,
                     lossy_compress=lossy_compress,
                     original_input=original_input, query=query,
+                    source_authority=source_authority,
                     projection_fits=projection_fits,
                     cost_profile=cost_profile)
             except RuntimeError:
                 # _FunctionalFailure subclasses RuntimeError — one catch.
                 return self._functional_fallback(
                     auth, original_input=original_input,
+                    source_authority=source_authority,
                     projection_fits=projection_fits)
 
     def _step_locked(
@@ -1291,6 +1305,7 @@ class ContextSession:
         lossy_compress: bool,
         original_input: str | None,
         query: str,
+        source_authority: str,
         projection_fits: Callable[[Projection], bool] | None,
         cost_profile: CostProfile,
     ) -> SessionDecision:
@@ -1325,9 +1340,11 @@ class ContextSession:
         # original input itself cannot be persisted as a durable reference.
         extra: tuple[Message, ...] = ()
         original_ref: str | None = None
-        lossy: tuple[str, str] | None = None
+        lossy: tuple[str, str, bool] | None = None
         if lossy_compress and original_input is not None:
-            compressed = self._lossy_compress(auth, original_input, query)
+            compressed = self._lossy_compress(
+                auth, original_input, query,
+                source_authority=source_authority)
             if compressed is None:
                 receipt = self._mint_receipt(
                     correlation_id=cid, input_digest=input_digest,
@@ -1341,9 +1358,15 @@ class ContextSession:
                     projection=None, reject_reason="lossy_refused_fail_open",
                     unsealed=self._unsealed)
             lossy = compressed
+            part_authority = (
+                "observation_untrusted" if lossy[2] else source_authority)
+            part_provenance = (
+                "user_authored"
+                if (not lossy[2] and source_authority == "user")
+                else "tool_output")
             extra = (Message("user", (Part.text_part(
-                lossy[0], provenance="user_authored",
-                authority="user",
+                lossy[0], provenance=part_provenance,
+                authority=part_authority,
                 wire_meta=(("tameru.step_result", "1"),)),)),)
 
         # candidate invalidation: any drift in the prepared fingerprint
@@ -1513,9 +1536,14 @@ class ContextSession:
             for m in current.messages[:same])
 
     def _lossy_compress(
-        self, auth: AuthContext, text: str, query: str
-    ) -> tuple[str, str] | None:
-        """Fail-open lossy compaction → ``(compressed, screened_original)``.
+        self,
+        auth: AuthContext,
+        text: str,
+        query: str,
+        *,
+        source_authority: str = "observation",
+    ) -> tuple[str, str, bool] | None:
+        """Fail-open lossy compaction → ``(compressed, screened_original, quarantined)``.
 
         ``None`` means the caller must keep the original untouched: an
         evidence ref the compression could drop does not resolve. The
@@ -1526,7 +1554,7 @@ class ContextSession:
         """
         # the pinned original is durable storage: screen credentials
         # exactly like ingest payloads before any bytes reach the store.
-        if contains_secret(text):
+        if has_secret_for_persistence(text):
             text = redact_secrets_in(text)
         # every evidence ref the state cites must resolve before anything
         # derived from it may be dropped
@@ -1539,16 +1567,17 @@ class ContextSession:
             # empty pinned original is still resolvable evidence.
             if isinstance(res, Rejected) and res.detail != "bad_range":
                 return None
-        labelled = label_lines(text.splitlines(), source_authority="user")
+        labelled = label_lines(
+            text.splitlines(), source_authority=source_authority)
         if lossy_transform_permitted(labelled):
             result = compress_context(text, query or "", ccr=False)
-            return result.compressed_text, text
+            return result.compressed_text, text, False
         # quarantined lines survive verbatim; only permitted lines compress
         safe = "\n".join(line.text for line in strip_quarantined(labelled))
         held = [line.text for line in labelled if line.quarantined]
         result = compress_context(safe, query or "", ccr=False)
         return (result.compressed_text + (
-            "\n" + "\n".join(held) if held else ""), text)
+            "\n" + "\n".join(held) if held else ""), text, True)
 
     # ------------------------------------------------------------- fallback
 
@@ -1569,6 +1598,7 @@ class ContextSession:
         auth: AuthContext,
         *,
         original_input: str | None,
+        source_authority: str = "observation",
         projection_fits: Callable[[Projection], bool] | None,
     ) -> SessionDecision:
         """Degrade to last verified state — NEVER a security accept.
@@ -1634,12 +1664,21 @@ class ContextSession:
         # both budgets. Nothing is pinned on this path.
         if original_input is not None:
             screened = original_input
-            if contains_secret(screened):
+            if has_secret_for_persistence(screened):
                 screened = redact_secrets_in(screened)
+            fb_labelled = label_lines(
+                screened.splitlines(), source_authority=source_authority)
+            fb_quarantined = any(line.quarantined for line in fb_labelled)
+            fb_authority = (
+                "observation_untrusted" if fb_quarantined else source_authority)
+            fb_provenance = (
+                "user_authored"
+                if (not fb_quarantined and source_authority == "user")
+                else "tool_output")
             projection = self._render_current((Message(
                 "user", (Part.text_part(
-                    screened, provenance="user_authored",
-                    authority="user",
+                    screened, provenance=fb_provenance,
+                    authority=fb_authority,
                     wire_meta=(("tameru.step_result", "1"),)),)),))
             count = self._projection_count(projection)
             if (count.value <= self._policy.budget_tokens
@@ -1671,6 +1710,15 @@ class ContextSession:
 
     # ------------------------------------------------------------- restore
 
+    def _session_owned_refs(self) -> frozenset[str]:
+        """Blob refs known to this session's own state, recall visibility,
+        pinned originals, or verified manifest imports."""
+        return (
+            frozenset(self._blob_refs)
+            | frozenset(self._recall_refs)
+            | frozenset(ev for r in self._state.records for ev in r.evidence)
+        )
+
     def restore(
         self,
         ref_id: str,
@@ -1678,18 +1726,28 @@ class ContextSession:
         end: int | None = None,
         *,
         auth_context: AuthContext | None = None,
+        allow_dead: bool = True,
     ) -> tuple[bytes, tuple[LabelledLine, ...]] | Rejected:
         """Read-only restore: raw bytes plus C04 re-screened lines.
 
         Restored content is NEVER trusted — every line is re-labelled as
         ``observation``-sourced so instruction-imitating payloads stay
-        quarantined.
+        quarantined. Pass ``allow_dead=False`` at untrusted/wire boundaries
+        to fail closed on retracted, invalidated or superseded payload refs
+        before any bytes are read (the host-level exact restore default
+        keeps ``allow_dead=True``).
         """
         auth = auth_context if auth_context is not None else self._auth
         # the documented recovery right gates the boundary BEFORE any
         # protected blob bytes are read; storage authz stays as depth.
         if not auth.permits("restore"):
             return Rejected("unauthorised", missing_right="restore")
+        if not allow_dead:
+            dead = self._effective_dead_payload_refs(auth)
+            if isinstance(dead, Rejected):
+                return dead
+            if ref_id in dead:
+                return Rejected("unauthorised", detail="revoked_or_blocked")
         data = self._store_call("read_range", auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
@@ -2138,7 +2196,10 @@ class ContextSession:
             return fail("manifest_replay", manifest_id)
         # durable replay guard: the committed state's applied-delta marker
         # survives restart — an in-memory set alone cannot see a replay.
-        if f"import:{manifest_id[:80]}" in self._state.applied_delta_ids:
+        replay_key = _manifest_replay_key(manifest_id)
+        legacy_key = f"import:{manifest_id[:80]}"
+        if (replay_key in self._state.applied_delta_ids
+                or legacy_key in self._state.applied_delta_ids):
             return fail("manifest_replay", manifest_id)
         if manifest.get("downgrade") != "observation_untrusted":
             return fail("manifest_provenance_invalid", manifest_id)
@@ -2146,13 +2207,23 @@ class ContextSession:
         # 4. destination authority + scope binding
         if not auth.permits("import"):
             return fail("unauthorised", manifest_id)
-        if bundle.get("source_tenant") != auth.tenant \
-                or bundle.get("source_branch") != auth.branch:
+        if (bundle.get("source_tenant") != auth.tenant
+                or bundle.get("source_branch") != auth.branch
+                or auth.tenant != self._scope.tenant
+                or auth.branch != self._scope.branch):
             return fail("foreign_scope_import", manifest_id)
         resolved_refs: list[str] = []
         raw_refs = bundle.get("refs", ())
         if not isinstance(raw_refs, (list, tuple)):
             return fail("foreign_scope_import", manifest_id)
+        dead_refs = self._effective_dead_payload_refs(auth)
+        if isinstance(dead_refs, Rejected):
+            return fail(
+                "storage_unavailable"
+                if dead_refs.reason == "storage_unavailable"
+                else "unauthorised",
+                manifest_id,
+            )
         # payload bytes the bundle's records claim: only refs whose
         # verified content digest matches a record's payload_digest are
         # retained — every other blob is discarded unread.
@@ -2169,6 +2240,7 @@ class ContextSession:
         # a record payload — candidates for recall registration after the
         # commit lands; unrelated manifest blobs never qualify.
         payload_refs: dict[str, str] = {}
+        dead_ref_digests: set[str] = set()
         for ref in raw_refs:
             ref_id = ref.get("ref_id") if isinstance(ref, dict) else None
             ref_digest = ref.get("digest") if isinstance(ref, dict) else None
@@ -2185,10 +2257,11 @@ class ContextSession:
                     "unauthorised" if data.reason == "unauthorised"
                     else "foreign_scope_import", manifest_id)
             data_digest = sha256_bytes(data)
-            if (isinstance(ref_digest, str) and len(ref_digest) == 64
-                    and data_digest != ref_digest):
+            if not isinstance(ref_digest, str) or data_digest != ref_digest:
                 return fail("foreign_scope_import", manifest_id)
-            if data_digest in needed_digests:
+            if ref_id in dead_refs:
+                dead_ref_digests.add(data_digest)
+            elif data_digest in needed_digests:
                 payload_texts[data_digest] = _stored_payload_text(data)
                 payload_refs[ref_id] = data_digest
             resolved_refs.append(ref_id)
@@ -2217,6 +2290,50 @@ class ContextSession:
                 and (str(p[0]), int(p[1])) not in self._state.parents)
         except (ValueError, KeyError, TypeError, IndexError):
             return fail("manifest_schema_invalid", manifest_id)
+
+        # Withdrawn/tombstoned payloads must never resurface as live records
+        # through manifest import: reject live records claiming a dead
+        # payload digest (whether from this bundle, local recall state, or
+        # scope-level tombstones published by another session) or citing a
+        # dead ref as evidence while still permitting legitimate
+        # post-retraction imports of dead records.
+        blocked_digests: set[str] = set(dead_ref_digests)
+        for ref_id, digest in self._recall_refs.items():
+            if ref_id in dead_refs:
+                blocked_digests.add(digest)
+        if hasattr(self._storage, "scope_dead_digests"):
+            scope_digests = self._store_call(
+                "scope_dead_digests", auth, self._scope)
+            if isinstance(scope_digests, Rejected):
+                return fail(
+                    "storage_unavailable"
+                    if scope_digests.reason == "storage_unavailable"
+                    else "unauthorised",
+                    manifest_id,
+                )
+            if not isinstance(scope_digests, (set, frozenset)) or not all(
+                isinstance(d, str) for d in scope_digests
+            ):
+                return fail("storage_unavailable", manifest_id)
+            blocked_digests.update(scope_digests)
+        else:
+            for ref_id in dead_refs:
+                if ref_id in self._recall_refs or ref_id in resolved_refs:
+                    continue
+                data = self._store_call("read_range", auth, ref_id)
+                if isinstance(data, Rejected):
+                    if data.reason == "storage_unavailable":
+                        return fail("storage_unavailable", manifest_id)
+                    continue
+                blocked_digests.add(sha256_bytes(data))
+        for rec in imported:
+            if rec.status in _DEAD_STATUSES:
+                continue
+            if (
+                rec.payload_digest in blocked_digests
+                or any(ev in dead_refs for ev in rec.evidence)
+            ):
+                return fail("revoked_or_blocked", manifest_id)
 
         # 6. verified transition — the imported record set must pass the
         # same C09 gates an ingest delta faces (structure, evidence
@@ -2275,7 +2392,7 @@ class ContextSession:
             records=self._state.records + tuple(imported),
             conflicts=tuple(conflicts),
             applied_delta_ids=(self._state.applied_delta_ids
-                               | {f"import:{manifest_id[:80]}"}),
+                               | {replay_key}),
             lineage=lineage, parents=parents,
             needs_clarification=needs_clarification,
             revoked_permissions=self._state.revoked_permissions,
@@ -2439,7 +2556,7 @@ class ContextSession:
             payload_digest=rec.payload_digest or None,
             evidence=rec.evidence) for rec in imported)
         delta = StateDelta(
-            delta_id=f"import:{manifest_id[:80]}",
+            delta_id=_manifest_replay_key(manifest_id),
             branch=self._state.branch, base_seq=self._state.revision,
             authority=Authority.OBSERVATION_UNTRUSTED, operations=ops)
         try:

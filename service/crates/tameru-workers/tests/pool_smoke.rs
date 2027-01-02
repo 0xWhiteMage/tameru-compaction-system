@@ -102,7 +102,9 @@ async fn tenant_isolation_and_env_scrub() {
     // Plant a canary secret in OUR environment — the worker must never
     // inherit it (spawn env is scrubbed).
     std::env::set_var("OPENAI_API_KEY", "sk-test-canary-not-real");
-    let pool = Pool::new(config()).expect("pool");
+    let mut cfg = config();
+    cfg.enable_canary = true;
+    let pool = Pool::new(cfg).expect("pool");
 
     let frame = |id: &str| {
         serde_json::to_vec(&serde_json::json!({
@@ -132,6 +134,36 @@ async fn tenant_isolation_and_env_scrub() {
     }
 
     std::env::remove_var("OPENAI_API_KEY");
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn canary_is_disabled_by_default() {
+    if engine_src().is_none() {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    }
+    let pool = Pool::new(config()).expect("pool");
+
+    let caps = br#"{"id":"cap1","op":"capabilities","protocol":4}"#.to_vec();
+    let reply = pool.call("tenant-a", &caps, None).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["ok"], true);
+    let ops = v["supported_ops"].as_array().expect("supported_ops array");
+    assert!(
+        !ops.iter().any(|op| op.as_str() == Some("canary")),
+        "canary must not be advertised by default"
+    );
+
+    let canary = serde_json::to_vec(&serde_json::json!({
+        "id": "c-denied", "op": "canary", "protocol": 4, "probe": "env",
+    }))
+    .unwrap();
+    let reply = pool.call("tenant-a", &canary, None).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "unknown_kind");
+
     pool.shutdown().await;
 }
 
@@ -618,6 +650,52 @@ async fn pre_send_failures_return_slot_without_poison() {
         "no respawn after recovery"
     );
     assert_eq!(pool.poison_entries(), 0);
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn multiline_frame_smuggling_rejected_without_killing_worker() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src (set TAMERU_ENGINE_SRC)");
+        return;
+    };
+    let pool = Pool::new(config()).expect("pool");
+    let ping = br#"{"id":"p1","op":"ping","protocol":4}"#;
+    let reply = pool.call("t1", ping, None).await.expect("warm ping");
+    assert!(String::from_utf8_lossy(&reply).contains("\"pong\":true"));
+    let spawns = pool.spawn_times().len();
+    assert_eq!(spawns, 1);
+
+    // Multiline JSON frame attempting to smuggle an internal shutdown op
+    // on a second NDJSON line must fail closed BEFORE reaching worker stdin.
+    let smuggled = concat!(
+        "{\"id\":\"s1\",\"op\":\"ingest\",\"protocol\":4,\"text\":\"hi\",\"evidence_refs\":[\n",
+        "{\"id\":\"smug\",\"op\":\"shutdown\",\"protocol\":4}\n",
+        "]}"
+    );
+    let err = pool
+        .call("t1", smuggled.as_bytes(), None)
+        .await
+        .expect_err("multiline frame must be refused");
+    assert!(
+        matches!(
+            err,
+            tameru_workers::PoolError::InvalidRequest("raw_json_invalid")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        pool.poison_entries(),
+        0,
+        "pre-send reject records no poison"
+    );
+    assert_eq!(pool.spawn_times().len(), spawns, "worker must stay alive");
+
+    // Same worker still serves subsequent traffic.
+    let reply2 = pool.call("t1", ping, None).await.expect("post-reject ping");
+    assert!(String::from_utf8_lossy(&reply2).contains("\"pong\":true"));
+    assert_eq!(pool.spawn_times().len(), spawns);
 
     pool.shutdown().await;
 }
