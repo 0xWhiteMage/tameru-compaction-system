@@ -62,9 +62,18 @@ class ReleaseArtifactTests(unittest.TestCase):
 
         self.assertEqual(ENGINE_VERSION, _project_version())
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        newest = re.search(r"^## \[(\d+\.\d+\.\d+)\]", changelog, re.M)
+        newest = re.search(r"^## \[(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?)\]", changelog, re.M)
         self.assertIsNotNone(newest)
-        self.assertEqual(newest.group(1), _project_version())
+        project = _project_version()
+        if project == newest.group(1):
+            return
+        # A pre-release being prepared from [Unreleased] has no release section
+        # yet; the newest released section must predate it.
+        self.assertRegex(project, r"^\d+\.\d+\.\d+(?:a|b|rc)\d+$")
+        self.assertIn("## [Unreleased]", changelog)
+        core = tuple(int(part) for part in re.match(r"(\d+\.\d+\.\d+)", project).group(1).split("."))
+        newest_core = tuple(int(part) for part in newest.group(1).split(".")[:3])
+        self.assertLess(newest_core, core)
 
     def test_package_import_does_not_preload_the_engine_module(self):
         """`python -m tameru.compress_context` must not run a second copy of an

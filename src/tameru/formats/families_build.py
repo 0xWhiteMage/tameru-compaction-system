@@ -11,7 +11,20 @@ from typing import cast
 from ..foundation.regex_cache import cached_compile
 
 _TF_HEADER_RE = re.compile(
-    r"^\s*# (\S+) (will be (?:created|updated in-place|destroyed|read during apply)|must be replaced|has moved to \S+)"
+    r"^\s*# (\S+) ("
+    r"will be (?:created|updated in-place|destroyed|replaced\b|read during apply)"
+    r"|(?:is tainted, so (?:it )?)?must be replaced"
+    r"|has moved to \S+"
+    r")"
+)
+_TF_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        "will be destroyed",
+        "must be replaced",
+        "will be replaced",
+        "is tainted, so must be replaced",
+        "is tainted, so it must be replaced",
+    }
 )
 
 def _detect_terraform_plan(text: str) -> bool:
@@ -34,9 +47,8 @@ def _detect_terraform_plan(text: str) -> bool:
 
     return header_count >= 6 and has_plan_marker
 
-def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+def _terraform_plan_blocks(lines: list[str]) -> list[tuple[int, int, str, str]]:
     n = len(lines)
-    keep = [True] * n
 
     def resource_type(address: str) -> str:
         addr = re.sub(r"^(?:module\.[^.]+)+\.", "", address)
@@ -71,6 +83,13 @@ def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], l
             close_block(i)
 
     close_block(n)
+    return blocks
+
+
+def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    n = len(lines)
+    keep = [True] * n
+    blocks = _terraform_plan_blocks(lines)
 
     groups: dict[tuple[str, str], list[int]] = {}
     for idx, (_, _, block_action, block_type) in enumerate(blocks):
@@ -78,7 +97,7 @@ def _classify_terraform_plan(lines: list[str]) -> tuple[list[bool], list[int], l
 
     keep_block = [False] * len(blocks)
     for (block_action, _), idxs in groups.items():
-        if block_action in ("will be destroyed", "must be replaced") or len(idxs) <= 3:
+        if block_action in _TF_DESTRUCTIVE_ACTIONS or len(idxs) <= 3:
             for idx in idxs:
                 keep_block[idx] = True
         else:
@@ -539,19 +558,17 @@ def _detect_npm_tree(text: str) -> bool:
         return False
     return len(tree_after) * 5 >= len(non_empty_after) * 3
 
-def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+def _npm_tree_parents(lines: list[str]) -> dict[int, int | None]:
+    """Map each tree line's index to its parent's, ``None`` at the top level."""
+
     def _prefix(line: str) -> str:
         for i, ch in enumerate(line):
             if ch in "├└+`":
                 return line[:i]
         return line
 
-    keep = [not _NPM_TREE_LINE_RE.match(line) for line in lines]
-    first_tree = None
-    problem_indices = []
     ancestors: list[tuple[int, int]] = []
     parents: dict[int, int | None] = {}
-
     for i, line in enumerate(lines):
         if _NPM_TREE_LINE_RE.match(line):
             depth = len(_prefix(line))
@@ -559,21 +576,26 @@ def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[in
                 ancestors.pop()
             parents[i] = ancestors[-1][1] if ancestors else None
             ancestors.append((depth, i))
-            if first_tree is None:
-                first_tree = i
-            if _NPM_TREE_PROBLEM_RE.search(line):
-                problem_indices.append(i)
+    return parents
 
-    if first_tree is not None:
-        keep[first_tree] = True
 
-    for problem in problem_indices:
-        keep[problem] = True
-        parent = parents[problem]
+def _keep_npm_tree_paths(keep: list[bool], parents: dict[int, int | None], indices: list[int]) -> None:
+    """Keep each tree line in ``indices`` and the dependency chain above it."""
+    for index in indices:
+        keep[index] = True
+        parent = parents.get(index)
         while parent is not None and not keep[parent]:
             keep[parent] = True
             parent = parents[parent]
 
+
+def _classify_npm_tree(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    parents = _npm_tree_parents(lines)
+    keep = [i not in parents for i in range(len(lines))]
+    first_tree = next(iter(parents), None)
+    if first_tree is not None:
+        keep[first_tree] = True
+    _keep_npm_tree_paths(keep, parents, [i for i in parents if _NPM_TREE_PROBLEM_RE.search(lines[i])])
     return keep, [0] * len(lines), [0] * len(lines)
 
 _APT_UPGRADABLE_RE = re.compile(

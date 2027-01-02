@@ -50,11 +50,58 @@ def _unsafe_restored_line(ln: str) -> bool:
     em = _env_match(probe)
     return em is not None and _env_is_sensitive(em.group(1), em.group(2))
 
+class _JsonEvidence:
+    """The call's protected error and outcome lines, read as JSON members and values.
+
+    A line spliced into rewritten JSON lands in whichever object is there, so protected
+    evidence is kept as the whole array item that carries it."""
+
+    def __init__(self) -> None:
+        self.members: list[tuple[str, Any]] = []
+        self.values: list[Any] = []
+        from ..restoration import _ERR_PROTECTED, _OUTCOME_PROTECTED
+
+        for line in sorted({*_ERR_PROTECTED.get(), *_OUTCOME_PROTECTED.get()}):
+            source = line.strip().rstrip(",")
+            try:
+                self.members.extend(loads_for_rewrite("{" + source + "}").items())
+                continue
+            except (ValueError, RecursionError):
+                pass
+            try:
+                self.values.append(loads_for_rewrite(source))
+            except (ValueError, RecursionError):
+                continue
+
+    def has_member(self, key: str, value: Any) -> bool:
+        return (key, value) in self.members
+
+    def in_item(self, item: Any) -> bool:
+        if not self.members and not self.values:
+            return False
+        pending = [item]
+        while pending:
+            node = pending.pop()
+            if node in self.values:
+                break
+            if isinstance(node, dict):
+                if any(self.has_member(key, value) for key, value in node.items()):
+                    break
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+        else:
+            return False
+        rendered = json.dumps(item, ensure_ascii=False, indent=2)
+        return not any(_is_trust_risk_line(line) for line in rendered.split("\n"))
+
+
 def _crush_value(
     val: Any,
     depth: int,
     query_needles: list[str],
     query_selectors: list[re.Pattern[str]] | None = None,
+    evidence: _JsonEvidence | None = None,
 ) -> Any:
     if query_selectors is None:
         from ..selection import _QUALIFIER_CUE_RE as _qcr
@@ -69,24 +116,25 @@ def _crush_value(
         if not val:
             return []
         matching = []
-        rest = []
+        query_matched = False
         for item in val:
             blob = json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item
             if query_selectors and any(selector.search(blob) for selector in query_selectors):
+                query_matched = True
                 matching.append(
-                    _crush_value(item, depth + 1, query_needles, query_selectors)
+                    _crush_value(item, depth + 1, query_needles, query_selectors, evidence)
                 )
-            else:
-                rest.append(item)
+            elif evidence is not None and evidence.in_item(item):
+                matching.append(item)
         # No Baseline RAG first-3 cliff: if nothing matches, keep the
         # whole array. Destructive crush only happens when needles hit.
-        if matching:
+        if query_matched:
             leftover = len(val) - len(matching)
             if leftover > 0:
                 matching.append(f"... {leftover} more items")
             return matching
         return [
-            _crush_value(x, depth + 1, query_needles, query_selectors)
+            _crush_value(x, depth + 1, query_needles, query_selectors, evidence)
             for x in val
         ]
     if isinstance(val, dict):
@@ -102,6 +150,9 @@ def _crush_value(
                 out[k] = v
                 continue
             if isinstance(v, str) and len(v) > 200:
+                if evidence is not None and evidence.has_member(k, v):
+                    out[k] = v
+                    continue
                 if query_selectors and any(
                     selector.search(v) for selector in query_selectors
                 ):
@@ -116,7 +167,7 @@ def _crush_value(
                     continue
                 out[k] = v[:100] + f"... [{len(v) - 100} more chars]"
                 continue
-            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors)
+            out[k] = _crush_value(v, depth + 1, query_needles, query_selectors, evidence)
         return out
     return val
 
@@ -144,7 +195,9 @@ _JSON_SUMMARY_TRIGGERS = (
     "suspend", "timeout", "quota", "reject", "cancel",
 )
 
-def _summarize_json_arrays(value: Any, query: str) -> tuple[Any, bool]:
+def _summarize_json_arrays(
+    value: Any, query: str, evidence: _JsonEvidence | None = None
+) -> tuple[Any, bool]:
     changed = False
     query_words = set()
     for word in re.findall(r"[a-z]+", query.lower()):
@@ -196,6 +249,8 @@ def _summarize_json_arrays(value: Any, query: str) -> tuple[Any, bool]:
                         unusual = any(trigger in item_text for trigger in _JSON_SUMMARY_TRIGGERS)
                     if not unusual and distinctive_query_words:
                         unusual = any(word in item_text for word in distinctive_query_words)
+                    if not unusual and evidence is not None:
+                        unusual = evidence.in_item(item)
                     if unusual:
                         keep.append(item)
                 if keep and len(keep) <= len(items) * 0.2:
@@ -270,15 +325,27 @@ def _summarize_ndjson(stripped: str, query: str) -> str | None:
     return None
 
 def preprocess_json(text: str, query: str) -> str:
-    """Crush whole-document JSON. 1.10.0 (S5): protected fact lines inside the text are restored
-    verbatim — the crush may shorten them but may not delete them."""
+    """Crush whole-document JSON. A rewritten document is returned as it was serialized: lines
+    restored into it would join the wrong object. Protected error and outcome evidence survives as
+    whole array items instead. Line-oriented (NDJSON) output still gets its lost lines back."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
     if not isinstance(query, str):
         raise TypeError(f"query must be str, got {type(query).__name__}")
     from ..restoration import _restore_fact_lines
 
-    return _restore_fact_lines(text, _crush_json_text(text, query))
+    crushed = _crush_json_text(text, query)
+    if crushed == text or _is_json_document(crushed):
+        return crushed
+    return _restore_fact_lines(text, crushed)
+
+
+def _is_json_document(text: str) -> bool:
+    try:
+        loads_for_rewrite(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 def _crush_json_text(text: str, query: str) -> str:
     stripped = text.strip()
@@ -291,7 +358,7 @@ def _crush_json_text(text: str, query: str) -> str:
                 return ndjson
             return text
         try:
-            result, changed = _summarize_json_arrays(parsed, query)
+            result, changed = _summarize_json_arrays(parsed, query, _JsonEvidence())
         except RecursionError:
             return text
         if changed:
@@ -308,7 +375,7 @@ def _crush_json_text(text: str, query: str) -> str:
     except (ValueError, RecursionError):  # JSONDecodeError + the 4300-digit int limit
         return text
     try:
-        crushed = _crush_value(parsed, 0, needles)
+        crushed = _crush_value(parsed, 0, needles, evidence=_JsonEvidence())
     except RecursionError:
         return text
     try:

@@ -333,6 +333,86 @@ def test_pytest_equals_rule_in_captured_output_does_not_end_the_failure_section(
     assert "tests/test_a.py:30: ValueError" in out
 
 
+def test_pytest_captured_warning_and_timing_banners_do_not_drop_failures():
+    """Captured output banners mentioning 'warning(s)' or 'in <N>s' inside
+    === FAILURES === must not flip section='drop' and lose later tracebacks."""
+    banners = [
+        "=== Warning: cache mismatch ===",
+        "===== 3 warnings detected =====",
+        "=== Done in 1.2s ===",
+        "=== Retried step in 0.05s (ok) ===",
+        "=== no tests ran: skipped by flag ===",
+    ]
+    for banner in banners:
+        text = "\n".join(
+            [
+                "=" * 25 + " test session starts " + "=" * 25,
+                "collected 30 items",
+                "",
+                "tests/test_a.py " + "." * 28 + "FF [100%]",
+                "",
+                "=" * 33 + " FAILURES " + "=" * 33,
+                "_" * 20 + " test_one " + "_" * 20,
+                "    def test_one():",
+                ">       assert actual == expected",
+                "E       assert 1 == 2",
+                "tests/test_a.py:10: AssertionError",
+                "----------------------------- Captured stdout call -----------------------------",
+                banner,
+                "_" * 20 + " test_two " + "_" * 20,
+                "    def test_two():",
+                "        x = compute_value()",
+                ">       assert x == 42",
+                "E       assert 41 == 42",
+                "tests/test_a.py:30: AssertionError",
+                "=" * 20 + " short test summary info " + "=" * 20,
+                "FAILED tests/test_a.py::test_one - assert 1 == 2",
+                "FAILED tests/test_a.py::test_two - assert 41 == 42",
+                "=" * 20 + " 2 failed, 28 passed in 1.23s " + "=" * 20,
+            ]
+        )
+        out = preprocess_test_output(text, "")
+        assert out is not None, banner
+        assert banner in out, banner
+        assert "test_two" in out, banner
+        assert "def test_two():" in out, banner
+        assert "x = compute_value()" in out, banner
+        assert ">       assert x == 42" in out, banner
+        assert "E       assert 41 == 42" in out, banner
+        assert "tests/test_a.py:30: AssertionError" in out, banner
+
+
+def test_pytest_real_post_failure_sections_still_drop_noise():
+    """Real pytest section headers after FAILURES still end the kept section."""
+    text = "\n".join(
+        [
+            "=" * 25 + " test session starts " + "=" * 25,
+            "collected 30 items",
+            "",
+            "tests/test_a.py " + "." * 29 + "F [100%]",
+            "",
+            "=" * 33 + " FAILURES " + "=" * 33,
+            "_" * 20 + " test_one " + "_" * 20,
+            "E       assert 1 == 2",
+            "tests/test_a.py:10: AssertionError",
+            "=" * 22 + " warnings summary (final) " + "=" * 22,
+            "tests/test_a.py::test_ok",
+            "  /work/tests/test_a.py:5: DeprecationWarning: old api",
+            "=" * 25 + " slowest 10 durations " + "=" * 25,
+            "0.42s call     tests/test_a.py::test_ok",
+            "=" * 20 + " short test summary info " + "=" * 20,
+            "FAILED tests/test_a.py::test_one - assert 1 == 2",
+            "=" * 20 + " 1 failed, 29 passed, 1 warning in 1.23s " + "=" * 20,
+        ]
+    )
+    out = preprocess_test_output(text, "")
+    assert out is not None
+    assert "E       assert 1 == 2" in out
+    assert "DeprecationWarning" not in out
+    assert "0.42s call" not in out
+    assert "FAILED tests/test_a.py::test_one - assert 1 == 2" in out
+
+
 def test_errors_printed_around_a_run_survive():
     """``make test`` / ``tox`` / a compiler wrap the runner and say why it failed."""
     pytest_run = [
@@ -571,3 +651,113 @@ def test_cargo_keeps_the_cause_of_a_crashed_test_binary():
     assert "Caused by:" in out
     assert "(signal: 6, SIGABRT: process abort signal)" in out
     assert "tests::ok_17 ... ok" not in out
+
+
+def _terraform_plan(n_subnets: int = 20) -> str:
+    lines = ["Terraform will perform the following actions:", ""]
+    for i in range(1, n_subnets + 1):
+        lines += [
+            f"  # aws_subnet.private_{i} will be created",
+            f'  + resource "aws_subnet" "private_{i}" {{',
+            f'      + cidr_block = "10.0.{i}.0/24"',
+            "    }",
+            "",
+        ]
+    lines.append(f"Plan: {n_subnets} to add, 0 to change, 0 to destroy.")
+    return "\n".join(lines)
+
+
+def _kubectl_pods(n_workers: int = 24) -> str:
+    lines = ["NAME                          READY   STATUS    RESTARTS   AGE"]
+    for i in range(1, n_workers + 1):
+        name = "checkout-api-abc" if i == 7 else f"worker-{i}-xyz"
+        lines.append(f"{name:<30}1/1     Running   0          5d")
+    lines.append("payments-bad-1                0/1     CrashLoopBackOff   5   1d")
+    return "\n".join(lines)
+
+
+def test_selectivity_cap_is_evaluated_per_selector_terraform_plan():
+    text = _terraform_plan(20)
+    assert detect_test_runner(text) == "terraform_plan"
+    query = "what is the cidr_block for private_4?"
+    out = preprocess_test_output(text, query)
+    assert out is not None
+    assert "private_4" in out
+    assert "private_5" not in out
+    assert '10.0.5.0/24' not in out
+    result = compress_context(text, query, ccr=False, citations=False)
+    assert "private_4" in result.compressed_text
+
+
+def test_selectivity_cap_is_evaluated_per_selector_kubectl_pods():
+    text = _kubectl_pods(24)
+    assert detect_test_runner(text) == "kubectl_pods"
+    query = "which Running pod is checkout?"
+    out = preprocess_test_output(text, query)
+    assert out is not None
+    assert "checkout-api-abc" in out
+    assert "worker-2-xyz" not in out
+    assert "payments-bad-1" in out
+    result = compress_context(text, query, ccr=False, citations=False)
+    assert "checkout-api-abc" in result.compressed_text
+
+
+def test_selectivity_cap_is_evaluated_per_selector_rust_build():
+    lines = ["   Compiling demo v0.1.0 (/work/demo)"]
+    for i in range(1, 26):
+        mod = "parser" if i == 11 else f"mod_{i}"
+        lines += [
+            f"warning: unused variable `x_{i}` in {mod}",
+            f" --> src/{mod}.rs:{i}:9",
+        ]
+    lines.append("warning: `demo` (lib) generated 25 warnings")
+    lines.append("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.20s")
+    text = "\n".join(lines)
+    assert detect_test_runner(text) == "rust_build"
+    out = preprocess_test_output(text, "what warning is in parser?")
+    assert out is not None
+    assert "in parser" in out
+    assert "src/parser.rs:11:9" in out
+    assert "in mod_1\n" not in out
+
+
+def test_selectivity_cap_still_ignores_when_all_selectors_are_saturated():
+    pods = _kubectl_pods(24)
+    out = preprocess_test_output(pods, "which Running pods?")
+    assert out is not None
+    assert "worker-2-xyz" not in out
+    assert "checkout-api-abc" not in out
+    assert "payments-bad-1" in out
+
+
+def test_selectivity_cap_keeps_multiple_selective_selectors():
+    cargo_20 = "\n".join(
+        ["running 20 tests"]
+        + [f"test tests::ok_{i} ... ok" for i in range(1, 21)]
+        + ["test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"]
+    )
+    out = preprocess_test_output(cargo_20, "did ok_1 ok_2 ok_3 ok_4 ok_5 pass?")
+    assert out is not None
+    for i in range(1, 6):
+        assert f"test tests::ok_{i} ... ok" in out
+    assert "test tests::ok_6 ... ok" not in out
+
+
+def test_selectivity_cap_per_selector_with_non_ascii_selector():
+    lines = ["Terraform will perform the following actions:", ""]
+    for i in range(1, 21):
+        name = "café_4" if i == 4 else f"private_{i}"
+        lines += [
+            f"  # aws_subnet.{name} will be created",
+            f'  + resource "aws_subnet" "{name}" {{',
+            f'      + cidr_block = "10.0.{i}.0/24"',
+            "    }",
+            "",
+        ]
+    lines.append("Plan: 20 to add, 0 to change, 0 to destroy.")
+    text = "\n".join(lines)
+    out = preprocess_test_output(text, "what is the cidr_block for café_4?")
+    assert out is not None
+    assert "café_4" in out
+    assert "private_5" not in out
+    assert "10.0.5.0/24" not in out

@@ -35,7 +35,7 @@ from ..foundation.content_cache import (
     content_key,
 )
 from ..foundation.version import ENGINE_VERSION
-from ..trust.trust_lines import _is_trust_risk_line
+from ..trust.trust_lines import _block_is_trust_risk, _is_trust_risk_line
 from .classify import _is_critical_line, _is_level_error_line
 from .fingerprints import _dup_fp
 
@@ -370,17 +370,7 @@ def _score_one_block(
     # remainder is short, which bounds how much content one instruction
     # sentence can take down (a single-line block is judged by share alone,
     # so appending a phrase to a diagnostic cannot drop it).
-    _block_lines = [ln for ln in b["text"].split("\n") if ln.strip()]
-    _flagged = [ln for ln in _block_lines if _is_trust_risk_line(ln)]
-    trust_risk = bool(_flagged) and (
-        len(_flagged) * 2 >= len(_block_lines)
-        or sum(len(ln) for ln in _flagged) * 2 >= len(b["text"])
-        or (
-            len(_block_lines) >= 2
-            and _is_trust_risk_line(_block_lines[0])
-            and len(_block_lines) - len(_flagged) <= 3
-        )
-    )
+    trust_risk = _block_is_trust_risk(b["text"])
     for t, term_test in term_tests:
         if t in ubiquitous_terms:
             continue
