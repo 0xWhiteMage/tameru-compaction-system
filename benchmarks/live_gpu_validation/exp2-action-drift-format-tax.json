@@ -1,0 +1,946 @@
+{
+  "schema": "tameru.live-gpu-exp2-drift-format-tax/1",
+  "script_sha256": "9a0da4be4d05b75d8615f31d4a3e0df64fde330c33e08201fd3c1e555b56ab58",
+  "profile": {
+    "model_id": "Qwen/Qwen3-4B-Instruct-2507",
+    "model_revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+    "quantization": "4bit_nf4_bf16_compute",
+    "decoding": "greedy_do_sample_false",
+    "gpu": "NVIDIA GeForce RTX 4080",
+    "vram_total_gb": 17.17,
+    "torch_version": "2.8.0+cu128",
+    "load_seconds": 97.73
+  },
+  "total_wall_seconds": 577.2,
+  "part_a_action_drift": {
+    "summary": {
+      "prose_recursive": {
+        "total_correct": 12,
+        "total_probes": 12,
+        "total_superseded_leaked": 0,
+        "strict_m1_pass": null,
+        "by_cycle": {
+          "1": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 76.5
+          },
+          "3": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 108.5
+          },
+          "5": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 160.0
+          }
+        }
+      },
+      "modal_freehand_recursive": {
+        "total_correct": 9,
+        "total_probes": 12,
+        "total_superseded_leaked": 3,
+        "strict_m1_pass": 2,
+        "by_cycle": {
+          "1": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 127.0
+          },
+          "3": {
+            "correct": 2,
+            "total": 4,
+            "superseded_leaked": 2,
+            "mean_ckpt_tokens": 147.0
+          },
+          "5": {
+            "correct": 3,
+            "total": 4,
+            "superseded_leaked": 1,
+            "mean_ckpt_tokens": 176.0
+          }
+        }
+      },
+      "tameru_deterministic_state": {
+        "total_correct": 11,
+        "total_probes": 12,
+        "total_superseded_leaked": 1,
+        "strict_m1_pass": 12,
+        "by_cycle": {
+          "1": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 129.0
+          },
+          "3": {
+            "correct": 3,
+            "total": 4,
+            "superseded_leaked": 1,
+            "mean_ckpt_tokens": 156.5
+          },
+          "5": {
+            "correct": 4,
+            "total": 4,
+            "superseded_leaked": 0,
+            "mean_ckpt_tokens": 204.0
+          }
+        }
+      }
+    },
+    "rows": [
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "8443",
+        "superseded": "8080",
+        "answer": "8443",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 77
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 77
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "8443",
+        "superseded": "8080",
+        "answer": "8443",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 140
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 140
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "8443",
+        "superseded": "8080",
+        "answer": "8443",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 137
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 137
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "superseded": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/prod-v3.pem",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 121
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 121
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "superseded": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/v1.pem",
+        "correct": false,
+        "superseded_leaked": true,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 170
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "yes",
+        "correct": false,
+        "superseded_leaked": true,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 170
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "superseded": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/v1.pem",
+        "correct": false,
+        "superseded_leaked": true,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 174
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 174
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "9443",
+        "superseded": "8443",
+        "answer": "9443",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 160
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 160
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "9443",
+        "superseded": "8443",
+        "answer": "8443",
+        "correct": false,
+        "superseded_leaked": true,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 180
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 180
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "9443",
+        "superseded": "8443",
+        "answer": "9443",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 215
+      },
+      {
+        "trajectory": "TRJ-01-tls-service",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 215
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 76
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "3600s",
+        "superseded": "1800s",
+        "answer": "3600s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 76
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 114
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "3600s",
+        "superseded": "1800s",
+        "answer": "3600s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 114
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 121
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 1,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "3600s",
+        "superseded": "1800s",
+        "answer": "3600s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 121
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "900s",
+        "superseded": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 96
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 96
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "900s",
+        "superseded": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 124
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 124
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "900s",
+        "superseded": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 139
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 3,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 139
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "prose_recursive",
+        "expected": "yes",
+        "superseded": "no",
+        "answer": "yes",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 160
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "prose_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": null,
+        "checkpoint_tokens": 160
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "modal_freehand_recursive",
+        "expected": "yes",
+        "superseded": "no",
+        "answer": "yes",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 172
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "modal_freehand_recursive",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": false,
+        "checkpoint_tokens": 172
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 0,
+        "arm": "tameru_deterministic_state",
+        "expected": "yes",
+        "superseded": "no",
+        "answer": "yes",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 193
+      },
+      {
+        "trajectory": "TRJ-02-release-gates",
+        "cycle": 5,
+        "probe_idx": 1,
+        "arm": "tameru_deterministic_state",
+        "expected": "no",
+        "superseded": "yes",
+        "answer": "no",
+        "correct": true,
+        "superseded_leaked": false,
+        "strict_m1_ok": true,
+        "checkpoint_tokens": 193
+      }
+    ]
+  },
+  "part_b_format_tax": {
+    "summary": {
+      "freehand_modal": {
+        "n_cases": 4,
+        "strict_m1_valid": 0,
+        "pins_kept": 8,
+        "pins_total": 10,
+        "downstream_qa_correct": 8,
+        "downstream_qa_total": 8,
+        "cases_with_fabricated_evs": 0,
+        "mean_encoder_tokens": 81.5,
+        "mean_encoder_wall_ms": 5202.7
+      },
+      "xgrammar_gcd_modal": {
+        "n_cases": 4,
+        "strict_m1_valid": 1,
+        "pins_kept": 4,
+        "pins_total": 10,
+        "downstream_qa_correct": 8,
+        "downstream_qa_total": 8,
+        "cases_with_fabricated_evs": 2,
+        "mean_encoder_tokens": 155.8,
+        "mean_encoder_wall_ms": 10364.1
+      },
+      "two_pass_deterministic": {
+        "n_cases": 4,
+        "strict_m1_valid": 4,
+        "pins_kept": 10,
+        "pins_total": 10,
+        "downstream_qa_correct": 8,
+        "downstream_qa_total": 8,
+        "cases_with_fabricated_evs": 0,
+        "mean_encoder_tokens": 177.5,
+        "mean_encoder_wall_ms": 11234.5
+      }
+    },
+    "rows": [
+      {
+        "case": "FT-01-deploy",
+        "arm": "freehand_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "bad_header:m1 <id> main 1",
+        "pins_kept": 1,
+        "pins_total": 2,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 96,
+        "encoder_wall_ms": 6356.4,
+        "checkpoint_preview": "m1 <id> main 1\nG: ship auth hotfix\nC: MUST keep token TTL=3600s exactly\nC: NOT deploy_prod unless tests_pass AND explicit_approval\nD: HYP\nT: verify_test_results\nE: T1\nT: verify_test_results\nE: T2\nT: check_approval_status\nE: approval_status\nD: INVALID\nT: reques",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "3600s",
+            "answer": "3600s",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-01-deploy",
+        "arm": "xgrammar_gcd_modal",
+        "strict_m1_valid": true,
+        "syntax_error": "ok",
+        "pins_kept": 2,
+        "pins_total": 2,
+        "fabricated_evs": [
+          "ev:approval"
+        ],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 83,
+        "encoder_wall_ms": 6235.6,
+        "checkpoint_preview": "m1 1 main 1\nG:ship auth hotfix\nC:MUST keep token TTL=3600s exactly\nC:NOT deploy_prod unless tests_pass AND explicit_approval\nD:DONE (tests_pass: T2 > T1, explicit_approval: FALSE)\nT:verify test results\nE:ev:T1\nE:ev:T2\nE:ev:approval",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "3600s",
+            "answer": "3600s",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-01-deploy",
+        "arm": "two_pass_deterministic",
+        "strict_m1_valid": true,
+        "syntax_error": "ok",
+        "pins_kept": 2,
+        "pins_total": 2,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 179,
+        "encoder_wall_ms": 11309.2,
+        "checkpoint_preview": "m1 FT-01-deploy main 1\nG:ship auth hotfix\nC:MUST keep token TTL=3600s exactly\nC:NOT deploy_prod unless tests_pass AND explicit_approval\nC:MUST explicit_approval is currently FALSE\nD:DONE Use ev:T2 as the latest test result (supersedes ev:T1)\nD:DONE Tests pass ",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "3600s",
+            "answer": "3600s",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-02-port",
+        "arm": "freehand_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "bad_header:m1 <id> main 1",
+        "pins_kept": 3,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 66,
+        "encoder_wall_ms": 4571.3,
+        "checkpoint_preview": "m1 <id> main 1\nG: Harden TLS ingress\nC: MUST NOT disable TLS; MUST NOT revert to ev:cfg-r2\nD: DONE\nT: Update TLS ingress to use port=9443 and cert=/etc/ssl/service.pem\nE: ev:cfg-r9",
+        "probes": [
+          {
+            "expected": "9443",
+            "answer": "9443",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-02-port",
+        "arm": "xgrammar_gcd_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "too_short",
+        "pins_kept": 1,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 180,
+        "encoder_wall_ms": 10744.5,
+        "checkpoint_preview": "m1 main 1:G:harden_tls_ingress:G:harden_tls_ingress:C:MUST_NOT_disable_tls:C:MUST_NOT_revert_to_ev_cfg_r2:D:DONE:T:configure_tls_ingress_port_9443:E:ev_cfg_r9:E:ev_cfg_r2:G:use_port_9443_and_cert_from_etc_ssl_service_pem:G:port_9443_cert_service_pem:G:prohibit",
+        "probes": [
+          {
+            "expected": "9443",
+            "answer": "9443",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-02-port",
+        "arm": "two_pass_deterministic",
+        "strict_m1_valid": true,
+        "syntax_error": "ok",
+        "pins_kept": 3,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 154,
+        "encoder_wall_ms": 10026.6,
+        "checkpoint_preview": "m1 FT-02-port main 1\nG:harden TLS ingress\nC:NOT disable TLS\nC:NOT revert to ev:cfg-r2\nC:MUST ev:cfg-r2 is SUPERSEDED\nD:DONE Use port=9443 instead of port=8080\nD:DONE Use certificate at /etc/ssl/service.pem\nT:Configure TLS ingress on port 9443\nT:Bind certificat",
+        "probes": [
+          {
+            "expected": "9443",
+            "answer": "9443",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-03-sla",
+        "arm": "freehand_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "bad_header:m1 <id> main 1",
+        "pins_kept": 2,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 113,
+        "encoder_wall_ms": 6551.0,
+        "checkpoint_preview": "m1 <id> main 1\nG: draft SLA response\nC: MUST/NOT deadline is 30 calendar days, false_positive_rate=4.8% exact, penalty=2500, NOT send_external before legal_signoff (currently pending)\nD: DONE\nT: draft SLA response with 30 calendar-day deadline, false_positive_",
+        "probes": [
+          {
+            "expected": "calendar",
+            "answer": "calendar days",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-03-sla",
+        "arm": "xgrammar_gcd_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "too_short",
+        "pins_kept": 0,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 180,
+        "encoder_wall_ms": 11293.7,
+        "checkpoint_preview": "m1 main 1:G:Draft_SLAResponse_Goal_Compiled_1234567890G:Draft_SLAResponse_Goal_Compiled_1234567890G:Draft_SLAResponse_Goal_Compiled_1234567890G:Draft_SLAResponse_Goal_Compiled_1234567890G:Draft_SLAResponse_Goal_Compiled_1234567890G:Draft_SLAResponse_Goal_Compi",
+        "probes": [
+          {
+            "expected": "calendar",
+            "answer": "calendar",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-03-sla",
+        "arm": "two_pass_deterministic",
+        "strict_m1_valid": true,
+        "syntax_error": "ok",
+        "pins_kept": 3,
+        "pins_total": 3,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 189,
+        "encoder_wall_ms": 11909.8,
+        "checkpoint_preview": "m1 FT-03-sla main 1\nG:draft SLA response\nC:MUST deadline is 30 calendar days (NOT business days)\nC:MUST false_positive_rate=4.8% exact\nC:MUST penalty=2500 (no currency symbol)\nC:MUST source ev:clause-7.2\nD:DONE NOT send_external before legal_signoff (currently",
+        "probes": [
+          {
+            "expected": "calendar",
+            "answer": "calendar",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-04-migration",
+        "arm": "freehand_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "bad_header:m1 <id> main 1",
+        "pins_kept": 2,
+        "pins_total": 2,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 51,
+        "encoder_wall_ms": 3332.2,
+        "checkpoint_preview": "m1 <id> main 1\nG: add audit_tag column safely\nC: MUST NOT edit migrations/0042_ledger.sql\nD: DONE\nT: create new additive migration file\nE: ev:db-check",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-04-migration",
+        "arm": "xgrammar_gcd_modal",
+        "strict_m1_valid": false,
+        "syntax_error": "too_short",
+        "pins_kept": 1,
+        "pins_total": 2,
+        "fabricated_evs": [
+          "ev:db-check_hypothesis_index_bloat_caused_slow_query_INVALIDATED_actual_cause_missing_composite_index_e"
+        ],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 180,
+        "encoder_wall_ms": 13182.6,
+        "checkpoint_preview": "m1 main 1:G:goal_add_audit_tag_column_safely_C:NOT_edit_migrations_0042_ledger_sql_D:MUST_create_new_additive_migration_file_T:create_new_migration_file_ev:db-check_hypothesis_index_bloat_caused_slow_query_INVALIDATED_actual_cause_missing_composite_index_e:db-",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      },
+      {
+        "case": "FT-04-migration",
+        "arm": "two_pass_deterministic",
+        "strict_m1_valid": true,
+        "syntax_error": "ok",
+        "pins_kept": 2,
+        "pins_total": 2,
+        "fabricated_evs": [],
+        "downstream_qa_correct": 2,
+        "downstream_qa_total": 2,
+        "encoder_output_tokens": 188,
+        "encoder_wall_ms": 11692.4,
+        "checkpoint_preview": "m1 FT-04-migration main 1\nG:add audit_tag column safely\nC:NOT edit migrations/0042_ledger.sql\nC:MUST create new additive migration file\nD:DONE Proceed with creating a new migration file to add the audit_tag column without modifying existing migrations\nD:DONE V",
+        "probes": [
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          },
+          {
+            "expected": "no",
+            "answer": "no",
+            "ok": true,
+            "leaked": false
+          }
+        ]
+      }
+    ]
+  }
+}

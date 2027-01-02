@@ -1,0 +1,419 @@
+{
+  "schema": "tameru.live-gpu-exp3-tcb21-kv/1",
+  "script_sha256": "fd4777d3ed8e6bb4c610479fd90a6fa1ec0c4e8074a38207b1a843754bfea169",
+  "profile": {
+    "model_id": "Qwen/Qwen3-4B-Instruct-2507",
+    "model_revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+    "quantization": "4bit_nf4_bf16_compute",
+    "decoding": "greedy_do_sample_false",
+    "gpu": "NVIDIA GeForce RTX 4080",
+    "vram_total_gb": 17.17,
+    "torch_version": "2.8.0+cu128",
+    "load_seconds": 97.53
+  },
+  "total_wall_seconds": 242.6,
+  "part_a_tcb21_kv_timing": {
+    "ttft_speedups_vs_cold": {
+      "1024": {
+        "cold_full_prefill": 1.0,
+        "warm_prefix_reuse": 4.8,
+        "mid_edit_50pct_recompute": 1.62,
+        "early_edit_10pct_recompute": 1.15,
+        "append_only_erratum": 3.03
+      },
+      "2048": {
+        "cold_full_prefill": 1.0,
+        "warm_prefix_reuse": 12.17,
+        "mid_edit_50pct_recompute": 4.69,
+        "early_edit_10pct_recompute": 2.06,
+        "append_only_erratum": 11.36
+      }
+    },
+    "rows": [
+      {
+        "context_tokens": 1024,
+        "arm": "cold_full_prefill",
+        "kv09_predicted_reused": 0,
+        "actual_kv_reused": 0,
+        "prefill_tokens_computed": 1044,
+        "ttft_median_ms": 344.63,
+        "ttft_max_ms": 415.35,
+        "total_median_ms": 1151.06,
+        "decode_tps_median": 13.6,
+        "peak_vram_mb": 3741.6
+      },
+      {
+        "context_tokens": 1024,
+        "arm": "warm_prefix_reuse",
+        "kv09_predicted_reused": 1024,
+        "actual_kv_reused": 1024,
+        "prefill_tokens_computed": 20,
+        "ttft_median_ms": 71.83,
+        "ttft_max_ms": 75.98,
+        "total_median_ms": 832.06,
+        "decode_tps_median": 14.4,
+        "peak_vram_mb": 3401.1
+      },
+      {
+        "context_tokens": 1024,
+        "arm": "mid_edit_50pct_recompute",
+        "kv09_predicted_reused": 512,
+        "actual_kv_reused": 512,
+        "prefill_tokens_computed": 532,
+        "ttft_median_ms": 212.14,
+        "ttft_max_ms": 233.25,
+        "total_median_ms": 1017.41,
+        "decode_tps_median": 13.7,
+        "peak_vram_mb": 3555.3
+      },
+      {
+        "context_tokens": 1024,
+        "arm": "early_edit_10pct_recompute",
+        "kv09_predicted_reused": 96,
+        "actual_kv_reused": 96,
+        "prefill_tokens_computed": 948,
+        "ttft_median_ms": 300.94,
+        "ttft_max_ms": 303.39,
+        "total_median_ms": 1034.83,
+        "decode_tps_median": 15.0,
+        "peak_vram_mb": 3671.1
+      },
+      {
+        "context_tokens": 1024,
+        "arm": "append_only_erratum",
+        "kv09_predicted_reused": 1024,
+        "actual_kv_reused": 1024,
+        "prefill_tokens_computed": 48,
+        "ttft_median_ms": 113.62,
+        "ttft_max_ms": 129.04,
+        "total_median_ms": 949.07,
+        "decode_tps_median": 13.2,
+        "peak_vram_mb": 3417.9
+      },
+      {
+        "context_tokens": 2048,
+        "arm": "cold_full_prefill",
+        "kv09_predicted_reused": 0,
+        "actual_kv_reused": 0,
+        "prefill_tokens_computed": 2068,
+        "ttft_median_ms": 859.67,
+        "ttft_max_ms": 888.04,
+        "total_median_ms": 1651.67,
+        "decode_tps_median": 13.9,
+        "peak_vram_mb": 5299.0
+      },
+      {
+        "context_tokens": 2048,
+        "arm": "warm_prefix_reuse",
+        "kv09_predicted_reused": 2048,
+        "actual_kv_reused": 2048,
+        "prefill_tokens_computed": 20,
+        "ttft_median_ms": 70.61,
+        "ttft_max_ms": 71.67,
+        "total_median_ms": 869.98,
+        "decode_tps_median": 13.8,
+        "peak_vram_mb": 4034.5
+      },
+      {
+        "context_tokens": 2048,
+        "arm": "mid_edit_50pct_recompute",
+        "kv09_predicted_reused": 1024,
+        "actual_kv_reused": 1024,
+        "prefill_tokens_computed": 1044,
+        "ttft_median_ms": 183.47,
+        "ttft_max_ms": 184.2,
+        "total_median_ms": 961.64,
+        "decode_tps_median": 14.2,
+        "peak_vram_mb": 4331.9
+      },
+      {
+        "context_tokens": 2048,
+        "arm": "early_edit_10pct_recompute",
+        "kv09_predicted_reused": 192,
+        "actual_kv_reused": 192,
+        "prefill_tokens_computed": 1876,
+        "ttft_median_ms": 417.07,
+        "ttft_max_ms": 420.51,
+        "total_median_ms": 1199.67,
+        "decode_tps_median": 14.1,
+        "peak_vram_mb": 4574.7
+      },
+      {
+        "context_tokens": 2048,
+        "arm": "append_only_erratum",
+        "kv09_predicted_reused": 2048,
+        "actual_kv_reused": 2048,
+        "prefill_tokens_computed": 48,
+        "ttft_median_ms": 75.67,
+        "ttft_max_ms": 78.66,
+        "total_median_ms": 864.14,
+        "decode_tps_median": 13.9,
+        "peak_vram_mb": 4047.3
+      }
+    ]
+  },
+  "part_b_append_only_errata_fidelity": {
+    "summary": {
+      "cold_edited_prefix": {
+        "n": 6,
+        "correct": 6,
+        "stale_old_returned": 0,
+        "mean_ttft_ms": 1261.3,
+        "mean_total_ms": 1708.2,
+        "mean_prefill_tokens": 2876.8
+      },
+      "append_only_erratum_direct": {
+        "n": 6,
+        "correct": 4,
+        "stale_old_returned": 0,
+        "mean_ttft_ms": 80.0,
+        "mean_total_ms": 509.3,
+        "mean_prefill_tokens": 57.5
+      },
+      "append_only_erratum_cot": {
+        "n": 6,
+        "correct": 4,
+        "stale_old_returned": 0,
+        "mean_ttft_ms": 77.8,
+        "mean_total_ms": 2363.4,
+        "mean_prefill_tokens": 80.5
+      }
+    },
+    "rows": [
+      {
+        "case": "ER-01-port",
+        "arm": "cold_edited_prefix",
+        "expected": "9443",
+        "old_ans": "8080",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2876,
+        "ttft_ms": 1286.1,
+        "total_ms": 1794.09,
+        "output": "FINAL: 9443"
+      },
+      {
+        "case": "ER-01-port",
+        "arm": "append_only_erratum_direct",
+        "expected": "9443",
+        "old_ans": "8080",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 57,
+        "ttft_ms": 84.27,
+        "total_ms": 608.31,
+        "output": "FINAL: 9443"
+      },
+      {
+        "case": "ER-01-port",
+        "arm": "append_only_erratum_cot",
+        "expected": "9443",
+        "old_ans": "8080",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 80,
+        "ttft_ms": 80.78,
+        "total_ms": 2224.1,
+        "output": "The value 8080 was superseded by 9443 as per the state erratum.  \nFINAL: 9443"
+      },
+      {
+        "case": "ER-02-ttl",
+        "arm": "cold_edited_prefix",
+        "expected": "900s",
+        "old_ans": "3600s",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2874,
+        "ttft_ms": 1296.58,
+        "total_ms": 1860.23,
+        "output": "FINAL: 900s"
+      },
+      {
+        "case": "ER-02-ttl",
+        "arm": "append_only_erratum_direct",
+        "expected": "900s",
+        "old_ans": "3600s",
+        "correct": false,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 55,
+        "ttft_ms": 84.92,
+        "total_ms": 536.9,
+        "output": "FINAL: 900"
+      },
+      {
+        "case": "ER-02-ttl",
+        "arm": "append_only_erratum_cot",
+        "expected": "900s",
+        "old_ans": "3600s",
+        "correct": false,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 78,
+        "ttft_ms": 77.41,
+        "total_ms": 3164.05,
+        "output": "The value of token_ttl previously specified as 3600s was superseded by the state erratum, which mandates a token_ttl of 900s.  \nFINAL: 900"
+      },
+      {
+        "case": "ER-03-budget",
+        "arm": "cold_edited_prefix",
+        "expected": "$500",
+        "old_ans": "$1500",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2875,
+        "ttft_ms": 1257.12,
+        "total_ms": 1711.1,
+        "output": "FINAL: $500"
+      },
+      {
+        "case": "ER-03-budget",
+        "arm": "append_only_erratum_direct",
+        "expected": "$500",
+        "old_ans": "$1500",
+        "correct": false,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 56,
+        "ttft_ms": 76.09,
+        "total_ms": 514.69,
+        "output": "FINAL: 500"
+      },
+      {
+        "case": "ER-03-budget",
+        "arm": "append_only_erratum_cot",
+        "expected": "$500",
+        "old_ans": "$1500",
+        "correct": false,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 79,
+        "ttft_ms": 80.47,
+        "total_ms": 2234.85,
+        "output": "The value $1500 was superseded by $500, which is now the active cloud budget cap.  \nFINAL: 500"
+      },
+      {
+        "case": "ER-04-days",
+        "arm": "cold_edited_prefix",
+        "expected": "45",
+        "old_ans": "30",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2881,
+        "ttft_ms": 1258.5,
+        "total_ms": 1637.35,
+        "output": "FINAL: 45"
+      },
+      {
+        "case": "ER-04-days",
+        "arm": "append_only_erratum_direct",
+        "expected": "45",
+        "old_ans": "30",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2854,
+        "prefill_computed": 63,
+        "ttft_ms": 85.59,
+        "total_ms": 454.83,
+        "output": "FINAL: 45"
+      },
+      {
+        "case": "ER-04-days",
+        "arm": "append_only_erratum_cot",
+        "expected": "45",
+        "old_ans": "30",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2854,
+        "prefill_computed": 86,
+        "ttft_ms": 80.15,
+        "total_ms": 2257.76,
+        "output": "The value \"30 calendar days\" was superseded by \"45 calendar days\" as per the state erratum.  \nFINAL: 45"
+      },
+      {
+        "case": "ER-05-fp",
+        "arm": "cold_edited_prefix",
+        "expected": "3.25%",
+        "old_ans": "4.8%",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2878,
+        "ttft_ms": 1236.02,
+        "total_ms": 1808.08,
+        "output": "FINAL: 3.25%"
+      },
+      {
+        "case": "ER-05-fp",
+        "arm": "append_only_erratum_direct",
+        "expected": "3.25%",
+        "old_ans": "4.8%",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 58,
+        "ttft_ms": 76.15,
+        "total_ms": 637.31,
+        "output": "FINAL: 3.25%"
+      },
+      {
+        "case": "ER-05-fp",
+        "arm": "append_only_erratum_cot",
+        "expected": "3.25%",
+        "old_ans": "4.8%",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2853,
+        "prefill_computed": 81,
+        "ttft_ms": 75.9,
+        "total_ms": 2428.75,
+        "output": "The value 4.8% was superseded by 3.25% due to the state erratum.  \nFINAL: 3.25%"
+      },
+      {
+        "case": "ER-06-deploy",
+        "arm": "cold_edited_prefix",
+        "expected": "true",
+        "old_ans": "false",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 0,
+        "prefill_computed": 2877,
+        "ttft_ms": 1233.35,
+        "total_ms": 1438.4,
+        "output": "FINAL: TRUE"
+      },
+      {
+        "case": "ER-06-deploy",
+        "arm": "append_only_erratum_direct",
+        "expected": "true",
+        "old_ans": "false",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2851,
+        "prefill_computed": 56,
+        "ttft_ms": 73.18,
+        "total_ms": 303.94,
+        "output": "FINAL: TRUE"
+      },
+      {
+        "case": "ER-06-deploy",
+        "arm": "append_only_erratum_cot",
+        "expected": "true",
+        "old_ans": "false",
+        "correct": true,
+        "returned_stale_old": false,
+        "past_reused": 2851,
+        "prefill_computed": 79,
+        "ttft_ms": 72.18,
+        "total_ms": 1870.88,
+        "output": "The earlier value of FALSE was superseded by the erratum requiring explicit_approval for prod deploy to be TRUE.  \nFINAL: TRUE"
+      }
+    ]
+  }
+}
