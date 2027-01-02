@@ -185,7 +185,7 @@ def _run_cli(args) -> int:
     dc_path = Path(args.decision_cache) if args.decision_cache else None
     if dc_path is not None and dc_path.is_dir():
         print(
-            f"tameru-compress: error: cannot write decision cache "
+            f"tameru-compress: error: --decision-cache: cannot write decision cache "
             f"'{args.decision_cache}': path is a directory",
             file=_sys.stderr,
         )
