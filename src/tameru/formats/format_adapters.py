@@ -521,7 +521,11 @@ def _detect_truncated_format(value: str, sample: str) -> str:
         (first == "{" and _last_non_ws(value) == "}")
         or (first == "[" and _last_non_ws(value) == "]")
     ):
-        if _looks_ndjson(sample):
+        # Classify NDJSON from the full document, not the head+tail splice:
+        # the splice can put a comma-free complete final object beside
+        # partial lines and look like records even though ``value`` is one
+        # JSON array/object.
+        if _looks_ndjson(value):
             return "ndjson"
         if _json_loads(value) is not None:
             return "json"
@@ -2231,6 +2235,41 @@ _TOML_DOTTED_PART_RE = re.compile(
 )
 
 
+def _decode_toml_basic_key(raw: str) -> str | None:
+    """Decode TOML basic-string escapes in a quoted key; ``None`` if invalid."""
+    escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+    out: list[str] = []
+    index = 0
+    length = len(raw)
+    while index < length:
+        char = raw[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= length:
+            return None
+        escape = raw[index]
+        if escape in escapes:
+            out.append(escapes[escape])
+            index += 1
+            continue
+        if escape in ("u", "U"):
+            width = 4 if escape == "u" else 8
+            digits = raw[index + 1:index + 1 + width]
+            if len(digits) != width or any(c not in "0123456789abcdefABCDEF" for c in digits):
+                return None
+            codepoint = int(digits, 16)
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                return None
+            out.append(chr(codepoint))
+            index += 1 + width
+            continue
+        return None
+    return "".join(out)
+
+
 def _split_toml_key_path(raw: str) -> tuple[str, ...] | None:
     parts: list[str] = []
     pos = 0
@@ -2240,6 +2279,10 @@ def _split_toml_key_path(raw: str) -> tuple[str, ...] | None:
         if match is None:
             return None
         segment = match.group("dq")
+        if segment is not None:
+            segment = _decode_toml_basic_key(segment)
+            if segment is None:
+                return None
         if segment is None:
             segment = match.group("sq")
         if segment is None:
@@ -2281,8 +2324,10 @@ def _toml_triple_state(open_kind: str | None, line: str) -> str | None:
 
     ``'''`` toggles unconditionally (TOML literal strings do not escape);
     ``\"\"\"`` toggles only when not preceded by an odd run of backslashes.
-    Single-line quoted strings and ``#``/``;`` comments outside an open
-    multiline string are skipped so they never open a multiline literal.
+    Single-line quoted strings and comments outside an open multiline string
+    are skipped so they never open a multiline literal. TOML starts ``#``
+    comments anywhere outside strings; INI ``;`` comments only at line start
+    or after blank space.
     """
     index = 0
     length = len(line)
@@ -2301,7 +2346,7 @@ def _toml_triple_state(open_kind: str | None, line: str) -> str | None:
             open_kind = None
             continue
         char = line[index]
-        if char in "#;" and (index == 0 or line[index - 1] in " \t"):
+        if char == "#" or (char == ";" and (index == 0 or line[index - 1] in " \t")):
             return None
         if line.startswith('"""', index):
             open_kind = '"""'

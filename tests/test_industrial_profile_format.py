@@ -157,6 +157,28 @@ def test_large_ndjson_stays_ndjson_not_json():
     assert profile_input(text).format == "ndjson"
 
 
+def test_json_array_splice_with_comma_free_final_object_stays_json():
+    rows = [
+        json.dumps({"id": i, "payload": "x" * 90}, separators=(",", ":"))
+        for i in range(120)
+    ]
+    rows[60] = json.dumps({"id": 60, "payload": "splice-hit"}, separators=(",", ":"))
+    text = "[\n" + ",\n".join(rows) + "\n]"
+    limits = IndustrialLimits(max_profile_chars=64)
+    sample = text[:64] + text[-64:]
+    # The head+tail splice misclassifies as NDJSON, while the full valid
+    # JSON array does not.
+    assert format_adapters._looks_ndjson(sample)
+    assert not format_adapters._looks_ndjson(text)
+    profile = profile_input(text, limits)
+    assert profile.profile_truncated is True
+    assert profile.format == "json"
+    preprocessed = industrial_preprocess(text, "splice-hit", limits)
+    assert preprocessed.hard_fail_open is False
+    assert preprocessed.format_result is not None
+    assert preprocessed.format_result.format == "json"
+
+
 def test_large_malformed_json_and_xml_are_not_misclassified():
     bad_json = '{"items": [' + ",".join(f'{{"id": {i}, "v": "{"x" * 80}"}}' for i in range(400)) + " BROKEN}"
     assert len(bad_json) > 32_768

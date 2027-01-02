@@ -1766,7 +1766,32 @@ def preprocess_test_output(
         # selective identifiers in the same query.
         hits = matcher.selective_hits(candidates, len(dropped))
         if runner in ("npm_audit", "slowlog") and hits and len(hits) > 0.2 * len(dropped):
-            hits = []
+            # The per-selector cap can still union above 20% of lines. Clear
+            # that broad union only when it spans a large set of blocks or
+            # entries: small reports (e.g. two exact package hits) must keep
+            # their multi-term matches as the pre-block-expansion reducer did.
+            hit_set = set(hits)
+            if runner == "npm_audit":
+                matched_units = sum(
+                    1
+                    for start, end in _npm_audit_blocks(lines)
+                    if any(j in hit_set for j in range(start, end))
+                )
+            else:
+                starts = _slowlog_entry_starts(lines)
+                matched_units = sum(
+                    1
+                    for index, start in enumerate(starts)
+                    if any(
+                        j in hit_set
+                        for j in range(
+                            start,
+                            starts[index + 1] if index + 1 < len(starts) else len(lines),
+                        )
+                    )
+                )
+            if len(hits) > 8 and matched_units > 8:
+                hits = []
         if hits:
             requirement_hits = hits
             if runner == "npm_tree":

@@ -150,3 +150,28 @@ def test_slowlog_broad_query_does_not_expand_all_entries():
     assert out is not None
     assert "orders_special" not in out
     assert "id = 12;" not in out
+
+
+def test_small_slowlog_keeps_multi_term_exact_entry_matches():
+    entries = []
+    for index in range(5):
+        if index == 1:
+            sql = "SELECT * FROM alpha_special;"
+        elif index == 3:
+            sql = "SELECT * FROM beta_special;"
+        elif index == 4:
+            sql = "SELECT * FROM slow_max;"
+        else:
+            sql = f"SELECT * FROM users WHERE id = {index};"
+        qt = "41.207" if index == 4 else f"0.00{index + 1}"
+        rows_examined = "98123456" if index == 4 else str(10 + index)
+        entries.append(
+            f"# Query_time: {qt}  Lock_time: 0.000  Rows_sent: 1  Rows_examined: {rows_examined}\n"
+            f"{sql}"
+        )
+    text = "\n".join(entries) + "\n"
+    out = preprocess_test_output(text, "alpha_special beta_special")
+    assert out is not None
+    assert "SELECT * FROM alpha_special;" in out
+    assert "SELECT * FROM beta_special;" in out
+    assert "SELECT * FROM users WHERE id = 2;" not in out

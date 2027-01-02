@@ -707,6 +707,53 @@ host=archive-9
                 {"servers": [{"name": "beta-srv", "tls": {"cert": "beta.pem"}}]},
             )
 
+    def test_toml_hash_comment_without_leading_space_does_not_open_multiline_string(self):
+        source = (
+            '[docs]\n'
+            'note = 1#"""\n'
+            'marker = "docs-hit"\n\n'
+            '[database]\n'
+            'host = "prod-db-01"\n'
+        )
+        result = adapt_format(source, "docs-hit")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 2)
+        self.assertEqual(result.kept_records, 1)
+        self.assertIn("[docs]", result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(list(parsed.keys()), ["docs"])
+            self.assertEqual(parsed["docs"]["note"], 1)
+
+    def test_toml_escaped_quoted_subtable_key_stays_with_owner_array_element(self):
+        source = (
+            '[[servers]]\n'
+            'name = "alpha-srv"\n\n'
+            '["serve\\u0072s".tls]\n'
+            'cert = "alpha.pem"\n\n'
+            '[[servers]]\n'
+            'name = "beta-srv"\n\n'
+            '["serve\\u0072s".tls]\n'
+            'cert = "beta.pem"\n\n'
+            '[database]\n'
+            'host = "db-01"\n'
+        )
+        result = adapt_format(source, "beta.pem")
+        self.assertTrue(result.applied)
+        self.assertTrue(result.structurally_valid)
+        self.assertEqual(result.total_records, 3)
+        self.assertEqual(result.kept_records, 1)
+        self.assertNotIn("alpha-srv", result.text)
+        self.assertNotIn("[database]", result.text)
+        parsed = self._assert_valid_toml(result.text)
+        if parsed is not None:
+            self.assertEqual(
+                parsed,
+                {"servers": [{"name": "beta-srv", "tls": {"cert": "beta.pem"}}]},
+            )
+
     def test_toml_preamble_triple_quoted_string_does_not_fabricate_section(self):
         source = (
             'banner = """\n'

@@ -137,3 +137,34 @@ def test_npm_audit_broad_query_does_not_expand_all_low_blocks():
     assert "lodash  <4.17.21" not in out
     assert "pkg3" not in out
     assert "Severity: critical" in out
+
+
+def test_small_npm_audit_keeps_multi_term_exact_block_matches():
+    low = "".join(
+        (
+            f"{name}  <1.0.0\n"
+            "Severity: low\n"
+            f"Issue in dependency - https://github.com/advisories/GHSA-test-{index:04d}\n"
+            "fix available via `npm audit fix`\n"
+            f"node_modules/{name}\n"
+            "\n"
+        )
+        for index, name in enumerate(("lodash", "ordinarypkg", "minimist"))
+    )
+    text = (
+        "# npm audit report\n\n"
+        + low
+        + "criticalpkg  <1.2.6\n"
+        "Severity: critical\n"
+        "Command injection - https://github.com/advisories/GHSA-test-9999\n"
+        "fix available via `npm audit fix --force`\n"
+        "node_modules/criticalpkg\n"
+        "\n"
+        "3 vulnerabilities (3 low, 1 critical)\n"
+    )
+    out = preprocess_test_output(text, "lodash minimist")
+    assert out is not None
+    assert "lodash  <1.0.0" in out
+    assert "minimist  <1.0.0" in out
+    assert "ordinarypkg" not in out
+    assert "Severity: critical" in out
