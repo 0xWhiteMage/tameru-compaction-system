@@ -92,6 +92,7 @@ def _verified_text(
         if record.payload_digest
         else None
     )
+    text: str | None
     if qualified_key is not None and qualified_key in summaries:
         text = summaries[qualified_key]
     else:
