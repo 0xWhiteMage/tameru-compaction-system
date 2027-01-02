@@ -1489,7 +1489,7 @@ class ContextSession:
                 if msg.role == "tool" and rec_id is not None and rec_id in self._tool_results:
                     fit_parts.append(self._tool_results[rec_id])
                 else:
-                    msg_text = "\n".join(p.text for p in msg.parts)
+                    msg_text = "\n".join(p.text for p in msg.parts if p.text)
                     fit_parts.append(self._token_count(msg_text).value)
             fit_result = self._fitter.fit(
                 fit_parts, self._policy.budget_tokens,
