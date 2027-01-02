@@ -1533,7 +1533,7 @@ def test_durable_replay_preserves_tombstone() -> None:
     an older build) must not resurrect bytes on WAL replay."""
     from dataclasses import replace as dc_replace
 
-    from tameru.storage.memory import _blob_frame, _tombstone_frame
+    from tameru.storage.memory import _blob_frame
 
     store = SimulatedDurableStore()
     auth = _auth()

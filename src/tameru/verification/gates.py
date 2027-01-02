@@ -29,7 +29,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal
 
-from ..trust.trust_lines import contains_secret, has_secret_for_persistence
+from ..trust.trust_lines import has_secret_for_persistence
 from .kernel import NOT_APPLICABLE, GateResult
 
 if TYPE_CHECKING:

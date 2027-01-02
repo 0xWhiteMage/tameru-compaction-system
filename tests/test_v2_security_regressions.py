@@ -822,7 +822,7 @@ def test_lossy_compress_quarantines_untrusted_instruction_lines() -> None:
     from tameru.protocol.worker import WorkerV4
     from tameru.runtime.session import ContextSession, PolicySnapshot, TrustedIngestMeta
     from tameru.storage.memory import MemoryStore
-    from tameru.storage.port import STORAGE_RIGHTS, ScopeKey
+    from tameru.storage.port import STORAGE_RIGHTS
 
     store = MemoryStore()
     auth = AuthContext(
