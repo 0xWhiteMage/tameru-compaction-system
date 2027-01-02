@@ -8,6 +8,7 @@ compat layer's published names are re-exported unchanged; behavior is
 byte-identical.
 """
 from collections.abc import Callable
+import unicodedata
 
 from ..foundation.content_cache import _MEMO_MAX_CHARS, content_memo
 from ..foundation.version import ENGINE_VERSION
@@ -139,3 +140,28 @@ def redact_secrets_in(text: str) -> str:
         text = _SECRETS_EXTRA_RE.sub(REDACTED_MARKER, text)
         scan_open = _secret_scan(text)
     return _redact_screen_only_lines(text, scan_open=scan_open)
+
+
+def has_secret_for_persistence(text: str) -> bool:
+    """Strict credential predicate for persistence and disclosure boundaries.
+
+    Matches :func:`_secret_scan` plus NFKC-obfuscated credentials and
+    per-line credential-named ``.env`` assignments (``_env_key_is_sensitive``)
+    without tripping the broad value-entropy clause on ordinary identifiers.
+    """
+    if not text:
+        return False
+    value = text if isinstance(text, str) else str(text)
+    if _secret_scan(value):
+        return True
+    if not value.isascii():
+        probe = unicodedata.normalize("NFKC", value)
+        if _secret_scan(probe):
+            return True
+        if any(_secret_line_hit(line) for line in value.splitlines()):
+            return True
+    else:
+        probe = value
+    if "=" in probe:
+        return any(_env_key_is_sensitive(line) for line in probe.splitlines())
+    return False

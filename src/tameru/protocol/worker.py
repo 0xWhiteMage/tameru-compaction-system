@@ -456,6 +456,8 @@ class WorkerV4:
                 lossy_compress=params["lossy_compress"],
                 original_input=params["original_input"],
                 query=params["query"],
+                source_authority=(
+                    self._trusted_meta.source_authority.name.lower()),
                 projection_fits=(None if replay_step
                                  else _projection_transient_fits),
             )
@@ -612,8 +614,11 @@ class WorkerV4:
             ref_id = self._resolve_handle(handle)
         else:
             ref_id = params["ref_id"]
+            if ref_id not in self._session._session_owned_refs():
+                return _error(req_id, "unauthorised")
         result = self._session.restore(
-            ref_id, params["start"], params["end"], auth_context=auth
+            ref_id, params["start"], params["end"],
+            auth_context=auth, allow_dead=False,
         )
         if isinstance(result, Rejected):
             return _error(req_id, result.reason)
