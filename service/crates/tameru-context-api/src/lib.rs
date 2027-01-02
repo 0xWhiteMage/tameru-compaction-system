@@ -963,6 +963,8 @@ fn persist_session_op(
             is_fork: false,
             fork_parent_branch: None,
             merged_branches: Vec::new(),
+            dead_refs: Vec::new(),
+            live_refs: Vec::new(),
         };
         match st.store.commit(&auth, &req) {
             Ok(c) => {
@@ -1177,6 +1179,8 @@ fn load_or_create_signing_key(store: &Arc<SqliteStore>) -> [u8; 32] {
         is_fork: false,
         fork_parent_branch: None,
         merged_branches: Vec::new(),
+        dead_refs: Vec::new(),
+        live_refs: Vec::new(),
     };
     match store.commit(&auth, &req) {
         Ok(_) => key,

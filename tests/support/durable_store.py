@@ -20,6 +20,7 @@ from typing import Any, Literal
 from tameru.model.records import Checkpoint
 from tameru.storage.memory import (
     MemoryStore,
+    _apply_ref_epochs,
     _BlobRec,
     _CommitRec,
     _DedupRec,
@@ -297,3 +298,8 @@ class SimulatedDurableStore(MemoryStore):
         scope.dedup[dk] = _DedupRec(
             committed=committed, fingerprint=d.get("fingerprint"),
             created_at=d["created_at"], journal_seq=d["journal_seq"])
+        # Commit-carried tombstone epochs replay at the commit's own
+        # revision — absent keys mean a pre-tombstone frame.
+        _apply_ref_epochs(
+            scope, c["revision"],
+            doc.get("dead_refs") or (), doc.get("live_refs") or ())

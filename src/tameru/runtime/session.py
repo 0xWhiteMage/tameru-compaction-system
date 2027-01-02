@@ -1056,10 +1056,41 @@ class ContextSession:
                 committed=True, acted=False,
                 revision=self._state.revision, receipt=receipt,
                 projection=projection, unsealed=self._unsealed)
+        # Scope tombstone deltas ride the commit itself: an adapter with
+        # ``atomic_dead_refs`` records them at the commit's revision, so
+        # a sibling session can never observe this state change without
+        # its tombstones — a failed commit publishes nothing. The dead
+        # set is evaluated against the prospective state and the recall
+        # view the commit produces; adapters without atomic support
+        # ignore the fields and the post-commit publication below keeps
+        # its previous behaviour.
+        prospective_recall = dict(self._recall_refs)
+        prospective_recall.setdefault(blob.ref_id, blob.digest)
+        prospective_dead = self._dead_payload_refs(
+            next_state, prospective_recall)
+        newly_dead = prospective_dead - self._published_dead_set
+        reauthorized: frozenset[str] = frozenset()
+        if (
+            authority in (Authority.USER, Authority.USER_PIN)
+            and event.op not in ("retract", "invalidate", "supersede")
+        ):
+            if retain_payload and prior is not None and prior.payload_digest:
+                reauthorized = frozenset(
+                    ref_id for ref_id, digest in prospective_recall.items()
+                    if digest == prior.payload_digest
+                )
+            else:
+                reauthorized = frozenset({blob.ref_id})
+        atomic_dead_refs = bool(
+            getattr(self._storage, "atomic_dead_refs", False))
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"ingest:{event.event_id}",
             referenced_blobs=(blob.ref_id,), correlation_id=cid,
-            input_digest=input_digest)
+            input_digest=input_digest,
+            dead_refs=frozenset(newly_dead),
+            live_refs=frozenset(
+                ref_id for ref_id in reauthorized
+                if ref_id not in newly_dead))
         if isinstance(committed, Rejected):
             return self._reject_decision(
                 auth, correlation_id=cid, input_digest=input_digest,
@@ -1105,19 +1136,19 @@ class ContextSession:
         # a USER/USER_PIN re-authorization clears a quarantined import pin
         if trusted_meta.source_authority in (Authority.USER, Authority.USER_PIN):
             self._quarantined_imported_pins.discard(target_id)
-        reauthorized: frozenset[str] = frozenset()
-        if (
-            authority in (Authority.USER, Authority.USER_PIN)
-            and event.op not in ("retract", "invalidate", "supersede")
-        ):
-            if retain_payload and prior is not None and prior.payload_digest:
-                reauthorized = frozenset(
-                    ref_id for ref_id, digest in self._recall_refs.items()
-                    if digest == prior.payload_digest
-                )
-            else:
-                reauthorized = frozenset({blob.ref_id})
-        published = self._publish_dead_payload_refs(auth, live_refs=reauthorized)
+        if atomic_dead_refs:
+            # The commit carried this event's tombstone deltas: every
+            # currently dead ref is published at the commit's revision,
+            # and covered refs leave the pending retry set — remaining
+            # pending entries belong to older commits and still retry.
+            self._published_dead_set = prospective_dead
+            for ref_id in newly_dead | reauthorized:
+                self._pending_dead_refs.pop(ref_id, None)
+                self._pending_live_refs.pop(ref_id, None)
+            published = self._publish_dead_payload_refs(auth)
+        else:
+            published = self._publish_dead_payload_refs(
+                auth, live_refs=reauthorized)
         extra_codes = (
             () if published else ("tombstone_publish_failed",)
         )
@@ -1178,6 +1209,8 @@ class ContextSession:
         correlation_id: str,
         input_digest: str,
         parent: tuple[str | None, str | None, int] | None = None,
+        dead_refs: frozenset[str] = frozenset(),
+        live_refs: frozenset[str] = frozenset(),
     ) -> Committed | Rejected:
         """Lease → checkpoint → CAS commit. Pure w.r.t. session state — the
         caller advances ``self._state`` only on ``Committed``.
@@ -1186,7 +1219,11 @@ class ContextSession:
         ``(checkpoint_id, state_digest, revision)`` — a pristine receiver
         completing a hand-off onto a head it does not own yet, proven
         through ``heads`` + ``journal``. Session fields are never mutated
-        from it."""
+        from it.
+
+        ``dead_refs``/``live_refs`` carry this commit's scope tombstone
+        deltas; adapters with ``atomic_dead_refs`` record them at the
+        commit's revision inside the commit itself."""
         lease = self._store_call("acquire_lease", auth, self._scope)
         if isinstance(lease, Rejected):
             return lease
@@ -1219,7 +1256,8 @@ class ContextSession:
             parent_digest=parent_state_digest,
             checkpoint=checkpoint, payload_digest=payload_digest,
             lease_epoch=lease.epoch, policy_epoch=self._retention_epoch,
-            referenced_blobs=referenced_blobs)
+            referenced_blobs=referenced_blobs,
+            dead_refs=dead_refs, live_refs=live_refs)
         committed: Committed | Rejected = self._store_call(
             "commit", auth, req)
         if isinstance(committed, Rejected) \
@@ -1698,7 +1736,11 @@ class ContextSession:
             source_authority="observation"))
         return data, labelled
 
-    def _dead_payload_refs(self) -> frozenset[str]:
+    def _dead_payload_refs(
+        self,
+        state: IntentState | None = None,
+        recall_refs: dict[str, str] | None = None,
+    ) -> frozenset[str]:
         """Blob refs whose content is dead: payloads tied by digest to a
         replaced instruction — a closed version of a note-authority
         record — or to any version of a record whose current version is
@@ -1706,12 +1748,18 @@ class ContextSession:
         Restoring or recalling these would resurrect retracted or
         replaced instructions; closed versions of sub-user records are
         evidence, not instructions, and stay recoverable while their
-        record lives."""
+        record lives. ``state``/``recall_refs`` default to the session's
+        committed values; callers evaluating a not-yet-committed state
+        pass the prospective pair."""
+        if state is None:
+            state = self._state
+        if recall_refs is None:
+            recall_refs = self._recall_refs
         live_digests: set[str] = set()
         dead_digests: set[str] = set()
         current_status = {
-            r.record_id: r.status for r in self._state.records if r.current}
-        for r in self._state.records:
+            r.record_id: r.status for r in state.records if r.current}
+        for r in state.records:
             digest = r.payload_digest
             if not digest:
                 continue
@@ -1725,12 +1773,11 @@ class ContextSession:
                 dead_digests.add(digest)
         tied_dead = dead_digests - live_digests
         out = {
-            ref_id for ref_id, digest in (
-                self._recall_refs).items()
+            ref_id for ref_id, digest in recall_refs.items()
             if digest in tied_dead
         }
         citing: dict[str, list[bool]] = {}
-        for r in self._state.records:
+        for r in state.records:
             if not r.current:
                 continue
             is_dead = r.status in _DEAD_STATUSES
@@ -2321,11 +2368,30 @@ class ContextSession:
                             str(manifest.get("checkpoint")),
                             str(manifest.get("state_digest")), orig_rev)
 
+        # Same atomic tombstone contract as ingest: payloads an import
+        # brings in already dead must be scope-visible the moment the
+        # commit lands, so the deltas ride ``StoreCommitRequest`` rather
+        # than a post-commit ``record_dead_refs`` a sibling could race.
+        # ``refs_by_digest`` is built once here and reused by the recall
+        # registration below.
+        refs_by_digest: dict[str, list[str]] = {}
+        for ref_id, digest in payload_refs.items():
+            refs_by_digest.setdefault(digest, []).append(ref_id)
+        prospective_recall = dict(self._recall_refs)
+        for rec in imported:
+            for ref_id in refs_by_digest.get(rec.payload_digest, ()):
+                prospective_recall.setdefault(ref_id, rec.payload_digest)
+        prospective_dead = self._dead_payload_refs(
+            next_state, prospective_recall)
+        import_dead = prospective_dead - self._published_dead_set
+        atomic_dead_refs = bool(
+            getattr(self._storage, "atomic_dead_refs", False))
         committed = self._commit_state(
             auth, next_state, idempotency_key=f"import:{manifest_id}",
             referenced_blobs=tuple(resolved_refs),
             correlation_id=f"import:{manifest_id[:96]}",
-            input_digest=sha256_text(manifest_id), parent=cas_parent)
+            input_digest=sha256_text(manifest_id), parent=cas_parent,
+            dead_refs=frozenset(import_dead))
         if isinstance(committed, Rejected):
             return fail(committed.reason, manifest_id)
 
@@ -2344,12 +2410,14 @@ class ContextSession:
         # closed bundle versions claim never qualify. ``_blob_refs``
         # stays untouched: these refs are observation text, never
         # citable evidence.
-        refs_by_digest: dict[str, list[str]] = {}
-        for ref_id, digest in payload_refs.items():
-            refs_by_digest.setdefault(digest, []).append(ref_id)
         for rec in imported:
             for ref_id in refs_by_digest.get(rec.payload_digest, ()):
                 self._recall_refs.setdefault(ref_id, rec.payload_digest)
+        if atomic_dead_refs:
+            self._published_dead_set = prospective_dead
+            for ref_id in import_dead:
+                self._pending_dead_refs.pop(ref_id, None)
+                self._pending_live_refs.pop(ref_id, None)
         self._publish_dead_payload_refs(auth)
         for rec in imported:
             # bind verified payload bytes where the bundle carried them:
