@@ -121,8 +121,8 @@ DIAGNOSTIC_CODE_LINE_RE = re.compile(
 
 
 _DIAGNOSTIC_LOCALE_RE = re.compile(
-    r"(?:エラー|错误|錯誤|异常|異常|오류|에러|致命的)"
-    r"|\b(?:FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD)\b"
+    r"(?:エラー|错误|錯誤|异常|異常|오류|에러|致命的|خطأ|استثناء|त्रुटि|विफल)"
+    r"|\b(?:FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD|HATA|ERRO|FALLO)\b"
 )
 
 
@@ -132,7 +132,8 @@ DIAGNOSTIC_LINE_RE = re.compile(DIAGNOSTIC_CODE_LINE_RE.pattern + "|" + _DIAGNOS
 _DIAGNOSTIC_HINT_RE = re.compile(
     r"error|warning|e:|w:|panicked|Fatal|Parse|Error|Exception|SIG|Segmentation|Failure/|FAILED|make|command not found|Permission denied|ERR!|npm error|\*\* \(|Failed|BackOff|ErrImage|OOMKilled|CreateContainer|Unhealthy|Evicted|FAIL|●|E: "
     r"|Failed asserting|but was|xpected:|got:|ctual:|Received:|at |#|:in "
-    r"|エラー|错误|錯誤|异常|異常|오류|에러|致命的|FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD"
+    r"|エラー|错误|錯誤|异常|異常|오류|에러|致命的|خطأ|استثناء|त्रुटि|विफल"
+    r"|FEHLER|ERREUR|ОШИБКА|ERRORE|FOUT|BŁĄD|HATA|ERRO|FALLO"
 )
 
 
