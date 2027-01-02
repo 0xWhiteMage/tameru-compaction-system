@@ -1741,6 +1741,63 @@ def test_restore_scope_guard_matches_surviving_code_frames():
     assert _restore_scope_represented(ln, scope_cls, ["    pass"]) is False
 
 
+def test_fact_floor_declines_restore_when_sequence_bullet_ancestor_absent():
+    from tameru.compress_context import compress_context
+
+    filler = [f"ordinary filler note {i}" for i in range(40)]
+    body = [
+        "server_configuration:",
+        "  - staging:",
+        "      batch_color = purple991",
+        "  - production:",
+        "      batch_color = green550",
+    ]
+    text = "\n".join(filler[:20] + body + filler[20:])
+    result = compress_context(text, "purple991", ccr=False, citations=False)
+    assert "batch_color = purple991" in result.compressed_text
+    assert "batch_color = green550" not in result.compressed_text
+
+    control = compress_context(text, "production", ccr=False, citations=False)
+    assert "batch_color = green550" in control.compressed_text
+    assert "batch_color = purple991" not in control.compressed_text
+
+    inline_doc = "\n".join([
+        "server_configuration:",
+        "  - env: staging",
+        "    batch_color = purple991",
+        "  - env: production",
+        "    batch_color = green550",
+    ])
+    compressed = "server_configuration:\n  - env: staging\n    batch_color = purple991"
+    facts = [(4, "batch_color", "green550", "    batch_color = green550")]
+    out = cc._apply_fact_floor(
+        compressed=compressed, facts=facts, query="", budget_chars=None,
+        original_text=inline_doc,
+    )
+    assert out == compressed
+
+
+def test_fact_floor_declines_restore_when_shared_leaf_outer_ancestor_absent():
+    from tameru.compress_context import compress_context
+
+    filler = [f"ordinary filler note {i}" for i in range(40)]
+    body = [
+        "cluster_a:",
+        "  env:",
+        "    - batch_color = purple991",
+        "cluster_b:",
+        "  env:",
+        "    - batch_color = green550",
+    ]
+    text = "\n".join(filler[:20] + body + filler[20:])
+    result = compress_context(text, "purple991", ccr=False, citations=False)
+    assert "batch_color = purple991" in result.compressed_text
+    assert "batch_color = green550" not in result.compressed_text
+
+    control = compress_context(text, "cluster_b", ccr=False, citations=False)
+    assert "batch_color = green550" in control.compressed_text
+
+
 
 
 def test_unscoped_failure_context_restores_before_failure_and_stays_stable():
