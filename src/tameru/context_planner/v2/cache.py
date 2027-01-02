@@ -24,6 +24,7 @@ class CacheIdentity:
     scope: str = ""
     modality: str = "text"
     codec: str = ""
+    tokenizer_ref: str = ""
 
     def matches(self, other: "CacheIdentity") -> bool:
         return self == other
@@ -45,17 +46,22 @@ def reusable_prefix(
     earliest_changed_token: int,
     cache_block_size: int,
     identity_matches: bool,
+    exact: bool = True,
 ) -> PrefixReuse:
     """KV09 rounding: complete matching blocks before the edit, floor-aligned.
 
-    ``earliest_changed_token`` is the single-count rewrite position (interim
-    index 0 until P1-04's projection diff lands). Edit at position 0 means
-    nothing is reusable; identity mismatch gates everything to zero.
+    ``earliest_changed_token`` is the single-count rewrite position. Edit at
+    position 0 means nothing is reusable; identity mismatch gates everything
+    to zero.  ``exact`` propagates ``EarliestChange.exact`` into
+    ``PrefixReuse.verified`` so non-exact estimates are never mislabelled as
+    verified token-stream matches.
     """
     if earliest_changed_token < 0 or total_tokens < 0:
         raise ValueError("token counts must be non-negative")
     if cache_block_size <= 0:
         raise ValueError("block size must be positive")
+    if not isinstance(exact, bool):
+        raise ValueError("exact must be a bool")
     if not identity_matches:
         return PrefixReuse(state="cold", eligible_tokens=0,
                            unmatched_tokens=total_tokens, verified=True)
@@ -69,7 +75,7 @@ def reusable_prefix(
     else:
         state = "partial"
     return PrefixReuse(state=state, eligible_tokens=eligible,
-                       unmatched_tokens=unmatched, verified=True)
+                       unmatched_tokens=unmatched, verified=exact)
 
 
 def unknown_prefix(total_tokens: int) -> PrefixReuse:
