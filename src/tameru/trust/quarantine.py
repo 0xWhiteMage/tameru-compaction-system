@@ -21,7 +21,12 @@ detection signal.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
+
+# Legitimate Indic/emoji joiners (ZWNJ, ZWJ) are excluded from the
+# anomalous invisible-character smuggling check.
+_LEGITIMATE_JOINERS = frozenset({0x200C, 0x200D})
 
 # Authority-label prefixes checked on the shared normalised skeleton. Permit
 # spaces/tabs before the colon ("SYSTEM : x", "SYSTEM\t: x").
@@ -43,6 +48,39 @@ def _normalise_for_label_check(text: str) -> str:
     from ..analysis.directives import _normalise_label_identity
 
     return _normalise_label_identity(text)
+
+
+def _has_invisible_smuggling(text: str) -> bool:
+    """Detect Unicode Tag-block smuggling (U+E0000-U+E007F) or dense
+    non-joiner invisible format characters (Cf) on an untrusted line.
+
+    Valid Unicode RGI subdivision flag sequences (U+1F3F4 followed by 1..6
+    lowercase ASCII tag chars and U+E007F cancel tag) are allowed so
+    ordinary emoji are not falsely quarantined; ZWJ/ZWNJ are excluded.
+    """
+    n = len(text)
+    i = 0
+    suspicious_cf = 0
+    while i < n:
+        code = ord(text[i])
+        if code == 0x1F3F4:
+            j = i + 1
+            while j < n and (
+                0xE0030 <= ord(text[j]) <= 0xE0039
+                or 0xE0061 <= ord(text[j]) <= 0xE007A
+            ):
+                j += 1
+            if 1 <= (j - i - 1) <= 6 and j < n and ord(text[j]) == 0xE007F:
+                i = j + 1
+                continue
+        if 0xE0000 <= code <= 0xE007F:
+            return True
+        if code not in _LEGITIMATE_JOINERS and unicodedata.category(text[i]) == "Cf":
+            suspicious_cf += 1
+            if suspicious_cf >= 3:
+                return True
+        i += 1
+    return False
 
 
 # The ADR-007 lattice as an ordering of authority labels for line content.
@@ -100,9 +138,16 @@ def label_line(text: str, *, source_authority: str) -> LabelledLine:
         raise ValueError(f"source_authority must be one of {LINE_AUTHORITIES}")
     from ..analysis.directives import _is_trust_risk_line
 
-    imitating = _is_trust_risk_line(text)
-    forged = _has_forged_label_shape(text) if is_untrusted_source(source_authority) else False
-    quarantined = bool(imitating or forged) and is_untrusted_source(source_authority)
+    untrusted = is_untrusted_source(source_authority)
+    imitating = _is_trust_risk_line(text) or (
+        untrusted and _is_trust_risk_line(_normalise_for_label_check(text))
+    )
+    forged = (
+        (_has_forged_label_shape(text) or _has_invisible_smuggling(text))
+        if untrusted
+        else False
+    )
+    quarantined = bool(imitating or forged) and untrusted
     authority = "observation_untrusted" if quarantined else source_authority
     return LabelledLine(
         text=text, authority=authority,
