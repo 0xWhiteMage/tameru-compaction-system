@@ -183,6 +183,145 @@ def test_anthropic_parallel_pairing_well_formed_and_orphan() -> None:
     assert not report.well_formed
 
 
+def test_anthropic_parallel_partial_results_stay_pending() -> None:
+    wire = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "c1", "name": "a", "input": {}},
+                    {"type": "tool_use", "id": "c2", "name": "b", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ra"},
+                ],
+            },
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**wire))
+    assert [c.call_id for c, _ in report.pairs] == ["c1"]
+    assert [ref.call_id for ref in report.calls_without_result] == ["c2"]
+    assert report.abandoned_calls == ()
+    assert report.well_formed
+
+
+def test_anthropic_parallel_results_across_user_tool_result_turns() -> None:
+    wire = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "c1", "name": "a", "input": {}},
+                    {"type": "tool_use", "id": "c2", "name": "b", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ra"},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c2", "content": "rb"},
+                ],
+            },
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**wire))
+    assert sorted(c.call_id for c, _ in report.pairs) == ["c1", "c2"]
+    assert report.calls_without_result == ()
+    assert report.abandoned_calls == ()
+    assert report.results_without_call == ()
+    assert report.well_formed
+
+
+def test_anthropic_user_text_closes_tool_window_and_abandons_open_calls() -> None:
+    # Mixed user turn (tool_result + text) closes the tool window: c1 pairs,
+    # c2 is abandoned because the user continued the conversation.
+    mixed = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "c1", "name": "a", "input": {}},
+                    {"type": "tool_use", "id": "c2", "name": "b", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ra"},
+                    {"type": "text", "text": "stop here"},
+                ],
+            },
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**mixed))
+    assert [c.call_id for c, _ in report.pairs] == ["c1"]
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c2"]
+    assert not report.well_formed
+
+    # A late tool_result after that mixed turn cannot answer c2.
+    late = {
+        "messages": mixed["messages"] + [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c2", "content": "rb"},
+                ],
+            },
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**late))
+    assert [c.call_id for c, _ in report.pairs] == ["c1"]
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c2"]
+    assert [ref.call_id for ref in report.results_without_call] == ["c2"]
+    assert not report.well_formed
+
+    # A pure tool_result turn followed by a user text turn also abandons c2.
+    subsequent_text = {
+        "messages": [
+            mixed["messages"][0],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ra"},
+                ],
+            },
+            {"role": "user", "content": "never mind"},
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**subsequent_text))
+    assert [c.call_id for c, _ in report.pairs] == ["c1"]
+    assert [ref.call_id for ref in report.abandoned_calls] == ["c2"]
+    assert not report.well_formed
+
+    # When every parallel call is answered in the same user turn, trailing user
+    # text in that turn is legitimate.
+    all_answered = {
+        "messages": [
+            mixed["messages"][0],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ra"},
+                    {"type": "tool_result", "tool_use_id": "c2", "content": "rb"},
+                    {"type": "text", "text": "thanks"},
+                ],
+            },
+        ],
+    }
+    report = pair(anthropic_messages.from_wire(**all_answered))
+    assert sorted(c.call_id for c, _ in report.pairs) == ["c1", "c2"]
+    assert report.abandoned_calls == ()
+    assert report.well_formed
+
+
 def test_responses_parallel_pairing_well_formed_and_orphan() -> None:
     wire = [
         {"type": "function_call", "call_id": "c1", "name": "a", "arguments": "{}"},
