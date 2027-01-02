@@ -33,6 +33,87 @@ def test_rspec():
     assert "renders" not in out
 
 
+def test_rspec_preserves_load_error_outside_examples():
+    from tameru.compress_context import compress_context
+
+    text = (
+        "An error occurred while loading ./spec/models/order_spec.rb.\n"
+        'Failure/Error: require "missing_gem"\n\n'
+        "LoadError:\n"
+        "  cannot load such file -- missing_gem\n"
+        "  # ./spec/models/order_spec.rb:1:in `require'\n"
+        "  # ./spec/models/order_spec.rb:1:in `<top (required)>'\n\n"
+        "Finished in 0.00004 seconds (files took 0.12 seconds to load)\n"
+        "0 examples, 0 failures, 1 error occurred outside of examples"
+    )
+    assert detect_test_runner(text) == "rspec"
+    assert preprocess_test_output(text) is None
+    result = compress_context(text, ["why did rspec fail"], ccr=False, citations=False)
+    for expected in (
+        "An error occurred while loading ./spec/models/order_spec.rb.",
+        'Failure/Error: require "missing_gem"',
+        "LoadError:",
+        "cannot load such file -- missing_gem",
+        "./spec/models/order_spec.rb:1:in `require'",
+        "./spec/models/order_spec.rb:1:in `<top (required)>'",
+    ):
+        assert expected in result.compressed_text
+    assert "passing test" not in result.compressed_text
+
+
+def test_rspec_preserves_syntax_name_and_hook_errors_outside_examples():
+    text = (
+        "An error occurred while loading ./spec/models/syntax_spec.rb.\n"
+        "Failure/Error: __send__(method, file)\n\n"
+        "SyntaxError:\n"
+        "  /app/spec/models/syntax_spec.rb:12: syntax error, unexpected end-of-input\n"
+        "# ./spec/models/syntax_spec.rb:12\n\n"
+        "An error occurred while loading ./spec/models/name_spec.rb.\n"
+        "Failure/Error: include MissingHelper\n\n"
+        "NameError:\n"
+        "  uninitialized constant MissingHelper\n\n"
+        "    include MissingHelper\n"
+        "            ^^^^^^^^^^^^^\n"
+        "  Did you mean?  MissingHelpers\n"
+        "  # ./spec/models/name_spec.rb:4:in `<class:NameSpec>'\n"
+        "  # ./spec/models/name_spec.rb:2:in `<top (required)>'\n\n"
+        "An error occurred in a `before(:suite)` hook.\n"
+        'Failure/Error: ActiveRecord::Base.connection.execute("SELECT 1")\n\n'
+        "ActiveRecord::ConnectionNotEstablished:\n"
+        "  connection to server failed: Connection refused\n"
+        "# ./spec/rails_helper.rb:20:in `block (2 levels) in <top (required)>'\n\n"
+        "Finished in 0.01 seconds (files took 0.15 seconds to load)\n"
+        "0 examples, 0 failures, 3 errors occurred outside of examples"
+    )
+    assert detect_test_runner(text) == "rspec"
+    assert preprocess_test_output(text) is None
+
+
+def test_rspec_load_error_followed_by_passing_tests_still_omits_passes():
+    passing_docs = "\n".join(f"  renders item {i}" for i in range(10))
+    text = (
+        "An error occurred while loading ./spec/broken_spec.rb.\n"
+        'Failure/Error: require "missing_gem"\n\n'
+        "LoadError:\n"
+        "  cannot load such file -- missing_gem\n"
+        "# ./spec/broken_spec.rb:1:in `require'\n"
+        "# ./spec/broken_spec.rb:1:in `<top (required)>'\n\n"
+        "Widget\n"
+        f"{passing_docs}\n"
+        "....................\n\n"
+        "Finished in 0.25 seconds\n"
+        "30 examples, 0 failures, 1 error occurred outside of examples"
+    )
+    assert detect_test_runner(text) == "rspec"
+    out = preprocess_test_output(text)
+    assert out is not None
+    assert "cannot load such file -- missing_gem" in out
+    assert "./spec/broken_spec.rb:1:in `require'" in out
+    assert "renders item 0" not in out
+    assert "...................." not in out
+    assert "30 passing tests omitted" in out
+
+
 def test_phpunit():
     text = (
         "PHPUnit 11.0.0 by Sebastian Bergmann and contributors.\n\n"

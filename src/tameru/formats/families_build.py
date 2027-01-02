@@ -464,22 +464,28 @@ def _detect_npm_audit(text: str) -> bool:
         return False
     return sum(1 for line in text.splitlines() if _NPM_AUDIT_SEVERITY_RE.match(line.strip())) >= 3
 
-def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
-    keep = [True] * len(lines)
-    first_header_seen = False
+def _npm_audit_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    blocks: list[tuple[int, int]] = []
     i = 0
     n = len(lines)
-
     while i < n:
         if lines[i].strip() == "":
             i += 1
             continue
-
         start = i
         while i < n and lines[i].strip() != "":
             i += 1
-        end = i - 1
-        block = lines[start : end + 1]
+        blocks.append((start, i))
+    return blocks
+
+
+def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    keep = [True] * len(lines)
+    first_header_seen = False
+    n = len(lines)
+
+    for start, end in _npm_audit_blocks(lines):
+        block = lines[start:end]
 
         severities = [
             match.group(1).lower()
@@ -489,10 +495,10 @@ def _classify_npm_audit(lines: list[str]) -> tuple[list[bool], list[int], list[i
         is_low_block = severities == ["low"]
 
         if is_low_block:
-            for idx in range(start, end + 1):
+            for idx in range(start, end):
                 keep[idx] = False
-            if end + 1 < n and lines[end + 1].strip() == "":
-                keep[end + 1] = False
+            if end < n and lines[end].strip() == "":
+                keep[end] = False
 
         for idx, line in enumerate(block, start=start):
             if line.strip() == "# npm audit report":

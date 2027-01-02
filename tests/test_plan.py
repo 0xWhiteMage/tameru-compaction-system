@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import tameru.plan as plan_mod
+from tameru.compress_context import estimate_tokens
 from tameru.decide import EVPolicy, Policy
 from tameru.plan import (
     ACTIONS, EVENTS, CacheState, Candidate, PlanInput, PlanItem, plan,
@@ -227,6 +228,106 @@ def test_plan_totals():
     assert p.predicted_V > 0 and p.predicted_L < 0
 
 
+def test_prune_totals_exclude_declined_candidates():
+    # Declined extract candidates fall back to stub (the forced alternative itself, marginal V=L=0).
+    too_long = item(0, fact_lines=2, candidate=replace(GOOD, compressed_chars=5000))
+    neg_ev = item(1, fact_lines=0, candidate=replace(GOOD, tokens_saved=100))
+    accepted = item(2, fact_lines=2)
+
+    all_declined = plan(inp([too_long, neg_ev]))
+    acts = by_id(all_declined)
+    assert acts["i0"].action == "stub" and acts["i0"].reason == "longer_than_stock_cut"
+    assert acts["i0"].V is not None and acts["i0"].V > 0
+    assert acts["i1"].action == "stub" and acts["i1"].reason == "negative_ev"
+    assert acts["i1"].V is not None and acts["i1"].V < 0
+    assert all_declined.predicted_V == 0.0
+    assert all_declined.predicted_L == 0.0
+
+    mixed = plan(inp([too_long, neg_ev, accepted]))
+    m_acts = by_id(mixed)
+    assert m_acts["i2"].action == "extract"
+    assert mixed.predicted_V == pytest.approx(m_acts["i2"].V)
+    assert mixed.predicted_L == pytest.approx(m_acts["i2"].L)
+
+    # Numeric gate decline (min_tokens_saved) also excludes declined candidate from totals.
+    gated = plan(inp([item(0, fact_lines=2)], policy=Policy(ev=EV, min_tokens_saved=60_000)))
+    assert gated.actions[0].action == "stub" and gated.actions[0].reason == "not_enough_tokens"
+    assert gated.actions[0].V is not None
+    assert gated.predicted_V == 0.0 and gated.predicted_L == 0.0
+
+
+def test_compact_totals_exclude_declined_brief_and_header_candidates():
+    # Compact mode: over_budget and negative_ev fall back to brief; only extracts contribute to totals.
+    fact_winner = item(0, stock_action="demote", fact_lines=2)
+    over_budget = item(1, stock_action="demote", fact_lines=0)
+    neg_ev = item(2, stock_action="demote", candidate=replace(GOOD, tokens_saved=100))
+
+    all_declined = compact([over_budget, neg_ev], budget=1000)
+    d_acts = by_id(all_declined)
+    assert d_acts["i1"].action == "brief" and d_acts["i1"].reason == "over_budget"
+    assert d_acts["i1"].V is not None and d_acts["i1"].V > 0
+    assert d_acts["i2"].action == "brief" and d_acts["i2"].reason == "negative_ev"
+    assert d_acts["i2"].V is not None and d_acts["i2"].V < 0
+    assert all_declined.predicted_V == 0.0
+    assert all_declined.predicted_L == 0.0
+
+    mixed = compact([fact_winner, over_budget, neg_ev], budget=GOOD.compressed_chars)
+    m_acts = by_id(mixed)
+    assert m_acts["i0"].action == "extract"
+    assert m_acts["i1"].action == "brief" and m_acts["i1"].reason == "over_budget"
+    assert m_acts["i2"].action == "brief" and m_acts["i2"].reason == "negative_ev"
+    assert mixed.predicted_V == pytest.approx(m_acts["i0"].V)
+    assert mixed.predicted_L == pytest.approx(m_acts["i0"].L)
+
+    # Warm forecast step: negative_ev decline into brief contributes 0 to totals.
+    weak = replace(GOOD, tokens_saved=10_000, confidence=0.99)
+    warm = plan(inp([item(0, stock_action="demote", candidate=weak),
+                     item(1, stock_action="keep", tokens=50_000)],
+                    event="step", host_mode="compact", warm=True, H=4, steps_to_trigger=1,
+                    prompt_tokens=60_000, trigger_tokens=180_000, growth_tokens_per_step=1000,
+                    retained_budget_chars=50_000))
+    assert warm.acted and warm.actions[0].action == "brief" and warm.actions[0].reason == "negative_ev"
+    assert warm.actions[0].V is not None and warm.actions[0].V < 0
+    assert warm.predicted_V == 0.0 and warm.predicted_L == 0.0
+
+
+def test_replace_compaction_totals_exclude_declined_header_candidates():
+    plain = item(0, stock_action="demote", stock_kept_chars=200)
+    fact = item(1, stock_action="demote", stock_kept_chars=200, fact_lines=3,
+                candidate=replace(GOOD, tokens_saved=15_000))
+    neg = item(2, stock_action="demote", stock_kept_chars=200,
+               candidate=replace(GOOD, tokens_saved=100))
+    # 3 demote rows drop floor by 3 * 9_950 = 29_850 -> floor 180_150 vs target 180_800 (slack 650).
+    p = replace_inp([plain, fact, neg], prompt_tokens=210_000, trigger_tokens=190_000,
+                    growth_tokens_per_step=920, margin_steps=10)
+    acts = by_id(p)
+    assert p.reaches_target
+    assert acts["i1"].action == "extract"
+    assert acts["i0"].action == "header" and acts["i0"].reason == "no_runway"
+    assert acts["i0"].V is not None and acts["i0"].V > 0
+    assert acts["i2"].action == "header" and acts["i2"].reason == "negative_ev"
+    assert acts["i2"].V is not None and acts["i2"].V < 0
+    assert p.predicted_V == pytest.approx(acts["i1"].V)
+    assert p.predicted_L == pytest.approx(acts["i1"].L)
+
+
+def test_plan_totals_match_accepted_extract_actions_invariant():
+    items = big_items(100, seed=42)
+    plans = [
+        plan(inp(items, event="trigger", host_mode="prune", warm=False)),
+        plan(inp(items, event="cache_cold", host_mode="prune", warm=False)),
+        plan(inp(items, event="trigger", host_mode="compact", warm=True, retained_budget_chars=20_000)),
+        plan(inp(items, event="trigger", host_mode="compact", warm=False, retained_budget_chars=20_000,
+                 replace_compaction=True, growth_tokens_per_step=1_000, margin_steps=2)),
+        plan(inp(items, event="step", host_mode="compact", warm=True, H=0)),  # stand-down
+    ]
+    for p in plans:
+        expected_V = sum(a.V for a in p.actions if a.action == "extract" and a.V is not None)
+        expected_L = sum(a.L or 0.0 for a in p.actions if a.action == "extract" and a.V is not None)
+        assert p.predicted_V == pytest.approx(expected_V)
+        assert p.predicted_L == pytest.approx(expected_L)
+
+
 # --- P5: EV at forced events — the stock remnant is the alternative ----------
 
 def test_prune_actions_report_the_stub_alternative():
@@ -389,6 +490,57 @@ def test_replace_compaction_ignored_off_trigger_and_prune():
     assert p.acted and not p.reaches_target                         # cold event allocates normally
 
 
+def test_replace_compaction_prices_dense_extract_using_tokens_saved():
+    # Retained CJK text is denser than the dropped ASCII lines: character fraction underprices
+    # the extract at ~45 tokens even though it keeps 160 of 235 tokens (tokens_saved = 75).
+    kept = "東京大阪京都奈良" * 20
+    original = kept + "\n" + "routine background message " * 25
+    orig = estimate_tokens(original)
+    after = estimate_tokens(kept)
+    assert orig == 235 and after == 160
+    cand = Candidate(compressed_chars=len(kept), tokens_saved=orig - after,
+                     confidence=1.0, fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="output", position=0, tokens=orig, chars=len(original),
+                   stock_action="demote", stock_kept_chars=0, candidate=cand)
+
+    over = replace_inp([row], budget=len(kept), prompt_tokens=orig, trigger_tokens=100, policy=Policy())
+    assert over.reaches_target
+    assert over.actions[0].action == "header" and over.actions[0].reason == "no_runway"
+
+    fits = replace_inp([row], budget=len(kept), prompt_tokens=orig, trigger_tokens=after, policy=Policy())
+    assert fits.reaches_target
+    assert fits.actions[0].action == "extract" and fits.actions[0].reason == "ok"
+
+
+def test_replace_compaction_dense_extract_shorter_than_stock_remnant():
+    # Even when compressed_chars < stock_kept_chars, a denser extract saving fewer tokens than
+    # the remnant must still pay the token difference against runway slack.
+    cand = Candidate(compressed_chars=100, tokens_saved=150, confidence=1.0,
+                     fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="dense", position=0, tokens=250, chars=1000,
+                   stock_action="demote", stock_kept_chars=150, candidate=cand)
+    # Remnant saves 212.5 tokens (floor 37.5); extract saves 150 (after 100, cost 62.5 > slack 42.5).
+    p = replace_inp([row], budget=200, prompt_tokens=250, trigger_tokens=80, policy=Policy())
+    assert p.reaches_target
+    assert p.actions[0].action == "header" and p.actions[0].reason == "no_runway"
+
+
+def test_warm_step_runway_respects_dense_extract_tokens_saved():
+    kept = "東京大阪京都奈良" * 20
+    original = kept + "\n" + "routine background message " * 25
+    orig = estimate_tokens(original)
+    after = estimate_tokens(kept)
+    cand = Candidate(compressed_chars=len(kept), tokens_saved=orig - after,
+                     confidence=1.0, fail_open=False, risk="low", fingerprints_ok=True)
+    row = PlanItem(id="output", position=0, tokens=orig, chars=len(original),
+                   stock_action="demote", stock_kept_chars=0, candidate=cand)
+    # Needs runway >= 10 steps at 10 tok/step (after <= 100); extract leaves 160 tokens (runway 4).
+    p = plan(inp([row], event="step", host_mode="compact", warm=True, H=4, margin_steps=6,
+                 steps_to_trigger=4, growth_tokens_per_step=10, retained_budget_chars=len(kept),
+                 prompt_tokens=orig, trigger_tokens=200, policy=Policy()))
+    assert not p.acted and p.gate == "no_runway"
+
+
 # --- determinism and performance --------------------------------------------
 
 def big_items(n, seed=7):
@@ -497,3 +649,66 @@ def test_plan_action_p_hat_comes_from_calibration():
     assert action.p_hat == pytest.approx(
         cal_p_hat("lexical", True, 0, 0.99, quantile=EV.quantile)
     )
+
+
+def test_ev_policy_quantile_one_prices_calibrated_results():
+    """EVPolicy(quantile=1.0) must price calibrated results instead of failing open as low_confidence."""
+    from tameru.decide import decide, ev_terms
+    ev_one = EVPolicy(EV.price_profile, EV.loss_profile, quantile=1.0)
+    result = _ev_result(confidence=0.95, confidence_basis="lexical", query_specific=True)
+    terms = ev_terms(result, ev_one, 50_000, n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert terms is not None
+    p_hat, V, L = terms
+    assert p_hat == 1.0 and V > 0 and L > 0
+
+    decision = decide(result, Policy(ev=ev_one), tokens_saved=50_000,
+                      n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert decision.accept and decision.reason == "ok"
+
+    dropped = _ev_result(confidence=0.95, confidence_basis="lexical", query_specific=True,
+                         fact_lines_dropped=2)
+    dropped_terms = ev_terms(dropped, ev_one, 50_000, n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert dropped_terms is not None and dropped_terms[0] == 0.0
+    dropped_decision = decide(dropped, Policy(ev=ev_one), tokens_saved=50_000,
+                              n_eff=80, suffix_tokens=100, item_tokens=10_000)
+    assert not dropped_decision.accept and dropped_decision.reason == "negative_ev"
+
+    c = Candidate(compressed_chars=2000, tokens_saved=50_000, confidence=0.95, fail_open=False,
+                  risk="low", fingerprints_ok=True,
+                  confidence_basis="lexical", query_specific=True)
+    p = plan(inp([item(0, candidate=c)], policy=Policy(ev=ev_one)))
+    action = by_id(p)["i0"]
+    assert action.action == "extract" and action.reason == "ok" and action.p_hat == 1.0
+
+
+def test_compact_forced_event_monotone_in_confidence_when_v_and_l_negative():
+    """At a forced compact event with V < 0 and L < 0, higher confidence must accept, not decline."""
+    ev_policy = Policy(ev=EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21"))
+    # stock_kept_chars=200 out of 4000 => remnant saves 950 of 1000 tokens; extract saves 800
+    lo_cand = Candidate(compressed_chars=800, tokens_saved=800, confidence=0.05, fail_open=False,
+                        risk="low", fingerprints_ok=True, fact_lines_dropped=0)
+    hi_cand = replace(lo_cand, confidence=0.99)
+    base_item = dict(stock_action="demote", tokens=1000, chars=4000, stock_kept_chars=200, fact_lines=5)
+    lo_plan = plan(inp([item(0, candidate=lo_cand, **base_item)],
+                       host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=5000))
+    hi_plan = plan(inp([item(0, candidate=hi_cand, **base_item)],
+                       host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=5000))
+    lo_act = by_id(lo_plan)["i0"]
+    hi_act = by_id(hi_plan)["i0"]
+    assert lo_act.V < 0 and lo_act.L < 0
+    assert lo_act.action == "brief" and lo_act.reason == "negative_ev"
+    assert hi_act.action == "extract" and hi_act.reason == "ok"
+
+
+def test_compact_ev_per_char_ranks_higher_confidence_first_when_l_negative():
+    """When two fact-preserving candidates have L < 0, the higher-confidence one must win budget."""
+    ev_policy = Policy(ev=EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21"))
+    lo_cand = Candidate(compressed_chars=800, tokens_saved=800, confidence=0.50, fail_open=False,
+                        risk="low", fingerprints_ok=True, fact_lines_dropped=0)
+    hi_cand = replace(lo_cand, confidence=0.95)
+    base = dict(stock_action="demote", tokens=1000, chars=4000, stock_kept_chars=200, fact_lines=5)
+    # Put lo at position 0 (tie-breaker advantage) and hi at position 1; budget fits only one
+    items = [item(0, candidate=lo_cand, **base), item(1, candidate=hi_cand, **base)]
+    p = plan(inp(items, host_mode="compact", policy=ev_policy, n_eff=20, retained_budget_chars=800))
+    acts = by_id(p)
+    assert acts["i1"].action == "extract" and acts["i0"].action == "brief"

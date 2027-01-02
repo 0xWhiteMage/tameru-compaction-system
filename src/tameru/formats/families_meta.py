@@ -35,6 +35,7 @@ from .families_build import (
     _classify_npm_audit,
     _classify_npm_tree,
     _keep_npm_tree_paths,
+    _npm_audit_blocks,
     _npm_tree_parents,
     _classify_package_install,
     _classify_pip_install,
@@ -92,6 +93,7 @@ from .families_system import (
     _classify_ps_table,
     _classify_slowlog,
     _classify_systemd_blame,
+    _slowlog_entry_starts,
     _classify_vmstat,
     _detect_docker_ps,
     _detect_env_dump,
@@ -166,6 +168,12 @@ _GRADLE_TEST_RE = re.compile(r"^\S.* > \S.*\b(PASSED|FAILED|SKIPPED)$")
 _RSPEC_SUMMARY_RE = re.compile(r"^\d+ examples?, \d+ failures?")
 
 _RSPEC_PROGRESS_RE = re.compile(r"^[.F*]+$")
+_RSPEC_ERROR_HEADER_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*(?:Error|Exception):$"
+)
+_RSPEC_EXCEPTION_CLASS_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*:$"
+)
 
 _PHPUNIT_HEAD_RE = re.compile(r"^PHPUnit \d[\w.]* by Sebastian Bergmann")
 
@@ -190,10 +198,57 @@ _K8S_KEEP_CONTAINER = frozenset({
 })
 
 _K8S_KEEP_SECTIONS = frozenset({"Conditions", "Capacity", "Allocatable", "Allocated resources", "Addresses"})
+_K8S_POSITIVE_COND_TYPES = frozenset({
+    "Ready",
+    "ContainersReady",
+    "Initialized",
+    "PodScheduled",
+    "PodReadyToStartContainers",
+    "PodHasNetwork",
+    "Available",
+    "Progressing",
+    "Complete",
+    "Synced",
+    "Healthy",
+    "Accepted",
+    "Programmed",
+    "ResolvedRefs",
+    "Reconciled",
+    "Established",
+    "NamesAccepted",
+    "Valid",
+    "Bound",
+    "Attached",
+    "Connected",
+    "Configured",
+    "Scheduled",
+    "UpToDate",
+})
+_K8S_POSITIVE_COND_SUFFIX_RE = re.compile(
+    r"(?<!Un)(?<!Not)(?:Ready|Available|Healthy|Synced|Accepted|Programmed"
+    r"|Initialized|Scheduled|Complete|Reconciled|Established|Valid)$"
+)
+_K8S_COND_FAIL_RE = re.compile(
+    r"(?:NotReady|Unready|Unavailable|Unschedulable|Unhealthy|NotInitialized|NotFound"
+    r"|DeadlineExceeded|TimedOut|BackoffLimitExceeded|BackOff|CrashLoop|OOMKilled"
+    r"|ErrImagePull|ImagePullBackOff|Insufficient|Degraded|Evicted)"
+    r"|(?<!No)(?:Failed|Error)"
+    r"|(?<!\bno )(?<!\bNo )\b(?:unready|unavailable|unschedulable|unhealthy|timed out|timeout"
+    r"|failed|failure|error|refused|denied|rejected|exceeded|insufficient|forbidden"
+    r"|unauthorized|degraded|invalid|missing|unreachable)\b"
+)
+
+
+def _is_k8s_positive_condition(cond_type: str) -> bool:
+    return (
+        cond_type in _K8S_POSITIVE_COND_TYPES
+        or _K8S_POSITIVE_COND_SUFFIX_RE.search(cond_type) is not None
+    )
 
 _SUREFIRE_RUN_RE = re.compile(r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: \d+")
 
-_SUREFIRE_RUNNING_RE = re.compile(r"^(?:\[INFO\] )?Running \S+$")
+_SUREFIRE_RUNNING_RE = re.compile(r"^(?:\[INFO\] )?Running (\S+)$")
+_SUREFIRE_IN_RE = re.compile(r" --? in (\S+)$")
 
 _RUNNER_HINT_RE = re.compile(
     r"test result: |Test Suites:|--- (?:PASS|FAIL):|=== RUN |^(?:ok|FAIL)\s|==="
@@ -913,18 +968,44 @@ def _classify_maven(lines: list[str]) -> tuple[list[bool], list[int], list[int]]
     keep = [True] * len(lines)
     tests = [0] * len(lines)
     suites = [0] * len(lines)
+    pending_by_cls: dict[str, list[int]] = {}
+    pending_stack: list[tuple[str, int]] = []
+    consumed: set[int] = set()
     for i, ln in enumerate(lines):
-        if _SUREFIRE_RUNNING_RE.match(ln):
-            keep[i] = False
-            suites[i] = 1
+        rm = _SUREFIRE_RUNNING_RE.match(ln)
+        if rm:
+            cls = rm.group(1)
+            pending_by_cls.setdefault(cls, []).append(i)
+            pending_stack.append((cls, i))
             continue
         m = _SUREFIRE_RUN_RE.match(ln)
         if m:
-            failures = m.group(2)
-            errors = m.group(3)
-            if failures == "0" and errors == "0" and "Time elapsed" in ln:
-                keep[i] = False
-                tests[i] = int(m.group(1))
+            if "Time elapsed" in ln:
+                in_m = _SUREFIRE_IN_RE.search(ln)
+                run_idx: int | None = None
+                if in_m:
+                    idxs = pending_by_cls.get(in_m.group(1))
+                    if idxs:
+                        run_idx = idxs.pop()
+                        consumed.add(run_idx)
+                else:
+                    while pending_stack:
+                        cls, idx = pending_stack.pop()
+                        if idx not in consumed:
+                            consumed.add(idx)
+                            idxs = pending_by_cls.get(cls)
+                            if idxs and idxs[-1] == idx:
+                                idxs.pop()
+                            run_idx = idx
+                            break
+                failures = m.group(2)
+                errors = m.group(3)
+                if failures == "0" and errors == "0":
+                    keep[i] = False
+                    tests[i] = int(m.group(1))
+                    if run_idx is not None:
+                        keep[run_idx] = False
+                        suites[run_idx] = 1
             continue
         if ln in ("[INFO]", "[INFO] "):
             keep[i] = False
@@ -953,17 +1034,56 @@ def _classify_rspec(lines: list[str]) -> tuple[list[bool], list[int], list[int]]
     tests = [0] * len(lines)
     suites = [0] * len(lines)
     failures = False
+    in_error = False
+    saw_backtrace = False
     for i, ln in enumerate(lines):
-        if not failures and ln.strip() == "Failures:":
+        stripped = ln.strip()
+        if not failures and stripped == "Failures:":
             failures = True
+            in_error = False
+            saw_backtrace = False
             continue
         if failures:
             continue
+        if (
+            stripped.startswith("An error occurred ")
+            or stripped.startswith("Failure/Error:")
+            or _RSPEC_ERROR_HEADER_RE.match(stripped)
+        ):
+            in_error = True
+            saw_backtrace = False
+            continue
+        if in_error:
+            if not stripped:
+                if saw_backtrace:
+                    in_error = False
+                    saw_backtrace = False
+                continue
+            if stripped.startswith("# ") or stripped == "#":
+                saw_backtrace = True
+                continue
+            if _RSPEC_PROGRESS_RE.match(ln):
+                in_error = False
+                saw_backtrace = False
+            elif ln.startswith(" ") or (
+                not saw_backtrace and _RSPEC_EXCEPTION_CLASS_RE.match(stripped)
+            ):
+                continue
+            else:
+                in_error = False
+                saw_backtrace = False
         m = _RSPEC_PROGRESS_RE.match(ln)
         if m and "F" not in ln:
             keep[i] = False
             tests[i] = ln.count(".")
-        elif ln.startswith(" ") and ln.strip() and "FAILED" not in ln and "PENDING" not in ln and "Error" not in ln:
+        elif (
+            ln.startswith(" ")
+            and stripped
+            and not stripped.startswith("# ")
+            and "FAILED" not in ln
+            and "PENDING" not in ln
+            and "Error" not in ln
+        ):
             keep[i] = False
             tests[i] = 1
     return keep, tests, suites
@@ -1137,7 +1257,15 @@ def _classify_kubectl(lines: list[str]) -> tuple[list[bool], list[int], list[int
             first = toks[0] if toks else ""
             status = toks[1] if len(toks) > 1 else ""
             if status in ("True", "False", "Unknown"):
-                if first == "Ready" or status != "False" or is_diagnostic_line(lines[i]) and status != "False":
+                if (
+                    status != "False"
+                    or _is_k8s_positive_condition(first)
+                    or is_diagnostic_line(lines[i])
+                    or (
+                        len(toks) > 2
+                        and _K8S_COND_FAIL_RE.search(" ".join(toks[2:])[:4096]) is not None
+                    )
+                ):
                     keep[i] = True
                 else:
                     keep[i] = False
@@ -1212,11 +1340,67 @@ def _classify_kubectl_events(lines: list[str]) -> tuple[list[bool], list[int], l
         keep.add(i)
     return [i in keep for i in range(len(lines))], [0] * len(lines), [0] * len(lines)
 
+_STATUS_TABLE_NUM_RE = re.compile(
+    r"(\d+(?:\.\d+)?)(KiB|MiB|GiB|TiB|PiB|Ki|Mi|Gi|Ti|Pi|KB|kB|MB|GB|TB|PB|ms|us|µs|μs|ns|B|K|k|M|G|T|P|%|m|s|h|d)?"
+)
+
+_STATUS_TABLE_TIME_SCALES = {
+    "ns": 1.0,
+    "us": 1_000.0,
+    "µs": 1_000.0,
+    "μs": 1_000.0,
+    "ms": 1_000_000.0,
+    "s": 1_000_000_000.0,
+    "h": 3_600_000_000_000.0,
+    "d": 86_400_000_000_000.0,
+}
+
+_STATUS_TABLE_BYTE_SCALES = {
+    "B": 1.0,
+    "K": 1024.0,
+    "k": 1024.0,
+    "Ki": 1024.0,
+    "KiB": 1024.0,
+    "KB": 1000.0,
+    "kB": 1000.0,
+    "M": float(1024 ** 2),
+    "Mi": float(1024 ** 2),
+    "MiB": float(1024 ** 2),
+    "MB": float(1000 ** 2),
+    "G": float(1024 ** 3),
+    "Gi": float(1024 ** 3),
+    "GiB": float(1024 ** 3),
+    "GB": float(1000 ** 3),
+    "T": float(1024 ** 4),
+    "Ti": float(1024 ** 4),
+    "TiB": float(1024 ** 4),
+    "TB": float(1000 ** 4),
+    "P": float(1024 ** 5),
+    "Pi": float(1024 ** 5),
+    "PiB": float(1024 ** 5),
+    "PB": float(1000 ** 5),
+}
+
+
 def _status_table_numeric(value: str) -> tuple[float, str] | None:
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)(m|Mi|Gi|Ki|G|M|K|T|%|ms|s)?", value)
+    m = _STATUS_TABLE_NUM_RE.fullmatch(value)
     if not m:
         return None
     return float(m.group(1)), m.group(2) or ""
+
+
+def _status_table_unit_scales(numeric: list[tuple[float, str] | None]) -> dict[str, float] | None:
+    units = {item[1] for item in numeric if item is not None and item[1]}
+    if not units or units == {"%"}:
+        return {"": 1.0, "%": 1.0}
+    if units == {"m"}:
+        return {"m": 1.0, "": 1000.0}
+    if units <= (_STATUS_TABLE_TIME_SCALES.keys() | {"m"}) and (units & _STATUS_TABLE_TIME_SCALES.keys()):
+        return {**_STATUS_TABLE_TIME_SCALES, "m": 60_000_000_000.0, "": 1_000_000_000.0}
+    if units <= _STATUS_TABLE_BYTE_SCALES.keys():
+        return {**_STATUS_TABLE_BYTE_SCALES, "": 1.0}
+    return None
+
 
 def _status_table_median(values: list[float]) -> float:
     values = sorted(values)
@@ -1295,16 +1479,28 @@ def _classify_status_table(lines: list[str]) -> tuple[list[bool], list[int], lis
                         outliers.add(i)
         numeric = [_status_table_numeric(v) for v in values]
         if sum(1 for x in numeric if x is not None) >= 0.9 * len(values):
-            nums = [x[0] for x in numeric if x is not None]
-            if nums:
-                med = _status_table_median(nums)
+            scales = _status_table_unit_scales(numeric)
+            if scales is not None:
+                nums = [
+                    v * scales[unit]
+                    for item in numeric
+                    if item is not None
+                    for v, unit in (item,)
+                ]
+                if nums:
+                    med = _status_table_median(nums)
+                    for (i, _), item in zip(parsed, numeric):
+                        if item is None:
+                            continue
+                        num_val, unit = item
+                        norm_v = num_val * scales[unit]
+                        # Snap squashfs loop devices are always 100% full; exclude them
+                        # from the high-usage outlier rule so real disks remain visible.
+                        if (med > 0 and norm_v >= 5 * med) or (unit == "%" and num_val >= 90 and i not in loop_rows):
+                            outliers.add(i)
+            else:
                 for (i, _), item in zip(parsed, numeric):
-                    if item is None:
-                        continue
-                    num_val, unit = item
-                    # Snap squashfs loop devices are always 100% full; exclude them
-                    # from the high-usage outlier rule so real disks remain visible.
-                    if (med > 0 and num_val >= 5 * med) or (unit == "%" and num_val >= 90 and i not in loop_rows):
+                    if item is not None and item[1] == "%" and item[0] >= 90 and i not in loop_rows:
                         outliers.add(i)
     if not outliers or len(outliers) > 0.2 * len(rows):
         return [True] * n, [0] * n, [0] * n
@@ -1569,6 +1765,33 @@ def preprocess_test_output(
         # 20% cap per selector so a saturated term is ignored without vetoing
         # selective identifiers in the same query.
         hits = matcher.selective_hits(candidates, len(dropped))
+        if runner in ("npm_audit", "slowlog") and hits and len(hits) > 0.2 * len(dropped):
+            # The per-selector cap can still union above 20% of lines. Clear
+            # that broad union only when it spans a large set of blocks or
+            # entries: small reports (e.g. two exact package hits) must keep
+            # their multi-term matches as the pre-block-expansion reducer did.
+            hit_set = set(hits)
+            if runner == "npm_audit":
+                matched_units = sum(
+                    1
+                    for start, end in _npm_audit_blocks(lines)
+                    if any(j in hit_set for j in range(start, end))
+                )
+            else:
+                starts = _slowlog_entry_starts(lines)
+                matched_units = sum(
+                    1
+                    for index, start in enumerate(starts)
+                    if any(
+                        j in hit_set
+                        for j in range(
+                            start,
+                            starts[index + 1] if index + 1 < len(starts) else len(lines),
+                        )
+                    )
+                )
+            if len(hits) > 8 and matched_units > 8:
+                hits = []
         if hits:
             requirement_hits = hits
             if runner == "npm_tree":
@@ -1592,6 +1815,30 @@ def preprocess_test_output(
                 hit_idx += 1
             if hit_idx < num_hits and requirement_hits[hit_idx] < block_end:
                 keep[block_start:block_end] = [True] * (block_end - block_start)
+    elif runner == "slowlog" and requirement_hits:
+        starts = _slowlog_entry_starts(lines)
+        hit_set = set(requirement_hits)
+        for index, start in enumerate(starts):
+            end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+            if any(j in hit_set for j in range(start, end)):
+                for j in range(start, end):
+                    if lines[j].strip():
+                        keep[j] = True
+    elif runner == "npm_audit" and requirement_hits:
+        hit_set = set(requirement_hits)
+        n_lines = len(lines)
+        for start, end in _npm_audit_blocks(lines):
+            if any(j in hit_set for j in range(start, end)):
+                severities = [
+                    match.group(1).lower()
+                    for line in lines[start:end]
+                    if (match := _NPM_AUDIT_SEVERITY_RE.match(line.strip()))
+                ]
+                if severities == ["low"]:
+                    for j in range(start, end):
+                        keep[j] = True
+                    if end < n_lines and lines[end].strip() == "":
+                        keep[end] = True
     if runner == "requirements" and not requirement_hits:
         return None
     if all(keep):
