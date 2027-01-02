@@ -35,7 +35,7 @@ from ..foundation.content_cache import (
     content_key,
 )
 from ..foundation.version import ENGINE_VERSION
-from ..trust.trust_lines import _block_is_trust_risk, _is_trust_risk_line
+from ..trust.trust_lines import _block_is_trust_risk
 from .classify import _is_critical_line, _is_level_error_line
 from .fingerprints import _dup_fp
 

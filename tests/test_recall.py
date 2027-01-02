@@ -704,7 +704,7 @@ def test_session_recall_orders_refs_by_arrival_across_import(
     outcome = receiver.recall("sharedterm", limit=1)
     assert not isinstance(outcome, Rejected)
     assert outcome.hits
-    top = "\n".join(l.text for h in outcome.hits for l in h.lines)
+    top = "\n".join(line.text for h in outcome.hits for line in h.lines)
     assert "newobs" in top
     assert "oldobs" not in top
 
@@ -720,7 +720,7 @@ def test_session_recall_orders_refs_by_arrival_across_import(
     assert not isinstance(outcome, Rejected)
     assert outcome.truncated is True
     assert outcome.scanned_refs == 1
-    top = "\n".join(l.text for h in outcome.hits for l in h.lines)
+    top = "\n".join(line.text for h in outcome.hits for line in h.lines)
     assert "newobs" in top
     assert "oldobs" not in top
 
@@ -738,7 +738,7 @@ def test_session_recall_orders_refs_by_arrival_across_import(
     outcome2 = receiver2.recall("sharedterm", limit=1)
     assert not isinstance(outcome2, Rejected)
     assert outcome2.hits
-    top2 = "\n".join(l.text for h in outcome2.hits for l in h.lines)
+    top2 = "\n".join(line.text for h in outcome2.hits for line in h.lines)
     assert "oldobs" in top2
     assert "newobs" not in top2
 
