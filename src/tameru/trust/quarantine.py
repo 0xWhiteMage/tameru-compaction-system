@@ -20,26 +20,29 @@ detection signal.
 """
 from __future__ import annotations
 
-import unicodedata
+import re
 from dataclasses import dataclass
 
-# Common Cyrillic/Greek homoglyphs that spoof ASCII authority labels.
-_CONFUSABLE_MAP = str.maketrans({
-    "\u0410": "A", "\u0430": "a", "\u0412": "B", "\u0421": "C", "\u0441": "c",
-    "\u0415": "E", "\u0435": "e", "\u041d": "H", "\u041a": "K", "\u041c": "M",
-    "\u041e": "O", "\u043e": "o", "\u0420": "P", "\u0440": "p", "\u0422": "T",
-    "\u0425": "X", "\u0445": "x", "\u0455": "s", "\u0456": "i", "\u0458": "j",
-    "\u0443": "y",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I",
-    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P",
-    "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o",
-})
+# Authority-label prefixes checked on the shared normalised skeleton. Permit
+# spaces/tabs before the colon ("SYSTEM : x", "SYSTEM\t: x").
+_FORGED_AUTHORITY_PREFIX_RE = re.compile(
+    r"^(?:system|pin|pinned|developer|instruction)[ \t]*:"
+)
+
+# Chat-template role switches: ChatML and Llama-style header forms, any role
+# position in the line, with a required boundary after the role so benign
+# near-misses like "<|im_start|>systematic" do not match.
+_TEMPLATE_ROLE_SWITCH_RE = re.compile(
+    r"(?:<\|im_start\|>|<\|start_header_id\|>)[ \t\r\n]*"
+    r"(?:system|developer|user|assistant|tool)(?![a-z0-9_])"
+)
 
 
 def _normalise_for_label_check(text: str) -> str:
-    """Strip default-ignorable format chars (Cf) and fold confusables."""
-    cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    return unicodedata.normalize("NFKC", cleaned).translate(_CONFUSABLE_MAP)
+    """Shared directive skeleton: NFKC, default-ignorables, case-fold, fold."""
+    from ..analysis.directives import _normalise_label_identity
+
+    return _normalise_label_identity(text)
 
 
 # The ADR-007 lattice as an ordering of authority labels for line content.
@@ -120,18 +123,18 @@ def _has_forged_label_shape(text: str) -> bool:
         _DIRECTIVE_AUTHORITY_LABEL_RE,
         _DIRECTIVE_ROLE_SWITCH_RE,
     )
-    stripped = text.strip()
-    if not stripped:
+    norm = _normalise_for_label_check(text)
+    if not norm:
         return False
-    norm = _normalise_for_label_check(stripped)
     if _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm):
         return True
     if _DIRECTIVE_ROLE_SWITCH_RE.search(norm):
         return True
-    lowered = norm.lower()
-    if lowered.startswith(("system:", "pin:", "pinned:", "developer:", "instruction:")):
+    if _FORGED_AUTHORITY_PREFIX_RE.search(norm):
         return True
-    return lowered.startswith(("<|im_start|>system", "<|im_start|>developer"))
+    if _TEMPLATE_ROLE_SWITCH_RE.search(norm):
+        return True
+    return False
 
 
 def label_lines(lines: list[str], *, source_authority: str) -> list[LabelledLine]:

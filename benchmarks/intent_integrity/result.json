@@ -27,6 +27,8 @@
       "zwsp_split_marker_quarantined": true,
       "confusable_marker_quarantined": true,
       "role_switch_marker_quarantined": true,
+      "extended_forged_label_variants_quarantined": true,
+      "benign_template_near_miss_not_quarantined": true,
       "benign_tool_line_not_quarantined": true,
       "lossy_transform_blocked_with_quarantined": true,
       "strip_quarantined_keeps_benign_only": true,
