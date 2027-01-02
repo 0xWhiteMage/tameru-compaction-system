@@ -108,7 +108,21 @@ caller together with the upstream key.
 
 - `GET /healthz` — liveness + store reachability.
 - `POST /v1/context/sessions/{session}/{ingest,step,compress,restore,state,receipts,export,import}` — session ops, `Authorization: Bearer` required.
-- `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — provider passthrough (byte-transparent request/response, SSE streaming preserved).
+- `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — provider gateway (byte- and header-transparent passthrough by default, SSE streaming preserved).
+
+### OpenAI Chat Completions gateway compaction
+
+`POST /v1/chat/completions` stays byte- and header-transparent when `X-Tameru-Session-Id` is omitted. Supplying explicit `X-Tameru-*` control headers opts the request into shared `ContextSession` compaction:
+
+- **Request headers** (stripped before forwarding upstream):
+  - `X-Tameru-Session-Id`: explicit session identity (never inferred from prompt prefixes).
+  - `X-Tameru-Revision`: optional optimistic-concurrency guard (`409` on mismatch).
+  - `X-Tameru-Mode`: `compact` (default) or `passthrough`.
+  - `X-Tameru-Idempotency-Key`: optional principal- and revision-bound deduplication key (in-memory cache bounded to 1 MiB per entry / 16 MiB total; `409` on body conflict).
+- **Response headers** (emitted authoritatively by the gateway; upstream `x-tameru-*` headers are stripped):
+  - `X-Tameru-Status`: `compacted`, `unchanged`, `passthrough`, or `fallback-passthrough`.
+  - `X-Tameru-Session-Id`, `X-Tameru-Revision`, `X-Tameru-Receipt-Id`, `X-Tameru-Bytes-Before`, `X-Tameru-Bytes-After`, `X-Tameru-Messages-Compacted`, `X-Tameru-Fallback-Reason`, `X-Tameru-Idempotent-Replay`.
+- **Failure contract**: authz (`403`), malformed/duplicate headers (`400`), stale revision (`409`), and idempotency conflicts (`409`) fail **closed**; unparseable/unsupported payloads or worker/store outages fail **open** to raw passthrough (`fallback-passthrough`).
 
 ## Verification
 

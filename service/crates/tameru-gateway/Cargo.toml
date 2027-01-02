@@ -7,8 +7,10 @@ description = "Byte-transparent provider gateway: OpenAI Chat/Responses and Anth
 
 [dependencies]
 tameru-auth.workspace = true
+tameru-context-api.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -18,3 +20,9 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tameru-store.workspace = true
+tameru-workers.workspace = true

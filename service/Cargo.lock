@@ -1050,8 +1050,10 @@ dependencies = [
 name = "tameru-gateway"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
  "futures-util",
+ "hex",
  "hmac",
  "http-body-util",
  "hyper",
@@ -1060,8 +1062,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "tameru-auth",
+ "tameru-context-api",
+ "tameru-store",
+ "tameru-workers",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
