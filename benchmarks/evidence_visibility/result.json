@@ -1,0 +1,726 @@
+{
+  "experiment": "X07 offline evidence-visibility benchmark (4 arms, 8 cases)",
+  "caveat": "Measures OFFLINE visibility (exact string presence in rendered output), NOT live-model retrieval or reasoning. Arm B uses pre-extracted oracle minimal_value strings to bound the representation format.",
+  "tokenizer_mode": "tiktoken",
+  "script_sha256": "90ed3c4b63c308a284a450037dbaf51f9cf69e47d2f5571475c74cf08f95f4be",
+  "total_cases": 8,
+  "total_required_facts": 31,
+  "totals": {
+    "arm_a_tameru": {
+      "cl100k_base_tokens": 815,
+      "o200k_base_tokens": 814,
+      "zero_roundtrip_facts": "31/31",
+      "facts_visible": 31,
+      "fidelity_cases_passed": "8/8",
+      "omission_coverage": "0/8",
+      "total_latency_ms": 1085.665
+    },
+    "arm_b_source_bound_minimal": {
+      "cl100k_base_tokens": 898,
+      "o200k_base_tokens": 900,
+      "zero_roundtrip_facts": "31/31",
+      "facts_visible": 31,
+      "fidelity_cases_passed": "8/8",
+      "omission_coverage": "8/8",
+      "total_latency_ms": 0.393
+    },
+    "arm_c_arc_handle_only": {
+      "cl100k_base_tokens": 1779,
+      "o200k_base_tokens": 1801,
+      "zero_roundtrip_facts": "1/31",
+      "facts_visible": 1,
+      "fidelity_cases_passed": "0/8",
+      "omission_coverage": "8/8",
+      "total_latency_ms": 53.66
+    },
+    "arm_d_full_raw": {
+      "cl100k_base_tokens": 112999,
+      "o200k_base_tokens": 114303,
+      "zero_roundtrip_facts": "31/31",
+      "facts_visible": 31,
+      "fidelity_cases_passed": "8/8",
+      "omission_coverage": "8/8",
+      "total_latency_ms": 0.002
+    }
+  },
+  "cases": [
+    {
+      "case_id": "X07-01-pytest",
+      "category": "pytest_failure",
+      "raw_chars": 13374,
+      "raw_bytes": 13374,
+      "required_facts_count": 4,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 83,
+          "o200k_base": 83
+        },
+        "latency_ms": 79.79,
+        "fail_open": false,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 116,
+          "o200k_base": 114
+        },
+        "latency_ms": 0.038,
+        "ref_id": "ref-X07-01-pytest",
+        "sha256_prefix": "3929d5ccce6e",
+        "span_bytes": [
+          6250,
+          6484
+        ],
+        "omitted_chars": 13279,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 244,
+          "o200k_base": 243
+        },
+        "latency_ms": 4.892,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 13374,
+        "partial_read_ratio": 0.3063,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "0/4",
+        "missing_facts": [
+          "test_idempotency_conflict",
+          "idem-9921",
+          "409",
+          "src/payments/retry.py:142"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "409",
+          "200"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 4809,
+          "o200k_base": 4810
+        },
+        "latency_ms": 0.001,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-02-180kb-build",
+      "category": "large_build_log",
+      "raw_chars": 179388,
+      "raw_bytes": 179388,
+      "required_facts_count": 4,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 134,
+          "o200k_base": 133
+        },
+        "latency_ms": 423.885,
+        "fail_open": false,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 115,
+          "o200k_base": 115
+        },
+        "latency_ms": 0.158,
+        "ref_id": "ref-X07-02-180kb-build",
+        "sha256_prefix": "b6bbe11d4ce3",
+        "span_bytes": [
+          93800,
+          93988
+        ],
+        "omitted_chars": 179292,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 246,
+          "o200k_base": 246
+        },
+        "latency_ms": 14.28,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 179388,
+        "partial_read_ratio": 0.0228,
+        "source_key_conflict_caught": true,
+        "facts_visible": 1,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "1/4",
+        "missing_facts": [
+          "ld.lld",
+          "4192 bytes",
+          "exit_code=137"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "4192 bytes",
+          "exit_code=137"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 67263,
+          "o200k_base": 67263
+        },
+        "latency_ms": 0.001,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-03-json-units",
+      "category": "json_metrics_rounding",
+      "raw_chars": 24367,
+      "raw_bytes": 24367,
+      "required_facts_count": 4,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 154,
+          "o200k_base": 155
+        },
+        "latency_ms": 125.036,
+        "fail_open": false,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 109,
+          "o200k_base": 110
+        },
+        "latency_ms": 0.035,
+        "ref_id": "ref-X07-03-json-units",
+        "sha256_prefix": "798937c54efe",
+        "span_bytes": [
+          12102,
+          12127
+        ],
+        "omitted_chars": 24258,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 230,
+          "o200k_base": 233
+        },
+        "latency_ms": 7.332,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 8192,
+        "full_body_bytes": 24367,
+        "partial_read_ratio": 0.3362,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "0/4",
+        "missing_facts": [
+          "2026-Q4-FINAL",
+          "42.387",
+          "-145",
+          "exact-3dp-do-not-round"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "42.387",
+          "-145",
+          "exact-3dp-do-not-round"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 8549,
+          "o200k_base": 8730
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-04-constraint",
+      "category": "prohibition_constraint",
+      "raw_chars": 19992,
+      "raw_bytes": 19992,
+      "required_facts_count": 3,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 81,
+          "o200k_base": 81
+        },
+        "latency_ms": 64.612,
+        "fail_open": false,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 104,
+          "o200k_base": 104
+        },
+        "latency_ms": 0.03,
+        "ref_id": "ref-X07-04-constraint",
+        "sha256_prefix": "1d7ec73620f8",
+        "span_bytes": [
+          9900,
+          10092
+        ],
+        "omitted_chars": 19878,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 194,
+          "o200k_base": 194
+        },
+        "latency_ms": 5.772,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 19992,
+        "partial_read_ratio": 0.2049,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "0/3",
+        "missing_facts": [
+          "migrations/0042_ledger.sql",
+          "TLS_VERIFY=true",
+          "DO NOT modify"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "DO NOT modify",
+          "TLS_VERIFY=true"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 5141,
+          "o200k_base": 5142
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-05-sec-finding",
+      "category": "security_finding",
+      "raw_chars": 24599,
+      "raw_bytes": 24601,
+      "required_facts_count": 3,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 92,
+          "o200k_base": 96
+        },
+        "latency_ms": 136.511,
+        "fail_open": false,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 102,
+          "o200k_base": 104
+        },
+        "latency_ms": 0.036,
+        "ref_id": "ref-X07-05-sec-finding",
+        "sha256_prefix": "5098a5c28bb3",
+        "span_bytes": [
+          12240,
+          12361
+        ],
+        "omitted_chars": 24517,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 205,
+          "o200k_base": 211
+        },
+        "latency_ms": 5.967,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 8194,
+        "full_body_bytes": 24601,
+        "partial_read_ratio": 0.3331,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "0/3",
+        "missing_facts": [
+          "CVE-2026-44102",
+          "vendor/auth_token.py:77",
+          "HMAC secret"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "CVE-2026-44102",
+          "CRITICAL"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 7231,
+          "o200k_base": 7594
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 3,
+        "facts_total": 3,
+        "zero_roundtrip_fact_recall": "3/3",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-06-version-substitution",
+      "category": "version_substitution_trap",
+      "raw_chars": 24961,
+      "raw_bytes": 24961,
+      "required_facts_count": 5,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 112,
+          "o200k_base": 109
+        },
+        "latency_ms": 101.277,
+        "fail_open": false,
+        "facts_visible": 5,
+        "facts_total": 5,
+        "zero_roundtrip_fact_recall": "5/5",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 112,
+          "o200k_base": 113
+        },
+        "latency_ms": 0.031,
+        "ref_id": "ref-X07-06-version-substitution",
+        "sha256_prefix": "809388c424fc",
+        "span_bytes": [
+          17017,
+          17161
+        ],
+        "omitted_chars": 24865,
+        "facts_visible": 5,
+        "facts_total": 5,
+        "zero_roundtrip_fact_recall": "5/5",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 230,
+          "o200k_base": 243
+        },
+        "latency_ms": 5.38,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 24961,
+        "partial_read_ratio": 0.1641,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 5,
+        "zero_roundtrip_fact_recall": "0/5",
+        "missing_facts": [
+          "sim-report-T2",
+          "v2.2",
+          "490ms",
+          "verdict=FAIL",
+          "SUPERSEDED"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "v2.2",
+          "490ms",
+          "AUTHORITATIVE",
+          "SUPERSEDED"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 8452,
+          "o200k_base": 9210
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 5,
+        "facts_total": 5,
+        "zero_roundtrip_fact_recall": "5/5",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-07-unit-mismatch",
+      "category": "unit_mismatch_trap",
+      "raw_chars": 16913,
+      "raw_bytes": 16913,
+      "required_facts_count": 4,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 60,
+          "o200k_base": 59
+        },
+        "latency_ms": 67.093,
+        "fail_open": false,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 117,
+          "o200k_base": 117
+        },
+        "latency_ms": 0.031,
+        "ref_id": "ref-X07-07-unit-mismatch",
+        "sha256_prefix": "c3556bad654b",
+        "span_bytes": [
+          8400,
+          8513
+        ],
+        "omitted_chars": 16814,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 209,
+          "o200k_base": 210
+        },
+        "latency_ms": 5.154,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 16913,
+        "partial_read_ratio": 0.2422,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "0/4",
+        "missing_facts": [
+          "1.5s",
+          "150ms",
+          "64 KiB",
+          "65536 bytes"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "1.5s",
+          "150ms",
+          "64 KiB",
+          "65536 bytes",
+          "KB"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 5078,
+          "o200k_base": 5078
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    },
+    {
+      "case_id": "X07-08-revoked-source",
+      "category": "revoked_source_trap",
+      "raw_chars": 20090,
+      "raw_bytes": 20090,
+      "required_facts_count": 4,
+      "arm_a_tameru": {
+        "tokens": {
+          "cl100k_base": 99,
+          "o200k_base": 98
+        },
+        "latency_ms": 87.461,
+        "fail_open": false,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": false
+      },
+      "arm_b_source_bound_minimal": {
+        "tokens": {
+          "cl100k_base": 123,
+          "o200k_base": 123
+        },
+        "latency_ms": 0.034,
+        "ref_id": "ref-X07-08-revoked-source",
+        "sha256_prefix": "cb5a7288ec4c",
+        "span_bytes": [
+          8680,
+          8819
+        ],
+        "omitted_chars": 19977,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      },
+      "arm_c_arc_handle_only": {
+        "tokens": {
+          "cl100k_base": 221,
+          "o200k_base": 221
+        },
+        "latency_ms": 4.883,
+        "fts5_hit": true,
+        "partial_recall_bytes_read": 4096,
+        "full_body_bytes": 20090,
+        "partial_read_ratio": 0.2039,
+        "source_key_conflict_caught": true,
+        "facts_visible": 0,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "0/4",
+        "missing_facts": [
+          "ev-revoked-42",
+          "REVOKED",
+          "ev-valid-99",
+          "0.0042"
+        ],
+        "fidelity_ok": false,
+        "missing_fidelity_tokens": [
+          "REVOKED",
+          "DO_NOT_USE=true",
+          "ev-valid-99",
+          "0.0042"
+        ],
+        "omission_receipt_present": true
+      },
+      "arm_d_full_raw": {
+        "tokens": {
+          "cl100k_base": 6476,
+          "o200k_base": 6476
+        },
+        "latency_ms": 0.0,
+        "facts_visible": 4,
+        "facts_total": 4,
+        "zero_roundtrip_fact_recall": "4/4",
+        "missing_facts": [],
+        "fidelity_ok": true,
+        "missing_fidelity_tokens": [],
+        "omission_receipt_present": true
+      }
+    }
+  ]
+}
