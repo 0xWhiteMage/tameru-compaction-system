@@ -134,10 +134,17 @@ def intent_state_to_payload(
     seen_refs: set[str] = set()
 
     def emit(section: list[str], record: IntentRecord, text: str | None) -> None:
-        body = (
-            _line(record, text, prohibition_ids)
-            if text is not None
-            else f"[unverified record {record.record_id}]"
+        # kind/status/evidence are STRUCTURAL metadata committed by the
+        # reducer — they stay honest even when the record text cannot be
+        # digest-verified, so the operator prefix (and any evidence
+        # citations) still attach to the opaque marker: an invalidated
+        # record degrades to ``INVALID [unverified record x]``, never to
+        # a bare marker indistinguishable from an active one.
+        body = _line(
+            record,
+            text if text is not None
+            else f"[unverified record {record.record_id}]",
+            prohibition_ids,
         )
         if body not in seen_lines:
             seen_lines.add(body)
@@ -158,6 +165,13 @@ def intent_state_to_payload(
                 goal_parts.append(
                     text if text is not None
                     else f"[unverified record {record.record_id}]")
+                # the goal field itself stays byte-exact (no inline
+                # citation mutation), but the record's evidence still
+                # binds into the payload reference list
+                for ref in record.evidence:
+                    if ref not in seen_refs:
+                        seen_refs.add(ref)
+                        evidence_refs.append(ref)
             else:
                 emit(decisions, record, text)
             continue

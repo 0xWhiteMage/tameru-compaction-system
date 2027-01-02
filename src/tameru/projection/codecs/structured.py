@@ -737,11 +737,15 @@ def _modal_char_needs_escape(ch: str) -> bool:
 
 
 def _modal_json_escape(value: str) -> str:
-    """Canonical JSON string form with every structural char as ``\\uXXXX``."""
+    """Canonical JSON string form with every structural char escaped —
+    surrogate pairs for supplementary-plane characters, since JSON
+    ``\\u`` escapes are exactly four hex digits."""
     out: list[str] = []
     for ch in json.dumps(value, ensure_ascii=False):
         if _modal_char_needs_escape(ch):
-            out.append(f"\\u{ord(ch):04x}")
+            # json.dumps with ensure_ascii=True emits correct \uXXXX
+            # forms, including surrogate pairs above the BMP.
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
         else:
             out.append(ch)
     return "".join(out)
@@ -900,6 +904,7 @@ def decode_modal_telegraphic_en(text: str) -> StructuredPayload:
     extra: tuple[tuple[str, str], ...] = ()
     spans: list[VerbatimSpan] = []
     stage = -1
+    span_terminal = False
     while not cur.finished:
         line = cur.read_line()
         if len(line) < 2 or line[1] != ":":
@@ -927,13 +932,19 @@ def decode_modal_telegraphic_en(text: str) -> StructuredPayload:
             if chars == 0:
                 raise ValueError("empty verbatim spans are not representable")
             value = cur.read_chars(chars)
-            if not cur.finished:
+            span_terminal = cur.finished
+            if not span_terminal:
                 cur.expect_newline()
                 if cur.finished:
                     raise ValueError("trailing newline after verbatim span")
             spans.append(VerbatimSpan(kind=kind, value=value))
         else:
             raise ValueError(f"unknown modal section tag: {tag!r}")
+        if tag != "V":
+            span_terminal = False
+
+    if not span_terminal and text.endswith("\n"):
+        raise ValueError("trailing newline is not canonical")
 
     return StructuredPayload(
         checkpoint_id=checkpoint_id,

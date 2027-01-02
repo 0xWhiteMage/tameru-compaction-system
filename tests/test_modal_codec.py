@@ -440,12 +440,14 @@ def test_bridge_excludes_permission_ref_entirely() -> None:
 
 
 def test_bridge_unverified_summary_becomes_opaque_marker() -> None:
+    # the operator prefix survives degradation: kind/status are structural
+    # reducer metadata and stay honest even when the text cannot verify
     records = (_record("c1", "constraint", "active", text="real text"),)
     payload = intent_state_to_payload(
         _state(records), checkpoint_id="cp",
         summaries={"c1": "tampered text"},
     )
-    assert payload.constraints == ("[unverified record c1]",)
+    assert payload.constraints == ("MUST [unverified record c1]",)
 
 
 def test_bridge_missing_summary_becomes_opaque_marker() -> None:
@@ -453,7 +455,73 @@ def test_bridge_missing_summary_becomes_opaque_marker() -> None:
     payload = intent_state_to_payload(
         _state(records), checkpoint_id="cp", summaries={},
     )
-    assert payload.constraints == ("[unverified record c1]",)
+    assert payload.constraints == ("MUST [unverified record c1]",)
+
+
+def test_bridge_unverified_terminal_keeps_invalid_lineage() -> None:
+    """Review follow-up: superseded + active versions of one record_id
+    must not collapse — the terminal version degrades to an INVALID
+    marker, visibly distinct from the active line."""
+    old = _record(
+        "c1", "constraint", "superseded", text="old rule", valid_to=1,
+    )
+    new = _record("c1", "constraint", "active", text="new rule")
+    payload = intent_state_to_payload(
+        _state((old, new)), checkpoint_id="cp",
+        summaries={"c1": "new rule"},
+    )
+    assert "INVALID [unverified record c1]" in payload.constraints
+    assert "MUST new rule" in payload.constraints
+    assert len(payload.constraints) == 2
+
+
+def test_bridge_goal_evidence_binds_into_refs() -> None:
+    """Review follow-up: active goal records collect their evidence into
+    the payload reference list instead of dropping it."""
+    records = (
+        _record("g1", "goal", "active", text="finish v2", evidence=("ev:g",)),
+    )
+    payload = intent_state_to_payload(
+        _state(records), checkpoint_id="cp", summaries={"g1": "finish v2"},
+    )
+    assert payload.goal == "finish v2"
+    assert "ev:g" in payload.evidence_refs
+
+
+def test_modal_supplementary_plane_cf_roundtrips() -> None:
+    """Review follow-up: supplementary-plane Cf chars (Unicode Tag block)
+    escape as surrogate pairs — never invalid 5-digit \\u forms that
+    silently corrupt."""
+    tag = chr(0xE0001)
+    payload = _payload(goal="ok" + tag + "end", constraints=("c" + tag,))
+    rendered = enc(payload)
+    assert tag not in rendered
+    assert dec(rendered) == payload
+
+
+def test_reject_trailing_newline_non_span_endings() -> None:
+    """Review follow-up: trailing newline is non-canonical on every
+    non-V-terminated wire, not just after verbatim spans."""
+    for wire in (
+        "m1 a b 0\nG:hi\n",
+        "m1 a b 0\nG:hi\nC:MUST x\n",
+        "m1 a b 0\nG:hi\nX:k=v\n",
+        "m1 a b 0\nG:hi\nT:task one\n",
+        "m1 a b 0\nG:hi\nE:ev:x\n",
+    ):
+        with pytest.raises(ValueError):
+            dec(wire)
+        # and the canonical form still parses
+        assert dec(wire.rstrip("\n")).goal == "hi"
+
+
+def test_span_value_ending_in_newline_roundtrips() -> None:
+    payload = _payload(verbatim_spans=(VerbatimSpan("raw_log", "log end\n"),))
+    rendered = enc(payload)
+    assert rendered.endswith("\n")
+    assert dec(rendered) == payload
+    with pytest.raises(ValueError):
+        dec(rendered + "\n")
 
 
 def test_bridge_empty_digest_uses_host_summary() -> None:
