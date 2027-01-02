@@ -63,6 +63,41 @@ class CodecRegistry:
                 f"codec_version must be {CODEC_VERSION!r}, "
                 f"got {qualification.codec_version!r}"
             )
+        for field in ("model_id", "tokenizer_id", "chat_template_id"):
+            value = getattr(qualification, field)
+            if not isinstance(value, str) or not value or not value.strip():
+                raise ValueError(f"{field} is a non-empty string")
+        if (
+            not isinstance(qualification.triple, tuple)
+            or len(qualification.triple) != 3
+            or not all(
+                isinstance(item, str) and item.strip()
+                for item in qualification.triple
+            )
+        ):
+            raise ValueError("triple is a tuple of three non-empty strings")
+        if (
+            isinstance(qualification.qualified_at_revision, bool)
+            or not isinstance(qualification.qualified_at_revision, int)
+            or qualification.qualified_at_revision < 0
+        ):
+            raise ValueError("qualified_at_revision is a non-negative int")
+        for existing in self._qualifications:
+            if (
+                existing.codec_id == qualification.codec_id
+                and existing.codec_version == qualification.codec_version
+                and existing.model_id == qualification.model_id
+                and existing.tokenizer_id == qualification.tokenizer_id
+                and existing.chat_template_id == qualification.chat_template_id
+                and existing.triple == qualification.triple
+                and existing.qualified_at_revision
+                > qualification.qualified_at_revision
+            ):
+                raise ValueError(
+                    "re-registering a profile at a LOWER qualification "
+                    "revision is never legitimate — qualifications only "
+                    "move forward"
+                )
         self._qualifications = [
             q
             for q in self._qualifications
@@ -173,9 +208,9 @@ class CodecRegistry:
                 reason="canonical_baseline",
             )
 
-        if not opt_in:
+        if opt_in is not True:
             return self._canonical_fallback(payload, "opt_in_required")
-        if not positive_ev:
+        if positive_ev is not True:
             return self._canonical_fallback(payload, "non_positive_ev")
         if requested_codec not in CODECS:
             return self._canonical_fallback(payload, "unknown_codec")

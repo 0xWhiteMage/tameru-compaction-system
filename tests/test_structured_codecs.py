@@ -392,9 +392,26 @@ def test_override_encoder_mutated_span_falls_back() -> None:
     decision = _select(
         registry, payload, _override_encoder=mutating_encoder,
     )
-    assert decision.reason == "excluded_span_mutated"
+    # the mutation is a non-canonical wire form (the hardened encoder
+    # never emits \u00ef for ï), so it is now caught one layer earlier —
+    # same fail-closed fallback, more precise reason.
+    assert decision.reason == "roundtrip_failed"
     assert decision.fallback_used is True
     assert decision.codec_id == "canonical_en"
+    assert decision.applied is False
+
+
+def test_canonical_wire_with_invisible_span_falls_back_excluded() -> None:
+    # A newline inside a JSON string is the canonical escape — decode
+    # roundtrips losslessly and the wire IS canonical, yet the raw span
+    # bytes never appear in the rendered text: the verbatim check fires.
+    registry = _qualified_registry()
+    payload = _payload(
+        verbatim_spans=(VerbatimSpan("raw_log", "line one\nline two"),),
+    )
+    decision = _select(registry, payload)
+    assert decision.reason == "excluded_span_mutated"
+    assert decision.fallback_used is True
     assert decision.applied is False
 
 

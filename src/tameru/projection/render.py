@@ -20,11 +20,13 @@ by digest handle — the blob itself never enters the digest).
 """
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
 from ..evidence.references import EvidenceRef
 from ..foundation.digest import sha256_canonical, sha256_text
+from ..foundation.unicode_profile import is_default_ignorable
 from ..model.authority import Authority
 from ..model.records import Checkpoint
 from ..transcript import envelope as _envelope
@@ -91,6 +93,22 @@ class StateNote:
 
     def __post_init__(self) -> None:
         Authority.parse(self.authority)
+        # revision formats unescaped into the |-delimited note line, so
+        # it must be a real non-negative int — a crafted string would
+        # inject raw pipe/newline content past the field escaping.
+        if (
+            isinstance(self.revision, bool)
+            or not isinstance(self.revision, int)
+            or self.revision < 0
+        ):
+            raise ValueError("revision is a non-negative int")
+        for name in ("record_id", "kind", "status", "summary"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} is a string")
+        if not isinstance(self.evidence_refs, tuple) or not all(
+            isinstance(ref, str) for ref in self.evidence_refs
+        ):
+            raise ValueError("evidence_refs is a tuple of strings")
 
 
 @dataclass(frozen=True)
@@ -175,40 +193,93 @@ def _authority_render(authority: str) -> tuple[str, str]:
         "provider role — decline rather than promote to user")
 
 
-def _escape_record_id(record_id: str) -> str:
-    """Neutralise a model-supplied record id inside a ``|``-delimited
-    note line: control characters, every ``str.splitlines`` break and
-    the field separator itself become ``\\xNN``/``\\uNNNN`` escapes, so
-    an id can never inject extra lines or shift fields. Ordinary ids
-    pass through byte-identical."""
+# ZWJ / ZWNJ are the sole default-ignorable exceptions — they carry
+# legitimate meaning in emoji sequences and Indic shaping.  Everything
+# else Cf (or in the shared Unicode Default_Ignorable_Code_Point table,
+# including non-Cf invisibles like CGJ, variation selectors and Hangul
+# fillers) is invisible or display-reordering inside a rendered field.
+_JOINER_EXEMPT = frozenset({chr(0x200C), chr(0x200D)})
+
+
+def _field_needs_escape(ch: str) -> bool:
+    code = ord(ch)
+    if ch in ("|", "\\") or code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    if code in (0x2028, 0x2029):
+        return True
+    if ch in _JOINER_EXEMPT:
+        return False
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
+
+
+def _escape_field(value: str, escape_comma: bool = False) -> str:
+    """Neutralise one ``|``-delimited note/snippet field: backslash,
+    control characters, every ``str.splitlines`` break, bidirectional /
+    zero-width format characters and the field separator itself become
+    ``\\\\``/``\\xNN``/``\\uNNNN`` escapes (``\\UNNNNNNNN`` above the
+    BMP, keeping the form unambiguous at every width), so hostile
+    content can never inject extra lines, shift fields, or hide behind
+    invisible or display-reordering characters.  The escaping is
+    injective — a literal ``\\`` in the input doubles, so no two
+    distinct inputs ever render identically.  ``escape_comma`` also
+    escapes ``,`` for comma-joined sub-fields.  Ordinary printable text
+    (including emoji, accented and CJK content) passes through
+    byte-identical."""
     out: list[str] = []
-    for ch in record_id:
+    for ch in value:
         code = ord(ch)
-        if ch == "|" or code < 0x20 or 0x7F <= code <= 0x9F \
-                or code in (0x2028, 0x2029):
-            out.append(
-                f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "," and escape_comma:
+            out.append("\\x2c")
+        elif _field_needs_escape(ch):
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
         else:
             out.append(ch)
     return "".join(out)
 
 
+def _escape_record_id(record_id: str) -> str:
+    """Neutralise a model-supplied record id inside a ``|``-delimited
+    note line — see ``_escape_field`` for the contract."""
+    return _escape_field(record_id)
+
+
 def _note_line(note: StateNote) -> str:
     return "|".join((
-        _escape_record_id(note.record_id), note.kind, note.status,
-        f"r{note.revision}", note.summary,
-        ",".join(note.evidence_refs), note.authority))
+        _escape_record_id(note.record_id), _escape_field(note.kind),
+        _escape_field(note.status),
+        f"r{note.revision}", _escape_field(note.summary),
+        ",".join(
+            _escape_field(r, escape_comma=True) for r in note.evidence_refs
+        ),
+        note.authority))
 
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
     ref = snippet.ref
+    # Every header field is escaped defensively (evidence_digest included:
+    # a newline there would otherwise split the header) and the body is
+    # escaped too, so hostile content can never forge sibling evidence:/
+    # minimal: lines inside the rendered snippet.
     lines = [
-        f"evidence:{ref.ref_id}|{ref.cls}|{ref.authority}"
-        f"|{ref.evidence_digest}|{ref.span_start}-{ref.span_end}",
-        snippet.text,
+        f"evidence:{_escape_field(ref.ref_id)}|{_escape_field(ref.cls)}"
+        f"|{_escape_field(ref.authority)}"
+        f"|{_escape_field(ref.evidence_digest)}"
+        f"|{_escape_field(str(ref.span_start))}-"
+        f"{_escape_field(str(ref.span_end))}",
+        _escape_field(snippet.text),
     ]
     if snippet.minimal_value is not None:
-        lines.append(f"minimal:{snippet.minimal_value}")
+        # the minimal value is a single-line field: control/format
+        # characters and line breaks escape rather than inject extra
+        # fake headers or content lines into the projection.
+        lines.append(f"minimal:{_escape_field(snippet.minimal_value)}")
     return "\n".join(lines)
 
 
@@ -349,11 +420,18 @@ def render(
                 schema, provenance="host_injected", authority="system")
                 for schema in tool_schemas)))
     for item in evidence_view.pinned:
-        # byte-exact protected content, caller order preserved
+        # byte-exact protected content, caller order preserved.  The role
+        # never exceeds the declared authority: pins at system/developer
+        # authority keep their honest roles, and pins at sub-user
+        # authority (imported tool/observation content) DECLINE rather
+        # than ride the ``user`` role — the wire cannot tell them apart
+        # from real user input, so rendering them there would launder
+        # untrusted bytes into user authority.
+        role, provenance = _authority_render(item.authority)
         stable.append(_MESSAGE(
-            role="user",
+            role=role,
             parts=(_PART.text_part(
-                item.text, provenance="user_authored",
+                item.text, provenance=provenance,
                 authority=item.authority),)))
     if evidence_view.active_snapshot:
         grouped: dict[str, list[str]] = {}

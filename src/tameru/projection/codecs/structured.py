@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from ...foundation.unicode_profile import is_default_ignorable
 
 CODEC_VERSION = "1"
 
@@ -40,7 +43,72 @@ EXCLUDED_CLASSES: tuple[str, ...] = (
 _EN_HEADER = "codec=tameru.codec.en/1"
 _KV_HEADER = "schema=tameru.codec.kv/1"
 _BARE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@:+-]*")
-_SPAN_HEADER = re.compile(r"- kind=(\S+) chars=(\d+)")
+_SPAN_HEADER = re.compile(r"- kind=(\S+) chars=([0-9]+)")
+
+# Characters that break or reorder line-oriented parsing and rendering:
+# U+2028/U+2029/NEL are line terminators for str.splitlines() but not for
+# the codecs' split-on-"\n" cursors; C1 controls are invisible in most
+# renderers; bidirectional-override and zero-width format characters
+# reorder or hide display.  The shared Unicode Default_Ignorable_Code_Point
+# table also covers non-Cf invisibles (combining grapheme joiner, variation
+# selectors, Hangul fillers).  None of them may ever appear raw in codec
+# output — inside JSON strings they escape as \uXXXX, and bare-token
+# positions fall back to JSON form.  ZWJ/ZWNJ are exempt: they carry
+# legitimate meaning in emoji sequences and Indic shaping.
+_JOINER_EXEMPT = frozenset({chr(0x200C), chr(0x200D)})
+
+
+def _is_line_spoof_char(ch: str) -> bool:
+    code = ord(ch)
+    if code in (0x85, 0x2028, 0x2029) or 0x7F <= code <= 0x9F:
+        return True
+    if ch in _JOINER_EXEMPT:
+        return False
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
+
+
+def _escape_json_line(raw: str) -> str:
+    """Post-process json.dumps output: chars that JSON tolerates raw
+    inside strings but that break line-orientation or reorder display
+    become canonical \\uXXXX escapes — surrogate pairs for
+    supplementary-plane characters, since JSON \\u escapes are exactly
+    four hex digits."""
+    if not any(_is_line_spoof_char(ch) for ch in raw):
+        return raw
+    out: list[str] = []
+    for ch in raw:
+        if _is_line_spoof_char(ch):
+            # json.dumps with ensure_ascii=True emits correct \uXXXX
+            # forms, including surrogate pairs above the BMP.
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _json_slice_clean(raw: str) -> bool:
+    """Whether a raw JSON input slice is free of characters the encoder
+    always escapes: one appearing RAW inside wire JSON is non-canonical
+    tampered input, even though json.loads would accept it.  Raw C0
+    controls (including CR/TAB JSON whitespace between tokens) are
+    rejected too: str.splitlines() treats CR as a line break while the
+    codec cursor does not, and canonical output never holds raw C0."""
+    return not any(
+        ord(ch) < 0x20 or _is_line_spoof_char(ch) for ch in raw
+    )
+
+
+def _canonical_uint(raw: str) -> int:
+    """Strict non-negative integer: ASCII digits only (``str.isdigit``
+    also accepts Arabic-Indic digits, which ``int()`` then reparses —
+    a wire-canonical form never contains either those or leading zeros)."""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError("expected canonical ASCII digits")
+    if len(raw) > 1 and raw.startswith("0"):
+        raise ValueError("leading zeros are not canonical")
+    return int(raw)
+
+
 _PAYLOAD_FIELDS = (
     "checkpoint_id",
     "branch",
@@ -171,11 +239,13 @@ class _CharCursor:
 
 
 def _json_str(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return _escape_json_line(json.dumps(value, ensure_ascii=False))
 
 
 def _json_list(values: tuple[str, ...]) -> str:
-    return json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
+    return _escape_json_line(
+        json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
+    )
 
 
 def _payload_dict(payload: StructuredPayload) -> dict[str, Any]:
@@ -219,21 +289,47 @@ def encode_canonical_en(payload: StructuredPayload) -> str:
     records.extend(_span_records(payload.verbatim_spans))
     records.append("extra_fields:")
     records.extend(
-        f"- {json.dumps(list(pair), ensure_ascii=False)}"
+        f"- {_escape_json_line(json.dumps(list(pair), ensure_ascii=False))}"
         for pair in payload.extra_fields
     )
     return "\n".join(records)
 
 
 def _json_strict(raw: str) -> str:
-    value = json.loads(raw)
+    """Parse exactly one JSON string spanning ALL of ``raw``: leading or
+    trailing whitespace/junk is non-canonical and rejected, as is any
+    RAW line-break/bidi/format character inside the string — the encoder
+    always escapes those, so they can only arrive via tampering."""
+    if not _json_slice_clean(raw):
+        raise ValueError("raw line-spoof characters in JSON input")
+    try:
+        value, end = json.JSONDecoder().raw_decode(raw)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+    if end != len(raw):
+        raise ValueError("trailing content after JSON string")
     if not isinstance(value, str):
         raise ValueError("expected a JSON string")
     return value
 
 
+def _json_strict_value(raw: str) -> Any:
+    """Like ``_json_strict`` but any JSON value type (caller validates)."""
+    if not _json_slice_clean(raw):
+        raise ValueError("raw line-spoof characters in JSON input")
+    try:
+        value, end = json.JSONDecoder().raw_decode(raw)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+    if end != len(raw):
+        raise ValueError("trailing content after JSON value")
+    return value
+
+
 def decode_canonical_en(text: str) -> StructuredPayload:
     """Strict inverse of :func:`encode_canonical_en`; tampering raises."""
+    if text.endswith("\n"):
+        raise ValueError("trailing newline is not canonical")
     cur = _CharCursor(text)
     if cur.read_line() != _EN_HEADER:
         raise ValueError("wrong canonical_en header")
@@ -246,10 +342,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
 
     checkpoint_id = _json_strict(labelled("checkpoint_id: "))
     branch = _json_strict(labelled("branch: "))
-    revision_raw = labelled("revision: ")
-    if not revision_raw.isdigit():
-        raise ValueError("revision is a non-negative integer")
-    revision = int(revision_raw)
+    revision = _canonical_uint(labelled("revision: "))
     goal = _json_strict(labelled("goal: "))
 
     tuples: dict[str, tuple[str, ...]] = {}
@@ -258,7 +351,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
             raise ValueError(f"expected {name} section")
         items: list[str] = []
         while cur.at_line_start("- "):
-            value = json.loads(cur.read_line()[2:])
+            value = _json_strict_value(cur.read_line()[2:])
             if not isinstance(value, str):
                 raise ValueError("tuple items are strings")
             items.append(value)
@@ -272,7 +365,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
         match = _SPAN_HEADER.fullmatch(header)
         if match is None:
             raise ValueError("malformed verbatim span header")
-        kind, count = match.group(1), int(match.group(2))
+        kind, count = match.group(1), _canonical_uint(match.group(2))
         value = cur.read_chars(count)
         cur.expect_newline()
         spans.append(VerbatimSpan(kind=kind, value=value))
@@ -281,7 +374,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
         raise ValueError("expected extra_fields section")
     extra: list[tuple[str, str]] = []
     while cur.at_line_start("- "):
-        value = json.loads(cur.read_line()[2:])
+        value = _json_strict_value(cur.read_line()[2:])
         if (
             not isinstance(value, list)
             or len(value) != 2
@@ -292,7 +385,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
 
     if not cur.finished:
         raise ValueError("trailing content after extra_fields")
-    return StructuredPayload(
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -304,6 +397,12 @@ def decode_canonical_en(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=tuple(extra),
     )
+    if encode_canonical_en(payload) != text:
+        # A closed canonical line format: alternate JSON escapes/spacing
+        # (e.g. "\u0061" for "a") decode to the same value but are not
+        # canonical wire forms the encoder can ever produce.
+        raise ValueError("non-canonical canonical_en encoding")
+    return payload
 
 
 def _duplicate_key_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -317,12 +416,14 @@ def _duplicate_key_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def encode_minified_json(payload: StructuredPayload) -> str:
     """Sorted-key compact JSON; the decoder rejects duplicate keys."""
-    return json.dumps(
-        _payload_dict(payload),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
+    return _escape_json_line(
+        json.dumps(
+            _payload_dict(payload),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
     )
 
 
@@ -396,10 +497,23 @@ def _payload_from_dict(data: dict[str, Any]) -> StructuredPayload:
 
 def decode_minified_json(text: str) -> StructuredPayload:
     """Strict inverse of :func:`encode_minified_json`; tampering raises."""
-    data = json.loads(text, object_pairs_hook=_duplicate_key_hook)
+    if not text.startswith("{") or not text.endswith("}"):
+        raise ValueError("non-canonical padding around JSON payload")
+    if not _json_slice_clean(text):
+        raise ValueError("raw line-spoof characters in JSON input")
+    try:
+        data = json.loads(text, object_pairs_hook=_duplicate_key_hook)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
     if not isinstance(data, dict):
         raise ValueError("payload is a JSON object")
-    return _payload_from_dict(data)
+    payload = _payload_from_dict(data)
+    if encode_minified_json(payload) != text:
+        # minified_json is a closed machine format with exactly one
+        # canonical rendering — anything else (separator whitespace,
+        # unsorted keys, non-canonical escapes) is tampered input.
+        raise ValueError("non-canonical JSON encoding")
+    return payload
 
 
 def _kv_scalar(value: str) -> str:
@@ -432,10 +546,12 @@ def encode_typed_kv_s06(payload: StructuredPayload) -> str:
         lines.append(span.value)
     lines.append(
         "extra_fields="
-        + json.dumps(
-            [list(pair) for pair in payload.extra_fields],
-            ensure_ascii=False,
-            separators=(",", ":"),
+        + _escape_json_line(
+            json.dumps(
+                [list(pair) for pair in payload.extra_fields],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         )
     )
     return "\n".join(lines)
@@ -443,6 +559,8 @@ def encode_typed_kv_s06(payload: StructuredPayload) -> str:
 
 def decode_typed_kv_s06(text: str) -> StructuredPayload:
     """Strict inverse of :func:`encode_typed_kv_s06`; tampering raises."""
+    if text.endswith("\n"):
+        raise ValueError("trailing newline is not canonical")
     cur = _CharCursor(text)
     if cur.read_line() != _KV_HEADER:
         raise ValueError("wrong typed_kv_s06 schema header")
@@ -456,33 +574,26 @@ def decode_typed_kv_s06(text: str) -> StructuredPayload:
 
     checkpoint_id = _kv_scalar_decode(expect("checkpoint_id"))
     branch = _kv_scalar_decode(expect("branch"))
-    revision_raw = expect("revision")
-    if not revision_raw.isdigit():
-        raise ValueError("revision is a non-negative integer")
-    revision = int(revision_raw)
+    revision = _canonical_uint(expect("revision"))
     goal = _kv_scalar_decode(expect("goal"))
 
     tuples: dict[str, tuple[str, ...]] = {}
     for name in _TUPLE_FIELDS:
-        tuples[name] = _as_str_tuple(json.loads(expect(name)), name)
+        tuples[name] = _as_str_tuple(_json_strict_value(expect(name)), name)
 
-    count_raw = expect("verbatim_spans.count")
-    if not count_raw.isdigit():
-        raise ValueError("verbatim_spans.count is a non-negative integer")
+    count = _canonical_uint(expect("verbatim_spans.count"))
     spans: list[VerbatimSpan] = []
-    for index in range(int(count_raw)):
+    for index in range(count):
         kind = _kv_scalar_decode(expect(f"verbatim_spans.{index}.kind"))
-        chars_raw = expect(f"verbatim_spans.{index}.chars")
-        if not chars_raw.isdigit():
-            raise ValueError("span chars is a non-negative integer")
-        value = cur.read_chars(int(chars_raw))
+        chars = _canonical_uint(expect(f"verbatim_spans.{index}.chars"))
+        value = cur.read_chars(chars)
         cur.expect_newline()
         spans.append(VerbatimSpan(kind=kind, value=value))
 
-    extra = _as_extra(json.loads(expect("extra_fields")))
+    extra = _as_extra(_json_strict_value(expect("extra_fields")))
     if not cur.finished:
         raise ValueError("trailing content after extra_fields")
-    return StructuredPayload(
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -494,10 +605,28 @@ def decode_typed_kv_s06(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=extra,
     )
+    if encode_typed_kv_s06(payload) != text:
+        raise ValueError("non-canonical typed_kv_s06 encoding")
+    return payload
+
+
+def _tg_bare_hostile(value: str) -> bool:
+    """Characters that force JSON form in bare telegraphic positions:
+    C0 controls (invisible or terminal-breaking), line-break-class
+    characters, bidirectional-override and zero-width format characters."""
+    return any(
+        ord(ch) < 0x20 or _is_line_spoof_char(ch) for ch in value
+    )
 
 
 def _tg_goal(value: str) -> str:
-    if value and "\n" not in value and "\r" not in value and not value.startswith('"'):
+    if (
+        value
+        and "\n" not in value
+        and "\r" not in value
+        and not value.startswith('"')
+        and not _tg_bare_hostile(value)
+    ):
         return value
     return _json_str(value)
 
@@ -507,9 +636,17 @@ def _tg_item(value: str) -> str:
         value
         and value == value.strip()
         and not any(ch in value for ch in '\n\r;"')
+        and not _tg_bare_hostile(value)
     ):
         return value
     return _json_str(value)
+
+
+def _tg_bare_clean(value: str) -> bool:
+    """Whether a bare-decoded telegraphic item is canonical: the encoder
+    JSON-escapes every line-breaking, invisible, or display-reordering
+    character, so one appearing raw in a bare position is tampered input."""
+    return not _tg_bare_hostile(value)
 
 
 def _tg_key(value: str) -> str:
@@ -519,9 +656,14 @@ def _tg_key(value: str) -> str:
 
 
 def _raw_json_str(line: str, pos: int) -> tuple[str, int]:
-    value, end = json.JSONDecoder().raw_decode(line, pos)
+    try:
+        value, end = json.JSONDecoder().raw_decode(line, pos)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
     if not isinstance(value, str):
         raise ValueError("expected JSON string")
+    if not _json_slice_clean(line[pos:end]):
+        raise ValueError("raw line-spoof characters in JSON string")
     return value, end
 
 
@@ -570,7 +712,12 @@ def _decode_tg_items(rest: str) -> tuple[str, ...]:
                 val, pos = rest[pos:], n
             else:
                 val, pos = rest[pos:semi], semi
-            if not val or val != val.strip() or any(ch in val for ch in '\n\r;"'):
+            if (
+                not val
+                or val != val.strip()
+                or any(ch in val for ch in '\n\r;"')
+                or not _tg_bare_clean(val)
+            ):
                 raise ValueError(f"malformed telegraphic item: {val!r}")
         items.append(val)
         if pos == n:
@@ -636,10 +783,7 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
     branch, pos = _read_tg_scalar(head, pos + 1)
     if pos >= len(head) or head[pos] != " ":
         raise ValueError("expected space after branch")
-    revision_raw = head[pos + 1 :]
-    if not revision_raw.isdigit():
-        raise ValueError("revision is a non-negative integer")
-    revision = int(revision_raw)
+    revision = _canonical_uint(head[pos + 1 :])
 
     goal_line = cur.read_line()
     if not goal_line.startswith("G:"):
@@ -647,12 +791,18 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
     goal_raw = goal_line[2:]
     if not goal_raw:
         raise ValueError("empty goal line")
-    goal = _json_strict(goal_raw) if goal_raw.startswith('"') else goal_raw
+    if goal_raw.startswith('"'):
+        goal = _json_strict(goal_raw)
+    else:
+        if not _tg_bare_clean(goal_raw):
+            raise ValueError("non-canonical characters in bare goal")
+        goal = goal_raw
 
     tuples: dict[str, tuple[str, ...]] = {name: () for name in _TUPLE_FIELDS}
     extra: tuple[tuple[str, str], ...] = ()
     spans: list[VerbatimSpan] = []
     stage = -1
+    span_terminal = False
     while not cur.finished:
         line = cur.read_line()
         if len(line) < 2 or line[1] != ":":
@@ -675,19 +825,23 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
             kind, sp_pos = _read_tg_scalar(rest, 0)
             if sp_pos >= len(rest) or rest[sp_pos] != " ":
                 raise ValueError("expected space before verbatim span length")
-            chars_raw = rest[sp_pos + 1 :]
-            if not chars_raw.isdigit():
-                raise ValueError("span chars is a non-negative integer")
-            value = cur.read_chars(int(chars_raw))
-            if not cur.finished:
+            chars = _canonical_uint(rest[sp_pos + 1 :])
+            value = cur.read_chars(chars)
+            span_terminal = cur.finished
+            if not span_terminal:
                 cur.expect_newline()
                 if cur.finished:
                     raise ValueError("trailing newline after verbatim span")
             spans.append(VerbatimSpan(kind=kind, value=value))
         else:
             raise ValueError(f"unknown telegraphic section tag: {tag!r}")
+        if tag != "V":
+            span_terminal = False
 
-    return StructuredPayload(
+    if not span_terminal and text.endswith("\n"):
+        raise ValueError("trailing newline is not canonical")
+
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -699,13 +853,219 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=extra,
     )
+    if encode_telegraphic_en(payload) != text:
+        raise ValueError("non-canonical telegraphic_en encoding")
+    return payload
+
+
+_BIDI_EMBED_OPEN = frozenset({0x202A, 0x202B, 0x202D, 0x202E})
+_BIDI_ISOLATE_OPEN = frozenset({0x2066, 0x2067, 0x2068})
+_BIDI_PDF = 0x202C
+_BIDI_PDI = 0x2069
+_PARAGRAPH_BREAKS = frozenset("\n\r\x85\u2028\u2029")
+_EXTENDED_COLOR_CODES = frozenset({38, 48, 58})
+_EXTENDED_COLOR_MODES = {2: 3, 5: 1}
+_MAX_SGR_PARAM_DIGITS = 9
+
+
+def _parse_sgr_uint(token: str, *, max_value: int | None = None) -> int | None:
+    """Parse a bounded ASCII-decimal SGR parameter token.
+
+    Returns ``None`` for empty or non-ASCII/non-digit tokens, digit runs
+    longer than ``_MAX_SGR_PARAM_DIGITS`` (well below Python's default
+    4300-digit int-string limit, so overlong input fails closed
+    identically on every supported runtime) and values above
+    ``max_value``.
+    """
+    if (
+        not token
+        or len(token) > _MAX_SGR_PARAM_DIGITS
+        or not token.isascii()
+        or not token.isdigit()
+    ):
+        return None
+    try:
+        value = int(token)
+    except ValueError:
+        return None
+    if max_value is not None and value > max_value:
+        return None
+    return value
+
+
+def _apply_sgr_params(params: str, active: bool) -> bool | None:
+    """Apply one complete SGR parameter string to ``active``.
+
+    Returns the resulting styling state, or ``None`` when the parameter
+    grammar is unsupported so callers fail closed.  Empty and ``0``
+    parameters reset styling; every other top-level code activates it.
+    Extended-colour arguments (``38``/``48``/``58`` with ``5;n`` or
+    ``2;r;g;b``) are consumed as part of their code so zero colour
+    components never act as resets; colon subparameters form one
+    non-reset parameter."""
+    tokens = params.split(";")
+    pos = 0
+    while pos < len(tokens):
+        token = tokens[pos]
+        if ":" in token:
+            parts = token.split(":")
+            leading = _parse_sgr_uint(parts[0])
+            if leading is None or leading == 0 or any(
+                part and _parse_sgr_uint(part) is None
+                for part in parts[1:]
+            ):
+                return None
+            active = True
+            pos += 1
+            continue
+        if token == "":
+            active = False
+            pos += 1
+            continue
+        value = _parse_sgr_uint(token)
+        if value is None:
+            return None
+        if value == 0:
+            active = False
+            pos += 1
+            continue
+        if value in _EXTENDED_COLOR_CODES:
+            pos += 1
+            if pos >= len(tokens):
+                return None
+            mode = _parse_sgr_uint(tokens[pos])
+            if mode is None:
+                return None
+            arg_count = _EXTENDED_COLOR_MODES.get(mode)
+            if arg_count is None:
+                return None
+            pos += 1
+            for _ in range(arg_count):
+                if pos >= len(tokens):
+                    return None
+                if _parse_sgr_uint(tokens[pos], max_value=255) is None:
+                    return None
+                pos += 1
+            active = True
+            continue
+        active = True
+        pos += 1
+    return active
+
+
+def _is_span_flank_hostile(ch: str) -> bool:
+    """Characters that can hide, join or reorder a span occurrence: C0
+    controls (ESC included, but not the structural ``\\n`` line
+    separator that legitimately bounds raw span blocks), DEL/C1, line
+    breaks, format chars and the whole default-ignorable set — including
+    ZWJ/ZWNJ, which content escaping keeps for emoji/Indic text but which
+    never belong at a verified span boundary."""
+    if ch == "\n":
+        return False
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    if ch in _PARAGRAPH_BREAKS:
+        return True
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
+
+
+def _span_prefix_context_hostile(text: str, end: int) -> bool:
+    """Whether the prefix ``text[:end]`` leaves an active display state
+    at ``end``: an unclosed bidi embedding/override/isolate within the
+    current paragraph, active ANSI SGR styling, or an unterminated,
+    non-SGR or malformed escape sequence.  This catches non-adjacent
+    flanks such as RLO + "x" + value.  ANSI styling persists across
+    newlines until an actual SGR reset; only bidi state is paragraph
+    scoped."""
+    bidi_stack: list[str] = []
+    ansi_active = False
+    pos = 0
+    while pos < end:
+        code = ord(text[pos])
+        if code == 0x1B:
+            if pos + 1 < end and text[pos + 1] == "[":
+                scan = pos + 2
+                while scan < end and 0x30 <= ord(text[scan]) <= 0x3F:
+                    scan += 1
+                param_end = scan
+                while scan < end and 0x20 <= ord(text[scan]) <= 0x2F:
+                    scan += 1
+                if (
+                    scan < end
+                    and scan == param_end
+                    and text[scan] == "m"
+                ):
+                    applied = _apply_sgr_params(
+                        text[pos + 2 : scan], ansi_active)
+                    if applied is None:
+                        return True
+                    ansi_active = applied
+                    pos = scan + 1
+                    continue
+            return True
+        if text[pos] in _PARAGRAPH_BREAKS:
+            bidi_stack.clear()
+        elif code in _BIDI_EMBED_OPEN:
+            bidi_stack.append("e")
+        elif code in _BIDI_ISOLATE_OPEN:
+            bidi_stack.append("i")
+        elif code == _BIDI_PDF:
+            if bidi_stack and bidi_stack[-1] == "e":
+                bidi_stack.pop()
+        elif code == _BIDI_PDI:
+            if bidi_stack and bidi_stack[-1] == "i":
+                bidi_stack.pop()
+        pos += 1
+    return bool(bidi_stack) or ansi_active
 
 
 def verify_verbatim_spans(
     rendered: str, spans: tuple[VerbatimSpan, ...]
 ) -> tuple[str, ...]:
-    """Kinds of spans whose exact value is absent from ``rendered``."""
-    return tuple(span.kind for span in spans if span.value not in rendered)
+    """Kinds of spans whose exact value is not verifiably present.
+
+    Count-aware and non-overlapping: a payload pinning the same value
+    twice needs two distinct occurrences; an empty span value is never
+    verifiable (the empty string is trivially "present" everywhere, so
+    accepting it would hollow the check); an occurrence flanked by C0/
+    escape/format/default-ignorable characters — or sitting inside an
+    active bidi or ANSI styling state — does not count: the value may
+    render visually scrambled or hidden while matching byte-wise."""
+    needed: dict[str, int] = {}
+    kinds: dict[str, str] = {}
+    empty_kinds: list[str] = []
+    for span in spans:
+        if not span.value:
+            empty_kinds.append(span.kind)
+            continue
+        needed[span.value] = needed.get(span.value, 0) + 1
+        kinds.setdefault(span.value, span.kind)
+    missing: list[str] = list(empty_kinds)
+    for value, count in needed.items():
+        available = 0
+        start = 0
+        while available < count:
+            idx = rendered.find(value, start)
+            if idx < 0:
+                break
+            before = rendered[idx - 1] if idx > 0 else ""
+            after_end = idx + len(value)
+            after = rendered[after_end] if after_end < len(rendered) else ""
+            if (
+                (before and _is_span_flank_hostile(before))
+                or (after and _is_span_flank_hostile(after))
+                or _span_prefix_context_hostile(rendered, idx)
+            ):
+                # spoof-flanked occurrences do not count — advance one
+                # char so an unflanked overlapping occurrence is still found
+                start = idx + 1
+                continue
+            available += 1
+            start = idx + len(value)
+        if available < count:
+            missing.append(kinds[value])
+    return tuple(missing)
 
 
 CODECS: dict[
