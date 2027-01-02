@@ -514,6 +514,8 @@ def adapt_grep_lines(
         for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
             matched_paths = line_ref_paths(match.group("ref"))
             if matched_paths is None:
+                if not _pathish(match.group("ref")):
+                    continue
                 return AdapterResult(
                     "grep", text, reason="ambiguous line reference; unchanged",
                     preserve_input=True)
@@ -575,10 +577,20 @@ def adapt_grep_lines(
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths is None:
+            if not _pathish(reference):
+                continue
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
                 preserve_input=True)
         if not matched_paths:
+            if not _pathish(reference):
+                # Non-path tokens that merely look like ``word:number``
+                # (``HTTP:404``, ``localhost:8080``, ``12:30``, ``port:443``)
+                # are ordinary query text: an unmatched non-path mention
+                # must neither decline the whole input nor abort binding of
+                # a later real path reference. A non-path name that resolves
+                # to exactly one grouped heading already bound above.
+                continue
             # An explicit ``path:line`` reference that resolves to no
             # grouped file — absent, or answered by several aliases — is
             # not evidence for selecting same-numbered rows elsewhere:

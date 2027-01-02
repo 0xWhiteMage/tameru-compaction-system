@@ -554,19 +554,39 @@ class MemoryStore:
         # empty pair keeps the pre-tombstone payload byte-identical, so a
         # dedup row written before these fields existed still replays the
         # original commit after upgrade instead of conflicting.
+        legacy_fingerprint = sha256_bytes(canonical_bytes(fingerprint_payload))
         if req.dead_refs or req.live_refs:
             fingerprint_payload += [
                 sorted(set(req.dead_refs)), sorted(set(req.live_refs))]
         fingerprint = sha256_bytes(canonical_bytes(fingerprint_payload))
         # Idempotency lookup runs before parent/lease/policy checks: a seen
         # key replays its original Committed even after the parent moved —
-        # but only for the identical request fingerprint.
+        # but only for the identical request fingerprint (or an explicit
+        # pre-tombstone eight-field projection).
         dk = (scope.scope_id, req.scope.session, req.branch, req.idempotency_key)
         prior = scope.dedup.get(dk)
         if prior is not None and not self._dedup_expired(prior, scope, now):
-            if prior.fingerprint != fingerprint:
-                return Rejected("malformed", detail="idempotency_conflict")
-            return replace(prior.committed, deduplicated=True)
+            if prior.fingerprint == fingerprint:
+                return replace(prior.committed, deduplicated=True)
+            if prior.fingerprint is not None and prior.fingerprint == legacy_fingerprint:
+                # Pre-tombstone row: normal USER/USER_PIN ingests now always
+                # carry non-empty live_refs, so verify the eight-field core
+                # request and apply its carried deltas at the stored commit's
+                # revision idempotently instead of rejecting the upgrade replay.
+                if req.dead_refs or req.live_refs:
+                    _apply_ref_epochs(
+                        scope, prior.committed.revision,
+                        req.dead_refs, req.live_refs)
+                    self._durable_write(
+                        "ref_epochs",
+                        _ref_epochs_frame(
+                            scope.scope_id, prior.committed.revision,
+                            sorted(set(req.dead_refs)),
+                            sorted(set(req.live_refs)),
+                        ),
+                    )
+                return replace(prior.committed, deduplicated=True)
+            return Rejected("malformed", detail="idempotency_conflict")
         lease = scope.lease
         if (lease is None or lease.expires_at <= now
                 or lease.epoch != req.lease_epoch):
@@ -1345,6 +1365,16 @@ def _journal_frame(entry: JournalEntry) -> bytes:
         "revision": entry.revision,
         "checkpoint_digest": entry.checkpoint_digest,
         "principal": entry.principal, "timestamp": entry.timestamp,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _ref_epochs_frame(
+    scope_id: str, revision: int,
+    dead_refs: list[str], live_refs: list[str],
+) -> bytes:
+    return json.dumps({
+        "scope_id": scope_id, "revision": revision,
+        "dead_refs": dead_refs, "live_refs": live_refs,
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

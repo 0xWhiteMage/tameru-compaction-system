@@ -481,14 +481,73 @@ def test_empty_tombstone_commit_keeps_pre_tombstone_fingerprint() -> None:
         assert isinstance(again, Committed)
         assert again.deduplicated and again.revision == first.revision
 
-        for bad in (
-            replace(req, commit_id="c2"),
-            replace(req, dead_refs=frozenset({"ref-x"})),
-        ):
+        # Normal USER/USER_PIN ingests now always carry non-empty live_refs;
+        # replaying such a request against a pre-tombstone eight-field row
+        # must still dedup and apply the carried deltas at the stored revision.
+        normal_replay = replace(
+            req,
+            dead_refs=frozenset({"ref-dead"}),
+            live_refs=frozenset({"ref-live"}),
+        )
+        replayed = store.commit(auth, normal_replay)
+        assert isinstance(replayed, Committed)
+        assert replayed.deduplicated and replayed.revision == first.revision
+        st = store._scope_state(scope)
+        assert st.dead_ref_epoch.get("ref-dead") == first.revision
+        assert st.live_ref_epoch.get("ref-live") == first.revision
+        assert "ref-dead" in store.scope_dead_refs(auth, scope)
+        if durable:
+            store = store.restart()
+            st = store._scope_state(scope)
+            assert st.dead_ref_epoch.get("ref-dead") == first.revision
+            assert st.live_ref_epoch.get("ref-live") == first.revision
+            assert "ref-dead" in store.scope_dead_refs(auth, scope)
+
+        for bad in (replace(req, commit_id="c2"),):
             res = store.commit(auth, bad)
             assert isinstance(res, Rejected)
             assert res.reason == "malformed"
             assert res.detail == "idempotency_conflict"
+
+
+def test_tombstone_aware_fingerprint_binds_exact_deltas() -> None:
+    clock = [0.0]
+    for make_store, durable in (
+        (lambda: MemoryStore(clock=lambda: clock[0]), False),
+        (lambda: SimulatedDurableStore(
+            bytearray(), clock=lambda: clock[0]), True),
+    ):
+        store = make_store()
+        auth = mint_auth("writer", _FULL_RIGHTS)
+        scope = ScopeKey(tenant=None, branch="main", session="s1")
+        lease = store.acquire_lease(auth, scope)
+        assert isinstance(lease, Lease)
+        cp = Checkpoint(
+            checkpoint_id="cp1", branch="main",
+            state_digest=sha256_text("cp1"), created_seq=1, record_count=1)
+        req = StoreCommitRequest(
+            commit_id="c1", idempotency_key="k1", scope=scope,
+            branch="main", parent_revision=None, parent_digest=None,
+            checkpoint=cp, payload_digest=sha256_canonical(cp.to_dict()),
+            lease_epoch=lease.epoch, policy_epoch=1,
+            dead_refs=frozenset({"ref-a"}), live_refs=frozenset({"ref-b"}))
+        first = store.commit(auth, req)
+        assert isinstance(first, Committed) and not first.deduplicated
+        st = store._scope_state(scope)
+        prior = st.dedup[(st.scope_id, scope.session, "main", "k1")]
+        assert prior.fingerprint != _pre_tombstone_fingerprint(req)
+        if durable:
+            store = store.restart()
+        same = store.commit(auth, req)
+        assert isinstance(same, Committed) and same.deduplicated
+        for changed in (
+            replace(req, dead_refs=frozenset({"ref-c"})),
+            replace(req, live_refs=frozenset({"ref-c"})),
+        ):
+            res = store.commit(auth, changed)
+            assert isinstance(res, Rejected)
+            assert (res.reason, res.detail) == ("malformed", "idempotency_conflict")
+        assert store.scope_dead_refs(auth, scope) == frozenset({"ref-a"})
 
 
 def test_closed_handles_release_payload_references() -> None:

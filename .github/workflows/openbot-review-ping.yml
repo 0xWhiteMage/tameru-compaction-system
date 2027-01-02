@@ -2,7 +2,7 @@ name: OpenBot review ping
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [opened, reopened, ready_for_review, synchronize, edited]
   issues:
     types: [opened, reopened, edited]
 
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   ping:
-    if: github.event_name == 'issues' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'issues' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.base != null))
     runs-on: ubuntu-latest
     steps:
       - name: Notify OpenBot
@@ -41,7 +41,7 @@ jobs:
               base = pr["base"]["ref"]
               base_sha = pr["base"]["sha"]
               head_sha = pr["head"]["sha"]
-              delivery = f"pr{number}-{head_sha}-{action}"
+              delivery = f"pr{number}-{head_sha}-{base_sha}-{action}"
           else:
               issue = payload["issue"]
               kind = "issue"

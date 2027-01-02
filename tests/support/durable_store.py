@@ -38,7 +38,7 @@ _FRAME_OVERHEAD = 4 + 1 + 4 + 32
 
 _KIND_CODES = {
     "journal": "J", "commit": "C", "blob": "B", "tombstone": "D",
-    "gc": "G", "compact": "M", "retention": "R",
+    "gc": "G", "compact": "M", "retention": "R", "ref_epochs": "E",
 }
 _KIND_NAMES = {v: k for k, v in _KIND_CODES.items()}
 
@@ -218,6 +218,12 @@ class SimulatedDurableStore(MemoryStore):
                 grace_window_seconds=doc["grace_window_seconds"],
                 policy_epoch=doc["policy_epoch"],
             )
+        elif kind == "ref_epochs":
+            tenant, branch = _scope_id_parts(doc["scope_id"])
+            scope = self._scope_state_for_id(doc["scope_id"], tenant, branch)
+            _apply_ref_epochs(
+                scope, int(doc["revision"]),
+                doc.get("dead_refs") or (), doc.get("live_refs") or ())
 
     def _restore_blob(self, doc: dict[str, Any]) -> None:
         pol = doc["policy"]

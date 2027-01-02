@@ -181,6 +181,7 @@ struct DedupRow {
     committed: String,
     created_at: f64,
     journal_seq: i64,
+    revision: i64,
     fingerprint: Option<String>,
 }
 
@@ -957,7 +958,10 @@ impl SqliteStore {
         // empty pair keeps the pre-tombstone payload byte-identical, so a
         // dedup row written before these fields existed still replays the
         // original commit after upgrade instead of conflicting
-        // (memory.py `commit`).
+        // (memory.py `commit`). Keep the exact pre-tombstone projection too:
+        // normal trusted ingests now always carry non-empty `live_refs`, so
+        // matching an older eight-field row needs that explicit projection.
+        let legacy_fingerprint = sha256_canonical(&Value::Array(fingerprint_payload.clone()));
         if !dead_sorted.is_empty() || !live_sorted.is_empty() {
             fingerprint_payload.push(Value::Array(
                 dead_sorted
@@ -977,11 +981,38 @@ impl SqliteStore {
         if let Some(prior) = Self::dedup_lookup(&conn, &scope, req)? {
             let expired = self.dedup_expired(&scope, prior.created_at, prior.journal_seq, now);
             if !expired {
-                // NULL fingerprint = pre-migration row: cannot verify, so
-                // replay stays available (fail-open on legacy data only).
-                if let Some(fp) = &prior.fingerprint {
-                    if *fp != fingerprint {
+                let has_deltas = !dead_sorted.is_empty() || !live_sorted.is_empty();
+                match prior.fingerprint.as_deref() {
+                    Some(fp) if fp == fingerprint => {}
+                    Some(fp) if fp == legacy_fingerprint => {
+                        // Pre-tombstone row: its eight-field core request is
+                        // verified, and any carried deltas are applied at the
+                        // stored commit's revision inside one transaction so
+                        // the replay cannot acknowledge tombstones it never
+                        // recorded.
+                        if has_deltas {
+                            let tx = conn.unchecked_transaction()?;
+                            Self::apply_ref_epochs_tx(
+                                &tx,
+                                &scope.scope_id,
+                                prior.revision,
+                                &dead_sorted,
+                                &live_sorted,
+                            )?;
+                            tx.commit()?;
+                        }
+                    }
+                    Some(_) => {
                         return rej(Rejected::detail("malformed", "idempotency_conflict"));
+                    }
+                    None => {
+                        // NULL fingerprint = pre-migration row: cannot verify
+                        // the request, so empty-delta replay stays available
+                        // (fail-open on legacy data only) but tombstone deltas
+                        // fail closed instead of being silently dropped.
+                        if has_deltas {
+                            return rej(Rejected::detail("malformed", "idempotency_conflict"));
+                        }
                     }
                 }
                 let mut c: Committed = serde_json::from_str(&prior.committed)
@@ -1151,7 +1182,7 @@ impl SqliteStore {
     ) -> Result<Option<DedupRow>, StoreError> {
         let row = conn
             .query_row(
-                "SELECT committed, created_at, journal_seq, fingerprint FROM dedup
+                "SELECT committed, created_at, journal_seq, fingerprint, revision FROM dedup
              WHERE scope_id=?1 AND session=?2 AND branch=?3 AND idem=?4",
                 params![
                     scope.scope_id,
@@ -1165,6 +1196,7 @@ impl SqliteStore {
                         created_at: r.get(1)?,
                         journal_seq: r.get(2)?,
                         fingerprint: r.get(3)?,
+                        revision: r.get(4)?,
                     })
                 },
             )
@@ -3273,7 +3305,10 @@ mod tests {
         }
 
         // Reopen (upgrade/restart): the identical retry replays the
-        // original commit; changed requests still conflict.
+        // original commit; changed core requests still conflict, while a
+        // normal ingest retry carrying non-empty tombstone deltas matches
+        // the explicit legacy eight-field projection and applies its deltas
+        // at the stored commit's revision.
         let restarted = store.restart().unwrap();
         drop(store);
         let again = restarted.commit(&a, &req).unwrap();
@@ -3281,13 +3316,36 @@ mod tests {
         assert_eq!(again.revision, first.revision);
         assert_eq!(again.commit_id, "c1");
 
-        for bad in [
-            make_req("c2", lease.epoch),
-            StoreCommitRequest {
-                dead_refs: vec!["ref-x".to_string()],
-                ..make_req("c1", lease.epoch)
-            },
-        ] {
+        let legacy_replay = restarted
+            .commit(
+                &a,
+                &StoreCommitRequest {
+                    dead_refs: vec!["ref-dead".to_string()],
+                    live_refs: vec!["ref-live".to_string()],
+                    ..make_req("c1", lease.epoch)
+                },
+            )
+            .unwrap();
+        assert!(legacy_replay.deduplicated);
+        assert_eq!(legacy_replay.revision, first.revision);
+        let restore_auth = auth(&["commit", "restore"]);
+        assert!(restarted
+            .scope_dead_refs(&restore_auth, &s)
+            .unwrap()
+            .contains("ref-dead"));
+        {
+            let conn = restarted.conn.lock().unwrap();
+            let live_epoch: Option<i64> = conn
+                .query_row(
+                    "SELECT live_epoch FROM ref_epochs WHERE ref_id='ref-live'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(live_epoch, Some(first.revision));
+        }
+
+        for bad in [make_req("c2", lease.epoch)] {
             match restarted.commit(&a, &bad) {
                 Err(StoreError::Rejected(r)) => {
                     assert_eq!(r.reason, "malformed");
@@ -3297,6 +3355,117 @@ mod tests {
             }
         }
         drop(restarted);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pre-migration dedup row (NULL fingerprint) still replays an empty
+    /// request, but carrying tombstone deltas against it fails closed rather
+    /// than acknowledging tombstones that cannot be verified/applied. A
+    /// tombstone-aware row (non-empty delta fingerprint) still rejects changed
+    /// deltas and leaves existing markers untouched.
+    #[test]
+    fn null_fingerprint_rejects_tombstone_deltas_and_aware_row_binds_deltas() {
+        let cp = Checkpoint {
+            checkpoint_id: "cp1".to_string(),
+            branch: "main".to_string(),
+            state_digest: sha256_bytes(b"cp1"),
+            created_seq: 1,
+            record_count: 1,
+            parent: None,
+            authority_floor: None,
+        };
+        let payload_digest = cp.payload_digest();
+        let make_req = |commit_id: &str, lease_epoch: i64| StoreCommitRequest {
+            commit_id: commit_id.to_string(),
+            idempotency_key: "k1".to_string(),
+            scope: scope(),
+            branch: "main".to_string(),
+            parent_revision: None,
+            parent_digest: None,
+            checkpoint: cp.clone(),
+            payload_digest: payload_digest.clone(),
+            lease_epoch,
+            policy_epoch: 1,
+            referenced_blobs: vec![],
+            is_fork: false,
+            fork_parent_branch: None,
+            merged_branches: vec![],
+            dead_refs: vec![],
+            live_refs: vec![],
+        };
+
+        let path = temp_db("idem-null");
+        let store = SqliteStore::open(&path).unwrap();
+        let a = full_auth();
+        let s = scope();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = make_req("c1", lease.epoch);
+        let first = store.commit(&a, &req).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE dedup SET fingerprint=NULL WHERE idem='k1'", [])
+                .unwrap();
+        }
+        let empty_again = store.commit(&a, &req).unwrap();
+        assert!(empty_again.deduplicated);
+        assert_eq!(empty_again.revision, first.revision);
+        let restore_auth = auth(&["commit", "restore"]);
+        for bad in [
+            StoreCommitRequest {
+                dead_refs: vec!["ref-null".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+            StoreCommitRequest {
+                live_refs: vec!["ref-null".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+        ] {
+            match store.commit(&a, &bad) {
+                Err(StoreError::Rejected(r)) => {
+                    assert_eq!(r.reason, "malformed");
+                    assert_eq!(r.detail, "idempotency_conflict");
+                }
+                other => panic!("expected idempotency_conflict, got {other:?}"),
+            }
+        }
+        assert!(store.scope_dead_refs(&restore_auth, &s).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+
+        let path = temp_db("idem-aware");
+        let store = SqliteStore::open(&path).unwrap();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = StoreCommitRequest {
+            dead_refs: vec!["ref-a".to_string()],
+            live_refs: vec!["ref-b".to_string()],
+            ..make_req("c1", lease.epoch)
+        };
+        let first = store.commit(&a, &req).unwrap();
+        let same = store.commit(&a, &req).unwrap();
+        assert!(same.deduplicated);
+        assert_eq!(same.revision, first.revision);
+        for changed in [
+            StoreCommitRequest {
+                dead_refs: vec!["ref-c".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+            StoreCommitRequest {
+                live_refs: vec!["ref-c".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+        ] {
+            match store.commit(&a, &changed) {
+                Err(StoreError::Rejected(r)) => {
+                    assert_eq!(r.reason, "malformed");
+                    assert_eq!(r.detail, "idempotency_conflict");
+                }
+                other => panic!("expected idempotency_conflict, got {other:?}"),
+            }
+        }
+        let dead = store.scope_dead_refs(&restore_auth, &s).unwrap();
+        assert!(dead.contains("ref-a"));
+        assert!(!dead.contains("ref-c"));
+        drop(store);
         let _ = std::fs::remove_file(&path);
     }
 }

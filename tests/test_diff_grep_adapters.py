@@ -3941,6 +3941,31 @@ def test_flat_unique_alias_line_reference_keeps_the_requested_row():
     assert "L25: alpha hit" in res.text
 
 
+def test_flat_non_path_line_like_tokens_do_not_abort_binding():
+    # ``HTTP:404``/``localhost:8080``/``12:30``/``port:443`` match the
+    # path:line shape but are not file references: they must not force
+    # preserve_input=True on ordinary grep input/query, and a leading token
+    # must not stop a later real path reference from binding its row.
+    rows = [f"src/auth.py:{n}:needle auth row {n}" for n in range(1, 31)]
+    text = "\n".join(rows)
+    for token in ("HTTP:404", "localhost:8080", "12:30", "port:443"):
+        res = adapt_grep_lines(text, f"{token} src/auth.py:25", gap_marker=None)
+        assert res is not None, token
+        assert not res.preserve_input, token
+        assert "L25: needle auth row 25" in res.text, token
+        assert "L18: needle auth row 18" not in res.text, token
+
+        ordinary = adapt_grep_lines(text, token, gap_marker=None)
+        assert ordinary is None or not ordinary.preserve_input, token
+
+    alias_rows = ["src/Makefile"] + [
+        f"  L{n}: build row {n} needle" for n in range(1, 31)
+    ]
+    alias = adapt_grep_lines("\n".join(alias_rows), "Makefile:25", gap_marker=None)
+    assert alias is not None and not alias.preserve_input
+    assert "L25: build row 25 needle" in alias.text
+
+
 def test_markdown_link_label_does_not_mask_line_request():
     # A Markdown link whose title looks like ``path:line`` must not park a
     # filename span when the path resolves to no result file: the ``L<N>``

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -200,6 +201,19 @@ def test_workflow_lint_rejects_unpinned_action():
 def test_workflow_lint_accepts_current_workflows():
     findings = check_workflows.lint_tree(ROOT / ".github" / "workflows", {})
     assert findings == []
+
+
+def test_openbot_review_ping_edited_runs_only_for_base_retargets():
+    workflow = (ROOT / ".github" / "workflows" / "openbot-review-ping.yml").read_text(
+        encoding="utf-8"
+    )
+    assert check_workflows.lint_workflow(workflow, {}, "openbot-review-ping.yml") == []
+    assert re.search(
+        r"pull_request:\s*\n\s*types:\s*\[[^\]]*\bedited\b[^\]]*\]", workflow
+    )
+    assert "github.event.action != 'edited'" in workflow
+    assert "github.event.changes.base != null" in workflow
+    assert "delivery = f\"pr{number}-{head_sha}-{base_sha}-{action}\"" in workflow
 
 
 def test_secret_scan_flags_seeded_literal():
