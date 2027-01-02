@@ -92,6 +92,22 @@ class StateNote:
 
     def __post_init__(self) -> None:
         Authority.parse(self.authority)
+        # revision formats unescaped into the |-delimited note line, so
+        # it must be a real non-negative int — a crafted string would
+        # inject raw pipe/newline content past the field escaping.
+        if (
+            isinstance(self.revision, bool)
+            or not isinstance(self.revision, int)
+            or self.revision < 0
+        ):
+            raise ValueError("revision is a non-negative int")
+        for name in ("record_id", "kind", "status", "summary"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} is a string")
+        if not isinstance(self.evidence_refs, tuple) or not all(
+            isinstance(ref, str) for ref in self.evidence_refs
+        ):
+            raise ValueError("evidence_refs is a tuple of strings")
 
 
 @dataclass(frozen=True)
@@ -203,24 +219,33 @@ def _field_needs_escape(ch: str) -> bool:
     return cat == "Cf" and ch not in (chr(0x200C), chr(0x200D))
 
 
-def _escape_field(value: str) -> str:
+def _escape_field(value: str, escape_comma: bool = False) -> str:
     """Neutralise one ``|``-delimited note/snippet field: backslash,
     control characters, every ``str.splitlines`` break, bidirectional /
     zero-width format characters and the field separator itself become
-    ``\\\\``/``\\xNN``/``\\uNNNN`` escapes, so hostile content can never
-    inject extra lines, shift fields, or hide behind invisible or
-    display-reordering characters.  The escaping is injective — a
-    literal ``\\`` in the input doubles, so no two distinct inputs ever
-    render identically.  Ordinary printable text (including emoji,
-    accented and CJK content) passes through byte-identical."""
+    ``\\\\``/``\\xNN``/``\\uNNNN`` escapes (``\\UNNNNNNNN`` above the
+    BMP, keeping the form unambiguous at every width), so hostile
+    content can never inject extra lines, shift fields, or hide behind
+    invisible or display-reordering characters.  The escaping is
+    injective — a literal ``\\`` in the input doubles, so no two
+    distinct inputs ever render identically.  ``escape_comma`` also
+    escapes ``,`` for comma-joined sub-fields.  Ordinary printable text
+    (including emoji, accented and CJK content) passes through
+    byte-identical."""
     out: list[str] = []
     for ch in value:
         code = ord(ch)
         if ch == "\\":
             out.append("\\\\")
+        elif ch == "," and escape_comma:
+            out.append("\\x2c")
         elif _field_needs_escape(ch):
-            out.append(
-                f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
         else:
             out.append(ch)
     return "".join(out)
@@ -237,7 +262,9 @@ def _note_line(note: StateNote) -> str:
         _escape_record_id(note.record_id), _escape_field(note.kind),
         _escape_field(note.status),
         f"r{note.revision}", _escape_field(note.summary),
-        ",".join(_escape_field(r) for r in note.evidence_refs),
+        ",".join(
+            _escape_field(r, escape_comma=True) for r in note.evidence_refs
+        ),
         note.authority))
 
 

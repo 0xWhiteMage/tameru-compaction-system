@@ -64,16 +64,27 @@ def _is_line_spoof_char(ch: str) -> bool:
 def _escape_json_line(raw: str) -> str:
     """Post-process json.dumps output: chars that JSON tolerates raw
     inside strings but that break line-orientation or reorder display
-    become canonical \\uXXXX escapes."""
+    become canonical \\uXXXX escapes — surrogate pairs for
+    supplementary-plane characters, since JSON \\u escapes are exactly
+    four hex digits."""
     if not any(_is_line_spoof_char(ch) for ch in raw):
         return raw
     out: list[str] = []
     for ch in raw:
         if _is_line_spoof_char(ch):
-            out.append(f"\\u{ord(ch):04x}")
+            # json.dumps with ensure_ascii=True emits correct \uXXXX
+            # forms, including surrogate pairs above the BMP.
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _json_slice_clean(raw: str) -> bool:
+    """Whether a raw JSON input slice is free of characters the encoder
+    always escapes: one appearing RAW inside wire JSON is non-canonical
+    tampered input, even though json.loads would accept it."""
+    return not any(_is_line_spoof_char(ch) for ch in raw)
 
 
 def _canonical_uint(raw: str) -> int:
@@ -275,7 +286,11 @@ def encode_canonical_en(payload: StructuredPayload) -> str:
 
 def _json_strict(raw: str) -> str:
     """Parse exactly one JSON string spanning ALL of ``raw``: leading or
-    trailing whitespace/junk is non-canonical and rejected."""
+    trailing whitespace/junk is non-canonical and rejected, as is any
+    RAW line-break/bidi/format character inside the string — the encoder
+    always escapes those, so they can only arrive via tampering."""
+    if not _json_slice_clean(raw):
+        raise ValueError("raw line-spoof characters in JSON input")
     value, end = json.JSONDecoder().raw_decode(raw)
     if end != len(raw):
         raise ValueError("trailing content after JSON string")
@@ -286,6 +301,8 @@ def _json_strict(raw: str) -> str:
 
 def _json_strict_value(raw: str) -> Any:
     """Like ``_json_strict`` but any JSON value type (caller validates)."""
+    if not _json_slice_clean(raw):
+        raise ValueError("raw line-spoof characters in JSON input")
     value, end = json.JSONDecoder().raw_decode(raw)
     if end != len(raw):
         raise ValueError("trailing content after JSON value")
@@ -459,13 +476,21 @@ def decode_minified_json(text: str) -> StructuredPayload:
     """Strict inverse of :func:`encode_minified_json`; tampering raises."""
     if not text.startswith("{") or not text.endswith("}"):
         raise ValueError("non-canonical padding around JSON payload")
+    if not _json_slice_clean(text):
+        raise ValueError("raw line-spoof characters in JSON input")
     try:
         data = json.loads(text, object_pairs_hook=_duplicate_key_hook)
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
     if not isinstance(data, dict):
         raise ValueError("payload is a JSON object")
-    return _payload_from_dict(data)
+    payload = _payload_from_dict(data)
+    if encode_minified_json(payload) != text:
+        # minified_json is a closed machine format with exactly one
+        # canonical rendering — anything else (separator whitespace,
+        # unsorted keys, non-canonical escapes) is tampered input.
+        raise ValueError("non-canonical JSON encoding")
+    return payload
 
 
 def _kv_scalar(value: str) -> str:
@@ -608,6 +633,8 @@ def _raw_json_str(line: str, pos: int) -> tuple[str, int]:
     value, end = json.JSONDecoder().raw_decode(line, pos)
     if not isinstance(value, str):
         raise ValueError("expected JSON string")
+    if not _json_slice_clean(line[pos:end]):
+        raise ValueError("raw line-spoof characters in JSON string")
     return value, end
 
 
@@ -831,11 +858,14 @@ def verify_verbatim_spans(
             before = rendered[idx - 1] if idx > 0 else ""
             after_end = idx + len(value)
             after = rendered[after_end] if after_end < len(rendered) else ""
-            if not (
-                (before and _is_line_spoof_char(before))
-                or (after and _is_line_spoof_char(after))
+            if (before and _is_line_spoof_char(before)) or (
+                after and _is_line_spoof_char(after)
             ):
-                available += 1
+                # spoof-flanked occurrences do not count — advance one
+                # char so an unflanked overlapping occurrence is still found
+                start = idx + 1
+                continue
+            available += 1
             start = idx + len(value)
         if available < count:
             missing.append(kinds[value])

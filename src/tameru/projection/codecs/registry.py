@@ -64,16 +64,15 @@ class CodecRegistry:
                 f"got {qualification.codec_version!r}"
             )
         for field in ("model_id", "tokenizer_id", "chat_template_id"):
-            if (
-                not isinstance(getattr(qualification, field), str)
-                or not getattr(qualification, field)
-            ):
+            value = getattr(qualification, field)
+            if not isinstance(value, str) or not value or not value.strip():
                 raise ValueError(f"{field} is a non-empty string")
         if (
             not isinstance(qualification.triple, tuple)
             or len(qualification.triple) != 3
             or not all(
-                isinstance(item, str) and item for item in qualification.triple
+                isinstance(item, str) and item.strip()
+                for item in qualification.triple
             )
         ):
             raise ValueError("triple is a tuple of three non-empty strings")

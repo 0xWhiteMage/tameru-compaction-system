@@ -430,6 +430,123 @@ def test_register_validates_qualification_fields() -> None:
         **{**base, "qualified_at_revision": 12}))
 
 
+# -------------------------------------------- reviewer-followup regressions
+
+TAG_CHAR = chr(0xE0001)  # Unicode Tag block — supplementary-plane Cf
+KAITHI_CHAR = chr(0x110BD)  # Kaithi number sign — supplementary-plane Cf
+
+
+def test_supplementary_plane_cf_roundtrips_all_codecs() -> None:
+    """Review P0: supplementary-plane Cf chars must roundtrip byte-exactly
+    (surrogate-pair escapes, never invalid 5-digit \\u forms)."""
+    for hostile in ("ok" + TAG_CHAR + "end", "x" + KAITHI_CHAR + "y"):
+        payload = _payload(goal=hostile)
+        for encode, decode in (
+            (encode_canonical_en, decode_canonical_en),
+            (encode_typed_kv_s06, decode_typed_kv_s06),
+            (encode_telegraphic_en, decode_telegraphic_en),
+            (encode_minified_json, decode_minified_json),
+        ):
+            rendered = encode(payload)
+            assert TAG_CHAR not in rendered and KAITHI_CHAR not in rendered
+            assert decode(rendered) == payload
+
+
+def test_raw_spoof_chars_rejected_inside_json_positions() -> None:
+    """Review P1: raw u2028/u202e/NEL/DEL inside JSON string positions are
+    non-canonical tampered input in every codec — the encoder escapes
+    them, so raw ones can only arrive by injection."""
+    payload = _payload(goal="ship it", constraints=("c1",))
+    for ch in (LS, RLO, NEL, chr(0x7F)):
+        en = encode_canonical_en(payload)
+        with pytest.raises(ValueError):
+            decode_canonical_en(en.replace('goal: "ship it"', f'goal: "ship{ch}it"'))
+        kv = encode_typed_kv_s06(payload)
+        with pytest.raises(ValueError):
+            decode_typed_kv_s06(kv.replace('goal="ship it"', f'goal="ship{ch}it"'))
+        tg = encode_telegraphic_en(payload)
+        with pytest.raises(ValueError):
+            decode_telegraphic_en(tg.replace("G:ship it", f'G:"ship{ch}it"'))
+        mj = encode_minified_json(payload)
+        with pytest.raises(ValueError):
+            decode_minified_json(mj.replace('"goal":"ship it"', f'"goal":"ship{ch}it"'))
+
+
+def test_minified_json_rejects_noncanonical_spacing_and_key_order() -> None:
+    """Review P2: minified_json is a closed machine format — separator
+    whitespace and unsorted keys are non-canonical."""
+    import json as json_mod
+    payload = _payload()
+    rendered = encode_minified_json(payload)
+    with pytest.raises(ValueError):
+        decode_minified_json(rendered.replace('"revision":1', '"revision": 1'))
+    unsorted = json_mod.dumps(
+        json_mod.loads(rendered), sort_keys=False,
+        separators=(",", ":"), ensure_ascii=False,
+    )
+    if unsorted != rendered:
+        with pytest.raises(ValueError):
+            decode_minified_json(unsorted)
+    # canonical output still accepted
+    assert decode_minified_json(rendered) == payload
+
+
+def test_evidence_refs_comma_injection_is_injective() -> None:
+    """Review P2: refs ('a,b',) and ('a','b') must never render identically."""
+    n1 = StateNote(
+        record_id="n1", kind="k", status="s", summary="sum", revision=1,
+        authority="user", evidence_refs=("a,b",),
+    )
+    n2 = StateNote(
+        record_id="n1", kind="k", status="s", summary="sum", revision=1,
+        authority="user", evidence_refs=("a", "b"),
+    )
+    t1 = _render_view(EvidenceView(sparse_notes=(n1,))).messages
+    t2 = _render_view(EvidenceView(sparse_notes=(n2,))).messages
+    line1 = next(m.text for m in t1 if m.text.startswith("n1|"))
+    line2 = next(m.text for m in t2 if m.text.startswith("n1|"))
+    assert line1 != line2
+    assert "\\x2c" in line1
+
+
+def test_state_note_validates_revision_and_field_types() -> None:
+    """Review P2: revision formats unescaped — a crafted value would
+    bypass field escaping entirely."""
+    with pytest.raises(ValueError):
+        StateNote("n1", "k", "s", "sum", "1|fake\nline", "user")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        StateNote("n1", "k", "s", "sum", True, "user")
+    with pytest.raises(ValueError):
+        StateNote("n1", "k", "s", "sum", -1, "user")
+    # legitimate revisions unaffected
+    StateNote("n1", "k", "s", "sum", 0, "user")
+    StateNote("n1", "k", "s", "sum", 10**6, "user")
+
+
+def test_register_rejects_whitespace_only_identifiers() -> None:
+    """Review P2: whitespace-only strings are not legitimate identifiers."""
+    registry = CodecRegistry()
+    base = dict(
+        codec_id="telegraphic_en", codec_version="1",
+        model_id="m", tokenizer_id="t", chat_template_id="c",
+        triple=("a", "b", "c"), qualified_at_revision=1,
+    )
+    with pytest.raises(ValueError):
+        registry.register(CodecQualification(**{**base, "model_id": "   "}))
+    with pytest.raises(ValueError):
+        registry.register(CodecQualification(**{**base, "triple": ("a", " ", "c")}))
+
+
+def test_verify_overlapping_unflanked_occurrence_still_found() -> None:
+    """Review P3: a bidi-flanked match must not skip past an overlapping
+    unflanked occurrence of the same value."""
+    spans = (VerbatimSpan("raw_log", "aa"),)
+    # RLO + "aaa": positions 1-2 are flanked, position 2-3 is clean
+    assert verify_verbatim_spans(RLO + "aaa", spans) == ()
+    # fully flanked: no clean occurrence exists
+    assert verify_verbatim_spans(RLO + "aa" + PDF, spans) == ("raw_log",)
+
+
 # ------------------------------------------------------------ benign proof
 
 
