@@ -1,0 +1,130 @@
+name: OpenBot Builder feedback ping
+
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify OpenBot Builder
+        env:
+          WEBHOOK_SECRET: ${{ secrets.OPENBOT_BUILDER_WEBHOOK_SECRET }}
+          WEBHOOK_URL: https://signal.openbot.run/v1/webhooks/3dfa39df-94a2-4f0f-a1b0-0c5bcb78516d
+          REPO_FULL_NAME: 0xWhiteMage/tameru-compaction-system
+          REPO_SHORT_NAME: tameru-compaction-system
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, time, urllib.request
+          from datetime import datetime, timezone
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          path = os.environ["GITHUB_EVENT_PATH"]
+          with open(path, encoding="utf-8") as handle:
+              payload = json.load(handle)
+
+          sender = (payload.get("sender") or {}).get("login", "")
+          review = payload.get("review") or {}
+          comment = payload.get("comment") or {}
+          pr = payload.get("pull_request") or {}
+          issue = payload.get("issue") or {}
+
+          if event == "pull_request_review":
+              actor = (review.get("user") or {}).get("login", "") or sender
+              kind = "pull_request_review"
+              action = payload.get("action", "")
+              number = pr.get("number")
+              event_id = review.get("id")
+              url = review.get("html_url", "")
+              state = review.get("state", "")
+              base = (pr.get("base") or {}).get("ref", "")
+              base_sha = (pr.get("base") or {}).get("sha", "")
+              head_sha = (pr.get("head") or {}).get("sha", "")
+          elif event == "pull_request_review_comment":
+              actor = (comment.get("user") or {}).get("login", "") or sender
+              kind = "pull_request_review_comment"
+              action = payload.get("action", "")
+              number = pr.get("number")
+              event_id = comment.get("id")
+              url = comment.get("html_url", "")
+              state = ""
+              base = (pr.get("base") or {}).get("ref", "")
+              base_sha = (pr.get("base") or {}).get("sha", "")
+              head_sha = (pr.get("head") or {}).get("sha", "")
+          elif event == "issue_comment":
+              if "pull_request" not in issue:
+                  print("Issue comment is not on a pull request; skipping the Builder feedback ping.")
+                  raise SystemExit(0)
+              actor = (comment.get("user") or {}).get("login", "") or sender
+              kind = "issue_comment"
+              action = payload.get("action", "")
+              number = issue.get("number")
+              event_id = comment.get("id")
+              url = comment.get("html_url", "")
+              state = ""
+              base = ""
+              base_sha = ""
+              head_sha = ""
+          else:
+              raise SystemExit(f"Unsupported event {event}")
+
+          if actor == "openbotgit[bot]":
+              print(f"Skipping self-authored {kind} event {event_id}.")
+              raise SystemExit(0)
+          if not number or not event_id:
+              raise SystemExit(f"Missing pull-request number or event id for {kind}")
+
+          secret = os.environ.get("WEBHOOK_SECRET", "")
+          if not secret:
+              print("::warning::OPENBOT_BUILDER_WEBHOOK_SECRET is not set; skipping the Builder feedback ping.")
+              raise SystemExit(0)
+
+          delivery = f"{os.environ['REPO_SHORT_NAME']}-{kind}-{event_id}-{action}"
+          body = json.dumps(
+              {
+                  "type": "tameru.builder.feedback",
+                  "occurredAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                  "data": {
+                      "repo": os.environ["REPO_FULL_NAME"],
+                      "kind": kind,
+                      "action": action,
+                      "number": number,
+                      "eventId": event_id,
+                      "actor": actor,
+                      "state": state,
+                      "base": base,
+                      "baseSha": base_sha,
+                      "headSha": head_sha,
+                      "url": url,
+                  },
+              },
+              separators=(",", ":"),
+          ).encode()
+          timestamp = str(int(time.time()))
+          signature = hmac.new(secret.encode(), f"{timestamp}.{delivery}.".encode() + body, hashlib.sha256).hexdigest()
+          request = urllib.request.Request(
+              os.environ["WEBHOOK_URL"],
+              data=body,
+              method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "X-OpenBot-Timestamp": timestamp,
+                  "X-OpenBot-Delivery-Id": delivery,
+                  "X-OpenBot-Signature": f"sha256={signature}",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              status = response.status
+          if status not in (200, 202):
+              raise SystemExit(f"OpenBot returned {status}")
+          print(f"OpenBot accepted {delivery} ({status})")
+          PY
