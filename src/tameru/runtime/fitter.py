@@ -224,6 +224,21 @@ class FitSession:
         if estimated > 0 and actual > 0:
             self._scale = min(4.0, max(0.5, actual / estimated))
 
+    def forget(self, key: str) -> None:
+        """Drop all cached per-key state so a replaced or closed result cannot serve stale views."""
+        had_state = (
+            self.shown.pop(key, None) is not None
+            or key in self._seen
+            or key in self._sizes
+        )
+        self._tried = {at: made for at, made in self._tried.items() if at[0] != key}
+        self._sizes.pop(key, None)
+        self._seen.discard(key)
+        self._densities.pop(key, None)
+        self._regret_lines.pop(key, None)
+        if had_state:
+            self._settled = None
+
     def admit(self, row: ToolResult) -> Shown | None:
         """Opt-in admission-time reduction: shrink a new result once before appending.
 

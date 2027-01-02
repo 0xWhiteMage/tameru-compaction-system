@@ -573,3 +573,208 @@ def test_context_session_fit_tool_results_binds_refs_for_restore_regret():
     assert isinstance(restored, tuple) and restored[0].decode("utf-8") == PROSE
     assert session.fitter._strikes == {"read_file": 1}
 
+
+def test_context_session_update_tool_record_invalidates_stale_fitter_state_default_policy():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    old_text = LOG + "\n" + ERROR + "\n" + LOG
+    new_text = "FRESH_UPDATED_OUTPUT: all 42 integration tests passed after patch"
+    session = _make_context_session(budget_tokens=4_500, fit_policy=FitPolicy())
+
+    ing = session.ingest(
+        IngestEvent(
+            event_id="tool-orig",
+            record_id="rec-tool",
+            role="tool",
+            text=old_text,
+            tool="terminal",
+            label="pytest",
+            call="pytest -q",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    old_ref = ing.blob_ref
+
+    for idx in (1, 2):
+        res = session.ingest(
+            IngestEvent(event_id=f"asst-{idx}", role="assistant", text=f"Reviewed step {idx}."),
+            TrustedIngestMeta(source_authority=Authority.ASSISTANT, branch="main"),
+        )
+        assert res.committed
+
+    fit_step = session.step(cache_state="cold")
+    assert fit_step.fit is not None and "rec-tool" in fit_step.fit.changes
+    assert "rec-tool" in session.fitter.shown
+
+    upd = session.ingest(
+        IngestEvent(
+            event_id="tool-upd",
+            record_id="rec-tool",
+            op="update",
+            role="tool",
+            text=new_text,
+            tool="terminal",
+            label="pytest",
+            call="pytest -q",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert upd.committed and upd.blob_ref is not None and upd.projection is not None
+    new_ref = upd.blob_ref
+    assert new_ref != old_ref
+    assert "rec-tool" not in session.fitter.shown
+
+    env_tool = [m for m in session._envelope().messages if m.role == "tool"]
+    assert len(env_tool) == 1
+    assert env_tool[0].parts[0].text == new_text
+    assert "ConnectionRefusedError" not in env_tool[0].parts[0].text
+    assert session._tool_results["rec-tool"].text == new_text
+
+    # Later steps must also serve the new text rather than stale shortened output.
+    after_step = session.step(cache_state="cold")
+    assert after_step.projection is not None
+    env_after = [m for m in session._envelope().messages if m.role == "tool"]
+    assert len(env_after) == 1 and env_after[0].parts[0].text == new_text
+
+    # Restoring the new ref returns the new exact original; restoring the old ref does not strike.
+    restored_new = session.restore(new_ref)
+    assert isinstance(restored_new, tuple) and restored_new[0].decode("utf-8") == new_text
+    restored_old = session.restore(old_ref)
+    assert isinstance(restored_old, tuple) and restored_old[0].decode("utf-8") == old_text
+    assert session.fitter._strikes == {}
+
+
+def test_context_session_update_tool_record_invalidates_stale_fitter_state_admit_ratio():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    old_text = LOG + "\n" + ERROR + "\n" + LOG
+    new_error = "TimeoutError: replica-west failed health check after 30s"
+    new_log = "\n".join(
+        f"2026-04-12 10:{i // 60:02d}:{i % 60:02d} INFO replica-west heartbeat seq={i} latency_ms={12 + i % 7}"
+        for i in range(180)
+    )
+    new_text = new_log + "\n" + new_error + "\n" + new_log
+    session = _make_context_session(
+        budget_tokens=20_000,
+        fit_policy=FitPolicy(admit_ratio=0.25, telegraphic_headers=True),
+    )
+
+    ing = session.ingest(
+        IngestEvent(
+            event_id="admit-orig",
+            record_id="rec-admit",
+            role="tool",
+            text=old_text,
+            tool="terminal",
+            label="app.log",
+            call="cat app.log",
+            query="ConnectionRefusedError",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    old_ref = ing.blob_ref
+    assert "rec-admit" in session.fitter.shown
+    assert "ConnectionRefusedError" in session.fitter.shown["rec-admit"].text
+
+    upd = session.ingest(
+        IngestEvent(
+            event_id="admit-upd",
+            record_id="rec-admit",
+            op="update",
+            role="tool",
+            text=new_text,
+            tool="terminal",
+            label="replica.log",
+            call="cat replica.log",
+            query="TimeoutError",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert upd.committed and upd.blob_ref is not None and upd.projection is not None
+    new_ref = upd.blob_ref
+    assert "rec-admit" in session.fitter.shown
+    new_shown = session.fitter.shown["rec-admit"]
+    assert "TimeoutError" in new_shown.text
+    assert "ConnectionRefusedError" not in new_shown.text
+    assert new_ref in new_shown.text
+
+    env_tool = [m for m in session._envelope().messages if m.role == "tool"]
+    assert len(env_tool) == 1
+    assert env_tool[0].parts[0].text == new_shown.text
+    assert session._tool_results["rec-admit"].text == new_text
+
+    # Old ref no longer attributes regret to the updated record; new ref restores exact original and strikes.
+    restored_old = session.restore(old_ref)
+    assert isinstance(restored_old, tuple) and restored_old[0].decode("utf-8") == old_text
+    assert session.fitter._strikes == {}
+
+    restored_new = session.restore(new_ref)
+    assert isinstance(restored_new, tuple) and restored_new[0].decode("utf-8") == new_text
+    assert session.fitter._strikes == {"terminal": 1}
+
+
+def test_context_session_retract_and_reopen_tool_record_clears_fitter_state():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    old_text = LOG + "\n" + ERROR + "\n" + LOG
+    reopened_text = "REOPENED_CLEAN_STATUS: database pool recovered"
+    session = _make_context_session(budget_tokens=4_500, fit_policy=FitPolicy())
+
+    ing = session.ingest(
+        IngestEvent(
+            event_id="tool-open",
+            record_id="rec-cycle",
+            role="tool",
+            text=old_text,
+            tool="terminal",
+            call="check-db",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    old_ref = ing.blob_ref
+
+    for idx in (1, 2):
+        session.ingest(
+            IngestEvent(event_id=f"asst-c-{idx}", role="assistant", text=f"Step {idx}."),
+            TrustedIngestMeta(source_authority=Authority.ASSISTANT, branch="main"),
+        )
+    fit_step = session.step(cache_state="cold")
+    assert fit_step.fit is not None and "rec-cycle" in fit_step.fit.changes
+
+    ret = session.ingest(
+        IngestEvent(
+            event_id="tool-ret",
+            record_id="rec-cycle",
+            op="retract",
+            role="tool",
+            text="superseded",
+            tool="terminal",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ret.committed
+    assert "rec-cycle" not in session.fitter.shown
+    assert "rec-cycle" not in session._tool_results
+    assert old_ref not in session._ref_tools
+
+    reopen = session.ingest(
+        IngestEvent(
+            event_id="tool-reopen",
+            record_id="rec-cycle",
+            op="reopen",
+            role="tool",
+            text=reopened_text,
+            tool="terminal",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert reopen.committed and reopen.blob_ref is not None
+    env_tool = [m for m in session._envelope().messages if m.role == "tool"]
+    assert len(env_tool) == 1 and env_tool[0].parts[0].text == reopened_text
+    restored = session.restore(reopen.blob_ref)
+    assert isinstance(restored, tuple) and restored[0].decode("utf-8") == reopened_text
+
+

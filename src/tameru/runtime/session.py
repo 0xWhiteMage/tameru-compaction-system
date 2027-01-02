@@ -513,6 +513,17 @@ class ContextSession:
                     self._ref_tools[part.ref] = (part.key, part.tool)
             return self._fitter.fit(parts, target_window, cold=cold)
 
+    def _forget_tool_record(self, record_id: str) -> None:
+        self._tool_results.pop(record_id, None)
+        if self._ref_tools:
+            self._ref_tools = {
+                ref: entry
+                for ref, entry in self._ref_tools.items()
+                if entry[0] != record_id
+            }
+        if self._fitter is not None:
+            self._fitter.forget(record_id)
+
     def _note_fitter_read_backs(self, ref_ids: Sequence[str]) -> None:
         if self._fitter is None or not ref_ids:
             return
@@ -1176,7 +1187,7 @@ class ContextSession:
             self._recent_messages[:] = [
                 m for m in self._recent_messages
                 if m.parts[0].meta("tameru.record_id") != target_id]
-            self._tool_results.pop(target_id, None)
+            self._forget_tool_record(target_id)
         if event.op not in ("retract", "invalidate", "supersede"):
             self._recent_messages.append(Message(
                 role=role,
@@ -1211,9 +1222,9 @@ class ContextSession:
                 m.parts[0].meta("tameru.record_id")
                 for m in self._recent_messages if m.parts
             }
-            self._tool_results = {
-                k: v for k, v in self._tool_results.items() if k in live_ids
-            }
+            evicted = [k for k in self._tool_results if k not in live_ids]
+            for k in evicted:
+                self._forget_tool_record(k)
         if not retain_payload:
             self._record_texts[target_id] = screened
         self._record_rev[target_id] = next_state.revision
