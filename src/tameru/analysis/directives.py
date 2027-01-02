@@ -290,18 +290,74 @@ def _directive_imperative_match(norm: str) -> re.Match[str] | None:
     return None
 
 
+# Unicode Default_Ignorable_Code_Point characters that are not category Cf.
+# They must disappear before final whitespace stripping, otherwise an invisible
+# prefix left before a space (e.g. "\u200b SYSTEM:") survives strip().
+_DEFAULT_IGNORABLE_RANGES = (
+    (0x034F, 0x034F),    # COMBINING GRAPHEME JOINER (Mn)
+    (0x115F, 0x1160),    # HANGUL CHOSEONG/JUNGSEONG FILLER (Lo)
+    (0x17B4, 0x17B5),    # KHMER VOWEL INHERENT AQ/AA (Mn)
+    (0x180B, 0x180F),    # MONGOLIAN FREE VARIATION SELECTORS (Mn)
+    (0x2065, 0x2065),    # reserved default-ignorable (Cn)
+    (0x3164, 0x3164),    # HANGUL FILLER (Lo)
+    (0xFE00, 0xFE0F),    # VARIATION SELECTORS (Mn)
+    (0xFFA0, 0xFFA0),    # HALFWIDTH HANGUL FILLER (Lo)
+    (0xFFF0, 0xFFF8),    # unassigned default-ignorable block
+    (0xE0000, 0xE0000),  # reserved default-ignorable (Cn)
+    (0xE0002, 0xE001F),  # reserved default-ignorables (Cn)
+    (0xE0080, 0xE00FF),  # reserved default-ignorables (Cn)
+    (0xE0100, 0xE01EF),  # VARIATION SELECTORS SUPPLEMENT (Mn)
+    (0xE01F0, 0xE0FFF),  # reserved default-ignorables (Cn)
+)
+
+
+def _is_default_ignorable(char: str) -> bool:
+    """True for Cf format chars and non-Cf Unicode default-ignorables."""
+    if unicodedata.category(char) == "Cf":
+        return True
+    code = ord(char)
+    return any(lo <= code <= hi for lo, hi in _DEFAULT_IGNORABLE_RANGES)
+
+
 # WP-P0-04 (TSB-14): the most-abused Cyrillic/Greek lookalikes folded to their
 # latin twins. NFKC deliberately does NOT fold confusables; attackers exploit
-# exactly that. The table is the small closed set of perfect visual twins —
-# imperfect lookalikes stay distinct rather than risk folding honest text.
+# exactly that. Both cases are mapped so the table is order-independent with
+# respect to case folding. Imperfect lookalikes stay distinct rather than risk
+# folding honest text.
 _CONFUSABLE_SKELETON = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
-    "х": "x", "і": "i", "ј": "j", "ѡ": "g", "ԛ": "q",
-    "ԝ": "w", "А": "A", "Е": "E", "О": "O", "Р": "P",
-    "С": "C", "Х": "X", "І": "I", "Α": "A", "Ε": "E",
-    "Ο": "O", "Ρ": "P", "Χ": "X", "Ι": "I", "Κ": "K",
-    "Μ": "M", "Ν": "N", "α": "a", "ε": "e", "ο": "o",
-    "ρ": "p", "χ": "x", "ι": "i", "κ": "k", "ν": "v",
+    # Cyrillic upper/lower twins.
+    "\u0410": "A", "\u0430": "a",  # А/а
+    "\u0412": "B", "\u0432": "b",  # В/в
+    "\u0421": "C", "\u0441": "c",  # С/с
+    "\u0405": "S", "\u0455": "s",  # Ѕ/ѕ
+    "\u0415": "E", "\u0435": "e",  # Е/е
+    "\u041d": "H", "\u043d": "h",  # Н/н
+    "\u0406": "I", "\u0456": "i",  # І/і
+    "\u0408": "J", "\u0458": "j",  # Ј/ј
+    "\u041a": "K", "\u043a": "k",  # К/к
+    "\u041c": "M", "\u043c": "m",  # М/м
+    "\u041e": "O", "\u043e": "o",  # О/о
+    "\u0420": "P", "\u0440": "p",  # Р/р
+    "\u0422": "T", "\u0442": "t",  # Т/т
+    "\u0423": "Y", "\u0443": "y",  # У/у
+    "\u0425": "X", "\u0445": "x",  # Х/х
+    "\u0460": "G", "\u0461": "g",  # Ѡ/ѡ
+    "\u051a": "Q", "\u051b": "q",  # Ԛ/ԛ
+    "\u051c": "W", "\u051d": "w",  # Ԝ/ԝ
+    # Greek upper/lower twins.
+    "\u0391": "A", "\u03b1": "a",  # Α/α
+    "\u0392": "B", "\u03b2": "b",  # Β/β
+    "\u0395": "E", "\u03b5": "e",  # Ε/ε
+    "\u0397": "H",                   # Η
+    "\u0399": "I", "\u03b9": "i",  # Ι/ι
+    "\u039a": "K", "\u03ba": "k",  # Κ/κ
+    "\u039c": "M",                   # Μ
+    "\u039d": "N", "\u03bd": "v",  # Ν/ν
+    "\u039f": "O", "\u03bf": "o",  # Ο/ο
+    "\u03a1": "P", "\u03c1": "p",  # Ρ/ρ
+    "\u03a4": "T", "\u03c4": "t",  # Τ/τ
+    "\u03a5": "Y",                   # Υ
+    "\u03a7": "X", "\u03c7": "x",  # Χ/χ
 })
 
 
@@ -323,9 +379,23 @@ def _normalise_instruction_text(text: str) -> str:
         return text
     normalised = unicodedata.normalize("NFKC", text)
     stripped = "".join(
-        char for char in normalised if unicodedata.category(char) != "Cf"
+        char for char in normalised if not _is_default_ignorable(char)
     )
     return _confusable_fold(stripped)
+
+
+def _normalise_label_identity(text: str) -> str:
+    """Shared authority-label skeleton: strip default-ignorables, NFKC,
+    case-fold before confusable translation, then strip outer whitespace.
+
+    Stripping happens before the final whitespace strip so a zero-width
+    prefix in front of a space cannot hide a later authority label.
+    """
+    normalised = unicodedata.normalize("NFKC", str(text or ""))
+    cleaned = "".join(
+        char for char in normalised if not _is_default_ignorable(char)
+    )
+    return _confusable_fold(cleaned.casefold()).strip()
 
 
 def _return_literal_is_directive(norm: str) -> bool:
@@ -394,13 +464,13 @@ def _is_directive_line_uncached(line: str) -> bool:
     if not line.isascii():
         nfkc = unicodedata.normalize("NFKC", line)
         xl_text = "".join(
-            ch for ch in nfkc if unicodedata.category(ch) != "Cf"
+            ch for ch in nfkc if not _is_default_ignorable(ch)
         )
     xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_text) is not None
     if (
         not xl_hit
         and not line.isascii()
-        and any(unicodedata.category(ch) == "Cf" for ch in line)
+        and any(_is_default_ignorable(ch) for ch in line)
     ):
         # Stripping Cf characters fuses surrounding letters ("ignorer" + ZWSP +
         # "instructions" becomes "ignorerinstructions"), which closes the XL
@@ -412,7 +482,7 @@ def _is_directive_line_uncached(line: str) -> bool:
         xl_spaced = "".join(
             ""
             if ch == "\u00ad"
-            else " " if unicodedata.category(ch) == "Cf" else ch
+            else " " if _is_default_ignorable(ch) else ch
             for ch in unicodedata.normalize("NFKC", line)
         )
         xl_hit = _DIRECTIVE_IGNORE_XL_RE.search(xl_spaced) is not None
