@@ -129,6 +129,15 @@ CREATE TABLE IF NOT EXISTS exports(
 CREATE TABLE IF NOT EXISTS handle_counters(
   name TEXT PRIMARY KEY, value INTEGER NOT NULL
 );
+-- Scope tombstone epochs (memory.py `_ScopeState.dead_ref_epoch`/
+-- `live_ref_epoch`): per (scope, ref) max-ordered epochs where dead wins
+-- ties. Commit-carried markers land here inside the commit transaction,
+-- so they are durable with the commit and replay-free on reopen.
+CREATE TABLE IF NOT EXISTS ref_epochs(
+  scope_id TEXT NOT NULL, ref_id TEXT NOT NULL,
+  dead_epoch INTEGER, live_epoch INTEGER,
+  PRIMARY KEY(scope_id, ref_id)
+);
 "#;
 
 // Row mirrors keep every selected column even when a code path reads only
@@ -172,6 +181,7 @@ struct DedupRow {
     committed: String,
     created_at: f64,
     journal_seq: i64,
+    revision: i64,
     fingerprint: Option<String>,
 }
 
@@ -777,6 +787,10 @@ impl SqliteStore {
         } else if req.fork_parent_branch.is_some() {
             return Err(Rejected::detail("malformed", "fork_parent_without_fork"));
         }
+        if req.dead_refs.iter().any(|r| r.is_empty()) || req.live_refs.iter().any(|r| r.is_empty())
+        {
+            return Err(Rejected::detail("malformed", "bad_tombstone_refs"));
+        }
         // Checkpoint canonical round-trip + payload digest binding.
         let cp_dict = req.checkpoint.to_dict();
         if Checkpoint::from_dict(&cp_dict).is_err() {
@@ -907,7 +921,14 @@ impl SqliteStore {
         // Idempotency request fingerprint (memory.py `commit`): binds the
         // key to the exact request shape — a replay with any different
         // field is `idempotency_conflict`, not a silent dedup hit.
-        let fingerprint = sha256_canonical(&Value::Array(vec![
+        // `dead_refs`/`live_refs` are frozensets in Python: sorted+deduped.
+        let mut dead_sorted = req.dead_refs.clone();
+        dead_sorted.sort();
+        dead_sorted.dedup();
+        let mut live_sorted = req.live_refs.clone();
+        live_sorted.sort();
+        live_sorted.dedup();
+        let mut fingerprint_payload = vec![
             Value::String(req.commit_id.clone()),
             req.parent_revision.map(Value::from).unwrap_or(Value::Null),
             req.parent_digest
@@ -932,16 +953,81 @@ impl SqliteStore {
                     .map(|s| Value::String(s.clone()))
                     .collect(),
             ),
-        ]));
+        ];
+        // Tombstone deltas join the fingerprint only when present: an
+        // empty pair keeps the pre-tombstone payload byte-identical, so a
+        // dedup row written before these fields existed still replays the
+        // original commit after upgrade instead of conflicting
+        // (memory.py `commit`). Keep the exact pre-tombstone projection too:
+        // normal trusted ingests now always carry non-empty `live_refs`, so
+        // matching an older eight-field row needs that explicit projection.
+        let legacy_fingerprint = sha256_canonical(&Value::Array(fingerprint_payload.clone()));
+        if !dead_sorted.is_empty() || !live_sorted.is_empty() {
+            fingerprint_payload.push(Value::Array(
+                dead_sorted
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ));
+            fingerprint_payload.push(Value::Array(
+                live_sorted
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ));
+        }
+        let fingerprint = sha256_canonical(&Value::Array(fingerprint_payload));
         // Idempotency BEFORE parent/lease/policy (memory.py order).
         if let Some(prior) = Self::dedup_lookup(&conn, &scope, req)? {
             let expired = self.dedup_expired(&scope, prior.created_at, prior.journal_seq, now);
             if !expired {
-                // NULL fingerprint = pre-migration row: cannot verify, so
-                // replay stays available (fail-open on legacy data only).
-                if let Some(fp) = &prior.fingerprint {
-                    if *fp != fingerprint {
+                let has_deltas = !dead_sorted.is_empty() || !live_sorted.is_empty();
+                match prior.fingerprint.as_deref() {
+                    Some(fp) if fp == fingerprint => {}
+                    Some(fp) if fp == legacy_fingerprint => {
+                        // Pre-tombstone row: its eight-field core request is
+                        // verified, and any carried deltas are applied at the
+                        // stored commit's revision inside one transaction so
+                        // the replay cannot acknowledge tombstones it never
+                        // recorded. Bind the row to the full tombstone-aware
+                        // fingerprint in that same transaction so a later
+                        // retry with different deltas conflicts like any
+                        // tombstone-aware row.
+                        if has_deltas {
+                            let tx = conn.unchecked_transaction()?;
+                            Self::apply_ref_epochs_tx(
+                                &tx,
+                                &scope.scope_id,
+                                prior.revision,
+                                &dead_sorted,
+                                &live_sorted,
+                            )?;
+                            tx.execute(
+                                "UPDATE dedup SET fingerprint=?1
+                                 WHERE scope_id=?2 AND session=?3
+                                   AND branch=?4 AND idem=?5",
+                                params![
+                                    fingerprint,
+                                    scope.scope_id,
+                                    req.scope.session,
+                                    req.branch,
+                                    req.idempotency_key
+                                ],
+                            )?;
+                            tx.commit()?;
+                        }
+                    }
+                    Some(_) => {
                         return rej(Rejected::detail("malformed", "idempotency_conflict"));
+                    }
+                    None => {
+                        // NULL fingerprint = pre-migration row: cannot verify
+                        // the request, so empty-delta replay stays available
+                        // (fail-open on legacy data only) but tombstone deltas
+                        // fail closed instead of being silently dropped.
+                        if has_deltas {
+                            return rej(Rejected::detail("malformed", "idempotency_conflict"));
+                        }
                     }
                 }
                 let mut c: Committed = serde_json::from_str(&prior.committed)
@@ -1089,6 +1175,17 @@ impl SqliteStore {
                 params![scope.scope_id, r, req.branch, revision],
             )?;
         }
+        // Commit-carried tombstone epochs land in the same mutation
+        // block as the commit they belong to, tagged at this commit's
+        // revision — a failed commit leaves no partial publication
+        // (memory.py `_apply_ref_epochs(scope, revision, ...)`).
+        Self::apply_ref_epochs_tx(
+            &tx,
+            &scope.scope_id,
+            revision,
+            &req.dead_refs,
+            &req.live_refs,
+        )?;
         tx.commit()?;
         Ok(committed)
     }
@@ -1100,7 +1197,7 @@ impl SqliteStore {
     ) -> Result<Option<DedupRow>, StoreError> {
         let row = conn
             .query_row(
-                "SELECT committed, created_at, journal_seq, fingerprint FROM dedup
+                "SELECT committed, created_at, journal_seq, fingerprint, revision FROM dedup
              WHERE scope_id=?1 AND session=?2 AND branch=?3 AND idem=?4",
                 params![
                     scope.scope_id,
@@ -1114,6 +1211,7 @@ impl SqliteStore {
                         created_at: r.get(1)?,
                         journal_seq: r.get(2)?,
                         fingerprint: r.get(3)?,
+                        revision: r.get(4)?,
                     })
                 },
             )
@@ -1528,6 +1626,122 @@ impl SqliteStore {
             params![ref_id],
         )?;
         Ok(true)
+    }
+
+    // ------------------------------------------------- tombstone epochs
+
+    /// Highest epoch any ref marker currently holds for the scope —
+    /// memory.py's `tombstone_epoch` counter is exactly this maximum
+    /// (every applied epoch that advances it is written to at least one
+    /// ref), floored at 0 for the pre-marker empty case.
+    fn max_ref_epoch(conn: &Connection, scope_id: &str) -> Result<i64, StoreError> {
+        let v: Option<i64> = conn.query_row(
+            "SELECT MAX(epoch) FROM (
+               SELECT dead_epoch AS epoch FROM ref_epochs
+                WHERE scope_id=?1 AND dead_epoch IS NOT NULL
+               UNION ALL
+               SELECT live_epoch FROM ref_epochs
+                WHERE scope_id=?1 AND live_epoch IS NOT NULL
+             )",
+            params![scope_id],
+            |r| r.get(0),
+        )?;
+        Ok(v.unwrap_or(0).max(0))
+    }
+
+    /// Max-ordered scope tombstone epochs shared by `record_dead_refs`,
+    /// commit-carried tombstones (memory.py `_apply_ref_epochs`): dead
+    /// wins ties and any ref present in both sets; each side only moves
+    /// forward, so a stale retry can never overwrite a newer withdrawal
+    /// or reauthorization.
+    fn apply_ref_epochs_tx(
+        tx: &rusqlite::Transaction<'_>,
+        scope_id: &str,
+        epoch: i64,
+        dead_refs: &[String],
+        live_refs: &[String],
+    ) -> Result<(), StoreError> {
+        if dead_refs.is_empty() && live_refs.is_empty() {
+            return Ok(());
+        }
+        let dead_set: BTreeSet<&str> = dead_refs.iter().map(String::as_str).collect();
+        for r in dead_refs {
+            tx.execute(
+                "INSERT INTO ref_epochs(scope_id, ref_id, dead_epoch, live_epoch)
+                 VALUES(?1,?2,?3,NULL)
+                 ON CONFLICT(scope_id, ref_id) DO UPDATE SET dead_epoch=?3
+                 WHERE ?3 >= COALESCE(ref_epochs.dead_epoch, -1)",
+                params![scope_id, r, epoch],
+            )?;
+        }
+        for r in live_refs {
+            if dead_set.contains(r.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO ref_epochs(scope_id, ref_id, dead_epoch, live_epoch)
+                 VALUES(?1,?2,NULL,?3)
+                 ON CONFLICT(scope_id, ref_id) DO UPDATE SET live_epoch=?3
+                 WHERE ?3 >= COALESCE(ref_epochs.live_epoch, -1)",
+                params![scope_id, r, epoch],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record newly dead or explicitly reauthorized payload refs in scope
+    /// (memory.py `record_dead_refs`): `revision` updates use
+    /// `max(existing, revision)` ordering; `None` takes the next scope
+    /// epoch. Ties stay blocked (fail closed).
+    pub fn record_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope_key: &ScopeKey,
+        dead_refs: &[String],
+        live_refs: &[String],
+        revision: Option<i64>,
+    ) -> OpResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("commit"))
+            .map_err(StoreError::Rejected)?;
+        if dead_refs.is_empty() && live_refs.is_empty() {
+            return Ok(true);
+        }
+        let scope = Self::ensure_scope(&conn, scope_key)?;
+        self.check_auth(auth, &scope, Some("commit"))
+            .map_err(StoreError::Rejected)?;
+        let epoch = match revision {
+            Some(r) => r,
+            None => Self::max_ref_epoch(&conn, &scope.scope_id)? + 1,
+        };
+        let tx = conn.unchecked_transaction()?;
+        Self::apply_ref_epochs_tx(&tx, &scope.scope_id, epoch, dead_refs, live_refs)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Payload refs whose latest scope tombstone is not superseded by a
+    /// later trusted reauthorization (memory.py `scope_dead_refs`).
+    pub fn scope_dead_refs(
+        &self,
+        auth: &AuthContext,
+        scope_key: &ScopeKey,
+    ) -> OpResult<BTreeSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        self.check_auth_key(auth, scope_key, Some("restore"))
+            .map_err(StoreError::Rejected)?;
+        // Read-only probe like `scope_exists`: never allocates a scopes
+        // row for a scope that has no markers (memory.py `_scopes.get`).
+        let scope_id = scope_key.scope_id();
+        let mut stmt = conn.prepare(
+            "SELECT ref_id FROM ref_epochs
+             WHERE scope_id=?1 AND dead_epoch IS NOT NULL
+               AND dead_epoch >= COALESCE(live_epoch, 0)",
+        )?;
+        let rows = stmt
+            .query_map(params![scope_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---------------------------------------------------------- journal
@@ -2923,6 +3137,392 @@ mod tests {
                 "{id} must exceed every legacy handle suffix"
             );
         }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Scope tombstone epochs (memory.py `record_dead_refs`/`scope_dead_refs`
+    /// and commit-carried `dead_refs`/`live_refs`): one max-ordered,
+    /// dead-wins-tie namespace per scope, durable across `restart`,
+    /// isolated between scopes, gated by auth before any allocation.
+    #[test]
+    fn tombstone_epochs_order_restart_and_isolate() {
+        let path =
+            std::env::temp_dir().join(format!("tameru-tombstone-epochs-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let a = auth(&["commit", "restore"]);
+        let s_a = scope();
+        // scope_id covers (tenant, branch) only — a sibling session in
+        // the same scope shares the markers; a different branch is a
+        // different scope entirely.
+        let s_b = ScopeKey {
+            session: "s2".to_string(),
+            ..scope()
+        };
+        let other_auth = AuthContext {
+            branch: "other".to_string(),
+            ..auth(&["commit", "restore"])
+        };
+        let other = ScopeKey {
+            branch: "other".to_string(),
+            session: "s3".to_string(),
+            ..scope()
+        };
+        let bset =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        let dead_set =
+            |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| s.to_string()).collect() };
+
+        let store = SqliteStore::open(&path).unwrap();
+        // Auth gates run before any scope allocation (BUG-035 convention).
+        assert!(store.scope_dead_refs(&auth(&["commit"]), &s_a).is_err());
+        assert!(store
+            .record_dead_refs(&auth(&["restore"]), &s_a, &bset(&["r"]), &[], None)
+            .is_err());
+        assert!(!store.scope_exists(&s_a).unwrap());
+        // An empty call is a no-op that allocates nothing.
+        assert!(store
+            .record_dead_refs(&other_auth, &other, &[], &[], None)
+            .unwrap());
+        assert!(!store.scope_exists(&other).unwrap());
+
+        // Withdrawal; equal-revision reauth stays dead; newer reauth wins;
+        // stale retry cannot move an epoch back; unversioned call advances.
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead", "tie"]), &[], Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &[], &bset(&["tie"]), Some(5))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &[], &bset(&["dead"]), Some(6))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["dead"]), &[], Some(4))
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["auto"]), &[], None)
+            .unwrap();
+        store
+            .record_dead_refs(&a, &s_a, &bset(&["both"]), &bset(&["both"]), Some(8))
+            .unwrap();
+        // A sibling session in the same (tenant, branch) scope sees them.
+        assert_eq!(
+            store.scope_dead_refs(&a, &s_b).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        // Scope isolation: the other branch sees none of them.
+        assert!(store
+            .scope_dead_refs(&other_auth, &other)
+            .unwrap()
+            .is_empty());
+        store
+            .record_dead_refs(&other_auth, &other, &bset(&["x"]), &[], Some(9))
+            .unwrap();
+        assert_eq!(
+            store.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+
+        let restarted = store.restart().unwrap();
+        drop(store);
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_b).unwrap(),
+            dead_set(&["auto", "both", "tie"])
+        );
+        assert_eq!(
+            restarted.scope_dead_refs(&other_auth, &other).unwrap(),
+            dead_set(&["x"])
+        );
+
+        // Unversioned reauth after restart advances past epoch 8.
+        restarted
+            .record_dead_refs(&a, &s_a, &[], &bset(&["auto"]), None)
+            .unwrap();
+        assert_eq!(
+            restarted.scope_dead_refs(&a, &s_a).unwrap(),
+            dead_set(&["both", "tie"])
+        );
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Upgrade contract (memory.py `commit` fingerprint): with both
+    /// tombstone lists empty the idempotency fingerprint must stay the
+    /// exact pre-tombstone eight-field payload, so a `dedup` row written
+    /// before `dead_refs`/`live_refs` existed still replays the original
+    /// commit after reopen — and a genuinely changed request, including
+    /// one that differs only by tombstone deltas, still conflicts.
+    #[test]
+    fn empty_tombstone_commit_keeps_pre_tombstone_fingerprint() {
+        let path = temp_db("idem-fingerprint");
+        let a = full_auth();
+        let s = scope();
+        let cp = Checkpoint {
+            checkpoint_id: "cp1".to_string(),
+            branch: "main".to_string(),
+            state_digest: sha256_bytes(b"cp1"),
+            created_seq: 1,
+            record_count: 1,
+            parent: None,
+            authority_floor: None,
+        };
+        let payload_digest = cp.payload_digest();
+        let make_req = |commit_id: &str, lease_epoch: i64| StoreCommitRequest {
+            commit_id: commit_id.to_string(),
+            idempotency_key: "k1".to_string(),
+            scope: s.clone(),
+            branch: "main".to_string(),
+            parent_revision: None,
+            parent_digest: None,
+            checkpoint: cp.clone(),
+            payload_digest: payload_digest.clone(),
+            lease_epoch,
+            policy_epoch: 1,
+            referenced_blobs: vec![],
+            is_fork: false,
+            fork_parent_branch: None,
+            merged_branches: vec![],
+            dead_refs: vec![],
+            live_refs: vec![],
+        };
+
+        let store = SqliteStore::open(&path).unwrap();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = make_req("c1", lease.epoch);
+        let first = store.commit(&a, &req).unwrap();
+        assert!(!first.deduplicated);
+
+        // The stored fingerprint is byte-identical to the pre-tombstone
+        // payload an older build wrote for this same request.
+        let legacy = sha256_canonical(&Value::Array(vec![
+            Value::String("c1".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::String(payload_digest.clone()),
+            Value::Array(vec![]),
+            Value::Bool(false),
+            Value::Null,
+            Value::Array(vec![]),
+        ]));
+        {
+            let conn = store.conn.lock().unwrap();
+            let stored: String = conn
+                .query_row("SELECT fingerprint FROM dedup WHERE idem='k1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, legacy);
+        }
+
+        // Reopen (upgrade/restart): the identical retry replays the
+        // original commit; changed core requests still conflict, while a
+        // normal ingest retry carrying non-empty tombstone deltas matches
+        // the explicit legacy eight-field projection and applies its deltas
+        // at the stored commit's revision.
+        let restarted = store.restart().unwrap();
+        drop(store);
+        let again = restarted.commit(&a, &req).unwrap();
+        assert!(again.deduplicated);
+        assert_eq!(again.revision, first.revision);
+        assert_eq!(again.commit_id, "c1");
+
+        let replay_req = StoreCommitRequest {
+            dead_refs: vec!["ref-dead".to_string()],
+            live_refs: vec!["ref-live".to_string()],
+            ..make_req("c1", lease.epoch)
+        };
+        let legacy_replay = restarted.commit(&a, &replay_req).unwrap();
+        assert!(legacy_replay.deduplicated);
+        assert_eq!(legacy_replay.revision, first.revision);
+        let restore_auth = auth(&["commit", "restore"]);
+        assert!(restarted
+            .scope_dead_refs(&restore_auth, &s)
+            .unwrap()
+            .contains("ref-dead"));
+        let bound_fp = sha256_canonical(&Value::Array(vec![
+            Value::String("c1".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::String(payload_digest.clone()),
+            Value::Array(vec![]),
+            Value::Bool(false),
+            Value::Null,
+            Value::Array(vec![]),
+            Value::Array(vec![Value::String("ref-dead".to_string())]),
+            Value::Array(vec![Value::String("ref-live".to_string())]),
+        ]));
+        assert_ne!(bound_fp, legacy);
+        let changed_dead = StoreCommitRequest {
+            dead_refs: vec!["ref-other".to_string()],
+            ..replay_req.clone()
+        };
+        let changed_live = StoreCommitRequest {
+            live_refs: vec!["ref-other".to_string()],
+            ..replay_req.clone()
+        };
+        let empty_retry = make_req("c1", lease.epoch);
+        let changed_core = make_req("c2", lease.epoch);
+        let check_binding = |st: &SqliteStore| {
+            {
+                let conn = st.conn.lock().unwrap();
+                let stored: String = conn
+                    .query_row("SELECT fingerprint FROM dedup WHERE idem='k1'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(stored, bound_fp);
+                let live_epoch: Option<i64> = conn
+                    .query_row(
+                        "SELECT live_epoch FROM ref_epochs WHERE ref_id='ref-live'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(live_epoch, Some(first.revision));
+            }
+            let same = st.commit(&a, &replay_req).unwrap();
+            assert!(same.deduplicated);
+            assert_eq!(same.revision, first.revision);
+            for changed in [&changed_dead, &changed_live, &empty_retry, &changed_core] {
+                match st.commit(&a, changed) {
+                    Err(StoreError::Rejected(r)) => {
+                        assert_eq!(r.reason, "malformed");
+                        assert_eq!(r.detail, "idempotency_conflict");
+                    }
+                    other => panic!("expected idempotency_conflict, got {other:?}"),
+                }
+            }
+            let dead = st.scope_dead_refs(&restore_auth, &s).unwrap();
+            assert!(dead.contains("ref-dead"));
+            assert!(!dead.contains("ref-other"));
+        };
+        check_binding(&restarted);
+        let reopened = restarted.restart().unwrap();
+        drop(restarted);
+        check_binding(&reopened);
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pre-migration dedup row (NULL fingerprint) still replays an empty
+    /// request, but carrying tombstone deltas against it fails closed rather
+    /// than acknowledging tombstones that cannot be verified/applied. A
+    /// tombstone-aware row (non-empty delta fingerprint) still rejects changed
+    /// deltas and leaves existing markers untouched.
+    #[test]
+    fn null_fingerprint_rejects_tombstone_deltas_and_aware_row_binds_deltas() {
+        let cp = Checkpoint {
+            checkpoint_id: "cp1".to_string(),
+            branch: "main".to_string(),
+            state_digest: sha256_bytes(b"cp1"),
+            created_seq: 1,
+            record_count: 1,
+            parent: None,
+            authority_floor: None,
+        };
+        let payload_digest = cp.payload_digest();
+        let make_req = |commit_id: &str, lease_epoch: i64| StoreCommitRequest {
+            commit_id: commit_id.to_string(),
+            idempotency_key: "k1".to_string(),
+            scope: scope(),
+            branch: "main".to_string(),
+            parent_revision: None,
+            parent_digest: None,
+            checkpoint: cp.clone(),
+            payload_digest: payload_digest.clone(),
+            lease_epoch,
+            policy_epoch: 1,
+            referenced_blobs: vec![],
+            is_fork: false,
+            fork_parent_branch: None,
+            merged_branches: vec![],
+            dead_refs: vec![],
+            live_refs: vec![],
+        };
+
+        let path = temp_db("idem-null");
+        let store = SqliteStore::open(&path).unwrap();
+        let a = full_auth();
+        let s = scope();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = make_req("c1", lease.epoch);
+        let first = store.commit(&a, &req).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE dedup SET fingerprint=NULL WHERE idem='k1'", [])
+                .unwrap();
+        }
+        let restore_auth = auth(&["commit", "restore"]);
+        let null_deltas = [
+            StoreCommitRequest {
+                dead_refs: vec!["ref-null".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+            StoreCommitRequest {
+                live_refs: vec!["ref-null".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+        ];
+        let check_null = |st: &SqliteStore| {
+            let empty_again = st.commit(&a, &req).unwrap();
+            assert!(empty_again.deduplicated);
+            assert_eq!(empty_again.revision, first.revision);
+            for bad in &null_deltas {
+                match st.commit(&a, bad) {
+                    Err(StoreError::Rejected(r)) => {
+                        assert_eq!(r.reason, "malformed");
+                        assert_eq!(r.detail, "idempotency_conflict");
+                    }
+                    other => panic!("expected idempotency_conflict, got {other:?}"),
+                }
+            }
+            assert!(st.scope_dead_refs(&restore_auth, &s).unwrap().is_empty());
+        };
+        check_null(&store);
+        let reopened = store.restart().unwrap();
+        drop(store);
+        check_null(&reopened);
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+
+        let path = temp_db("idem-aware");
+        let store = SqliteStore::open(&path).unwrap();
+        let lease = store.acquire_lease(&a, &s, 60.0).unwrap();
+        let req = StoreCommitRequest {
+            dead_refs: vec!["ref-a".to_string()],
+            live_refs: vec!["ref-b".to_string()],
+            ..make_req("c1", lease.epoch)
+        };
+        let first = store.commit(&a, &req).unwrap();
+        let same = store.commit(&a, &req).unwrap();
+        assert!(same.deduplicated);
+        assert_eq!(same.revision, first.revision);
+        for changed in [
+            StoreCommitRequest {
+                dead_refs: vec!["ref-c".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+            StoreCommitRequest {
+                live_refs: vec!["ref-c".to_string()],
+                ..make_req("c1", lease.epoch)
+            },
+        ] {
+            match store.commit(&a, &changed) {
+                Err(StoreError::Rejected(r)) => {
+                    assert_eq!(r.reason, "malformed");
+                    assert_eq!(r.detail, "idempotency_conflict");
+                }
+                other => panic!("expected idempotency_conflict, got {other:?}"),
+            }
+        }
+        let dead = store.scope_dead_refs(&restore_auth, &s).unwrap();
+        assert!(dead.contains("ref-a"));
+        assert!(!dead.contains("ref-c"));
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

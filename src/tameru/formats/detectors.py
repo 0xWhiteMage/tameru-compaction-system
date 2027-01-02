@@ -40,7 +40,79 @@ _GREP_CTX_SPLITS = 64  # `-digits-` candidates tried per line
 # context window around it (rotation/context ambiguity resolution).
 _GREP_CTX_EVIDENCE_WINDOW = 10
 
-_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d+)([:-])\s?(.*)$")
+_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?(\d{1,18})([:-])\s?(.*)$")
+
+_DOCKER_BUILDKIT_OVERSIZED_RE = re.compile(r"^#\d{19,}\s")
+_MALFORMED_GROUPED_GREP_ROW_RE = re.compile(r"^\s+L?\d{19,}([:-])")
+_MALFORMED_GROUPED_GREP_DIGITS_RE = re.compile(r"^(\s+L?)\d{19,}(?=[:-])")
+_MALFORMED_MAVEN_ROW_RE = re.compile(
+    r"^(?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: \d{19,},"
+)
+_MALFORMED_MAVEN_DIGITS_RE = re.compile(
+    r"^((?:\[(?:INFO|ERROR|WARNING)\] )?Tests run: )\d{19,}"
+)
+_MALFORMED_BUILDKIT_DIGITS_RE = re.compile(r"^#\d{19,}(?=\s)")
+_MALFORMED_LONG_DECIMAL_RE = re.compile(r"\d{19,}")
+
+
+def _malformed_numeric_agent_row_kind(line: str) -> str | None:
+    if _MALFORMED_GROUPED_GREP_ROW_RE.match(line):
+        return "grep"
+    if _DOCKER_BUILDKIT_OVERSIZED_RE.match(line):
+        return "docker_build"
+    if _MALFORMED_MAVEN_ROW_RE.match(line):
+        return "maven"
+    from .families_system import _VMSTAT_ROW_RE
+    if _VMSTAT_ROW_RE.match(line) and any(len(part) > 18 for part in line.split()):
+        return "vmstat"
+    return None
+
+
+def malformed_numeric_agent_row(
+    text: str,
+    allowed: frozenset[str] | None = None,
+) -> str | None:
+    """The malformed numeric adapter row in otherwise recognised agent output.
+
+    The format classifiers decline rows whose decimal fields exceed Python's
+    integer string conversion boundary. Such a row is malformed input for the
+    bounded parser, not ordinary compressible filler: when the rest of the
+    document still identifies as that format, the caller must receive the
+    exact original instead of a generic extract that can omit the row.
+    """
+    if _MALFORMED_LONG_DECIMAL_RE.search(text) is None:
+        return None
+    lines = text.splitlines()
+    malformed: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        kind = _malformed_numeric_agent_row_kind(line)
+        if kind is not None and (allowed is None or kind in allowed):
+            malformed.append((index, kind))
+    if not malformed:
+        return None
+    kinds = {kind for _, kind in malformed}
+    sanitized_lines = list(lines)
+    for index, kind in malformed:
+        line = lines[index]
+        if kind == "grep":
+            line = _MALFORMED_GROUPED_GREP_DIGITS_RE.sub(r"\g<1>1", line)
+        elif kind == "docker_build":
+            line = _MALFORMED_BUILDKIT_DIGITS_RE.sub("#1", line)
+        elif kind == "maven":
+            line = _MALFORMED_MAVEN_DIGITS_RE.sub(r"\g<1>1", line)
+        else:
+            line = _MALFORMED_LONG_DECIMAL_RE.sub("1", line)
+        sanitized_lines[index] = line
+    sanitized = "\n".join(sanitized_lines)
+    if "grep" in kinds and _grouped_grep_parsed(sanitized) is not None:
+        return "oversized grouped grep line number"
+    from .families_meta import detect_test_runner
+    runner = detect_test_runner(sanitized)
+    if runner in kinds:
+        return f"oversized {runner.replace('_', ' ')} numeric field"
+    return None
+
+
 
 _GROUPED_GREP_COUNT_RE = re.compile(r"\s+\((\d+) match(?:es)?\)$")
 
@@ -230,6 +302,18 @@ def _grep_parse_lines(
                             break
                         parsed[index] = _GREP_AMBIGUOUS
                         break
+                    # A match row and a context row cannot share a line
+                    # number: when the base file already has a match AT the
+                    # claimed context line, the context reading is refuted.
+                    # Proximity alone cannot rescue it — a lone rotated-path
+                    # match reads identically — so the row stays unparsed and
+                    # the adapter preserves the input verbatim rather than
+                    # dropping the rotated match or minting a bogus context
+                    # row at a line that is already a match.
+                    at_line = bisect.bisect_left(positions, ctx_lineno)
+                    if at_line < len(positions) and positions[at_line] == ctx_lineno:
+                        parsed[index] = _GREP_AMBIGUOUS
+                        break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
@@ -402,6 +486,41 @@ def _grouped_group_rows_ahead(
     return False
 
 
+def _grouped_prior_rows_corroborate(
+    grouped: list[_GroupedGrepEntry],
+    *,
+    declared_grep: bool,
+    min_rows: int,
+) -> bool:
+    r"""Rows already collected before an indented diagnostic line answer
+    to the same evidence rules the forward lookahead applies.
+
+    Each row corroborates through its own group's eligibility — explicit
+    \L<N>\ and \N-\ rows always, bare \N:\ rows only when that
+    group's heading declared a match count or the caller declared grep
+    output. The diagnostic's own group — the last entry — must contribute
+    a corroborating row before the extract-wide count can reach
+    \min_rows\: rows confined to earlier groups cannot validate a later
+    heading that has introduced none, and raw row presence anywhere in
+    the extract is not proof on its own.
+    """
+    seen = 0
+    own = grouped[-1]
+    own_corroborated = False
+    for entry in grouped:
+        group_bare = declared_grep or entry.declared is not None
+        for row in entry.rows:
+            explicit = row.group(0).lstrip().startswith("L")
+            if not (explicit or row.group(2) == "-" or group_bare):
+                continue
+            seen += 1
+            if entry is own:
+                own_corroborated = True
+            if own_corroborated and seen >= min_rows:
+                return True
+    return False
+
+
 def _grouped_grep_parsed(
     text: str, meta: dict[str, Any] | None = None, *, declared_grep: bool = False
 ) -> list[tuple[str, str, tuple[str, str, int, str] | None]] | None:
@@ -479,18 +598,21 @@ def _grouped_grep_parsed(
                     bare_corroborates = (
                         grouped[-1].declared is not None or declared_grep
                     )
-                    if any(entry.rows for entry in grouped) or (
-                        _grouped_rows_follow(
-                            lines,
-                            index + 1,
-                            bare_ok=bare_corroborates,
-                            declared_grep=declared_grep,
-                            min_rows=(
-                                1
-                                if bare_corroborates
-                                else _GROUPED_GREP_MIN_ROWS
-                            ),
-                        )
+                    min_rows = (
+                        1
+                        if bare_corroborates
+                        else _GROUPED_GREP_MIN_ROWS
+                    )
+                    if _grouped_prior_rows_corroborate(
+                        grouped,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
+                    ) or _grouped_rows_follow(
+                        lines,
+                        index + 1,
+                        bare_ok=bare_corroborates,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
                     ):
                         meta["diagnostic"] = True
                 return None

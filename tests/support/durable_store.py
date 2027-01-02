@@ -20,6 +20,7 @@ from typing import Any, Literal
 from tameru.model.records import Checkpoint
 from tameru.storage.memory import (
     MemoryStore,
+    _apply_ref_epochs,
     _BlobRec,
     _CommitRec,
     _DedupRec,
@@ -37,7 +38,7 @@ _FRAME_OVERHEAD = 4 + 1 + 4 + 32
 
 _KIND_CODES = {
     "journal": "J", "commit": "C", "blob": "B", "tombstone": "D",
-    "gc": "G", "compact": "M", "retention": "R",
+    "gc": "G", "compact": "M", "retention": "R", "ref_epochs": "E",
 }
 _KIND_NAMES = {v: k for k, v in _KIND_CODES.items()}
 
@@ -217,6 +218,19 @@ class SimulatedDurableStore(MemoryStore):
                 grace_window_seconds=doc["grace_window_seconds"],
                 policy_epoch=doc["policy_epoch"],
             )
+        elif kind == "ref_epochs":
+            tenant, branch = _scope_id_parts(doc["scope_id"])
+            scope = self._scope_state_for_id(doc["scope_id"], tenant, branch)
+            _apply_ref_epochs(
+                scope, int(doc["revision"]),
+                doc.get("dead_refs") or (), doc.get("live_refs") or ())
+            binding = doc.get("dedup")
+            if binding:
+                dk = (doc["scope_id"], binding["session"],
+                      binding["branch"], binding["idempotency_key"])
+                prior = scope.dedup.get(dk)
+                if prior is not None:
+                    prior.fingerprint = binding["fingerprint"]
 
     def _restore_blob(self, doc: dict[str, Any]) -> None:
         pol = doc["policy"]
@@ -297,3 +311,8 @@ class SimulatedDurableStore(MemoryStore):
         scope.dedup[dk] = _DedupRec(
             committed=committed, fingerprint=d.get("fingerprint"),
             created_at=d["created_at"], journal_seq=d["journal_seq"])
+        # Commit-carried tombstone epochs replay at the commit's own
+        # revision — absent keys mean a pre-tombstone frame.
+        _apply_ref_epochs(
+            scope, c["revision"],
+            doc.get("dead_refs") or (), doc.get("live_refs") or ())

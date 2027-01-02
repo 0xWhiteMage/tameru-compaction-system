@@ -294,6 +294,8 @@ pub async fn commit_request(
         is_fork: false,
         fork_parent_branch: None,
         merged_branches: Vec::new(),
+        dead_refs: Vec::new(),
+        live_refs: Vec::new(),
     };
     match store.commit(auth, &sreq) {
         Ok(c) => Ok(c),

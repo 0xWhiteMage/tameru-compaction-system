@@ -98,3 +98,11 @@ def test_error_anchor_takes_precedence_over_summary() -> None:
 
     assert "ERROR" in r.compressed_text
     assert not any("summary" in region for region in _anchor_regions(text, 8))
+
+
+def test_unicode_zero_numerator_summary_does_not_match() -> None:
+    for zero in ("٠", "۰", "𝟘"):
+        line = f"2026-10-18 09:21:00 INFO health: summary {zero}/40 degraded"
+        lines = _pad_to_twenty([line])
+
+        assert _state_summary_lines(lines, 2) == []

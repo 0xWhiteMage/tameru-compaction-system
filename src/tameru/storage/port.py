@@ -85,6 +85,17 @@ class StoreCommitRequest:
     ``parent_revision``/``parent_digest`` name the expected branch tip —
     ``None``/``None`` asserts genesis. ``payload_digest`` must equal the
     canonical digest of ``checkpoint`` or the request is ``malformed``.
+
+    ``dead_refs``/``live_refs`` name payload refs whose scope tombstone
+    markers move with this commit. An adapter that honours them applies
+    the markers at the commit's own revision inside the commit's atomic
+    section and persists them with the commit record so a restart
+    replays them at that same revision, so a sibling session or a
+    recovered store can never observe the state change without its
+    tombstones; such adapters expose ``atomic_dead_refs = True`` and
+    callers may skip the post-commit ``record_dead_refs`` fallback.
+    Adapters that do not honour the fields ignore them — the caller's
+    fallback publication then behaves exactly as before.
     """
 
     commit_id: str
@@ -101,6 +112,8 @@ class StoreCommitRequest:
     is_fork: bool = False
     fork_parent_branch: str | None = None
     merged_branches: tuple[str, ...] = ()
+    dead_refs: frozenset[str] = frozenset()
+    live_refs: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

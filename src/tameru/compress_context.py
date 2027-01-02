@@ -729,6 +729,7 @@ from .core.pipeline import (
     _resolve_objective as _resolve_objective,
     _reuse_probe_or_none as _reuse_probe_or_none,
     _scaled_huge_line_removal as _scaled_huge_line_removal,
+    _seq_eof_payload_complete as _seq_eof_payload_complete,
     _score_select_render as _score_select_render,
     _score_with_degraded_view as _score_with_degraded_view,
     _select_format_adapter as _select_format_adapter,
