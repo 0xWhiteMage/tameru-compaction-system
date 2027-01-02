@@ -145,6 +145,80 @@ def test_interleaved_reasoning_and_call_order_preserved() -> None:
     assert out["messages"][0]["content"][2]["text"] == "answer"
 
 
+TOOL_IMAGE: dict[str, Any] = {
+    "type": "image",
+    "source": {"type": "base64", "media_type": "image/png", "data": "eA=="},
+}
+EPHEMERAL = {"type": "ephemeral"}
+
+
+def _tool_result_env(content: list[dict[str, Any]]) -> Envelope:
+    return anthropic_messages.from_wire([
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "shot", "input": {}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": content},
+        ]},
+    ])
+
+
+def _edited_result_content(content: list[dict[str, Any]], text: str) -> Any:
+    env = _tool_result_env(content)
+    call, result = env.messages
+    edited = replace(result, parts=(replace(result.parts[0], text=text),))
+    wire = anthropic_messages.to_wire(replace(env, messages=(call, edited)))
+    return wire["messages"][1]["content"][0]["content"]
+
+
+@pytest.mark.parametrize(("content", "text", "expected"), [
+    pytest.param(
+        [{"type": "text", "text": "long log"}], "short",
+        [{"type": "text", "text": "short"}],
+        id="single-block",
+    ),
+    pytest.param(
+        [{"type": "text", "text": "a"},
+         {"type": "text", "text": "b", "cache_control": EPHEMERAL}], "short",
+        [{"type": "text", "text": "short", "cache_control": EPHEMERAL}],
+        id="later-cache-breakpoint-survives",
+    ),
+    pytest.param(
+        [{"type": "text", "text": "a"}, TOOL_IMAGE, {"type": "text", "text": "b"}],
+        "short",
+        [{"type": "text", "text": "short"}, TOOL_IMAGE],
+        id="image-between-text",
+    ),
+    pytest.param(
+        [TOOL_IMAGE, {"type": "text", "text": "caption"}], "short",
+        [TOOL_IMAGE, {"type": "text", "text": "short"}],
+        id="image-before-text",
+    ),
+    pytest.param(
+        [TOOL_IMAGE], "note", [{"type": "text", "text": "note"}, TOOL_IMAGE],
+        id="text-added-to-image-only",
+    ),
+    pytest.param(
+        [{"type": "text", "text": "a"}, TOOL_IMAGE], "", [TOOL_IMAGE],
+        id="emptied-text-block-is-dropped",
+    ),
+])
+def test_anthropic_block_tool_result_edit_reaches_wire(
+    content: list[dict[str, Any]], text: str, expected: list[dict[str, Any]],
+) -> None:
+    assert _edited_result_content(content, text) == expected
+
+
+def test_anthropic_tool_result_image_binds_envelope_digest() -> None:
+    other = {**TOOL_IMAGE, "source": {**TOOL_IMAGE["source"], "data": "eQ=="}}
+    env = _tool_result_env([TOOL_IMAGE])
+    part = env.messages[1].parts[0]
+    assert (part.kind, part.text) == ("tool_result", "")
+    assert pair(env).well_formed
+    assert env.digest() != _tool_result_env([other]).digest()
+    assert _tool_result_env([{"type": "text", "text": "x"}]).messages[1].parts[0].digest is None
+
+
 def test_anthropic_parallel_pairing_well_formed_and_orphan() -> None:
     wire = {
         "messages": [

@@ -274,6 +274,63 @@
    }
   },
   {
+   "id": "AM-RT-09",
+   "kind": "roundtrip",
+   "summary": "tool_result content mixing text and image blocks round-trips in order",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "screenshot",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+         {
+          "type": "text",
+          "text": "before"
+         },
+         {
+          "type": "image",
+          "source": {
+           "type": "base64",
+           "media_type": "image/png",
+           "data": "eA=="
+          },
+          "cache_control": {
+           "type": "ephemeral"
+          }
+         },
+         {
+          "type": "text",
+          "text": "after"
+         },
+         {
+          "type": "image",
+          "source": {
+           "type": "url",
+           "url": "https://example.com/a.png"
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
    "id": "AM-DECLINE-01",
    "kind": "decline",
    "summary": "a system role inside messages declines; system is a parameter",
@@ -360,6 +417,79 @@
      {
       "role": "user",
       "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-06",
+   "kind": "decline",
+   "summary": "tool_result image block without a source object declines",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "screenshot",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+         {
+          "type": "image"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "AM-DECLINE-07",
+   "kind": "decline",
+   "summary": "unmapped tool_result content block types decline rather than drop",
+   "wire": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "screenshot",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+         {
+          "type": "document",
+          "source": {
+           "type": "text",
+           "media_type": "text/plain",
+           "data": "x"
+          }
+         }
+        ]
+       }
+      ]
      }
     ]
    }

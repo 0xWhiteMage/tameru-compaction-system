@@ -11,7 +11,9 @@ Block fidelity lives in ``Part.wire_meta``: every mapped block carries its
 canonical JSON under ``raw_block`` so provider extras (``cache_control``,
 ``citations``, ``caller``…) echo verbatim, while the canonical fields
 (``text``, ``call_id``, tool payloads) stay authoritative — a host edit to
-``part.text`` still reaches the wire. ``thinking`` and ``redacted_thinking``
+``part.text`` still reaches the wire. Images inside a ``tool_result`` stay
+in its stored content and are bound by the part's ``digest``; ``part.text``
+covers only the text blocks. ``thinking`` and ``redacted_thinking``
 blocks are reasoning: they cross as digest-addressed ``OpaquePart`` blobs,
 echoed byte-exact for the same provider and declined across providers or
 when ``echo_opaque=False``.
@@ -128,6 +130,11 @@ def _tool_use_part(block: dict[str, Any]) -> Part:
     )
 
 
+def _result_text(content: list[Any]) -> str:
+    """The text a block-list ``tool_result`` exposes as ``part.text``."""
+    return "".join(sub["text"] for sub in content if sub["type"] == "text")
+
+
 def _tool_result_part(block: dict[str, Any]) -> Part:
     call_id = block.get("tool_use_id")
     if not isinstance(call_id, str) or not call_id:
@@ -135,6 +142,7 @@ def _tool_result_part(block: dict[str, Any]) -> Part:
     content = block.get("content")
     result_shape = "absent"
     result_json: str | None = None
+    digest: str | None = None
     if "content" not in block:
         text = ""
     elif content is None:
@@ -144,17 +152,25 @@ def _tool_result_part(block: dict[str, Any]) -> Part:
         result_shape = "str"
         text = content
     elif isinstance(content, list):
-        pieces: list[str] = []
+        images: list[dict[str, Any]] = []
         for sub in content:
-            if not isinstance(sub, dict) or sub.get("type") != "text":
-                raise ValueError("tool_result content blocks are text objects")
-            sub_text = sub.get("text")
-            if not isinstance(sub_text, str):
-                raise ValueError("tool_result text blocks carry string text")
-            pieces.append(sub_text)
+            sub_type = sub.get("type") if isinstance(sub, dict) else None
+            if sub_type == "text":
+                if not isinstance(sub.get("text"), str):
+                    raise ValueError("tool_result text blocks carry string text")
+            elif sub_type == "image":
+                if not isinstance(sub.get("source"), dict):
+                    raise ValueError("image blocks carry a source object")
+                images.append(sub)
+            else:
+                raise ValueError(
+                    f"unmapped tool_result content block type: {sub_type!r}"
+                )
         result_shape = "blocks"
         result_json = canonical_dumps(content)
-        text = "".join(pieces)
+        text = _result_text(content)
+        if images:
+            digest = sha256_bytes(canonical_bytes(images))
     else:
         raise ValueError(
             f"unmapped tool_result content: {type(content).__name__}"
@@ -170,6 +186,7 @@ def _tool_result_part(block: dict[str, Any]) -> Part:
         text=text,
         provenance="tool_output",
         authority="tool",
+        digest=digest,
         call_id=call_id,
         wire_meta=_block_metas(block, *extra),
     )
@@ -298,6 +315,39 @@ def _opaque_wire(part: Part, echo_opaque: bool) -> dict[str, Any]:
     return value
 
 
+def _result_blocks_wire(part: Part) -> list[dict[str, Any]]:
+    """Stored ``tool_result`` blocks with the current ``part.text`` applied.
+
+    Unedited text echoes the stored blocks. An edit cannot be attributed to
+    individual blocks, so it lands in the first text block and the others are
+    dropped; images keep their order. The last text ``cache_control`` is kept
+    so the edit does not lose a cache breakpoint. Empty text emits no text
+    block because the API rejects one.
+    """
+    stored = part.meta("result_content_json")
+    if stored is None:
+        raise ValueError("block-list tool_result lost its content")
+    content = json.loads(stored)
+    if not isinstance(content, list):
+        raise ValueError("tool_result content is not a block list")
+    if part.text == _result_text(content):
+        return content
+    text_blocks = [sub for sub in content if sub["type"] == "text"]
+    merged: dict[str, Any] = {"type": "text"}
+    if text_blocks:
+        merged.update(text_blocks[0])
+    merged["text"] = part.text
+    for sub in text_blocks:
+        if "cache_control" in sub:
+            merged["cache_control"] = sub["cache_control"]
+    position = content.index(text_blocks[0]) if text_blocks else 0
+    out = [sub for sub in content if sub["type"] != "text"]
+    if part.text:
+        # Only images precede the first text block, so its index still holds.
+        out.insert(position, merged)
+    return out
+
+
 def _block_wire(part: Part, echo_opaque: bool) -> dict[str, Any]:
     kind = part.kind
     if kind == "text":
@@ -325,13 +375,7 @@ def _block_wire(part: Part, echo_opaque: bool) -> dict[str, Any]:
         if shape == "str":
             base["content"] = part.text or ""
         elif shape == "blocks":
-            stored = part.meta("result_content_json")
-            if stored is None:
-                raise ValueError("block-list tool_result lost its content")
-            content = json.loads(stored)
-            if not isinstance(content, list):
-                raise ValueError("tool_result content is not a block list")
-            base["content"] = content
+            base["content"] = _result_blocks_wire(part)
         elif shape == "absent":
             base.pop("content", None)
         elif shape == "null":
