@@ -139,12 +139,16 @@ def export_handoff_bundle(
 
 
 def _valid_effect_dicts(raw: list[Any]) -> bool:
+    seen: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
             return False
-        if not isinstance(item.get("effect_id"), str) \
-                or not item["effect_id"]:
+        effect_id = item.get("effect_id")
+        if not isinstance(effect_id, str) or not effect_id:
             return False
+        if effect_id in seen:
+            return False
+        seen.add(effect_id)
         if not isinstance(item.get("kind"), str) or not item["kind"]:
             return False
         if item.get("status") not in EFFECT_STATUSES:
@@ -225,24 +229,36 @@ def import_handoff_bundle(
             and turns_since_last_handoff < eff_policy.min_handoff_interval_turns:
         return fail("handoff_hysteresis_active")
 
-    # 5. Pending-effect reconciliation — unknown effects block the whole
-    # hand-off; side effects are NEVER replayed by the receiver.
-    receipts = {
-        receipt.effect_id: receipt
-        for receipt in effect_receipts
-        if isinstance(receipt, EffectReceipt)
-    }
+    # 5. Pending-effect reconciliation — unknown effects, contradicting
+    # duplicate receipts, and receipts contradicting claimed terminal
+    # status block the whole hand-off; side effects are NEVER replayed.
+    receipts: dict[str, EffectReceipt] = {}
+    conflicting_receipts: set[str] = set()
+    for receipt in effect_receipts:
+        if not isinstance(receipt, EffectReceipt):
+            continue
+        prev = receipts.get(receipt.effect_id)
+        if prev is not None and prev.observed_status != receipt.observed_status:
+            conflicting_receipts.add(receipt.effect_id)
+        else:
+            receipts[receipt.effect_id] = receipt
     blocked: list[str] = []
     resolved: list[tuple[str, str]] = []
     for effect in effects_raw:
         effect_id = str(effect["effect_id"])
         status = str(effect["status"])
-        if status in ("completed", "aborted"):
-            resolved.append((effect_id, status))
+        if effect_id in conflicting_receipts:
+            blocked.append(effect_id)
             continue
-        receipt = receipts.get(effect_id)
-        if receipt is not None:
-            resolved.append((effect_id, receipt.observed_status))
+        eff_receipt = receipts.get(effect_id)
+        if status in ("completed", "aborted"):
+            if eff_receipt is not None and eff_receipt.observed_status != status:
+                blocked.append(effect_id)
+            else:
+                resolved.append((effect_id, status))
+            continue
+        if eff_receipt is not None:
+            resolved.append((effect_id, eff_receipt.observed_status))
         else:
             blocked.append(effect_id)
     if blocked:
