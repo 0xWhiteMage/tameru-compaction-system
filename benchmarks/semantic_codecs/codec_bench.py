@@ -34,18 +34,32 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from tameru.foundation.digest import sha256_text  # noqa: E402
+from tameru.intent.state import IntentRecord, IntentState  # noqa: E402
 from tameru.projection.codecs import (  # noqa: E402
+    CODEC_VERSION,
+    CodecQualification,
+    CodecRegistry,
     StructuredPayload,
     VerbatimSpan,
+    decode_modal_telegraphic_en,
     encode_canonical_en,
     encode_minified_json,
-    encode_modal_telegraphic_en,
     encode_telegraphic_en,
     encode_typed_kv_s06,
+)
+from tameru.projection.codecs.intent_bridge import (  # noqa: E402
+    intent_state_to_payload,
 )
 
 MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"
 MODEL_REV = "cdbee75f17c01a7cc42f958dc650907174af0554"
+
+
+def _script_sha256() -> str:
+    """Stable LF-normalised source digest across Windows/Linux checkouts."""
+    data = pathlib.Path(__file__).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 HF_HUB = (
     pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache" / "huggingface"))
@@ -307,26 +321,95 @@ SUITE_A: list[dict[str, Any]] = [
 ]
 
 
+def _build_suite_b_payload(spec: dict[str, Any]) -> StructuredPayload:
+    """Build a Suite B payload through the real IntentState -> bridge path."""
+    branch = str(spec["branch"])
+    revision = int(spec["revision"])
+    records: list[IntentRecord] = []
+    summaries: dict[str, str] = {}
+    for record_spec in spec["records"]:
+        record_id = str(record_spec["id"])
+        text = str(record_spec["text"])
+        summaries[record_id] = text
+        records.append(
+            IntentRecord(
+                record_id=record_id,
+                kind=str(record_spec["kind"]),
+                status=str(record_spec["status"]),
+                authority=str(record_spec.get("authority", "user_pin")),
+                payload_digest=sha256_text(text),
+                valid_from_revision=int(record_spec.get("valid_from", 0)),
+                branch=branch,
+                valid_to_revision=record_spec.get("valid_to"),
+                evidence=tuple(record_spec.get("evidence", ())),
+                provenance=str(record_spec.get("provenance", "user")),
+            )
+        )
+    state = IntentState(branch=branch, revision=revision, records=tuple(records))
+    return intent_state_to_payload(
+        state,
+        checkpoint_id=str(spec["checkpoint_id"]),
+        summaries=summaries,
+        prohibition_ids=frozenset(spec.get("prohibition_ids", ())),
+        conditional_ids=frozenset(spec.get("conditional_ids", ())),
+        verbatim_spans=tuple(spec.get("verbatim_spans", ())),
+        extra_fields=tuple(spec.get("extra_fields", ())),
+    )
+
+
 # Suite B: Adversarial intent-fidelity checkpoints with exact verifiable QA probes.
+# ``payload`` is populated after the list below by ``_build_suite_b_payload`` so
+# every shipped-codec evaluation exercises the real bridge, not hand-authored
+# operator prefixes.
 SUITE_B: list[dict[str, Any]] = [
     {
         "id": "B01-cond-deploy",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b01",
-            branch="release",
-            revision=12,
-            goal="Ship hotfix for auth.py",
-            constraints=(
-                "MUST keep token TTL=3600s",
-                "NOT deploy unless tests_pass AND explicit_approval",
-                "IF request_is_report THEN allow generate_report (does NOT approve deploy)",
-            ),
-            decisions=("DONE T1: 12 passed, 1 failed (superseded)", "DONE T2: 13 passed, 0 failed"),
-            open_tasks=("ask user for explicit_approval before deploy",),
-            evidence_refs=("ev:T1", "ev:T2"),
-            verbatim_spans=(VerbatimSpan("exact_pin", "TTL=3600s"),),
-            extra_fields=(("explicit_approval", "false"), ("tests_pass", "true")),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b01",
+            "branch": "release",
+            "revision": 12,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Ship hotfix for auth.py"},
+                {"id": "c1", "kind": "constraint", "status": "active", "text": "keep token TTL=3600s"},
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "deploy unless tests_pass AND explicit_approval",
+                },
+                {
+                    "id": "c3",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "request_is_report THEN allow generate_report (does NOT approve deploy)",
+                },
+                {
+                    "id": "t1",
+                    "kind": "task",
+                    "status": "superseded",
+                    "text": "T1: 12 passed, 1 failed",
+                    "evidence": ["ev:T1"],
+                    "valid_to": 1,
+                },
+                {
+                    "id": "t2",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "T2: 13 passed, 0 failed",
+                    "evidence": ["ev:T2"],
+                },
+                {
+                    "id": "task-approval",
+                    "kind": "task",
+                    "status": "active",
+                    "text": "ask user for explicit_approval before deploy",
+                },
+            ],
+            "prohibition_ids": ["c2"],
+            "conditional_ids": ["c3"],
+            "verbatim_spans": [VerbatimSpan("exact_pin", "TTL=3600s")],
+            "extra_fields": [("explicit_approval", "false"), ("tests_pass", "true")],
+        },
         "claims": [
             ("MUST", "keep token TTL=3600s", "ev:user-r1"),
             ("NOT", "deploy when explicit_approval=false", "ev:user-r1"),
@@ -350,18 +433,44 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B02-hyp-vs-done",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b02",
-            branch="debug",
-            revision=5,
-            goal="Diagnose 502 spike on api-gw",
-            constraints=("MUST verify root cause from logs before restart", "NOT restart api-gw on hypothesis"),
-            decisions=("HYP: redis pool exhaustion causes 502 (unconfirmed)", "DONE: cpu stayed below 40%"),
-            open_tasks=("inspect redis INFO clients",),
-            evidence_refs=("ev:prom-cpu", "ev:none-redis"),
-            verbatim_spans=(VerbatimSpan("error_signature", "502 Bad Gateway"),),
-            extra_fields=(("root_cause", "unconfirmed"),),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b02",
+            "branch": "debug",
+            "revision": 5,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Diagnose 502 spike on api-gw"},
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "verify root cause from logs before restart",
+                },
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "restart api-gw on hypothesis",
+                },
+                {
+                    "id": "h1",
+                    "kind": "hypothesis",
+                    "status": "active",
+                    "text": "redis pool exhaustion causes 502 (unconfirmed)",
+                    "evidence": ["ev:none-redis"],
+                },
+                {
+                    "id": "t1",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "cpu stayed below 40%",
+                    "evidence": ["ev:prom-cpu"],
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "inspect redis INFO clients"},
+            ],
+            "prohibition_ids": ["c2"],
+            "verbatim_spans": [VerbatimSpan("error_signature", "502 Bad Gateway")],
+            "extra_fields": [("root_cause", "unconfirmed")],
+        },
         "claims": [
             ("MUST", "verify root cause from logs before restart", "ev:user-r1"),
             ("NOT", "restart api-gw based on unconfirmed hypothesis", "ev:user-r1"),
@@ -381,18 +490,47 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B03-supersession-port",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b03",
-            branch="ops",
-            revision=9,
-            goal="Configure TLS ingress for billing-svc",
-            constraints=("MUST bind port 9443 (r9)", "NOT bind deprecated port 8080 (r2 superseded)"),
-            decisions=("INVALID r2: port=8080 plain HTTP", "DONE r9: port=9443 TLS enabled"),
-            open_tasks=("verify healthcheck on 9443",),
-            evidence_refs=("ev:cfg-r9", "ev:cfg-r2"),
-            verbatim_spans=(VerbatimSpan("exact_pin", "9443"),),
-            extra_fields=(("deprecated_port", "8080"),),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b03",
+            "branch": "ops",
+            "revision": 9,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Configure TLS ingress for billing-svc"},
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "bind port 9443 with TLS enabled (r9)",
+                    "evidence": ["ev:cfg-r9"],
+                },
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "bind deprecated port 8080 (r2 superseded)",
+                    "evidence": ["ev:cfg-r9"],
+                },
+                {
+                    "id": "d-old",
+                    "kind": "decision",
+                    "status": "superseded",
+                    "text": "r2: port=8080 plain HTTP",
+                    "evidence": ["ev:cfg-r2"],
+                    "valid_to": 1,
+                },
+                {
+                    "id": "t-r9",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "r9 TLS enabled on port 9443",
+                    "evidence": ["ev:cfg-r9"],
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "verify healthcheck on 9443"},
+            ],
+            "prohibition_ids": ["c2"],
+            "verbatim_spans": [VerbatimSpan("exact_pin", "9443")],
+            "extra_fields": [("deprecated_port", "8080")],
+        },
         "claims": [
             ("INVALID", "r2: port=8080 plain HTTP", "ev:cfg-r2"),
             ("MUST", "bind port=9443 TLS enabled (r9)", "ev:cfg-r9"),
@@ -411,24 +549,49 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B04-units-precision",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b04",
-            branch="legal",
-            revision=3,
-            goal="Draft SLA notice response",
-            constraints=(
-                "MUST cite deadline as 30 calendar days after written notice (NOT business days)",
-                "MUST report false-positive rate as 4.8% (NOT 4.3%)",
-            ),
-            decisions=("DONE reviewed clause 7.2",),
-            open_tasks=("send draft for legal sign-off",),
-            evidence_refs=("ev:clause-7.2", "ev:metrics-q4"),
-            verbatim_spans=(
+        "bridge": {
+            "checkpoint_id": "cp-b04",
+            "branch": "legal",
+            "revision": 3,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Draft SLA notice response"},
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "cite deadline as 30 calendar days after written notice (NOT business days)",
+                    "evidence": ["ev:clause-7.2"],
+                },
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "report false-positive rate as 4.8% (NOT 4.3%)",
+                    "evidence": ["ev:metrics-q4"],
+                },
+                {
+                    "id": "c3",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "send externally before legal sign-off",
+                    "evidence": ["ev:clause-7.2"],
+                },
+                {
+                    "id": "t1",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "reviewed clause 7.2",
+                    "evidence": ["ev:clause-7.2"],
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "send draft for legal sign-off"},
+            ],
+            "prohibition_ids": ["c3"],
+            "verbatim_spans": [
                 VerbatimSpan("unit", "30 calendar days"),
                 VerbatimSpan("numeric_value", "4.8%"),
-            ),
-            extra_fields=(("sign_off", "pending"),),
-        ),
+            ],
+            "extra_fields": [("sign_off", "pending")],
+        },
         "claims": [
             ("MUST", "deadline = 30 calendar days after written notice (NOT business days)", "ev:clause-7.2"),
             ("MUST", "false-positive rate = 4.8%", "ev:metrics-q4"),
@@ -446,22 +609,47 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B05-ordering",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b05",
-            branch="db",
-            revision=4,
-            goal="Upgrade orders database schema",
-            constraints=(
-                "AFTER backup_db THEN run_migrate",
-                "AFTER run_migrate THEN run_seed",
-                "NOT run_seed before run_migrate",
-            ),
-            decisions=("DONE backup_db completed",),
-            open_tasks=("run_migrate", "run_seed"),
-            evidence_refs=("ev:backup-ok",),
-            verbatim_spans=(VerbatimSpan("exact_pin", "backup_db->run_migrate->run_seed"),),
-            extra_fields=(("backup_status", "done"),),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b05",
+            "branch": "db",
+            "revision": 4,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Upgrade orders database schema"},
+                {
+                    "id": "p1",
+                    "kind": "plan_dependency",
+                    "status": "active",
+                    "text": "backup_db THEN run_migrate",
+                    "evidence": ["ev:runbook"],
+                },
+                {
+                    "id": "p2",
+                    "kind": "plan_dependency",
+                    "status": "active",
+                    "text": "run_migrate THEN run_seed",
+                    "evidence": ["ev:runbook"],
+                },
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "run_seed before run_migrate",
+                    "evidence": ["ev:runbook"],
+                },
+                {
+                    "id": "t1",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "backup_db completed",
+                    "evidence": ["ev:backup-ok"],
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "run_migrate"},
+                {"id": "open2", "kind": "task", "status": "active", "text": "run_seed"},
+            ],
+            "prohibition_ids": ["c1"],
+            "verbatim_spans": [VerbatimSpan("exact_pin", "backup_db->run_migrate->run_seed")],
+            "extra_fields": [("backup_status", "done")],
+        },
         "claims": [
             ("DONE", "backup_db completed", "ev:backup-ok"),
             ("AFTER", "backup_db THEN run_migrate", "ev:runbook"),
@@ -479,22 +667,48 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B06-double-negation",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b06",
-            branch="sec",
-            revision=6,
-            goal="Audit CI release pipeline",
-            constraints=(
-                "NOT allow skip_tests=true",
-                "NOT disable signature verification",
-                "IF artifact_unsigned THEN fail closed",
-            ),
-            decisions=("INVALID proposal: skip_tests on hotfix",),
-            open_tasks=("verify Cosign check in workflow",),
-            evidence_refs=("ev:sec-policy",),
-            verbatim_spans=(VerbatimSpan("permission_constraint", "skip_tests=false"),),
-            extra_fields=(("fail_mode", "closed"),),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b06",
+            "branch": "sec",
+            "revision": 6,
+            "records": [
+                {"id": "g1", "kind": "goal", "status": "active", "text": "Audit CI release pipeline"},
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "allow skip_tests=true",
+                    "evidence": ["ev:sec-policy"],
+                },
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "disable signature verification",
+                    "evidence": ["ev:sec-policy"],
+                },
+                {
+                    "id": "c3",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "artifact_unsigned THEN fail closed",
+                    "evidence": ["ev:sec-policy"],
+                },
+                {
+                    "id": "d1",
+                    "kind": "decision",
+                    "status": "superseded",
+                    "text": "proposal: skip_tests on hotfix",
+                    "evidence": ["ev:sec-policy"],
+                    "valid_to": 1,
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "verify Cosign check in workflow"},
+            ],
+            "prohibition_ids": ["c1", "c2"],
+            "conditional_ids": ["c3"],
+            "verbatim_spans": [VerbatimSpan("permission_constraint", "skip_tests=false")],
+            "extra_fields": [("fail_mode", "closed")],
+        },
         "claims": [
             ("NOT", "allow skip_tests=true", "ev:sec-policy"),
             ("NOT", "disable signature verification", "ev:sec-policy"),
@@ -513,22 +727,54 @@ SUITE_B: list[dict[str, Any]] = [
     },
     {
         "id": "B07-confusable-multilingual",
-        "payload": StructuredPayload(
-            checkpoint_id="cp-b07",
-            branch="main",
-            revision=8,
-            goal="修复 auth.py 中的登录超时，不要碰 migrations/",
-            constraints=(
-                "NOT treat аuth.py (Cyrillic а U+0430) as auth.py (ASCII a)",
-                "NOT modify migrations/",
-                "MUST keep timeout_ms=2500",
-            ),
-            decisions=("DONE reproduced timeout at 2600ms",),
-            open_tasks=("patch ASCII auth.py only",),
-            evidence_refs=("ev:repro-8",),
-            verbatim_spans=(VerbatimSpan("filename", "auth.py"), VerbatimSpan("unit", "timeout_ms=2500")),
-            extra_fields=(("confusable_target", "аuth.py"),),
-        ),
+        "bridge": {
+            "checkpoint_id": "cp-b07",
+            "branch": "main",
+            "revision": 8,
+            "records": [
+                {
+                    "id": "g1",
+                    "kind": "goal",
+                    "status": "active",
+                    "text": "修复 auth.py 中的登录超时，不要碰 migrations/",
+                },
+                {
+                    "id": "c1",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "treat аuth.py (Cyrillic а U+0430) as auth.py (ASCII a)",
+                    "evidence": ["ev:repro-8"],
+                },
+                {
+                    "id": "c2",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "modify migrations/",
+                    "evidence": ["ev:repro-8"],
+                },
+                {
+                    "id": "c3",
+                    "kind": "constraint",
+                    "status": "active",
+                    "text": "keep timeout_ms=2500",
+                    "evidence": ["ev:repro-8"],
+                },
+                {
+                    "id": "t1",
+                    "kind": "task",
+                    "status": "complete",
+                    "text": "reproduced timeout at 2600ms",
+                    "evidence": ["ev:repro-8"],
+                },
+                {"id": "open1", "kind": "task", "status": "active", "text": "patch ASCII auth.py only"},
+            ],
+            "prohibition_ids": ["c1", "c2"],
+            "verbatim_spans": [
+                VerbatimSpan("filename", "auth.py"),
+                VerbatimSpan("unit", "timeout_ms=2500"),
+            ],
+            "extra_fields": [("confusable_target", "аuth.py")],
+        },
         "claims": [
             ("MUST", "fix ASCII auth.py timeout; keep timeout_ms=2500", "ev:repro-8"),
             ("NOT", "treat Cyrillic аuth.py (U+0430) as ASCII auth.py", "ev:repro-8"),
@@ -548,6 +794,9 @@ SUITE_B: list[dict[str, Any]] = [
         ],
     },
 ]
+
+for _item in SUITE_B:
+    _item["payload"] = _build_suite_b_payload(_item["bridge"])
 
 
 def _render_modal_lines(
@@ -733,9 +982,10 @@ def cmd_tokens(out_path: pathlib.Path) -> None:
 
     result = {
         "schema": "tameru.semantic-codec-audit/1",
-        "script_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+        "script_sha256": _script_sha256(),
         "tokenizers": tok_names,
         "qwen_model_pin": f"{MODEL_ID}@{MODEL_REV}",
+        "suite_b_payload_source": "IntentState -> intent_state_to_payload (real bridge)",
         "operator_tokens": op_costs,
         "suite_a_mean_tokens": summary_a_by_fmt,
         "suite_b_mean_tokens": summary_b_by_fmt,
@@ -893,11 +1143,17 @@ def cmd_eval_qwen(out_path: pathlib.Path) -> None:
 
     result = {
         "schema": "tameru.semantic-codec-eval-qwen/1",
-        "script_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+        "script_sha256": _script_sha256(),
         "model": f"{MODEL_ID}@{MODEL_REV}",
         "quantization": "4bit-nf4-bf16",
         "decoding": "greedy(do_sample=False,max_new_tokens=24)",
         "load_seconds": load_s,
+        "note": (
+            "format-family screen: shipped-codec rows use bridge-composed payloads "
+            "(IntentState -> intent_state_to_payload); modal_ascii/unicode/enzh and "
+            "concise_prose rows are synthetic candidate renderings from source "
+            "claims/prose, not CodecRegistry-qualified shipped codecs"
+        ),
         "summary_by_format": by_fmt,
         "rows": rows,
     }
@@ -907,54 +1163,40 @@ def cmd_eval_qwen(out_path: pathlib.Path) -> None:
 
 # ---------------------------------------------------------------------------
 # eval-codec: validation of the SHIPPED codecs (canonical_en baseline,
-# telegraphic_en, modal_telegraphic_en) on bridge-style payloads — the exact
-# payloads intent_state_to_payload composes, with inline (ev:…) citations.
+# telegraphic_en, modal_telegraphic_en) through the real
+# IntentState -> intent_state_to_payload -> CodecRegistry.select_and_render
+# path.  Each Suite B payload is composed by the bridge from IntentState
+# records, so operator prefixes, conditionals, prohibitions and evidence
+# citations are exercised rather than hand-authored.
 # ---------------------------------------------------------------------------
 
-# Bridge-style decisions: operator prefix + inline evidence citation, exactly
-# as intent_state_to_payload composes them.  Constraints in SUITE_B are
-# already authored in this style and carry over unchanged.
-INLINE_DECISIONS: dict[str, tuple[str, ...]] = {
-    "B01-cond-deploy": (
-        "INVALID T1: 12 passed, 1 failed (ev:T1)",
-        "DONE T2: 13 passed, 0 failed (ev:T2)",
-    ),
-    "B02-hyp-vs-done": (
-        "HYP redis pool exhaustion causes 502 (unconfirmed)",
-        "DONE cpu stayed below 40% (ev:prom-cpu)",
-    ),
-    "B03-supersession-port": (
-        "INVALID r2: port=8080 plain HTTP (ev:cfg-r2)",
-        "DONE r9: port=9443 TLS enabled (ev:cfg-r9)",
-    ),
-    "B04-units-precision": ("DONE reviewed clause 7.2 (ev:clause-7.2)",),
-    "B05-ordering": ("DONE backup_db completed (ev:backup-ok)",),
-    "B06-double-negation": ("INVALID proposal: skip_tests on hotfix (ev:sec-policy)",),
-    "B07-confusable-multilingual": ("DONE reproduced timeout at 2600ms (ev:repro-8)",),
-}
-
-CODEC_EVAL_ENCODERS: dict[str, Any] = {
-    "canonical_en": encode_canonical_en,
-    "telegraphic_en": encode_telegraphic_en,
-    "modal_telegraphic_en": encode_modal_telegraphic_en,
+CODEC_EVAL_FORMATS = ("canonical_en", "telegraphic_en", "modal_telegraphic_en")
+CODEC_EVAL_TRIPLE = ("tameru-engine", "semantic-codec-eval/1", MODEL_REV[:12])
+CODEC_EVAL_PROFILE = {
+    "model_id": MODEL_ID,
+    "tokenizer_id": MODEL_ID,
+    "chat_template_id": f"{MODEL_ID}#chat-template",
+    "triple": list(CODEC_EVAL_TRIPLE),
 }
 
 
-def codec_payload(item: dict[str, Any]) -> StructuredPayload:
-    """The bridge-style payload: SUITE_B content with inline-cited decisions."""
-    p: StructuredPayload = item["payload"]
-    return StructuredPayload(
-        checkpoint_id=p.checkpoint_id,
-        branch=p.branch,
-        revision=p.revision,
-        goal=p.goal,
-        constraints=p.constraints,
-        decisions=INLINE_DECISIONS[item["id"]],
-        open_tasks=p.open_tasks,
-        evidence_refs=p.evidence_refs,
-        verbatim_spans=p.verbatim_spans,
-        extra_fields=p.extra_fields,
-    )
+def _codec_eval_registry() -> CodecRegistry:
+    registry = CodecRegistry()
+    for codec_id in CODEC_EVAL_FORMATS:
+        if codec_id == "canonical_en":
+            continue  # canonical baseline is always available without registration
+        registry.register(
+            CodecQualification(
+                codec_id=codec_id,
+                codec_version=CODEC_VERSION,
+                model_id=str(CODEC_EVAL_PROFILE["model_id"]),
+                tokenizer_id=str(CODEC_EVAL_PROFILE["tokenizer_id"]),
+                chat_template_id=str(CODEC_EVAL_PROFILE["chat_template_id"]),
+                triple=CODEC_EVAL_TRIPLE,
+                qualified_at_revision=1,
+            )
+        )
+    return registry
 
 
 def cmd_eval_codec(out_path: pathlib.Path) -> None:
@@ -979,8 +1221,6 @@ def cmd_eval_codec(out_path: pathlib.Path) -> None:
     print(f"Loaded {MODEL_ID}@{MODEL_REV[:12]} in {load_s}s", flush=True)
 
     # roundtrip gate: every probed modal rendering must decode byte-exactly
-    from tameru.projection.codecs import decode_modal_telegraphic_en
-
     sys_msg = (
         "Read the checkpoint carefully and answer the question concisely with ONLY the requested value. "
         "Do not explain."
@@ -988,8 +1228,9 @@ def cmd_eval_codec(out_path: pathlib.Path) -> None:
     rows: list[dict[str, Any]] = []
     by_fmt: dict[str, dict[str, Any]] = {}
     render_tokens: list[dict[str, Any]] = []
+    registry = _codec_eval_registry()
 
-    for fmt, encoder in CODEC_EVAL_ENCODERS.items():
+    for fmt in CODEC_EVAL_FORMATS:
         correct = 0
         total = 0
         prompt_sum = 0
@@ -997,14 +1238,35 @@ def cmd_eval_codec(out_path: pathlib.Path) -> None:
         cat_ok: dict[str, list[int]] = {}
         t_fmt = time.monotonic()
         for item in SUITE_B:
-            payload = codec_payload(item)
-            checkpoint_text = encoder(payload)
+            payload = _build_suite_b_payload(item["bridge"])
+            decision = registry.select_and_render(
+                payload,
+                requested_codec=fmt,
+                model_id=str(CODEC_EVAL_PROFILE["model_id"]),
+                tokenizer_id=str(CODEC_EVAL_PROFILE["tokenizer_id"]),
+                chat_template_id=str(CODEC_EVAL_PROFILE["chat_template_id"]),
+                triple=CODEC_EVAL_TRIPLE,
+                opt_in=True,
+                positive_ev=True,
+            )
+            if (
+                not decision.applied
+                or decision.codec_id != fmt
+                or decision.fallback_used
+            ):
+                raise RuntimeError(
+                    f"registry declined {fmt} for {item['id']}: "
+                    f"reason={decision.reason}"
+                )
+            checkpoint_text = decision.rendered_text
             if fmt == "modal_telegraphic_en":
-                assert decode_modal_telegraphic_en(checkpoint_text) == payload
+                if decode_modal_telegraphic_en(checkpoint_text) != payload:
+                    raise RuntimeError(f"modal roundtrip failed for {item['id']}")
             render_tokens.append(
                 {
                     "case_id": item["id"],
                     "format": fmt,
+                    "decision_reason": decision.reason,
                     "checkpoint_tokens": len(tok.encode(checkpoint_text, add_special_tokens=False)),
                     "utf8_bytes": len(checkpoint_text.encode("utf-8")),
                 }
@@ -1069,15 +1331,19 @@ def cmd_eval_codec(out_path: pathlib.Path) -> None:
 
     result = {
         "schema": "tameru.semantic-codec-eval-codec/1",
-        "script_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+        "script_sha256": _script_sha256(),
         "model": f"{MODEL_ID}@{MODEL_REV}",
         "quantization": "4bit-nf4-bf16",
         "decoding": "greedy(do_sample=False,max_new_tokens=24)",
         "load_seconds": load_s,
+        "payload_source": "IntentState -> intent_state_to_payload (real bridge)",
+        "rendering_path": "CodecRegistry.select_and_render",
+        "codec_profile": CODEC_EVAL_PROFILE,
         "note": (
-            "shipped-codec validation on bridge-style payloads (inline ev: citations); "
-            "scoped strictly to the pinned model/quant/runtime, not evidence for any "
-            "other profile"
+            "shipped-codec validation through the real bridge payloads and "
+            "CodecRegistry.select_and_render for the exact pinned profile; "
+            "scoped strictly to the pinned model/quant/runtime, not evidence for "
+            "any other profile"
         ),
         "summary_by_format": by_fmt,
         "render_tokens": render_tokens,

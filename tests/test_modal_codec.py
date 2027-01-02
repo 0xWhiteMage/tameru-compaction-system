@@ -12,6 +12,11 @@ several are invisible or line-breaking by design.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import pathlib
+import sys
+
 import pytest
 
 from tameru.foundation.digest import sha256_text
@@ -615,3 +620,162 @@ def test_bridge_unverified_goal_is_opaque_not_dropped() -> None:
         _state(records), checkpoint_id="cp", summaries={"g1": "forged"},
     )
     assert payload.goal == "[unverified record g1]"
+
+
+def test_modal_lone_surrogates_escape_for_valid_utf8_roundtrip() -> None:
+    high = "\ud800"
+    low = "\udfff"
+    payload = _payload(
+        checkpoint_id="cp" + high,
+        branch="br" + low,
+        goal="goal" + high,
+        constraints=("item" + low,),
+        decisions=("decision" + high,),
+        open_tasks=("task" + low,),
+        evidence_refs=("ev:e" + high,),
+        verbatim_spans=(VerbatimSpan("exact_pin", "TTL=1"),),
+        extra_fields=(("key" + high, "value" + low), ("plain", high)),
+    )
+    rendered = enc(payload)
+    assert high not in rendered and low not in rendered
+    assert rendered.encode("utf-8").decode("utf-8") == rendered
+    decoded = dec(rendered)
+    assert decoded == payload
+    assert decoded.goal == payload.goal
+    assert decoded.extra_fields == payload.extra_fields
+
+
+def test_bridge_conditional_constraint_operator_and_precedence() -> None:
+    records = (
+        _record("c_if", "constraint", "active", text="tests pass then deploy"),
+        _record("c_not", "constraint", "active", text="force push"),
+        _record("c_both", "constraint", "active", text="deploy during freeze"),
+        _record("c_must", "constraint", "active", text="keep TTL=3600s"),
+    )
+    summaries = {
+        "c_if": "tests pass then deploy",
+        "c_not": "force push",
+        "c_both": "deploy during freeze",
+        "c_must": "keep TTL=3600s",
+    }
+    payload = intent_state_to_payload(
+        _state(records),
+        checkpoint_id="cp",
+        summaries=summaries,
+        prohibition_ids=frozenset({"c_not", "c_both"}),
+        conditional_ids=frozenset({"c_if", "c_both"}),
+    )
+    assert "IF tests pass then deploy" in payload.constraints
+    assert "NOT force push" in payload.constraints
+    assert "IF NOT deploy during freeze" in payload.constraints
+    assert "MUST keep TTL=3600s" in payload.constraints
+
+
+def test_bridge_proposed_goal_emits_hyp_not_raw_goal() -> None:
+    records = (
+        _record("g_active", "goal", "active", text="ship fix"),
+        _record("g_prop", "goal", "proposed", text="maybe rewrite cache"),
+    )
+    payload = intent_state_to_payload(
+        _state(records),
+        checkpoint_id="cp",
+        summaries={
+            "g_active": "ship fix",
+            "g_prop": "maybe rewrite cache",
+        },
+    )
+    assert payload.goal == "ship fix"
+    assert "HYP maybe rewrite cache" in payload.decisions
+    assert all("maybe rewrite cache" not in item for item in payload.constraints)
+
+
+def test_bridge_digest_qualified_summaries_verify_both_versions() -> None:
+    old = _record(
+        "c1", "constraint", "superseded", text="old rule", valid_to=1,
+    )
+    new = _record("c1", "constraint", "active", text="new rule")
+    payload = intent_state_to_payload(
+        _state((old, new)),
+        checkpoint_id="cp",
+        summaries={
+            f"c1#{old.payload_digest}": "old rule",
+            f"c1#{new.payload_digest}": "new rule",
+        },
+    )
+    assert "INVALID old rule" in payload.constraints
+    assert "MUST new rule" in payload.constraints
+
+    # A present digest-qualified key is authoritative for that version: a
+    # mismatch must not silently fall back to the ambiguous record_id key.
+    mismatched = intent_state_to_payload(
+        _state((old, new)),
+        checkpoint_id="cp",
+        summaries={
+            f"c1#{old.payload_digest}": "tampered old rule",
+            "c1": "new rule",
+        },
+    )
+    assert "INVALID [unverified record c1]" in mismatched.constraints
+    assert "MUST new rule" in mismatched.constraints
+
+
+def test_codec_bench_uses_bridge_and_registry_for_suite_b() -> None:
+    bench_dir = pathlib.Path(__file__).resolve().parents[1] / "benchmarks" / "semantic_codecs"
+    if str(bench_dir) not in sys.path:
+        sys.path.insert(0, str(bench_dir))
+    import codec_bench
+
+    assert not hasattr(codec_bench, "INLINE_DECISIONS")
+    registry = codec_bench._codec_eval_registry()
+    for item in codec_bench.SUITE_B:
+        payload = codec_bench._build_suite_b_payload(item["bridge"])
+        assert payload == item["payload"]
+        rendered = enc(payload)
+        assert dec(rendered) == payload
+        assert rendered.encode("utf-8").decode("utf-8") == rendered
+        for fmt in codec_bench.CODEC_EVAL_FORMATS:
+            decision = registry.select_and_render(
+                payload,
+                requested_codec=fmt,
+                model_id=str(codec_bench.CODEC_EVAL_PROFILE["model_id"]),
+                tokenizer_id=str(codec_bench.CODEC_EVAL_PROFILE["tokenizer_id"]),
+                chat_template_id=str(codec_bench.CODEC_EVAL_PROFILE["chat_template_id"]),
+                triple=codec_bench.CODEC_EVAL_TRIPLE,
+                opt_in=True,
+                positive_ev=True,
+            )
+            assert decision.applied
+            assert decision.codec_id == fmt
+            assert not decision.fallback_used
+
+    by_id = {item["id"]: item["payload"] for item in codec_bench.SUITE_B}
+    assert any(
+        line.startswith("IF request_is_report")
+        for line in by_id["B01-cond-deploy"].constraints
+    )
+    assert all(
+        not line.startswith("MUST MUST")
+        for line in by_id["B04-units-precision"].constraints
+    )
+    assert all(
+        not line.startswith(("NOT NOT", "IF IF"))
+        for line in by_id["B06-double-negation"].constraints
+    )
+
+
+def test_semantic_codec_artifacts_match_pinned_script_revisions() -> None:
+    bench_dir = pathlib.Path(__file__).resolve().parents[1] / "benchmarks" / "semantic_codecs"
+
+    def lf_sha(path: pathlib.Path) -> str:
+        return hashlib.sha256(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+
+    codec_sha = lf_sha(bench_dir / "codec_bench.py")
+    for name in ("token-audit.json", "qwen3-4b-probe.json", "codec-validate.json"):
+        artifact = json.loads((bench_dir / name).read_text(encoding="utf-8"))
+        assert artifact["script_sha256"] == codec_sha, name
+    drift_sha = lf_sha(bench_dir / "encoder_drift_bench.py")
+    drift = json.loads((bench_dir / "encoder-drift.json").read_text(encoding="utf-8"))
+    assert drift["script_sha256"] == drift_sha
+    assert len(drift["rows"]) == 120

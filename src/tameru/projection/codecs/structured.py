@@ -731,6 +731,8 @@ def _modal_char_needs_escape(ch: str) -> bool:
     code = ord(ch)
     if code < 0x20 or 0x7F <= code <= 0x9F:
         return True
+    if 0xD800 <= code <= 0xDFFF:  # lone surrogate: invalid UTF-8 if emitted raw
+        return True
     if code in (0x2028, 0x2029) or code in _MODAL_BIDI:
         return True
     return unicodedata.category(ch) == "Cf" and code not in (0x200C, 0x200D)
