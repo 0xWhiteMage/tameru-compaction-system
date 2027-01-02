@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ...foundation.unicode_profile import is_default_ignorable
+
 CODEC_VERSION = "1"
 
 # Evidence classes that must cross a codec boundary byte-exact: a codec may
@@ -47,18 +49,22 @@ _SPAN_HEADER = re.compile(r"- kind=(\S+) chars=([0-9]+)")
 # U+2028/U+2029/NEL are line terminators for str.splitlines() but not for
 # the codecs' split-on-"\n" cursors; C1 controls are invisible in most
 # renderers; bidirectional-override and zero-width format characters
-# reorder or hide display.  None of them may ever appear raw in codec
+# reorder or hide display.  The shared Unicode Default_Ignorable_Code_Point
+# table also covers non-Cf invisibles (combining grapheme joiner, variation
+# selectors, Hangul fillers).  None of them may ever appear raw in codec
 # output — inside JSON strings they escape as \uXXXX, and bare-token
 # positions fall back to JSON form.  ZWJ/ZWNJ are exempt: they carry
 # legitimate meaning in emoji sequences and Indic shaping.
+_JOINER_EXEMPT = frozenset({chr(0x200C), chr(0x200D)})
+
+
 def _is_line_spoof_char(ch: str) -> bool:
     code = ord(ch)
     if code in (0x85, 0x2028, 0x2029) or 0x7F <= code <= 0x9F:
         return True
-    return (
-        unicodedata.category(ch) == "Cf"
-        and ch not in (chr(0x200C), chr(0x200D))
-    )
+    if ch in _JOINER_EXEMPT:
+        return False
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
 
 
 def _escape_json_line(raw: str) -> str:
@@ -83,8 +89,13 @@ def _escape_json_line(raw: str) -> str:
 def _json_slice_clean(raw: str) -> bool:
     """Whether a raw JSON input slice is free of characters the encoder
     always escapes: one appearing RAW inside wire JSON is non-canonical
-    tampered input, even though json.loads would accept it."""
-    return not any(_is_line_spoof_char(ch) for ch in raw)
+    tampered input, even though json.loads would accept it.  Raw C0
+    controls (including CR/TAB JSON whitespace between tokens) are
+    rejected too: str.splitlines() treats CR as a line break while the
+    codec cursor does not, and canonical output never holds raw C0."""
+    return not any(
+        ord(ch) < 0x20 or _is_line_spoof_char(ch) for ch in raw
+    )
 
 
 def _canonical_uint(raw: str) -> int:
@@ -291,7 +302,10 @@ def _json_strict(raw: str) -> str:
     always escapes those, so they can only arrive via tampering."""
     if not _json_slice_clean(raw):
         raise ValueError("raw line-spoof characters in JSON input")
-    value, end = json.JSONDecoder().raw_decode(raw)
+    try:
+        value, end = json.JSONDecoder().raw_decode(raw)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
     if end != len(raw):
         raise ValueError("trailing content after JSON string")
     if not isinstance(value, str):
@@ -303,7 +317,10 @@ def _json_strict_value(raw: str) -> Any:
     """Like ``_json_strict`` but any JSON value type (caller validates)."""
     if not _json_slice_clean(raw):
         raise ValueError("raw line-spoof characters in JSON input")
-    value, end = json.JSONDecoder().raw_decode(raw)
+    try:
+        value, end = json.JSONDecoder().raw_decode(raw)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
     if end != len(raw):
         raise ValueError("trailing content after JSON value")
     return value
@@ -368,7 +385,7 @@ def decode_canonical_en(text: str) -> StructuredPayload:
 
     if not cur.finished:
         raise ValueError("trailing content after extra_fields")
-    return StructuredPayload(
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -380,6 +397,12 @@ def decode_canonical_en(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=tuple(extra),
     )
+    if encode_canonical_en(payload) != text:
+        # A closed canonical line format: alternate JSON escapes/spacing
+        # (e.g. "\u0061" for "a") decode to the same value but are not
+        # canonical wire forms the encoder can ever produce.
+        raise ValueError("non-canonical canonical_en encoding")
+    return payload
 
 
 def _duplicate_key_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -570,7 +593,7 @@ def decode_typed_kv_s06(text: str) -> StructuredPayload:
     extra = _as_extra(_json_strict_value(expect("extra_fields")))
     if not cur.finished:
         raise ValueError("trailing content after extra_fields")
-    return StructuredPayload(
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -582,6 +605,9 @@ def decode_typed_kv_s06(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=extra,
     )
+    if encode_typed_kv_s06(payload) != text:
+        raise ValueError("non-canonical typed_kv_s06 encoding")
+    return payload
 
 
 def _tg_bare_hostile(value: str) -> bool:
@@ -630,7 +656,10 @@ def _tg_key(value: str) -> str:
 
 
 def _raw_json_str(line: str, pos: int) -> tuple[str, int]:
-    value, end = json.JSONDecoder().raw_decode(line, pos)
+    try:
+        value, end = json.JSONDecoder().raw_decode(line, pos)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
     if not isinstance(value, str):
         raise ValueError("expected JSON string")
     if not _json_slice_clean(line[pos:end]):
@@ -812,7 +841,7 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
     if not span_terminal and text.endswith("\n"):
         raise ValueError("trailing newline is not canonical")
 
-    return StructuredPayload(
+    payload = StructuredPayload(
         checkpoint_id=checkpoint_id,
         branch=branch,
         revision=revision,
@@ -824,6 +853,80 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
         verbatim_spans=tuple(spans),
         extra_fields=extra,
     )
+    if encode_telegraphic_en(payload) != text:
+        raise ValueError("non-canonical telegraphic_en encoding")
+    return payload
+
+
+_BIDI_EMBED_OPEN = frozenset({0x202A, 0x202B, 0x202D, 0x202E})
+_BIDI_ISOLATE_OPEN = frozenset({0x2066, 0x2067, 0x2068})
+_BIDI_PDF = 0x202C
+_BIDI_PDI = 0x2069
+_PARAGRAPH_BREAKS = frozenset("\n\r\x85\u2028\u2029")
+
+
+def _is_span_flank_hostile(ch: str) -> bool:
+    """Characters that can hide, join or reorder a span occurrence: C0
+    controls (ESC included, but not the structural ``\\n`` line
+    separator that legitimately bounds raw span blocks), DEL/C1, line
+    breaks, format chars and the whole default-ignorable set — including
+    ZWJ/ZWNJ, which content escaping keeps for emoji/Indic text but which
+    never belong at a verified span boundary."""
+    if ch == "\n":
+        return False
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    if ch in _PARAGRAPH_BREAKS:
+        return True
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
+
+
+def _span_prefix_context_hostile(text: str, end: int) -> bool:
+    """Whether the paragraph prefix ``text[:end]`` leaves an active
+    display state at ``end``: an unclosed bidi embedding/override/isolate,
+    active ANSI SGR styling, or an unterminated/non-SGR escape sequence.
+    This catches non-adjacent flanks such as RLO + "x" + value."""
+    start = 0
+    for pos in range(end - 1, -1, -1):
+        if text[pos] in _PARAGRAPH_BREAKS:
+            start = pos + 1
+            break
+    bidi_stack: list[str] = []
+    ansi_active = False
+    pos = start
+    while pos < end:
+        code = ord(text[pos])
+        if code == 0x1B:
+            if pos + 1 < end and text[pos + 1] == "[":
+                scan = pos + 2
+                while scan < end and 0x30 <= ord(text[scan]) <= 0x3F:
+                    scan += 1
+                while scan < end and 0x20 <= ord(text[scan]) <= 0x2F:
+                    scan += 1
+                if scan < end and 0x40 <= ord(text[scan]) <= 0x7E:
+                    if text[scan] == "m":
+                        for part in text[pos + 2 : scan].split(";"):
+                            try:
+                                value = int(part) if part else 0
+                            except ValueError:
+                                value = 0
+                            ansi_active = value != 0
+                    pos = scan + 1
+                    continue
+            return True
+        if code in _BIDI_EMBED_OPEN:
+            bidi_stack.append("e")
+        elif code in _BIDI_ISOLATE_OPEN:
+            bidi_stack.append("i")
+        elif code == _BIDI_PDF:
+            if bidi_stack and bidi_stack[-1] == "e":
+                bidi_stack.pop()
+        elif code == _BIDI_PDI:
+            if bidi_stack and bidi_stack[-1] == "i":
+                bidi_stack.pop()
+        pos += 1
+    return bool(bidi_stack) or ansi_active
 
 
 def verify_verbatim_spans(
@@ -834,10 +937,10 @@ def verify_verbatim_spans(
     Count-aware and non-overlapping: a payload pinning the same value
     twice needs two distinct occurrences; an empty span value is never
     verifiable (the empty string is trivially "present" everywhere, so
-    accepting it would hollow the check); an occurrence flanked by
-    bidirectional-override or zero-width format characters does not
-    count — the value may render visually scrambled while matching
-    byte-wise."""
+    accepting it would hollow the check); an occurrence flanked by C0/
+    escape/format/default-ignorable characters — or sitting inside an
+    active bidi or ANSI styling state — does not count: the value may
+    render visually scrambled or hidden while matching byte-wise."""
     needed: dict[str, int] = {}
     kinds: dict[str, str] = {}
     empty_kinds: list[str] = []
@@ -858,8 +961,10 @@ def verify_verbatim_spans(
             before = rendered[idx - 1] if idx > 0 else ""
             after_end = idx + len(value)
             after = rendered[after_end] if after_end < len(rendered) else ""
-            if (before and _is_line_spoof_char(before)) or (
-                after and _is_line_spoof_char(after)
+            if (
+                (before and _is_span_flank_hostile(before))
+                or (after and _is_span_flank_hostile(after))
+                or _span_prefix_context_hostile(rendered, idx)
             ):
                 # spoof-flanked occurrences do not count — advance one
                 # char so an unflanked overlapping occurrence is still found

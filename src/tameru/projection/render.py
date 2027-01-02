@@ -26,6 +26,7 @@ from typing import Any
 
 from ..evidence.references import EvidenceRef
 from ..foundation.digest import sha256_canonical, sha256_text
+from ..foundation.unicode_profile import is_default_ignorable
 from ..model.authority import Authority
 from ..model.records import Checkpoint
 from ..transcript import envelope as _envelope
@@ -192,31 +193,23 @@ def _authority_render(authority: str) -> tuple[str, str]:
         "provider role — decline rather than promote to user")
 
 
-# Bidirectional-override and format characters beyond the ASCII control
-# range: invisible or display-reordering inside a rendered line.  ZWJ /
-# ZWNJ are the sole exceptions — they carry legitimate meaning in emoji
-# sequences and Indic shaping.
-_BIDI_FORMAT_CHARS = frozenset(
-    chr(c) for c in (
-        0x061C, 0x200B, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D,
-        0x202E, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x2066, 0x2067,
-        0x2068, 0x2069, 0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
-        0xFEFF,
-    )
-)
+# ZWJ / ZWNJ are the sole default-ignorable exceptions — they carry
+# legitimate meaning in emoji sequences and Indic shaping.  Everything
+# else Cf (or in the shared Unicode Default_Ignorable_Code_Point table,
+# including non-Cf invisibles like CGJ, variation selectors and Hangul
+# fillers) is invisible or display-reordering inside a rendered field.
+_JOINER_EXEMPT = frozenset({chr(0x200C), chr(0x200D)})
 
 
 def _field_needs_escape(ch: str) -> bool:
     code = ord(ch)
     if ch in ("|", "\\") or code < 0x20 or 0x7F <= code <= 0x9F:
         return True
-    if code in (0x2028, 0x2029) or ch in _BIDI_FORMAT_CHARS:
+    if code in (0x2028, 0x2029):
         return True
-    cat = unicodedata.category(ch)
-    # ZWNJ / ZWJ are the only legitimate format characters in user
-    # content (Indic shaping, emoji sequences) — everything else Cf is
-    # invisible or display-reordering inside a rendered field.
-    return cat == "Cf" and ch not in (chr(0x200C), chr(0x200D))
+    if ch in _JOINER_EXEMPT:
+        return False
+    return unicodedata.category(ch) == "Cf" or is_default_ignorable(ch)
 
 
 def _escape_field(value: str, escape_comma: bool = False) -> str:
@@ -270,10 +263,17 @@ def _note_line(note: StateNote) -> str:
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
     ref = snippet.ref
+    # Every header field is escaped defensively (evidence_digest included:
+    # a newline there would otherwise split the header) and the body is
+    # escaped too, so hostile content can never forge sibling evidence:/
+    # minimal: lines inside the rendered snippet.
     lines = [
-        f"evidence:{_escape_field(ref.ref_id)}|{ref.cls}|{ref.authority}"
-        f"|{ref.evidence_digest}|{ref.span_start}-{ref.span_end}",
-        snippet.text,
+        f"evidence:{_escape_field(ref.ref_id)}|{_escape_field(ref.cls)}"
+        f"|{_escape_field(ref.authority)}"
+        f"|{_escape_field(ref.evidence_digest)}"
+        f"|{_escape_field(str(ref.span_start))}-"
+        f"{_escape_field(str(ref.span_end))}",
+        _escape_field(snippet.text),
     ]
     if snippet.minimal_value is not None:
         # the minimal value is a single-line field: control/format

@@ -18,7 +18,7 @@ AUTHORITIES = (
     "assistant", "tool", "observation", "observation_untrusted",
 )
 
-_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class ReferenceError(ValueError):
@@ -45,7 +45,9 @@ class EvidenceRef:
     authority: str
 
     def __post_init__(self) -> None:
-        if not _DIGEST_RE.match(self.evidence_digest):
+        if not isinstance(self.evidence_digest, str) or not (
+            _DIGEST_RE.fullmatch(self.evidence_digest)
+        ):
             raise ReferenceError("evidence_digest must be lowercase sha256 hex")
         if self.cls not in CLASSES:
             raise ReferenceError(f"cls must be one of {CLASSES}")

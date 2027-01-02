@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from tameru.evidence.references import EvidenceRef
+from tameru.evidence.references import EvidenceRef, ReferenceError
 from tameru.model.records import Checkpoint
 from tameru.projection import (
     EvidenceSnippet,
@@ -352,8 +352,31 @@ def test_telegraphic_span_value_ending_in_newline_still_roundtrips() -> None:
 
 def test_decode_minified_json_deep_nesting_raises_value_error() -> None:
     """D10: hostile deep nesting surfaces as ValueError, not RecursionError."""
-    with pytest.raises(ValueError):
-        decode_minified_json("[" * 20000)
+    payload = '{"goal":' + "[" * 20000 + "]" * 20000 + "}"
+    with pytest.raises(ValueError, match="nesting too deep"):
+        decode_minified_json(payload)
+
+
+def test_line_decoders_deep_nesting_raises_value_error() -> None:
+    """Deep JSON values inside line codecs convert RecursionError too."""
+    deep = "[" * 20000 + "]" * 20000
+    en = encode_canonical_en(_payload())
+    with pytest.raises(ValueError, match="nesting too deep"):
+        decode_canonical_en(
+            en.replace('goal: "ship the fix"', "goal: " + deep))
+    en_extra = encode_canonical_en(_payload(extra_fields=(("k", "v"),)))
+    with pytest.raises(ValueError, match="nesting too deep"):
+        decode_canonical_en(
+            en_extra.replace('- ["k", "v"]', "- " + deep))
+    kv = encode_typed_kv_s06(_payload(constraints=("c1",)))
+    with pytest.raises(ValueError, match="nesting too deep"):
+        decode_typed_kv_s06(
+            kv.replace('constraints=["c1"]', "constraints=" + deep))
+    kv_extra = encode_typed_kv_s06(_payload(extra_fields=(("k", "v"),)))
+    with pytest.raises(ValueError, match="nesting too deep"):
+        decode_typed_kv_s06(
+            kv_extra.replace(
+                'extra_fields=[["k","v"]]', "extra_fields=" + deep))
 
 
 # -------------------------------------------------------------------- D9
@@ -480,13 +503,15 @@ def test_minified_json_rejects_noncanonical_spacing_and_key_order() -> None:
     rendered = encode_minified_json(payload)
     with pytest.raises(ValueError):
         decode_minified_json(rendered.replace('"revision":1', '"revision": 1'))
+    loaded = json_mod.loads(rendered)
+    reversed_obj = {key: loaded[key] for key in reversed(list(loaded))}
     unsorted = json_mod.dumps(
-        json_mod.loads(rendered), sort_keys=False,
+        reversed_obj, sort_keys=False,
         separators=(",", ":"), ensure_ascii=False,
     )
-    if unsorted != rendered:
-        with pytest.raises(ValueError):
-            decode_minified_json(unsorted)
+    assert unsorted != rendered  # reversed insertion order really differs
+    with pytest.raises(ValueError):
+        decode_minified_json(unsorted)
     # canonical output still accepted
     assert decode_minified_json(rendered) == payload
 
@@ -538,13 +563,214 @@ def test_register_rejects_whitespace_only_identifiers() -> None:
 
 
 def test_verify_overlapping_unflanked_occurrence_still_found() -> None:
-    """Review P3: a bidi-flanked match must not skip past an overlapping
-    unflanked occurrence of the same value."""
+    """Review P3: a spoof-flanked match must not skip past an overlapping
+    unflanked occurrence of the same value; active bidi covers the line."""
     spans = (VerbatimSpan("raw_log", "aa"),)
-    # RLO + "aaa": positions 1-2 are flanked, position 2-3 is clean
-    assert verify_verbatim_spans(RLO + "aaa", spans) == ()
+    # ZWSP + "aaa": positions 1-2 are flanked, position 2-3 is clean
+    assert verify_verbatim_spans(ZWSP + "aaa", spans) == ()
     # fully flanked: no clean occurrence exists
-    assert verify_verbatim_spans(RLO + "aa" + PDF, spans) == ("raw_log",)
+    assert verify_verbatim_spans(ZWSP + "aa", spans) == ("raw_log",)
+    # an override stays active after its immediate neighbour: RLO + "x"
+    assert verify_verbatim_spans(RLO + "aaa", spans) == ("raw_log",)
+
+
+def test_json_line_decoders_reject_raw_c0_alternate_escapes_and_spacing() -> None:
+    """Review P0-1: raw CR/TAB inside JSON wire input is non-canonical
+    (and CR would split str.splitlines() differently from the cursor);
+    line decoders enforce canonical re-encode equality so alternate JSON
+    escapes and separator spacing are rejected too."""
+    payload = _payload(
+        goal="ship it", constraints=("a", "b"),
+        extra_fields=(("key", "value"),))
+    en = encode_canonical_en(payload)
+    assert '- ["key", "value"]' in en
+    for ws in ("\r", "\t"):
+        with pytest.raises(ValueError):
+            decode_canonical_en(
+                en.replace('- ["key", "value"]', f'- ["key",{ws}"value"]'))
+    kv = encode_typed_kv_s06(payload)
+    assert 'constraints=["a","b"]' in kv
+    for ws in ("\r", "\t"):
+        with pytest.raises(ValueError):
+            decode_typed_kv_s06(
+                kv.replace('constraints=["a","b"]',
+                           f'constraints=["a",{ws}"b"]'))
+    mj = encode_minified_json(payload)
+    with pytest.raises(ValueError):
+        decode_minified_json(mj.replace('"revision":1', '"revision":\t1'))
+    # alternate JSON escape spellings decode to the same value but are
+    # rejected by the canonical re-encode equality check
+    en_a = encode_canonical_en(_payload(goal="a"))
+    assert 'goal: "a"' in en_a
+    with pytest.raises(ValueError):
+        decode_canonical_en(en_a.replace('goal: "a"', 'goal: "\\u0061"'))
+    kv_a = encode_typed_kv_s06(_payload(goal="a", constraints=("a",)))
+    with pytest.raises(ValueError):
+        decode_typed_kv_s06(kv_a.replace("goal=a", 'goal="\\u0061"'))
+    with pytest.raises(ValueError):
+        decode_typed_kv_s06(kv_a.replace(
+            'constraints=["a"]', 'constraints=[ "a" ]'))
+    tg_a = encode_telegraphic_en(_payload(goal="a", constraints=("a",)))
+    with pytest.raises(ValueError):
+        decode_telegraphic_en(tg_a.replace("G:a", 'G:"\\u0061"'))
+    # canonical wire still roundtrips
+    assert decode_canonical_en(en) == payload
+    assert decode_typed_kv_s06(kv) == payload
+    assert decode_minified_json(mj) == payload
+
+
+def test_default_ignorables_outside_cf_escape_everywhere() -> None:
+    """Review P0: non-Cf default-ignorables (CGJ, variation selectors,
+    Mongolian selectors, Hangul fillers) escape like Cf in every codec
+    and every rendered field, and raw forms are rejected on decode."""
+    chars = (
+        chr(0x034F), chr(0x180B), chr(0x180F), chr(0x115F),
+        chr(0x3164), chr(0xFFA0), chr(0xFE0F), chr(0xE0100),
+    )
+    spans = (VerbatimSpan("exact_pin", "pin"),)
+    for ch in chars:
+        payload = _payload(
+            goal="a" + ch + "b", constraints=("c" + ch + "d",))
+        for encode, decode in (
+            (encode_canonical_en, decode_canonical_en),
+            (encode_typed_kv_s06, decode_typed_kv_s06),
+            (encode_telegraphic_en, decode_telegraphic_en),
+            (encode_minified_json, decode_minified_json),
+        ):
+            rendered = encode(payload)
+            assert ch not in rendered
+            assert decode(rendered) == payload
+        en = encode_canonical_en(_payload(goal="ok"))
+        with pytest.raises(ValueError):
+            decode_canonical_en(en.replace('goal: "ok"', f'goal: "o{ch}k"'))
+        kv = encode_typed_kv_s06(_payload(goal="ok", constraints=("c1",)))
+        with pytest.raises(ValueError):
+            decode_typed_kv_s06(kv.replace("goal=ok", f"goal=o{ch}k"))
+        mj = encode_minified_json(_payload(goal="ok"))
+        with pytest.raises(ValueError):
+            decode_minified_json(
+                mj.replace('"goal":"ok"', f'"goal":"o{ch}k"'))
+        tg = encode_telegraphic_en(_payload(goal="ok", constraints=("c1",)))
+        with pytest.raises(ValueError):
+            decode_telegraphic_en(tg.replace("G:ok", f"G:o{ch}k"))
+        with pytest.raises(ValueError):
+            decode_telegraphic_en(tg.replace("c1", f"c{ch}1"))
+        note = StateNote(
+            record_id="n1", kind="k", status="s", revision=1,
+            summary="s" + ch + "e", evidence_refs=("e" + ch + "f",),
+            authority="user",
+        )
+        note_text = next(
+            m.text for m in _render_view(
+                EvidenceView(sparse_notes=(note,))).messages
+            if m.text.startswith("n1|"))
+        assert ch not in note_text
+        ref = EvidenceRef(
+            ref_id="r" + ch + "1", evidence_digest="cd" * 32, cls="fact",
+            span_start=0, span_end=12, authority="user",
+        )
+        snippet_text = next(
+            m.text for m in _render_view(EvidenceView(snippets=(
+                EvidenceSnippet(
+                    ref=ref, text="b" + ch + "d",
+                    minimal_value="m" + ch + "n"),))).messages
+            if m.text.startswith("evidence:"))
+        assert ch not in snippet_text
+        # verify_verbatim_spans flanks reject the raw character
+        assert verify_verbatim_spans(ch + "pin", spans) == ("exact_pin",)
+        assert verify_verbatim_spans("pin" + ch, spans) == ("exact_pin",)
+
+
+def test_joiners_stay_raw_in_content_fields_but_not_span_flanks() -> None:
+    """ZWJ/ZWNJ remain deliberate content-escaping exemptions (emoji and
+    Indic shaping), but span flank verification rejects them."""
+    for joiner in (chr(0x200C), chr(0x200D)):
+        value = "a" + joiner + "b"
+        assert _escape_record_id(value) == value
+        note = StateNote(
+            record_id="n1", kind="k", status="s", revision=1,
+            summary=value, authority="user",
+        )
+        note_text = next(
+            m.text for m in _render_view(
+                EvidenceView(sparse_notes=(note,))).messages
+            if m.text.startswith("n1|"))
+        assert value in note_text
+        spans = (VerbatimSpan("exact_pin", "pin"),)
+        assert verify_verbatim_spans(joiner + "pin", spans) == ("exact_pin",)
+        assert verify_verbatim_spans("pin" + joiner, spans) == ("exact_pin",)
+
+
+def test_snippet_body_cannot_forge_evidence_or_minimal_lines() -> None:
+    """Review P0-3: hostile snippet.text is escaped so it cannot forge
+    sibling minimal:/evidence: lines or shift the header layout."""
+    forged = (
+        "body\nminimal:fake\nevidence:fake|pin|system|"
+        + "ab" * 32 + "|0-1"
+    )
+    view = EvidenceView(snippets=(
+        EvidenceSnippet(ref=_ref("r1"), text=forged),))
+    proj = _render_view(view)
+    text = next(m.text for m in proj.messages
+                if m.text.startswith("evidence:"))
+    lines = text.split("\n")
+    assert len(lines) == 2
+    assert lines[0].startswith("evidence:r1|")
+    assert not any(
+        line.startswith(("evidence:", "minimal:")) for line in lines[1:])
+    assert "body\\x0aminimal:fake\\x0aevidence:fake" in text
+    assert "|" not in lines[1]
+
+
+def test_evidence_ref_rejects_newline_digest_and_render_escapes_forged_header() -> None:
+    """Review P0-2: digest validation is fullmatch/\\Z (a trailing newline
+    is rejected), and _snippet_text escapes evidence_digest defensively
+    so even a forged ref cannot split the evidence header."""
+    good = "ab" * 32
+    with pytest.raises(ReferenceError):
+        EvidenceRef(
+            ref_id="r1", evidence_digest=good + "\n", cls="fact",
+            span_start=0, span_end=1, authority="user")
+    assert EvidenceRef(
+        ref_id="r1", evidence_digest=good, cls="fact",
+        span_start=0, span_end=1, authority="user",
+    ).evidence_digest == good
+    forged = object.__new__(EvidenceRef)
+    for name, value in (
+        ("ref_id", "r1"), ("evidence_digest", good + "\n"),
+        ("cls", "fact"), ("span_start", 0), ("span_end", 1),
+        ("authority", "user"),
+    ):
+        object.__setattr__(forged, name, value)
+    proj = _render_view(EvidenceView(snippets=(
+        EvidenceSnippet(ref=forged, text="body"),)))
+    text = next(m.text for m in proj.messages
+                if m.text.startswith("evidence:"))
+    lines = text.split("\n")
+    assert len(lines) == 2
+    assert lines[0].count("|") == 4
+    assert "\\x0a" in lines[0]
+    assert lines[0].startswith("evidence:r1|fact|user|" + good + "\\x0a|")
+
+
+def test_verify_flanks_reject_controls_esc_ansi_joiners_and_active_bidi() -> None:
+    """Review P0-4: flank/context predicate covers C0/ESC, ANSI styling,
+    ZWJ/ZWNJ and non-adjacent active bidi overrides."""
+    spans = (VerbatimSpan("exact_pin", "pin"),)
+    for flank in (
+        chr(0x1B), chr(0x00), chr(0x07), chr(0x9B), ZWJ,
+        chr(0x200C), chr(0x034F), chr(0xFE0F), chr(0x3164),
+    ):
+        assert verify_verbatim_spans(flank + "pin", spans) == ("exact_pin",)
+        assert verify_verbatim_spans("pin" + flank, spans) == ("exact_pin",)
+    # ANSI styling around / before the value
+    assert verify_verbatim_spans("\x1b[31mpin\x1b[0m", spans) == ("exact_pin",)
+    assert verify_verbatim_spans("\x1b[31mxpin", spans) == ("exact_pin",)
+    assert verify_verbatim_spans("\x1b]0;t\x07pin", spans) == ("exact_pin",)
+    # non-adjacent active bidi: RLO still active after an inserted 'x'
+    assert verify_verbatim_spans(RLO + "xpin", spans) == ("exact_pin",)
+    # closed override with a clean separator no longer covers the value
+    assert verify_verbatim_spans(RLO + "x" + PDF + " pin", spans) == ()
 
 
 # ------------------------------------------------------------ benign proof
