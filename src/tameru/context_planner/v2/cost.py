@@ -110,7 +110,7 @@ def transaction_cost(
     reuse credit. The suffix reconstruction charge applies once —
     callers pass the deduplicated joint suffix total, never per-candidate.
     """
-    if cache_state in ("unknown", "cold"):
+    if cache_state not in ("warm", "partial"):
         reused = 0
         reprocessed = reprocessed_tokens + reused_tokens
     else:
