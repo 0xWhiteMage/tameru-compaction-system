@@ -298,11 +298,16 @@ _DEFAULT_IGNORABLE_RANGES = (
     (0x115F, 0x1160),    # HANGUL CHOSEONG/JUNGSEONG FILLER (Lo)
     (0x17B4, 0x17B5),    # KHMER VOWEL INHERENT AQ/AA (Mn)
     (0x180B, 0x180F),    # MONGOLIAN FREE VARIATION SELECTORS (Mn)
+    (0x2065, 0x2065),    # reserved default-ignorable (Cn)
     (0x3164, 0x3164),    # HANGUL FILLER (Lo)
     (0xFE00, 0xFE0F),    # VARIATION SELECTORS (Mn)
     (0xFFA0, 0xFFA0),    # HALFWIDTH HANGUL FILLER (Lo)
     (0xFFF0, 0xFFF8),    # unassigned default-ignorable block
+    (0xE0000, 0xE0000),  # reserved default-ignorable (Cn)
+    (0xE0002, 0xE001F),  # reserved default-ignorables (Cn)
+    (0xE0080, 0xE00FF),  # reserved default-ignorables (Cn)
     (0xE0100, 0xE01EF),  # VARIATION SELECTORS SUPPLEMENT (Mn)
+    (0xE01F0, 0xE0FFF),  # reserved default-ignorables (Cn)
 )
 
 
