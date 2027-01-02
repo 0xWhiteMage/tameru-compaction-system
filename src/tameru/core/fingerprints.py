@@ -16,11 +16,10 @@ from typing import Any, Callable, cast
 from ..analysis.fingerprints import _is_error_line
 from ..analysis.mask import mask_template
 from ..foundation.content_cache import CACHE as _CONTENT, _MISS, _MEMO_MAX_CHARS
-from ..foundation.scan_cache import _RX_LINE_CAP, _scan_line_cached
 from ..foundation.version import ENGINE_VERSION
 from ..trust.secrets import _secret_scan
 from ..agent_formats import _env_is_sensitive, _env_match
-from .classify import _ACCESS_LOG_LINE_RE, _lead_ts_end
+from .classify import _lead_ts_end
 from ..analysis.logscan import _PROGRESS_RE as _PROGRESS_RE, _log_fingerprint as _log_fingerprint, _log_fingerprint_uncached as _log_fingerprint_uncached
 
 

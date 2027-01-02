@@ -15,7 +15,6 @@ import pytest
 import frozen_vectors as fv
 from tameru import compress_context as cc
 import tameru.core.fingerprints as cfp
-import tameru.trust.trust_lines as tl
 from tameru.analysis import fingerprints as afp
 import tameru.core.legacy_ccr as ccr
 from tameru.core import supersession
