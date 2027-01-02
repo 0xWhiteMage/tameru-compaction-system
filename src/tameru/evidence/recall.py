@@ -14,14 +14,16 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
-try:
+if sys.version_info >= (3, 11):
     from re import _parser as _re_parser  # type: ignore[attr-defined]
-except ImportError:  # Python 3.10
-    import sre_parse as _re_parser  # type: ignore[no-redef]
+else:
+    import sre_parse as _re_parser
 
 SCAN_CAP_BYTES = 16 * 1024 * 1024
 MAX_QUERY_CHARS = 2_000
@@ -433,15 +435,15 @@ def _first_from_range(lo: int, hi: int, ignorecase: bool) -> _FirstSet:
     return _FirstSet(ranges=_merge_ranges(parts))
 
 
-def _first_from_in(items: Sequence[tuple[object, object]], ignorecase: bool) -> _FirstSet:
+def _first_from_in(items: Sequence[tuple[Any, Any]], ignorecase: bool) -> _FirstSet:
     if items and items[0][0] == _re_parser.NEGATE:
         return _WILDCARD
     acc = _EMPTY_FIRST
     for op, av in items:
         if op == _re_parser.LITERAL:
-            acc = _union_first(acc, _first_from_literal(int(av), ignorecase))  # type: ignore[arg-type]
+            acc = _union_first(acc, _first_from_literal(int(av), ignorecase))
         elif op == _re_parser.RANGE:
-            lo, hi = av  # type: ignore[misc]
+            lo, hi = av
             acc = _union_first(acc, _first_from_range(int(lo), int(hi), ignorecase))
         elif op == _re_parser.CATEGORY:
             if av in _DIGIT_CATS:
@@ -524,11 +526,11 @@ def _first_sets_overlap(a: _FirstSet, b: _FirstSet) -> bool:
     return False
 
 
-def _first_set(sub: object, flags: int) -> tuple[bool, _FirstSet]:
+def _first_set(sub: Any, flags: int) -> tuple[bool, _FirstSet]:
     """Return ``(nullable, first_set)`` for a parsed regex subpattern."""
     ignorecase = bool(flags & re.IGNORECASE)
     acc = _EMPTY_FIRST
-    for op, av in sub:  # type: ignore[attr-defined]
+    for op, av in sub:
         if op == _re_parser.AT:
             continue
         if op == _re_parser.LITERAL:
@@ -573,7 +575,7 @@ def _first_set(sub: object, flags: int) -> tuple[bool, _FirstSet]:
 
 
 def _validate_subpattern(
-    sub: object,
+    sub: Any,
     flags: int,
     in_repeat: bool,
 ) -> tuple[bool, list[_FirstSet], list[_FirstSet]]:
@@ -588,7 +590,7 @@ def _validate_subpattern(
     leading_var: list[_FirstSet] = []
     active_var: list[_FirstSet] = []
 
-    for op, av in sub:  # type: ignore[attr-defined]
+    for op, av in sub:
         if op in _FORBIDDEN_OPS:
             raise ValueError("unsafe regex pattern")
         if op == _re_parser.AT:
