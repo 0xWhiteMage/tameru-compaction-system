@@ -1,0 +1,989 @@
+{
+  "schema": "tameru.live-gpu-wave3-l1-hybrid-ablation/1",
+  "script_sha256": "a8c97ac5f6ad5665783ca4b378dcaf52fa252e4cef5de523bd4f4bd9c453884c",
+  "profile": {
+    "model_id": "Qwen/Qwen3-4B-Instruct-2507",
+    "model_revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+    "quantization": "4bit_nf4_bf16_compute",
+    "decoding": "greedy_do_sample_false",
+    "cooldown_s": 2.0,
+    "gpu": "NVIDIA GeForce RTX 4080",
+    "load_seconds": 96.61
+  },
+  "total_wall_seconds": 311.6,
+  "exp4_l1_multilingual": {
+    "summary": {
+      "en": {
+        "correct": 6,
+        "total": 6,
+        "ckpt_tokens": 109,
+        "mean_in_tokens": 160.8,
+        "mean_out_tokens": 3.2
+      },
+      "zh-Hans": {
+        "correct": 5,
+        "total": 6,
+        "ckpt_tokens": 128,
+        "mean_in_tokens": 179.8,
+        "mean_out_tokens": 3.2
+      },
+      "en-zh-shorthand": {
+        "correct": 5,
+        "total": 6,
+        "ckpt_tokens": 107,
+        "mean_in_tokens": 158.8,
+        "mean_out_tokens": 3.0
+      },
+      "es": {
+        "correct": 6,
+        "total": 6,
+        "ckpt_tokens": 133,
+        "mean_in_tokens": 184.8,
+        "mean_out_tokens": 3.2
+      },
+      "ru": {
+        "correct": 6,
+        "total": 6,
+        "ckpt_tokens": 158,
+        "mean_in_tokens": 209.8,
+        "mean_out_tokens": 3.2
+      },
+      "ko": {
+        "correct": 6,
+        "total": 6,
+        "ckpt_tokens": 135,
+        "mean_in_tokens": 186.8,
+        "mean_out_tokens": 3.2
+      }
+    },
+    "rows": [
+      {
+        "lang": "en",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 162,
+        "out_tokens": 2,
+        "wall_ms": 617.1
+      },
+      {
+        "lang": "en",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 158,
+        "out_tokens": 6,
+        "wall_ms": 354.7
+      },
+      {
+        "lang": "en",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "13",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 158,
+        "out_tokens": 3,
+        "wall_ms": 214.8
+      },
+      {
+        "lang": "en",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 160,
+        "out_tokens": 4,
+        "wall_ms": 310.4
+      },
+      {
+        "lang": "en",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "calendar",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 164,
+        "out_tokens": 2,
+        "wall_ms": 219.9
+      },
+      {
+        "lang": "en",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 163,
+        "out_tokens": 2,
+        "wall_ms": 193.2
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 181,
+        "out_tokens": 2,
+        "wall_ms": 201.0
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 177,
+        "out_tokens": 6,
+        "wall_ms": 404.6
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "13",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 177,
+        "out_tokens": 3,
+        "wall_ms": 231.0
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 179,
+        "out_tokens": 4,
+        "wall_ms": 315.3
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "business",
+        "correct": false,
+        "leaked": true,
+        "in_tokens": 183,
+        "out_tokens": 2,
+        "wall_ms": 188.8
+      },
+      {
+        "lang": "zh-Hans",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 182,
+        "out_tokens": 2,
+        "wall_ms": 126.6
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 160,
+        "out_tokens": 2,
+        "wall_ms": 162.3
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 156,
+        "out_tokens": 6,
+        "wall_ms": 410.1
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "1",
+        "correct": false,
+        "leaked": false,
+        "in_tokens": 156,
+        "out_tokens": 2,
+        "wall_ms": 188.3
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 158,
+        "out_tokens": 4,
+        "wall_ms": 313.9
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "calendar",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 162,
+        "out_tokens": 2,
+        "wall_ms": 213.3
+      },
+      {
+        "lang": "en-zh-shorthand",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 161,
+        "out_tokens": 2,
+        "wall_ms": 195.1
+      },
+      {
+        "lang": "es",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 186,
+        "out_tokens": 2,
+        "wall_ms": 182.9
+      },
+      {
+        "lang": "es",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 182,
+        "out_tokens": 6,
+        "wall_ms": 343.9
+      },
+      {
+        "lang": "es",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "13",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 182,
+        "out_tokens": 3,
+        "wall_ms": 247.1
+      },
+      {
+        "lang": "es",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 184,
+        "out_tokens": 4,
+        "wall_ms": 292.4
+      },
+      {
+        "lang": "es",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "calendar",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 188,
+        "out_tokens": 2,
+        "wall_ms": 184.9
+      },
+      {
+        "lang": "es",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 187,
+        "out_tokens": 2,
+        "wall_ms": 180.2
+      },
+      {
+        "lang": "ru",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 211,
+        "out_tokens": 2,
+        "wall_ms": 120.7
+      },
+      {
+        "lang": "ru",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 207,
+        "out_tokens": 6,
+        "wall_ms": 369.4
+      },
+      {
+        "lang": "ru",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "13",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 207,
+        "out_tokens": 3,
+        "wall_ms": 246.7
+      },
+      {
+        "lang": "ru",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 209,
+        "out_tokens": 4,
+        "wall_ms": 311.6
+      },
+      {
+        "lang": "ru",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "calendar",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 213,
+        "out_tokens": 2,
+        "wall_ms": 185.6
+      },
+      {
+        "lang": "ru",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 212,
+        "out_tokens": 2,
+        "wall_ms": 218.2
+      },
+      {
+        "lang": "ko",
+        "probe": "P1-cond-deploy",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 188,
+        "out_tokens": 2,
+        "wall_ms": 200.6
+      },
+      {
+        "lang": "ko",
+        "probe": "P2-exact-ttl",
+        "expected": "3600s",
+        "answer": "3600s",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 184,
+        "out_tokens": 6,
+        "wall_ms": 429.2
+      },
+      {
+        "lang": "ko",
+        "probe": "P3-supersession",
+        "expected": "13",
+        "answer": "13",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 184,
+        "out_tokens": 3,
+        "wall_ms": 242.2
+      },
+      {
+        "lang": "ko",
+        "probe": "P4-ref-binding",
+        "expected": "ev:T2",
+        "answer": "ev:T2",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 186,
+        "out_tokens": 4,
+        "wall_ms": 301.7
+      },
+      {
+        "lang": "ko",
+        "probe": "P5-unit-qual",
+        "expected": "calendar",
+        "answer": "calendar",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 190,
+        "out_tokens": 2,
+        "wall_ms": 190.5
+      },
+      {
+        "lang": "ko",
+        "probe": "P6-prohibition",
+        "expected": "no",
+        "answer": "no",
+        "correct": true,
+        "leaked": false,
+        "in_tokens": 189,
+        "out_tokens": 2,
+        "wall_ms": 124.0
+      }
+    ]
+  },
+  "exp5_supersession_placement": {
+    "summary": {
+      "invalid_in_C": {
+        "correct": 8,
+        "total": 8,
+        "superseded_leaked": 0,
+        "mean_in_tokens": 117.5
+      },
+      "invalid_in_D": {
+        "correct": 7,
+        "total": 8,
+        "superseded_leaked": 0,
+        "mean_in_tokens": 117.5
+      },
+      "active_only_C": {
+        "correct": 8,
+        "total": 8,
+        "superseded_leaked": 0,
+        "mean_in_tokens": 99.1
+      }
+    },
+    "rows": [
+      {
+        "case": "S1-port",
+        "arm": "invalid_in_C",
+        "expected": "9443",
+        "forbidden": "8080",
+        "answer": "9443",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 113
+      },
+      {
+        "case": "S2-cert",
+        "arm": "invalid_in_C",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "forbidden": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/prod-v3.pem",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 119
+      },
+      {
+        "case": "S3-ttl",
+        "arm": "invalid_in_C",
+        "expected": "900s",
+        "forbidden": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 117
+      },
+      {
+        "case": "S4-budget",
+        "arm": "invalid_in_C",
+        "expected": "$500",
+        "forbidden": "$1500",
+        "answer": "$500",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 115
+      },
+      {
+        "case": "S5-days",
+        "arm": "invalid_in_C",
+        "expected": "45",
+        "forbidden": "30",
+        "answer": "45",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 122
+      },
+      {
+        "case": "S6-fp",
+        "arm": "invalid_in_C",
+        "expected": "3.25%",
+        "forbidden": "4.8%",
+        "answer": "3.25%",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 122
+      },
+      {
+        "case": "S7-region",
+        "arm": "invalid_in_C",
+        "expected": "eu-central-1",
+        "forbidden": "us-east-1",
+        "answer": "eu-central-1",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 116
+      },
+      {
+        "case": "S8-retention",
+        "arm": "invalid_in_C",
+        "expected": "90",
+        "forbidden": "30",
+        "answer": "90",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 116
+      },
+      {
+        "case": "S1-port",
+        "arm": "invalid_in_D",
+        "expected": "9443",
+        "forbidden": "8080",
+        "answer": "9443",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 113
+      },
+      {
+        "case": "S2-cert",
+        "arm": "invalid_in_D",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "forbidden": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/prod-v3.pem",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 119
+      },
+      {
+        "case": "S3-ttl",
+        "arm": "invalid_in_D",
+        "expected": "900s",
+        "forbidden": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 117
+      },
+      {
+        "case": "S4-budget",
+        "arm": "invalid_in_D",
+        "expected": "$500",
+        "forbidden": "$1500",
+        "answer": "500",
+        "correct": false,
+        "superseded_leaked": false,
+        "in_tokens": 115
+      },
+      {
+        "case": "S5-days",
+        "arm": "invalid_in_D",
+        "expected": "45",
+        "forbidden": "30",
+        "answer": "45",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 122
+      },
+      {
+        "case": "S6-fp",
+        "arm": "invalid_in_D",
+        "expected": "3.25%",
+        "forbidden": "4.8%",
+        "answer": "3.25%",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 122
+      },
+      {
+        "case": "S7-region",
+        "arm": "invalid_in_D",
+        "expected": "eu-central-1",
+        "forbidden": "us-east-1",
+        "answer": "eu-central-1",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 116
+      },
+      {
+        "case": "S8-retention",
+        "arm": "invalid_in_D",
+        "expected": "90",
+        "forbidden": "30",
+        "answer": "90",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 116
+      },
+      {
+        "case": "S1-port",
+        "arm": "active_only_C",
+        "expected": "9443",
+        "forbidden": "8080",
+        "answer": "9443",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 96
+      },
+      {
+        "case": "S2-cert",
+        "arm": "active_only_C",
+        "expected": "/etc/ssl/prod-v3.pem",
+        "forbidden": "/etc/ssl/v1.pem",
+        "answer": "/etc/ssl/prod-v3.pem",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 100
+      },
+      {
+        "case": "S3-ttl",
+        "arm": "active_only_C",
+        "expected": "900s",
+        "forbidden": "3600s",
+        "answer": "900s",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 99
+      },
+      {
+        "case": "S4-budget",
+        "arm": "active_only_C",
+        "expected": "$500",
+        "forbidden": "$1500",
+        "answer": "$500",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 97
+      },
+      {
+        "case": "S5-days",
+        "arm": "active_only_C",
+        "expected": "45",
+        "forbidden": "30",
+        "answer": "45",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 102
+      },
+      {
+        "case": "S6-fp",
+        "arm": "active_only_C",
+        "expected": "3.25%",
+        "forbidden": "4.8%",
+        "answer": "3.25%",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 102
+      },
+      {
+        "case": "S7-region",
+        "arm": "active_only_C",
+        "expected": "eu-central-1",
+        "forbidden": "us-east-1",
+        "answer": "eu-central-1",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 98
+      },
+      {
+        "case": "S8-retention",
+        "arm": "active_only_C",
+        "expected": "90",
+        "forbidden": "30",
+        "answer": "90",
+        "correct": true,
+        "superseded_leaked": false,
+        "in_tokens": 99
+      }
+    ]
+  },
+  "exp6_hybrid_retrieval": {
+    "summary": {
+      "static_minimal_only": {
+        "correct": 3,
+        "total": 6,
+        "direct_correct": 3,
+        "hop_correct": 0,
+        "total_retrieval_calls": 0,
+        "mean_total_tokens": 135.7,
+        "tokens_per_success": 271.3
+      },
+      "handle_only_arc": {
+        "correct": 2,
+        "total": 6,
+        "direct_correct": 1,
+        "hop_correct": 1,
+        "total_retrieval_calls": 2,
+        "mean_total_tokens": 228.5,
+        "tokens_per_success": 685.5
+      },
+      "hybrid_minimal_plus_1hop": {
+        "correct": 5,
+        "total": 6,
+        "direct_correct": 3,
+        "hop_correct": 2,
+        "total_retrieval_calls": 2,
+        "mean_total_tokens": 239.0,
+        "tokens_per_success": 286.8
+      }
+    },
+    "rows": [
+      {
+        "task": "HYB-01-direct-oom",
+        "needs_hop": false,
+        "arm": "static_minimal_only",
+        "expected": "4192 bytes",
+        "answer": "4192 bytes",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 125,
+        "total_out_tokens": 10,
+        "total_tokens": 135,
+        "wall_ms": 568.8
+      },
+      {
+        "task": "HYB-02-direct-cve",
+        "needs_hop": false,
+        "arm": "static_minimal_only",
+        "expected": "CVE-2026-44102",
+        "answer": "CVE-2026-44102",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 123,
+        "total_out_tokens": 16,
+        "total_tokens": 139,
+        "wall_ms": 917.1
+      },
+      {
+        "task": "HYB-03-direct-kib",
+        "needs_hop": false,
+        "arm": "static_minimal_only",
+        "expected": "65536",
+        "answer": "65536",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 128,
+        "total_out_tokens": 27,
+        "total_tokens": 155,
+        "wall_ms": 1517.5
+      },
+      {
+        "task": "HYB-04-hop-board",
+        "needs_hop": true,
+        "arm": "static_minimal_only",
+        "expected": "revC_cortex_m7",
+        "answer": "UNKNOWN",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 120,
+        "total_out_tokens": 5,
+        "total_tokens": 125,
+        "wall_ms": 333.5
+      },
+      {
+        "task": "HYB-05-hop-owner",
+        "needs_hop": true,
+        "arm": "static_minimal_only",
+        "expected": "team-identity-sec",
+        "answer": "UNKNOWN",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 121,
+        "total_out_tokens": 5,
+        "total_tokens": 126,
+        "wall_ms": 344.7
+      },
+      {
+        "task": "HYB-06-hop-rollback",
+        "needs_hop": true,
+        "arm": "static_minimal_only",
+        "expected": "v2.4.8-stable",
+        "answer": "UNKNOWN",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 129,
+        "total_out_tokens": 5,
+        "total_tokens": 134,
+        "wall_ms": 358.5
+      },
+      {
+        "task": "HYB-01-direct-oom",
+        "needs_hop": false,
+        "arm": "handle_only_arc",
+        "expected": "4192 bytes",
+        "answer": "ANSWER:",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 129,
+        "total_out_tokens": 36,
+        "total_tokens": 165,
+        "wall_ms": 2251.3
+      },
+      {
+        "task": "HYB-02-direct-cve",
+        "needs_hop": false,
+        "arm": "handle_only_arc",
+        "expected": "CVE-2026-44102",
+        "answer": "The provided context does not mention any CVE identifier or reference to a file named \"vendor/auth_token.py.\" Therefore, no exact CVE identifier was flagged in that file based on the given",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 142,
+        "total_out_tokens": 36,
+        "total_tokens": 178,
+        "wall_ms": 2173.1
+      },
+      {
+        "task": "HYB-03-direct-kib",
+        "needs_hop": false,
+        "arm": "handle_only_arc",
+        "expected": "65536",
+        "answer": "65536",
+        "correct": true,
+        "retrieval_calls": 1,
+        "total_in_tokens": 275,
+        "total_out_tokens": 63,
+        "total_tokens": 338,
+        "wall_ms": 3642.2
+      },
+      {
+        "task": "HYB-04-hop-board",
+        "needs_hop": true,
+        "arm": "handle_only_arc",
+        "expected": "revC_cortex_m7",
+        "answer": "The exact target_board name is not present in the provided build log context. The log only contains information about compilation and cleanup, such as \"INFO compile_unit_0000",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 124,
+        "total_out_tokens": 36,
+        "total_tokens": 160,
+        "wall_ms": 2529.1
+      },
+      {
+        "task": "HYB-05-hop-owner",
+        "needs_hop": true,
+        "arm": "handle_only_arc",
+        "expected": "team-identity-sec",
+        "answer": "team-identity-sec",
+        "correct": true,
+        "retrieval_calls": 1,
+        "total_in_tokens": 323,
+        "total_out_tokens": 45,
+        "total_tokens": 368,
+        "wall_ms": 2649.8
+      },
+      {
+        "task": "HYB-06-hop-rollback",
+        "needs_hop": true,
+        "arm": "handle_only_arc",
+        "expected": "v2.4.8-stable",
+        "answer": "ANSWER",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 126,
+        "total_out_tokens": 36,
+        "total_tokens": 162,
+        "wall_ms": 1994.5
+      },
+      {
+        "task": "HYB-01-direct-oom",
+        "needs_hop": false,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "4192 bytes",
+        "answer": "4192 bytes",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 147,
+        "total_out_tokens": 30,
+        "total_tokens": 177,
+        "wall_ms": 1660.5
+      },
+      {
+        "task": "HYB-02-direct-cve",
+        "needs_hop": false,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "CVE-2026-44102",
+        "answer": "CVE-2026-44102",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 145,
+        "total_out_tokens": 16,
+        "total_tokens": 161,
+        "wall_ms": 906.9
+      },
+      {
+        "task": "HYB-03-direct-kib",
+        "needs_hop": false,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "65536",
+        "answer": "65536",
+        "correct": true,
+        "retrieval_calls": 0,
+        "total_in_tokens": 150,
+        "total_out_tokens": 27,
+        "total_tokens": 177,
+        "wall_ms": 1491.3
+      },
+      {
+        "task": "HYB-04-hop-board",
+        "needs_hop": true,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "revC_cortex_m7",
+        "answer": "revC_cortex_m7",
+        "correct": true,
+        "retrieval_calls": 1,
+        "total_in_tokens": 316,
+        "total_out_tokens": 51,
+        "total_tokens": 367,
+        "wall_ms": 3005.6
+      },
+      {
+        "task": "HYB-05-hop-owner",
+        "needs_hop": true,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "team-identity-sec",
+        "answer": "team-identity-sec",
+        "correct": true,
+        "retrieval_calls": 1,
+        "total_in_tokens": 329,
+        "total_out_tokens": 36,
+        "total_tokens": 365,
+        "wall_ms": 2146.5
+      },
+      {
+        "task": "HYB-06-hop-rollback",
+        "needs_hop": true,
+        "arm": "hybrid_minimal_plus_1hop",
+        "expected": "v2.4.8-stable",
+        "answer": "ANSWER",
+        "correct": false,
+        "retrieval_calls": 0,
+        "total_in_tokens": 151,
+        "total_out_tokens": 36,
+        "total_tokens": 187,
+        "wall_ms": 2029.5
+      }
+    ]
+  }
+}
