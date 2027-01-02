@@ -21,9 +21,17 @@ from __future__ import annotations
 import platform
 import threading
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+
+from .fitter import (
+    Fit,
+    FitPolicy,
+    FitSession,
+    Part as FitPart,
+    ToolResult,
+)
 
 from ..context_planner.v2.cache import reusable_prefix
 from ..context_planner.v2.cost import CLOUD_CACHED, CostProfile
@@ -192,6 +200,10 @@ class IngestEvent:
     pinned: bool = False
     evidence_refs: tuple[str, ...] = ()
     client_auth_context: AuthContext | None = None
+    tool: str = ""
+    label: str = ""
+    call: str = ""
+    query: str = ""
 
 
 @dataclass(frozen=True)
@@ -209,6 +221,7 @@ class SessionDecision:
     security_reject: bool = False
     blob_ref: str | None = None
     planner: PlannerDecision | None = None
+    fit: Fit | None = None
 
 
 @dataclass(frozen=True)
@@ -386,11 +399,15 @@ class ContextSession:
         system_prompt: str = "",
         tool_schemas: tuple[str, ...] = (),
         initial_triple: RuntimeTriple | None = None,
+        fit_policy: FitPolicy | None = None,
+        fitter: FitSession | None = None,
     ) -> None:
         if not session_id or not session_id.strip():
             raise ValueError("session_id must be a non-empty host identity")
         if scope is not None and scope.session != session_id:
             raise ValueError("scope.session must equal session_id")
+        if fit_policy is not None and fitter is not None:
+            raise ValueError("pass at most one of fit_policy or fitter")
         self._storage = storage
         self._auth = auth_context
         self._policy = policy
@@ -441,6 +458,14 @@ class ContextSession:
         self._last_valid_policy_epoch = policy.policy_epoch
         self._mutation_lock = threading.Lock()
         self._retention_epoch = 1  # store RetentionPolicy.policy_epoch default
+        if fitter is not None:
+            self._fitter: FitSession | None = fitter
+        elif fit_policy is not None:
+            self._fitter = FitSession(fit_policy, tokenizer=self._tokenizer)
+        else:
+            self._fitter = None
+        self._tool_results: dict[str, ToolResult] = {}
+        self._ref_tools: dict[str, tuple[str, str]] = {}
 
         current = RuntimeTriple.current()
         self._runtime_triple = current
@@ -463,6 +488,58 @@ class ContextSession:
     def policy(self) -> PolicySnapshot:
         """The immutable policy snapshot in force (read-only)."""
         return self._policy
+
+    @property
+    def fitter(self) -> FitSession | None:
+        """The wired ``FitSession``, or ``None`` when fitting is disabled."""
+        return self._fitter
+
+    def fit_tool_results(
+        self,
+        parts: Sequence[FitPart],
+        window: int | None = None,
+        *,
+        cold: bool = False,
+    ) -> Fit:
+        """Run ``FitSession.fit`` on host-supplied parts and bind their refs
+        so subsequent ``restore``/``recall``/``search_original`` calls feed
+        read-back regret automatically."""
+        if self._fitter is None:
+            raise RuntimeError("fitter is not configured on this ContextSession")
+        target_window = self._policy.budget_tokens if window is None else window
+        with self._mutation_lock:
+            for part in parts:
+                if isinstance(part, ToolResult) and part.ref and part.tool:
+                    self._ref_tools[part.ref] = (part.key, part.tool)
+            return self._fitter.fit(parts, target_window, cold=cold)
+
+    def _forget_tool_record(self, record_id: str) -> None:
+        self._tool_results.pop(record_id, None)
+        if self._ref_tools:
+            self._ref_tools = {
+                ref: entry
+                for ref, entry in self._ref_tools.items()
+                if entry[0] != record_id
+            }
+        if self._fitter is not None:
+            self._fitter.forget(record_id)
+
+    def _note_fitter_read_backs(self, ref_ids: Sequence[str]) -> None:
+        if self._fitter is None or not ref_ids:
+            return
+        tools: set[str] = set()
+        for ref_id in ref_ids:
+            entry = self._ref_tools.get(ref_id)
+            if entry is None:
+                continue
+            key, tool = entry
+            shown = self._fitter.shown.get(key)
+            if shown is not None and not shown.superseded and tool:
+                tools.add(tool)
+        if tools:
+            with self._mutation_lock:
+                for tool in sorted(tools):
+                    self._fitter.note_read_back(tool)
 
     def state(self) -> IntentState:
         """The current immutable intent state (read-only, lock-free)."""
@@ -748,6 +825,26 @@ class ContextSession:
 
     def _envelope(self, extra: tuple[Message, ...] = ()) -> Envelope:
         history = self._recent_messages[-_MAX_HISTORY_MESSAGES:]
+        if self._fitter is not None and self._fitter.shown:
+            shown = self._fitter.shown
+            rendered_history: list[Message] = []
+            for msg in history:
+                if msg.role == "tool" and msg.parts:
+                    rec_id = msg.parts[0].meta("tameru.record_id")
+                    if rec_id is not None and rec_id in shown:
+                        part = msg.parts[0]
+                        rendered_history.append(Message(
+                            role=msg.role,
+                            parts=(Part.text_part(
+                                shown[rec_id].text,
+                                provenance=part.provenance,
+                                authority=part.authority,
+                                wire_meta=part.wire_meta,
+                            ),),
+                        ))
+                        continue
+                rendered_history.append(msg)
+            history = rendered_history
         return Envelope(
             messages=tuple(history) + extra,
             provider=self._target.provider)
@@ -757,6 +854,7 @@ class ContextSession:
         extra: tuple[Message, ...] = (),
         *,
         consolidated_revision: int | None = None,
+        include_history: bool = True,
     ) -> Projection:
         boundary = (self._consolidated_revision
                     if consolidated_revision is None
@@ -772,10 +870,13 @@ class ContextSession:
             state_digest=_state_digest(self._state),
             created_seq=self._state.revision,
             record_count=sum(1 for r in self._state.records if r.current))
+        envelope = (
+            self._envelope(extra) if include_history
+            else Envelope(messages=extra, provider=self._target.provider))
         return render_projection(
             checkpoint,
             self._evidence_view(consolidated_revision=consolidated_revision),
-            self._envelope(extra),
+            envelope,
             target, system_prompt=self._system_prompt,
             tool_schemas=self._tool_schemas)
 
@@ -1086,6 +1187,7 @@ class ContextSession:
             self._recent_messages[:] = [
                 m for m in self._recent_messages
                 if m.parts[0].meta("tameru.record_id") != target_id]
+            self._forget_tool_record(target_id)
         if event.op not in ("retract", "invalidate", "supersede"):
             self._recent_messages.append(Message(
                 role=role,
@@ -1093,7 +1195,36 @@ class ContextSession:
                     screened, provenance=provenance,
                     authority=authority.name.lower(),
                     wire_meta=(("tameru.record_id", target_id),)),)))
+            if role == "tool":
+                tool_name = event.tool or event.kind
+                tr = ToolResult(
+                    key=target_id,
+                    text=screened,
+                    ref=blob.ref_id,
+                    tool=tool_name,
+                    label=event.label or tool_name,
+                    call=event.call,
+                    query=event.query,
+                    age=0,
+                )
+                self._tool_results[target_id] = tr
+                self._ref_tools[blob.ref_id] = (target_id, tool_name)
+                if self._fitter is not None:
+                    self._fitter.admit(tr)
+            elif role == "assistant" and self._tool_results:
+                self._tool_results = {
+                    k: replace(v, age=v.age + 1)
+                    for k, v in self._tool_results.items()
+                }
         del self._recent_messages[:-_MAX_HISTORY_MESSAGES]
+        if self._tool_results:
+            live_ids = {
+                m.parts[0].meta("tameru.record_id")
+                for m in self._recent_messages if m.parts
+            }
+            evicted = [k for k in self._tool_results if k not in live_ids]
+            for k in evicted:
+                self._forget_tool_record(k)
         if not retain_payload:
             self._record_texts[target_id] = screened
         self._record_rev[target_id] = next_state.revision
@@ -1357,6 +1488,23 @@ class ContextSession:
             self._prepared_candidate = self._prepare_candidate(cost_profile)
 
         prev_projection = self._last_valid_projection
+        fit_result: Fit | None = None
+        if self._fitter is not None and self._tool_results:
+            prefix_proj = self._render_current(extra, include_history=False)
+            prefix_tokens = self._projection_count(prefix_proj).value
+            fit_parts: list[FitPart] = [prefix_tokens] if prefix_tokens > 0 else []
+            for msg in self._recent_messages[-_MAX_HISTORY_MESSAGES:]:
+                rec_id = (
+                    msg.parts[0].meta("tameru.record_id")
+                    if msg.parts else None)
+                if msg.role == "tool" and rec_id is not None and rec_id in self._tool_results:
+                    fit_parts.append(self._tool_results[rec_id])
+                else:
+                    msg_text = "\n".join(p.text for p in msg.parts if p.text)
+                    fit_parts.append(self._token_count(msg_text).value)
+            fit_result = self._fitter.fit(
+                fit_parts, self._policy.budget_tokens,
+                cold=(cache_state == "cold"))
         projection = self._render_current(extra)
         projection_count = self._projection_count(projection)
         total_tokens = projection_count.value
@@ -1371,7 +1519,7 @@ class ContextSession:
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
                 projection=None, reject_reason="budget_exceeded",
-                unsealed=self._unsealed)
+                unsealed=self._unsealed, fit=fit_result)
 
         # a caller-supplied wire budget (v4 reply caps) is enforced here —
         # after rendering, before the pin below and before the projection
@@ -1388,7 +1536,7 @@ class ContextSession:
                 committed=False, acted=False,
                 revision=self._state.revision, receipt=receipt,
                 projection=None, reject_reason="projection_too_large",
-                unsealed=self._unsealed)
+                unsealed=self._unsealed, fit=fit_result)
 
         # the screened original is persisted pinned only now that the step
         # will be served — a rejected step stays storage-neutral: no
@@ -1442,8 +1590,8 @@ class ContextSession:
             candidates, ctx, cost_profile,
             reused_tokens=reuse.eligible_tokens)
 
-        acted = decision.acted
-        if acted and self._prepared_candidate is not None \
+        acted = decision.acted or bool(fit_result and fit_result.changes)
+        if decision.acted and self._prepared_candidate is not None \
                 and self._prepared_candidate.kind == "consolidate-state-notes":
             # paying the consolidation rewrite folds sparse notes into the
             # stable prefix — the snapshot boundary advances.
@@ -1457,7 +1605,8 @@ class ContextSession:
             output_digest=projection.digest,
             tokens_before=tokens_before, tokens_after=projection_count,
             reason_codes=(
-                ("planner-act",) if acted else ("keep-now",))
+                ("planner-act",) if decision.acted else ("keep-now",))
+            + (("fitter-act",) if fit_result and fit_result.changes else ())
             + (change.reason,)
             + ((f"omitted:{len(projection.omitted)}",)
                if projection.omitted else ()),
@@ -1468,7 +1617,7 @@ class ContextSession:
         return SessionDecision(
             committed=False, acted=acted, revision=self._state.revision,
             receipt=receipt, projection=projection, unsealed=self._unsealed,
-            blob_ref=original_ref, planner=decision)
+            blob_ref=original_ref, planner=decision, fit=fit_result)
 
     def _prepare_candidate(
         self, cost_profile: CostProfile
@@ -1693,6 +1842,7 @@ class ContextSession:
         data = self._store_call("read_range", auth, ref_id, start, end)
         if isinstance(data, Rejected):
             return data
+        self._note_fitter_read_backs((ref_id,))
         labelled = tuple(label_lines(
             _stored_payload_text(data).splitlines(),
             source_authority="observation"))
@@ -1895,6 +2045,8 @@ class ContextSession:
                 score=span.score,
                 lines=tuple(label_lines(
                     text.splitlines(), source_authority="observation"))))
+        if hits:
+            self._note_fitter_read_backs(tuple(h.ref_id for h in hits))
         return RecallOutcome(
             hits=tuple(hits), scanned_refs=scanned_refs,
             skipped_refs=skipped_refs,
@@ -1941,6 +2093,7 @@ class ContextSession:
                 return data
         elif len(data) >= SCAN_CAP_BYTES:
             size_truncated = True
+        self._note_fitter_read_backs((ref_id,))
         found = search_lines(
             data,
             pattern,
