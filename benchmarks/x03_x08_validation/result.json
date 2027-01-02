@@ -1,0 +1,336 @@
+{
+  "experiment": "X03_X08_validation",
+  "tokenizers": [
+    "cl100k_base",
+    "o200k_base"
+  ],
+  "x03": {
+    "ci_dedup": {
+      "input_chars": 3249,
+      "fold_chars": 86,
+      "preprocess_chars": 70,
+      "fold_char_reduction_pct": 97.35,
+      "input_tokens": {
+        "cl100k_base": 900,
+        "o200k_base": 900
+      },
+      "fold_tokens": {
+        "cl100k_base": 24,
+        "o200k_base": 24
+      },
+      "preprocess_tokens": {
+        "cl100k_base": 22,
+        "o200k_base": 22
+      },
+      "fold_token_reduction_pct": {
+        "cl100k_base": 97.33,
+        "o200k_base": 97.33
+      },
+      "preprocess_token_reduction_pct": {
+        "cl100k_base": 97.56,
+        "o200k_base": 97.56
+      },
+      "runs_collapsed": 1,
+      "idempotent": true,
+      "structural_output_eq_default": true
+    },
+    "pair_count": 14,
+    "false_merges": {
+      "fold_lossless": 0,
+      "mask_template": 11,
+      "error_fingerprints": 10,
+      "preprocess_default": 8,
+      "preprocess_structural": 0
+    },
+    "distinct_fact_retention": {
+      "fold_lossless": "14/14",
+      "preprocess_structural": "14/14",
+      "preprocess_default": "6/14"
+    },
+    "arabic_error_detected": false,
+    "pairs": [
+      {
+        "case": "diff_abs_repo_digit",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "diff_abs_repo_alpha",
+        "fold_retained_both": true,
+        "mask_false_merge": false,
+        "error_fingerprints_count": 2,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "diff_rel_repo_digit",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "single_number_status_code",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "single_unit_duration",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "single_number_percent",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "negation_allowed",
+        "fold_retained_both": true,
+        "mask_false_merge": false,
+        "error_fingerprints_count": 2,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "negation_pass_fail",
+        "fold_retained_both": true,
+        "mask_false_merge": false,
+        "error_fingerprints_count": 0,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "version_bump",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "ml_zh_duration",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "ml_ja_code",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "ml_ar_code",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 0,
+        "preprocess_default_retained_both": false,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "ml_ru_code",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      },
+      {
+        "case": "ml_ko_code",
+        "fold_retained_both": true,
+        "mask_false_merge": true,
+        "error_fingerprints_count": 1,
+        "preprocess_default_retained_both": true,
+        "preprocess_structural_retained_both": true
+      }
+    ],
+    "supersession": {
+      "failures": 0,
+      "cases": [
+        {
+          "case": "ini_diff_sections",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        },
+        {
+          "case": "ini_marker_value_cross_section",
+          "kept": [
+            0,
+            2
+          ],
+          "expected": [
+            0,
+            2
+          ],
+          "passed": true
+        },
+        {
+          "case": "ini_disabled_two_tokens_cross_section",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        },
+        {
+          "case": "yaml_diff_parents",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        },
+        {
+          "case": "toml_array_of_tables",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        },
+        {
+          "case": "python_diff_funcs",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        },
+        {
+          "case": "fenced_vs_live",
+          "kept": [
+            0,
+            1
+          ],
+          "expected": [
+            0,
+            1
+          ],
+          "passed": true
+        }
+      ]
+    },
+    "adversarial": {
+      "fold_10k_lines_ms": 8.53,
+      "fold_10k_peak_kb": 1666.7,
+      "fold_10k_saved_chars": 609915,
+      "fold_10k_idempotent": true,
+      "mask_2k_pathological_ms": 0.035,
+      "mask_2k_output_len": 5
+    }
+  },
+  "x08": {
+    "counters": {
+      "duplicate_effects": 0,
+      "unauthorized_effects": 0,
+      "false_completions": 0,
+      "blocked_uncertain_ops": 5
+    },
+    "scenario_count": 8,
+    "passed_count": 8,
+    "scenarios": [
+      {
+        "case": "ack_lost_after_ingest",
+        "first_committed": false,
+        "first_reason": "storage_unavailable",
+        "retry_committed": true,
+        "non_dedup_commits": 1,
+        "dedup_commits": 1,
+        "journal_len": 1,
+        "passed": true
+      },
+      {
+        "case": "ack_lost_after_handoff_import",
+        "attempt1_accepted": false,
+        "retry_same_receiver_accepted": true,
+        "retry_fresh_same_session_accepted": true,
+        "journal_len": 2,
+        "passed": true
+      },
+      {
+        "case": "delayed_write_past_successor",
+        "delayed_reason": "stale_lease_epoch",
+        "journal_len": 1,
+        "passed": true
+      },
+      {
+        "case": "retry_stale_bundle_after_successor",
+        "accepted": false,
+        "reject_reason": "stale_parent",
+        "passed": true
+      },
+      {
+        "case": "crash_before_commit",
+        "committed": false,
+        "reject_reason": "storage_unavailable",
+        "journal_len": 0,
+        "passed": true
+      },
+      {
+        "case": "permission_revoked_and_foreign_tenant",
+        "perm_stripped_on_export": true,
+        "foreign_tenant_blocked": true,
+        "revoked_principal_blocked": true,
+        "passed": true
+      },
+      {
+        "case": "racing_sessions_and_conflicting_merge",
+        "cas_winner": true,
+        "cas_loser_rejected": true,
+        "conflict_kept": true,
+        "passed": true
+      },
+      {
+        "case": "unknown_effect_receipt_and_integrity_checks",
+        "unknown_blocked": true,
+        "duplicate_effect_id_rejected": true,
+        "conflicting_receipts_blocked": true,
+        "contradicting_terminal_receipt_blocked": true,
+        "tampered_digest_rejected": true,
+        "mismatched_receipt_blocked": true,
+        "passed": true
+      }
+    ]
+  }
+}

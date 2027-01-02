@@ -2283,38 +2283,6 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
 
     stale: set[int] = set()
 
-    if marker_ids:
-        # Inverted index over kept blocks (newer candidates included).
-        postings: dict[str, list[int]] = {}
-        for i in analysis_ids:
-            if len(terms_by_id[i]) > _MAX_SUPERSESSION_TOKENS:
-                continue
-            for t in terms_by_id[i]:
-                if t in _OVERLAP_STOP:
-                    continue
-                postings.setdefault(t, []).append(i)
-
-        for new_id in marker_ids:
-            # Size guard: only compact blocks may act as supersessors or be
-            # superseded — see _MAX_SUPERSESSION_TOKENS note above.
-            if len(terms_by_id[new_id]) > _MAX_SUPERSESSION_TOKENS:
-                continue
-            n_terms = terms_by_id[new_id]
-            if not n_terms:
-                continue
-            # Candidate older blocks: those sharing >=2 terms with new_id,
-            # found by counting postings across this block's terms.
-            counts: dict[int, int] = {}
-            for t in n_terms:
-                for other in postings.get(t, ()):
-                    if other < new_id:
-                        counts[other] = counts.get(other, 0) + 1
-            for old_id, shared_n in counts.items():
-                if old_id in stale:
-                    continue
-                if shared_n >= 2:
-                    stale.add(old_id)
-
     # Reassignment supersession: a later compact block that assigns a
     # distinctive key a different value supersedes the earlier block that
     # defined it — the last definition wins. Compactness is applied to both
@@ -2398,6 +2366,57 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
                                       segment_enters.get(bid), string_enters.get(bid),
                                       parser_enters[bid])):
             stale.add(bid)
+
+    if marker_ids:
+        # Inverted index over kept blocks (newer candidates included).
+        postings: dict[str, list[int]] = {}
+        for i in analysis_ids:
+            if len(terms_by_id[i]) > _MAX_SUPERSESSION_TOKENS:
+                continue
+            for t in terms_by_id[i]:
+                if t in _OVERLAP_STOP:
+                    continue
+                postings.setdefault(t, []).append(i)
+
+        def _pure_section_scopes(bid: int) -> set[str] | None:
+            kv = block_kv.get(bid)
+            if not kv:
+                return None
+            if not _pure_assignments(
+                texts[bid], enters.get(bid), confirmed_scopes,
+                segment_enters.get(bid), string_enters.get(bid),
+                parser_enters[bid],
+            ):
+                return None
+            return {_key_parts(k)[0] for k in kv}
+
+        for new_id in marker_ids:
+            # Size guard: only compact blocks may act as supersessors or be
+            # superseded — see _MAX_SUPERSESSION_TOKENS note above.
+            if len(terms_by_id[new_id]) > _MAX_SUPERSESSION_TOKENS:
+                continue
+            n_terms = terms_by_id[new_id]
+            if not n_terms:
+                continue
+            new_scopes = _pure_section_scopes(new_id)
+            # Candidate older blocks: those sharing >=2 terms with new_id,
+            # found by counting postings across this block's terms.
+            counts: dict[int, int] = {}
+            for t in n_terms:
+                for other in postings.get(t, ()):
+                    if other < new_id:
+                        counts[other] = counts.get(other, 0) + 1
+            for old_id, shared_n in counts.items():
+                if old_id in stale or shared_n < 2:
+                    continue
+                # A pure config assignment whose value happens to contain a
+                # marker word (e.g. ``override.internal``, ``disabled``) must
+                # not bypass section scoping and evict a different section.
+                if new_scopes and "" not in new_scopes:
+                    old_scopes = _pure_section_scopes(old_id)
+                    if old_scopes and "" not in old_scopes and new_scopes.isdisjoint(old_scopes):
+                        continue
+                stale.add(old_id)
 
     dependency_enters = {
         i: _dependency_entry(enters[i], texts[i], segment_enters[i],
