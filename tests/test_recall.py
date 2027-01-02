@@ -883,9 +883,97 @@ def test_search_lines_regex_and_redos_guards() -> None:
     res = search_lines(payload, r"code=\d+\s+order=[A-Z]+-\d+", regex=True)
     assert res.total_matches == 1
     assert res.matches[0].line_number == 2
-    for bad in (r"(a+)+b", r"(a)\1", r"(?=foo)bar", "x" * 257, "[unclosed"):
+    for bad in (
+        r"(a+)+b",
+        r"((a+))+b",
+        r"(?:(?:a+))+b",
+        r"((a*)*)b",
+        r"(a+?)+?b",
+        r"(a?)+b",
+        r"(a{1,5})+b",
+        r"(a{1,5})*b",
+        r"(a+){1,5}b",
+        r"(a{1,5}){2,5}b",
+        r"(a?){25}a{25}",
+        r"(a|a)+b",
+        r"(a|ab)+b",
+        r"(ab|a)+b",
+        r"((a)|(a))+b",
+        r"(aa|aaa)+b",
+        r"([a-z]|ab)+b",
+        r"(\w|ab)+b",
+        r"(a|.)+b",
+        r"(|a)+b",
+        r"()+b",
+        r"(^)+b",
+        r"(a|a){1,20}b",
+        r"(?i:aa|AA)+b",
+        r"(?i)(ab|AB)+c",
+        r"(?:[0-9]x|\dy)+",
+        r"(?x)(a+#comment\n)+b",
+        r"a*a*a*a*a*b",
+        r"a+a+b",
+        r"(a+)(a+)b",
+        r".*.*b",
+        r"\w+\d+b",
+        r"\w+\s*\w+b",
+        r"(a)\1",
+        r"(?P<x>a)(?P=x)",
+        r"(a)(?(1)a|b)",
+        r"(?=foo)bar",
+        r"(?!foo)bar",
+        r"(?<=foo)bar",
+        r"(?<!foo)bar",
+        "x" * 257,
+        "[unclosed",
+    ):
         with pytest.raises(ValueError):
             search_lines(payload, bad, regex=True)
+
+    # Case-insensitive overlapping alternation is rejected; disjoint case-sensitive passes.
+    with pytest.raises(ValueError):
+        search_lines(payload, r"(ab|AB)+c", regex=True, case_sensitive=False)
+    res_cs = search_lines(b"abABc\n", r"(ab|AB)+c", regex=True, case_sensitive=True)
+    assert res_cs.total_matches == 1
+
+    # Safe regexes (including escaped literals and char classes that fooled the old heuristic) work.
+    assert search_lines(b"error: timeout\n", r"(?:error|warn|fatal):\s+\w+", regex=True).total_matches == 1
+    assert search_lines(b"abcde\n", r"(?:ab|cd)+e", regex=True).total_matches == 1
+    assert search_lines(b"order=ZH-9\n", r"(?:order=[A-Z]+-\d+)?", regex=True).total_matches == 1
+    assert search_lines(b"error: slow timeout\n", r"error.*timeout", regex=True).total_matches == 1
+    assert search_lines(b"date 2026-04-12\n", r"\d{4}-\d{2}-\d{2}", regex=True).total_matches == 1
+    assert search_lines(b"literal \\1 here\n", r"\\1", regex=True).total_matches == 1
+    assert search_lines(b"char (?= ok\n", r"[(?=]", regex=True).total_matches == 1
+
+
+def test_search_lines_regex_bounded_execution_on_8kib_lines() -> None:
+    import time  # noqa: PLC0415
+
+    hostile_8k = b"a" * 8_191 + b"!\n"
+    for bad in (
+        r"((a+))+b",
+        r"(a{1,5})+b",
+        r"(a|a)+b",
+        r"(a|ab)+b",
+        r"a*a*a*a*a*b",
+    ):
+        t0 = time.perf_counter()
+        with pytest.raises(ValueError):
+            search_lines(hostile_8k, bad, regex=True)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"{bad!r} took {elapsed_ms:.1f} ms"
+
+    safe_8k = (b"error " * 1_360 + b"timeout\n")[:8_192]
+    for pat in (
+        r"code=\d+\s+order=[A-Z]+-\d+",
+        r"(?:error|warn|fatal):\s+\w+",
+        r"error.*timeout",
+        r"\d{4}-\d{2}-\d{2}",
+    ):
+        t0 = time.perf_counter()
+        search_lines(safe_8k, pat, regex=True)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"{pat!r} took {elapsed_ms:.1f} ms"
 
 
 def test_context_search_tool_quarantines_and_blocks_dead_and_sibling_refs() -> None:

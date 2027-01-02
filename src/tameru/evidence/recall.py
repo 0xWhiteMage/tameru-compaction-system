@@ -18,6 +18,11 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # Python 3.10
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
 SCAN_CAP_BYTES = 16 * 1024 * 1024
 MAX_QUERY_CHARS = 2_000
 MAX_QUERY_TERMS = 64
@@ -30,11 +35,25 @@ MAX_REGEX_CHARS = 256
 MAX_CONTEXT_LINES = 5
 SEARCH_LINE_CAP = 8_192
 
-_UNSAFE_REGEX_RE = re.compile(
-    r"\\[1-9]"                         # backreferences
-    r"|\(\?(?:=|!|<=|<!)"              # lookarounds
-    r"|\([^()]*[+*][^()]*\)[+*{]"      # nested quantifiers e.g. (a+)+
+_ATOMIC_GROUP = getattr(_re_parser, "ATOMIC_GROUP", None)
+_POSSESSIVE_REPEAT = getattr(_re_parser, "POSSESSIVE_REPEAT", None)
+_REPEAT_OPS = frozenset(
+    op for op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _POSSESSIVE_REPEAT)
+    if op is not None
 )
+_FORBIDDEN_OPS = frozenset((
+    _re_parser.GROUPREF,
+    _re_parser.GROUPREF_EXISTS,
+    _re_parser.ASSERT,
+    _re_parser.ASSERT_NOT,
+))
+_DIGIT_CATS = frozenset((_re_parser.CATEGORY_DIGIT, _re_parser.CATEGORY_UNI_DIGIT))
+_WORD_CATS = frozenset((
+    _re_parser.CATEGORY_WORD,
+    _re_parser.CATEGORY_UNI_WORD,
+    _re_parser.CATEGORY_LOC_WORD,
+))
+_SPACE_CATS = frozenset((_re_parser.CATEGORY_SPACE, _re_parser.CATEGORY_UNI_SPACE))
 
 _CJK_RANGES = (
     (0x3040, 0x30FF),    # hiragana, katakana
@@ -341,12 +360,312 @@ class ScopedSearchResult:
     truncated: bool
 
 
+@dataclass(frozen=True)
+class _FirstSet:
+    """Conservative over-approximation of characters that can start a match."""
+
+    wildcard: bool = False
+    categories: frozenset[str] = frozenset()
+    ranges: tuple[tuple[int, int], ...] = ()
+
+
+_WILDCARD = _FirstSet(wildcard=True)
+_EMPTY_FIRST = _FirstSet()
+
+
+def _merge_ranges(ranges: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    if not ranges:
+        return ()
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _union_first(a: _FirstSet, b: _FirstSet) -> _FirstSet:
+    if a.wildcard or b.wildcard:
+        return _WILDCARD
+    if not a.categories and not a.ranges:
+        return b
+    if not b.categories and not b.ranges:
+        return a
+    return _FirstSet(
+        wildcard=False,
+        categories=a.categories | b.categories,
+        ranges=_merge_ranges(a.ranges + b.ranges),
+    )
+
+
+def _first_from_literal(cp: int, ignorecase: bool) -> _FirstSet:
+    if not ignorecase:
+        return _FirstSet(ranges=((cp, cp),))
+    ch = chr(cp)
+    cps = {cp}
+    for variant in (ch.lower(), ch.upper(), ch.casefold()):
+        if len(variant) == 1:
+            cps.add(ord(variant))
+    return _FirstSet(ranges=_merge_ranges([(c, c) for c in cps]))
+
+
+def _first_from_range(lo: int, hi: int, ignorecase: bool) -> _FirstSet:
+    if not ignorecase:
+        return _FirstSet(ranges=((lo, hi),))
+    parts: list[tuple[int, int]] = [(lo, hi)]
+    if lo <= 90 and hi >= 65:
+        parts.append((max(lo, 65) + 32, min(hi, 90) + 32))
+    if lo <= 122 and hi >= 97:
+        parts.append((max(lo, 97) - 32, min(hi, 122) - 32))
+    if hi > 127:
+        start = max(lo, 128)
+        if hi - start > 64:
+            return _WILDCARD
+        for cp in range(start, hi + 1):
+            ch = chr(cp)
+            for variant in (ch.lower(), ch.upper(), ch.casefold()):
+                if len(variant) == 1:
+                    vc = ord(variant)
+                    parts.append((vc, vc))
+    return _FirstSet(ranges=_merge_ranges(parts))
+
+
+def _first_from_in(items: Sequence[tuple[object, object]], ignorecase: bool) -> _FirstSet:
+    if items and items[0][0] == _re_parser.NEGATE:
+        return _WILDCARD
+    acc = _EMPTY_FIRST
+    for op, av in items:
+        if op == _re_parser.LITERAL:
+            acc = _union_first(acc, _first_from_literal(int(av), ignorecase))  # type: ignore[arg-type]
+        elif op == _re_parser.RANGE:
+            lo, hi = av  # type: ignore[misc]
+            acc = _union_first(acc, _first_from_range(int(lo), int(hi), ignorecase))
+        elif op == _re_parser.CATEGORY:
+            if av in _DIGIT_CATS:
+                acc = _union_first(acc, _FirstSet(categories=frozenset(("digit",))))
+            elif av in _WORD_CATS:
+                acc = _union_first(acc, _FirstSet(categories=frozenset(("word",))))
+            elif av in _SPACE_CATS:
+                acc = _union_first(acc, _FirstSet(categories=frozenset(("space",))))
+            else:
+                return _WILDCARD
+        else:
+            return _WILDCARD
+    return acc
+
+
+def _ranges_overlap(
+    a: tuple[tuple[int, int], ...],
+    b: tuple[tuple[int, int], ...],
+) -> bool:
+    i = 0
+    j = 0
+    while i < len(a) and j < len(b):
+        if a[i][1] < b[j][0]:
+            i += 1
+        elif b[j][1] < a[i][0]:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _range_hits_category(lo: int, hi: int, cat: str) -> bool:
+    if cat == "digit":
+        if lo <= 57 and hi >= 48:
+            return True
+    elif cat == "word":
+        if (
+            (lo <= 57 and hi >= 48)
+            or (lo <= 90 and hi >= 65)
+            or (lo <= 122 and hi >= 97)
+            or (lo <= 95 <= hi)
+        ):
+            return True
+    elif cat == "space":
+        if (lo <= 13 and hi >= 9) or (lo <= 32 <= hi):
+            return True
+    if hi > 127:
+        start = max(lo, 128)
+        if hi - start > 256:
+            return True
+        for cp in range(start, hi + 1):
+            ch = chr(cp)
+            if cat == "digit" and ch.isdigit():
+                return True
+            if cat == "word" and (ch == "_" or ch.isalnum()):
+                return True
+            if cat == "space" and ch.isspace():
+                return True
+    return False
+
+
+def _first_sets_overlap(a: _FirstSet, b: _FirstSet) -> bool:
+    if a.wildcard or b.wildcard:
+        return True
+    if a.categories & b.categories:
+        return True
+    if (
+        ("digit" in a.categories and "word" in b.categories)
+        or ("word" in a.categories and "digit" in b.categories)
+    ):
+        return True
+    if _ranges_overlap(a.ranges, b.ranges):
+        return True
+    for cat in b.categories:
+        if any(_range_hits_category(lo, hi, cat) for lo, hi in a.ranges):
+            return True
+    for cat in a.categories:
+        if any(_range_hits_category(lo, hi, cat) for lo, hi in b.ranges):
+            return True
+    return False
+
+
+def _first_set(sub: object, flags: int) -> tuple[bool, _FirstSet]:
+    """Return ``(nullable, first_set)`` for a parsed regex subpattern."""
+    ignorecase = bool(flags & re.IGNORECASE)
+    acc = _EMPTY_FIRST
+    for op, av in sub:  # type: ignore[attr-defined]
+        if op == _re_parser.AT:
+            continue
+        if op == _re_parser.LITERAL:
+            return False, _union_first(acc, _first_from_literal(int(av), ignorecase))
+        if op in (_re_parser.NOT_LITERAL, _re_parser.ANY):
+            return False, _WILDCARD
+        if op == _re_parser.IN:
+            return False, _union_first(acc, _first_from_in(av, ignorecase))
+        if op == _re_parser.SUBPATTERN:
+            _gid, add_flags, del_flags, inner = av
+            inner_flags = (flags | add_flags) & ~del_flags
+            sub_null, sub_first = _first_set(inner, inner_flags)
+            acc = _union_first(acc, sub_first)
+            if not sub_null:
+                return False, acc
+        elif _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+            sub_null, sub_first = _first_set(av, flags)
+            acc = _union_first(acc, sub_first)
+            if not sub_null:
+                return False, acc
+        elif op == _re_parser.BRANCH:
+            _none, branches = av
+            any_null = False
+            for branch in branches:
+                b_null, b_first = _first_set(branch, flags)
+                acc = _union_first(acc, b_first)
+                if b_null:
+                    any_null = True
+            if not any_null:
+                return False, acc
+        elif op in _REPEAT_OPS:
+            min_rep, max_rep, inner = av
+            if max_rep == 0:
+                continue
+            sub_null, sub_first = _first_set(inner, flags)
+            acc = _union_first(acc, sub_first)
+            if min_rep > 0 and not sub_null:
+                return False, acc
+        else:
+            return True, _WILDCARD
+    return True, acc
+
+
+def _validate_subpattern(
+    sub: object,
+    flags: int,
+    in_repeat: bool,
+) -> tuple[bool, list[_FirstSet], list[_FirstSet]]:
+    """Validate one parsed regex subpattern against ReDoS constructs.
+
+    Returns ``(nullable, leading_var_repeats, trailing_var_repeats)`` so
+    adjacent overlapping variable repeats across group/branch boundaries
+    are rejected alongside nested quantifiers, empty/overlapping repeated
+    alternations, backreferences and lookarounds.
+    """
+    nullable_so_far = True
+    leading_var: list[_FirstSet] = []
+    active_var: list[_FirstSet] = []
+
+    for op, av in sub:  # type: ignore[attr-defined]
+        if op in _FORBIDDEN_OPS:
+            raise ValueError("unsafe regex pattern")
+        if op == _re_parser.AT:
+            continue
+        if op == _re_parser.SUBPATTERN:
+            _gid, add_flags, del_flags, inner = av
+            inner_flags = (flags | add_flags) & ~del_flags
+            c_null, c_lead, c_trail = _validate_subpattern(inner, inner_flags, in_repeat)
+        elif _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+            c_null, c_lead, c_trail = _validate_subpattern(av, flags, in_repeat)
+        elif op == _re_parser.BRANCH:
+            _none, branches = av
+            c_null = False
+            c_lead = []
+            c_trail = []
+            seen_firsts: list[_FirstSet] = []
+            for branch in branches:
+                b_null, b_lead, b_trail = _validate_subpattern(branch, flags, in_repeat)
+                if b_null:
+                    c_null = True
+                c_lead.extend(b_lead)
+                c_trail.extend(b_trail)
+                if in_repeat:
+                    f_null, b_first = _first_set(branch, flags)
+                    if f_null:
+                        raise ValueError("unsafe regex pattern")
+                    if any(_first_sets_overlap(prev, b_first) for prev in seen_firsts):
+                        raise ValueError("unsafe regex pattern")
+                    seen_firsts.append(b_first)
+        elif op in _REPEAT_OPS:
+            min_rep, max_rep, inner = av
+            is_trivial = min_rep == 1 and max_rep == 1
+            if in_repeat and not is_trivial:
+                raise ValueError("unsafe regex pattern")
+            repeats_multiple = max_rep == _re_parser.MAXREPEAT or max_rep > 1
+            if repeats_multiple:
+                inner_null, inner_first = _first_set(inner, flags)
+                if inner_null:
+                    raise ValueError("unsafe regex pattern")
+                _validate_subpattern(inner, flags, True)
+                is_variable = max_rep == _re_parser.MAXREPEAT or max_rep > min_rep
+                c_null = min_rep == 0
+                c_lead = [inner_first] if is_variable else []
+                c_trail = [inner_first] if is_variable else []
+            else:
+                i_null, i_lead, i_trail = _validate_subpattern(inner, flags, in_repeat)
+                c_null = min_rep == 0 or i_null
+                c_lead = i_lead if max_rep > 0 else []
+                c_trail = i_trail if max_rep > 0 else []
+        else:
+            c_null = False
+            c_lead = []
+            c_trail = []
+
+        for prev in active_var:
+            if any(_first_sets_overlap(prev, nxt) for nxt in c_lead):
+                raise ValueError("unsafe regex pattern")
+        if nullable_so_far:
+            leading_var.extend(c_lead)
+        if not c_null:
+            nullable_so_far = False
+            active_var = list(c_trail)
+        else:
+            active_var.extend(c_trail)
+
+    return nullable_so_far, leading_var, active_var
+
+
 def _compile_search_regex(pattern: str, case_sensitive: bool) -> re.Pattern[str]:
     if len(pattern) > MAX_REGEX_CHARS:
         raise ValueError(f"regex pattern exceeds {MAX_REGEX_CHARS} characters")
-    if _UNSAFE_REGEX_RE.search(pattern) is not None:
-        raise ValueError("unsafe regex pattern")
     flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        parsed = _re_parser.parse(pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"invalid regex pattern: {exc}") from exc
+    _validate_subpattern(parsed, parsed.state.flags, False)
     try:
         return re.compile(pattern, flags)
     except re.error as exc:
@@ -369,11 +688,13 @@ def search_lines(
 
     Returns exact 1-based line numbers and byte offsets into ``data`` without
     splitting UTF-8 sequences. Literal search uses NFKC+casefold matching when
-    ``case_sensitive=False``; regex search refuses backreferences, lookarounds,
-    nested quantifiers and patterns over 256 characters, skips lines longer
-    than ``SEARCH_LINE_CAP`` (marking ``truncated=True`` instead of matching
-    against a synthetic cutoff), and is intended for trusted host callers —
-    the model-facing ``context.search`` tool accepts literal patterns only.
+    ``case_sensitive=False``; regex search validates the parsed regex AST to
+    refuse backreferences, lookarounds, nested quantifiers, overlapping or
+    empty repeated alternations, adjacent overlapping variable quantifiers and
+    patterns over 256 characters, skips lines longer than ``SEARCH_LINE_CAP``
+    (marking ``truncated=True`` instead of matching against a synthetic
+    cutoff), and is intended for trusted host callers — the model-facing
+    ``context.search`` tool accepts literal patterns only.
     """
     if not isinstance(pattern, str) or not pattern:
         raise ValueError("pattern must be a non-empty string")
