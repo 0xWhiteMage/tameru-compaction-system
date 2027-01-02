@@ -317,6 +317,18 @@ class Worker:
             return [self._redact_value(v) for v in val]
         return val
 
+    def _extract_step_result_text(self) -> str | None:
+        """Return the transient lossy step result text from the last valid projection."""
+        session = getattr(self._v4, "_session", None)
+        proj = getattr(session, "_last_valid_projection", None)
+        if proj is None:
+            return None
+        for msg in reversed(getattr(proj, "messages", ())):
+            for part in getattr(msg, "parts", ()):
+                if part.meta("tameru.step_result") == "1" and part.text is not None:
+                    return part.text
+        return None
+
     def _persistable(self, reply: dict, op: str) -> bool:
         """Whether an ok reply represents durable state worth replaying:
         a commit, or ANY non-rejected step by a principal with write
@@ -483,6 +495,15 @@ class Worker:
                     # lone surrogates stay escaped.
                     reply["_replay_frame"] = _encode_replay_frame(replay_obj)
                     reply["_screen_version"] = _SCREEN_VERSION
+                if (not replaying and op == "step"
+                        and isinstance(reply, dict)
+                        and reply.get("ok") is True
+                        and screened_request.get("lossy_compress") is True
+                        and reply.get("reject_reason") is None
+                        and not reply.get("degraded")):
+                    step_text = self._extract_step_result_text()
+                    if step_text is not None:
+                        reply["_step_result_text"] = step_text
             else:
                 handler = {
                     "hello": self._hello,

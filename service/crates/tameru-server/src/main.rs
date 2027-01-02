@@ -602,7 +602,7 @@ async fn main() -> std::process::ExitCode {
         auth.clone(),
         SessionDefaults::default(),
     ));
-    let context_app = context_router(api_state);
+    let context_app = context_router(api_state.clone());
 
     // ---- provider gateway ----
     let openai_key = match resolve_secret(
@@ -644,6 +644,7 @@ async fn main() -> std::process::ExitCode {
         openai,
         anthropic,
         auth: auth.clone(),
+        context: Some(api_state),
         max_body_bytes: tameru_gateway::MAX_BODY_BYTES,
         body_read_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(120),

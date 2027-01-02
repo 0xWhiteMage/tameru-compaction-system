@@ -24,6 +24,8 @@
 //! (`Authorization: Bearer` for OpenAI routes, `x-api-key` for
 //! Anthropic). Keys are never logged.
 
+pub mod compact;
+
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -40,6 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tameru_auth::upstream::Upstream;
 use tameru_auth::TokenRegistry;
+use tameru_context_api::ApiState;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -97,6 +100,9 @@ pub struct GatewayConfig {
     pub anthropic: Option<Upstream>,
     /// Shared caller-auth registry (same tokens as the Context API).
     pub auth: Arc<TokenRegistry>,
+    /// Shared Context API state (`Pool`, `SqliteStore`, session locks) for
+    /// gateway-mode Chat Completions compaction. `None` runs pure passthrough.
+    pub context: Option<Arc<ApiState>>,
     /// Pass-through body cap both directions.
     pub max_body_bytes: usize,
     /// Deadline for reading the inbound request body.
@@ -113,6 +119,7 @@ pub struct Gateway {
 pub struct GatewayState {
     cfg: GatewayConfig,
     client: ClientConn,
+    idempotency: compact::IdempotencyCache,
 }
 
 impl Gateway {
@@ -124,7 +131,11 @@ impl Gateway {
             .build();
         let client = Client::builder(TokioExecutor::new()).build(https);
         Self {
-            state: Arc::new(GatewayState { cfg, client }),
+            state: Arc::new(GatewayState {
+                cfg,
+                client,
+                idempotency: compact::IdempotencyCache::default(),
+            }),
         }
     }
 
@@ -140,9 +151,23 @@ fn full_body(bytes: Bytes) -> BoxBody {
 }
 
 fn err_response(code: StatusCode, code_str: &str) -> Response<BoxBody> {
-    Response::builder()
+    err_response_with_revision(code, code_str, None)
+}
+
+fn err_response_with_revision(
+    code: StatusCode,
+    code_str: &str,
+    actual_revision: Option<i64>,
+) -> Response<BoxBody> {
+    let mut builder = Response::builder()
         .status(code)
-        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(rev) = actual_revision {
+        if let Ok(hv) = HeaderValue::from_str(&rev.to_string()) {
+            builder = builder.header(compact::HEADER_REVISION, hv);
+        }
+    }
+    builder
         .body(full_body(Bytes::from(
             serde_json::to_vec(
                 &serde_json::json!({"error": {"type": "gateway_error", "code": code_str}}),
@@ -231,7 +256,7 @@ fn forwardable_headers(src: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in src.iter() {
         let n = name.as_str();
-        if STRIP_HEADERS.contains(&n) || conn.contains(n) {
+        if STRIP_HEADERS.contains(&n) || conn.contains(n) || n.starts_with("x-tameru-") {
             continue;
         }
         if let Ok(hn) = HeaderName::from_bytes(n.as_bytes()) {
@@ -298,6 +323,21 @@ pub async fn handle(
     };
 
     let (parts, incoming) = req.into_parts();
+    let tameru_headers = if route.upstream_path == "/v1/chat/completions" {
+        match compact::parse_tameru_headers(&parts.headers) {
+            Ok(h) => Some(h),
+            Err(reject) => {
+                return Ok(err_response_with_revision(
+                    reject.status,
+                    reject.code,
+                    reject.actual_revision,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     let body = match read_body_capped(
         incoming,
         st.cfg.max_body_bytes,
@@ -308,6 +348,29 @@ pub async fn handle(
     {
         Ok(b) => b,
         Err((status, code)) => return Ok(err_response(status, code)),
+    };
+
+    let (body, compaction_headers) = if let Some(ref th) = tameru_headers {
+        match compact::maybe_compact_chat_completions(
+            st.cfg.context.as_deref(),
+            &st.idempotency,
+            &principal,
+            th,
+            body,
+        )
+        .await
+        {
+            Ok((b, meta)) => (b, Some(meta)),
+            Err(reject) => {
+                return Ok(err_response_with_revision(
+                    reject.status,
+                    reject.code,
+                    reject.actual_revision,
+                ));
+            }
+        }
+    } else {
+        (body, None)
     };
 
     // Upstream URI: configured base (SSRF-validated at startup) + fixed
@@ -364,23 +427,38 @@ pub async fn handle(
             Ok(Err(_)) => return Ok(err_response(StatusCode::BAD_GATEWAY, "upstream_error")),
             Err(_) => return Ok(err_response(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout")),
         };
-    Ok(stream_response(up_resp, st.cfg.max_body_bytes))
+    Ok(stream_response(
+        up_resp,
+        st.cfg.max_body_bytes,
+        compaction_headers.as_ref(),
+    ))
 }
 
 /// Wrap the upstream response: status + headers pass through (minus
-/// hop-by-hop and `content-length`, which hyper re-frames), body streams
-/// through a hard byte counter.
-fn stream_response(up_resp: Response<Incoming>, max_body: usize) -> Response<BoxBody> {
+/// hop-by-hop, `content-length`, and any upstream-injected `x-tameru-*`
+/// headers), body streams through a hard byte counter.
+fn stream_response(
+    up_resp: Response<Incoming>,
+    max_body: usize,
+    compaction_headers: Option<&compact::CompactionHeaders>,
+) -> Response<BoxBody> {
     let (parts, up_body) = up_resp.into_parts();
     let conn = connection_tokens(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in parts.headers.iter() {
         let n = name.as_str();
-        if !STRIP_HEADERS.contains(&n) && !conn.contains(n) && n != "content-length" {
+        if !STRIP_HEADERS.contains(&n)
+            && !conn.contains(n)
+            && n != "content-length"
+            && !n.starts_with("x-tameru-")
+        {
             if let Ok(hn) = HeaderName::from_bytes(n.as_bytes()) {
                 headers.append(hn, value.clone());
             }
         }
+    }
+    if let Some(meta) = compaction_headers {
+        meta.apply(&mut headers);
     }
     let counted = CountedBody {
         inner: Box::pin(

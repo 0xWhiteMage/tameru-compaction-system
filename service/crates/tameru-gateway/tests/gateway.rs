@@ -167,6 +167,7 @@ fn gw_config(openai: Option<Upstream>, anthropic: Option<Upstream>) -> GatewayCo
         openai,
         anthropic,
         auth: Arc::new(TokenRegistry::single_token("caller-token").unwrap()),
+        context: None,
         max_body_bytes: tameru_gateway::MAX_BODY_BYTES,
         body_read_timeout: std::time::Duration::from_secs(30),
         upstream_timeout: std::time::Duration::from_secs(120),
@@ -673,4 +674,668 @@ async fn missing_grant_beats_unconfigured_upstream() {
         String::from_utf8_lossy(&b).contains("missing_right"),
         "{b:?}"
     );
+}
+
+// ------------------------------------------------ gateway compaction helpers
+
+fn service_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+fn engine_src() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("TAMERU_ENGINE_SRC") {
+        let p = std::path::PathBuf::from(p);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let root = service_root();
+    let parent = root.parent()?;
+    [parent.join("src"), parent.join("Tameru/src")]
+        .into_iter()
+        .find(|p| p.join("tameru/protocol/v4.py").is_file())
+}
+
+fn build_api_state(auth: Arc<TokenRegistry>) -> Option<Arc<tameru_context_api::ApiState>> {
+    let src = engine_src()?;
+    let cfg = tameru_workers::WorkerConfig {
+        python: std::path::PathBuf::from(
+            std::env::var("TAMERU_PYTHON").unwrap_or_else(|_| "python".into()),
+        ),
+        run_worker: service_root().join("python/run_worker.py"),
+        engine_src: src,
+        request_timeout: Duration::from_secs(60),
+        handshake_timeout: Duration::from_secs(60),
+        ..tameru_workers::WorkerConfig::default()
+    };
+    let pool = tameru_workers::Pool::new(cfg).expect("pool");
+    let store = Arc::new(tameru_store::SqliteStore::open_memory().expect("store"));
+    Some(Arc::new(tameru_context_api::ApiState::new(
+        pool,
+        store,
+        auth,
+        tameru_context_api::SessionDefaults::default(),
+    )))
+}
+
+async fn post_with_headers(
+    client: &Client<HttpConnector, Full<Bytes>>,
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Bytes,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}{path}"))
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Full::new(body)).unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
+fn bulky_build_log() -> String {
+    let mut lines: Vec<String> = (0..180)
+        .map(|i| {
+            format!(
+                "2026-01-01T12:00:{:02}Z INFO  worker::scheduler: heartbeat ok queue_depth=0 active_tasks=1 batch={i}",
+                i % 60
+            )
+        })
+        .collect();
+    lines.push(
+        "2026-01-01T12:03:01Z ERROR tameru::gateway: error[E0308]: mismatched types in src/gateway.rs:42:12"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn sample_chat_payload(query: &str) -> Value {
+    json!({
+        "model": "gpt-4.1",
+        "reasoning_effort": "medium",
+        "parallel_tool_calls": true,
+        "tool_choice": "auto",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_build",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ],
+        "messages": [
+            {"role": "system", "content": "You are a precise systems engineer."},
+            {"role": "developer", "content": "Never drop error codes."},
+            {"role": "user", "content": "Run the workspace build and diagnose failures."},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_build_1",
+                        "type": "function",
+                        "function": {"name": "run_build", "arguments": "{}"}
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_build_1",
+                "name": "run_build",
+                "content": bulky_build_log()
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_status_2",
+                        "type": "function",
+                        "function": {"name": "run_build", "arguments": "{\"check\":true}"}
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_status_2",
+                "name": "run_build",
+                "content": "recent tool output preserved verbatim"
+            },
+            {"role": "user", "content": query}
+        ]
+    })
+}
+
+// ------------------------------------------------ gateway compaction tests
+
+#[tokio::test]
+async fn chat_completions_compacts_bulky_older_tool_and_mints_receipt() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) = mock_upstream(|_p, _h, _b| async move {
+        // Upstream attempts to spoof X-Tameru-Status — gateway must overwrite/strip it.
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-tameru-status", "spoofed-by-upstream")
+            .body(full(Bytes::from(
+                serde_json::to_vec(&json!({
+                    "id": "chatcmpl-1",
+                    "choices": [{"message": {"role": "assistant", "content": "E0308 in gateway.rs"}}]
+                }))
+                .unwrap(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+
+    let raw_payload = serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap();
+    let raw_len = raw_payload.len();
+    let (status, headers, _body) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "gw-sess-1")],
+        Bytes::from(raw_payload),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("x-tameru-status").unwrap(), "compacted");
+    assert_eq!(headers.get("x-tameru-session-id").unwrap(), "gw-sess-1");
+    assert_eq!(headers.get("x-tameru-revision").unwrap(), "0");
+    assert_eq!(headers.get("x-tameru-messages-compacted").unwrap(), "1");
+    let receipt = headers
+        .get("x-tameru-receipt-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("receipt header");
+    assert!(!receipt.is_empty(), "expected non-empty receipt id");
+    let bytes_before: usize = headers
+        .get("x-tameru-bytes-before")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bytes_after: usize = headers
+        .get("x-tameru-bytes-after")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(bytes_before, raw_len);
+    assert!(
+        bytes_after < bytes_before,
+        "expected compacted payload ({bytes_after}) < original ({bytes_before})"
+    );
+
+    let reqs = seen.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let (_, up_headers, up_body) = &reqs[0];
+    // Internal X-Tameru-* control headers must never leak to upstream.
+    assert!(up_headers.get("x-tameru-session-id").is_none());
+    assert_eq!(up_body.len(), bytes_after);
+
+    let sent: Value = serde_json::from_slice(up_body).unwrap();
+    assert_eq!(sent["model"], "gpt-4.1");
+    assert_eq!(sent["reasoning_effort"], "medium");
+    assert_eq!(sent["parallel_tool_calls"], true);
+    assert_eq!(sent["tool_choice"], "auto");
+    assert!(sent["tools"].is_array());
+    let msgs = sent["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 8);
+    assert_eq!(msgs[0]["content"], "You are a precise systems engineer.");
+    assert_eq!(msgs[1]["content"], "Never drop error codes.");
+    assert_eq!(msgs[3]["tool_calls"][0]["id"], "call_build_1");
+    assert_eq!(msgs[4]["tool_call_id"], "call_build_1");
+    assert!(
+        msgs[4]["content"].as_str().unwrap().len() < bulky_build_log().len(),
+        "older tool output must be compacted"
+    );
+    // Most recent tool output stays verbatim.
+    assert_eq!(msgs[6]["content"], "recent tool output preserved verbatim");
+    assert_eq!(msgs[7]["content"], "Why did the build fail?");
+}
+
+#[tokio::test]
+async fn chat_completions_hybrid_revision_coordination_and_shared_receipts() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+
+    // Mount the Context API sharing the exact same ApiState as the Gateway.
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_router = tameru_context_api::router(api_state.clone());
+    let _api_task = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    // 1. Native adapter commits revision 1 via Context API ingest.
+    let (s, _, b) = post(
+        &cli,
+        api_addr,
+        "/v1/context/sessions/hybrid-1/ingest",
+        Some("caller-token"),
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "event_id": "evt-1",
+                "text": "remember the gateway build error",
+                "kind": "fact"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b:?}");
+    let ingest_v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(ingest_v["revision"], 1, "{ingest_v}");
+
+    // 2. Gateway call with stale X-Tameru-Revision: 0 fails CLOSED (409) without hitting upstream.
+    let payload =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+    let (s, h, b) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "hybrid-1"),
+            ("x-tameru-revision", "0"),
+        ],
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b:?}");
+    assert_eq!(h.get("x-tameru-revision").unwrap(), "1");
+    assert!(String::from_utf8_lossy(&b).contains("stale_revision"));
+    assert_eq!(seen.requests.lock().unwrap().len(), 0);
+
+    // 3. Gateway call with matching X-Tameru-Revision: 1 succeeds and mints a durable receipt.
+    let (s, h, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "hybrid-1"),
+            ("x-tameru-revision", "1"),
+        ],
+        payload,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("x-tameru-status").unwrap(), "compacted");
+    assert_eq!(h.get("x-tameru-revision").unwrap(), "1");
+    let gw_receipt = h
+        .get("x-tameru-receipt-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(seen.requests.lock().unwrap().len(), 1);
+
+    // 4. Context API receipts endpoint sees the exact receipt minted by the gateway.
+    let (s, _, b) = post(
+        &cli,
+        api_addr,
+        "/v1/context/sessions/hybrid-1/receipts",
+        Some("caller-token"),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b:?}");
+    let rcpts: Value = serde_json::from_slice(&b).unwrap();
+    let found = rcpts["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["receipt_id"].as_str() == Some(gw_receipt.as_str()));
+    assert!(
+        found,
+        "gateway receipt {gw_receipt} missing from Context API receipts: {rcpts}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_idempotency_key_deduplicates_and_rejects_conflict() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    let payload =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+    let (s1, h1, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-1"),
+            ("x-tameru-idempotency-key", "req-42"),
+        ],
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert!(h1.get("x-tameru-idempotent-replay").is_none());
+    let rcpt1 = h1
+        .get("x-tameru-receipt-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Exact replay reuses compacted output and receipt without re-stepping.
+    let (s2, h2, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-1"),
+            ("x-tameru-idempotency-key", "req-42"),
+        ],
+        payload,
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(h2.get("x-tameru-idempotent-replay").unwrap(), "true");
+    assert_eq!(
+        h2.get("x-tameru-receipt-id").unwrap().to_str().unwrap(),
+        rcpt1
+    );
+    assert_eq!(seen.requests.lock().unwrap().len(), 2);
+
+    // Reusing the same idempotency key with a DIFFERENT body fails CLOSED (409).
+    let diff_payload =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Different question")).unwrap());
+    let (s3, _, b3) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-1"),
+            ("x-tameru-idempotency-key", "req-42"),
+        ],
+        diff_payload,
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CONFLICT, "{b3:?}");
+    assert!(String::from_utf8_lossy(&b3).contains("idempotency_conflict"));
+    assert_eq!(seen.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn chat_completions_passthrough_mode_verbatim_intent_and_bad_headers() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    // 1. X-Tameru-Mode: passthrough forwards raw bytes byte-identical.
+    let raw =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+    let (s, h, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "pass-1"),
+            ("x-tameru-mode", "passthrough"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("x-tameru-status").unwrap(), "passthrough");
+    assert_eq!(seen.requests.lock().unwrap()[0].2, raw);
+
+    // 2. User asking for verbatim output skips lossy compaction, forwards raw bytes, mints receipt.
+    let verbatim_raw = Bytes::from(
+        serde_json::to_vec(&sample_chat_payload("Show me the exact output verbatim")).unwrap(),
+    );
+    let (s, h, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "pass-1")],
+        verbatim_raw.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("x-tameru-status").unwrap(), "unchanged");
+    assert_eq!(h.get("x-tameru-messages-compacted").unwrap(), "0");
+    assert!(h.get("x-tameru-receipt-id").is_some());
+    assert_eq!(seen.requests.lock().unwrap()[1].2, verbatim_raw);
+
+    // 3. Malformed Tameru headers fail CLOSED (400) before hitting upstream.
+    for (k, v) in [
+        ("x-tameru-mode", "invalid-mode"),
+        ("x-tameru-revision", "-1"),
+        ("x-tameru-revision", "abc"),
+    ] {
+        let (s, _, _) = post_with_headers(
+            &cli,
+            gw.addr,
+            "/v1/chat/completions",
+            Some("caller-token"),
+            &[("x-tameru-session-id", "pass-1"), (k, v)],
+            raw.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "expected 400 for {k}={v}");
+    }
+    assert_eq!(seen.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn chat_completions_fail_open_on_malformed_body_and_worker_outage() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+
+    // 1. Broken worker pool (nonexistent python binary) triggers functional failure -> fail OPEN.
+    let Some(src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let broken_pool = tameru_workers::Pool::new(tameru_workers::WorkerConfig {
+        python: std::path::PathBuf::from("/nonexistent/python-bin"),
+        run_worker: service_root().join("python/run_worker.py"),
+        engine_src: src,
+        request_timeout: Duration::from_secs(5),
+        handshake_timeout: Duration::from_secs(5),
+        ..tameru_workers::WorkerConfig::default()
+    })
+    .expect("pool");
+    let store = Arc::new(tameru_store::SqliteStore::open_memory().expect("store"));
+    let broken_api = Arc::new(tameru_context_api::ApiState::new(
+        broken_pool,
+        store,
+        auth.clone(),
+        tameru_context_api::SessionDefaults::default(),
+    ));
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(broken_api);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    let raw =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+    let (s, h, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "failopen-1")],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("x-tameru-status").unwrap(), "fallback-passthrough");
+    assert_eq!(h.get("x-tameru-fallback-reason").unwrap(), "worker_failed");
+    assert_eq!(seen.requests.lock().unwrap()[0].2, raw);
+
+    // 2. Non-JSON body fails OPEN to raw passthrough so upstream returns native error.
+    let bad_json = Bytes::from_static(b"not-valid-json");
+    let (s, h, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "failopen-1")],
+        bad_json.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("x-tameru-status").unwrap(), "fallback-passthrough");
+    assert_eq!(
+        h.get("x-tameru-fallback-reason").unwrap(),
+        "non_object_body"
+    );
+    assert_eq!(seen.requests.lock().unwrap()[1].2, bad_json);
+}
+
+#[tokio::test]
+async fn chat_completions_fail_closed_on_missing_read_right() {
+    let auth = spec_auth(true, vec!["commit".to_string()]);
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+
+    let raw =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+    let (s, _, b) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "authz-1")],
+        raw,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b:?}");
+    assert_eq!(
+        seen.requests.lock().unwrap().len(),
+        0,
+        "authz failure must fail closed and never hit upstream"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_sse_streaming_preserves_compaction_headers() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) = mock_upstream(|_p, _h, _b| async move {
+        let stream = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(hyper::body::Frame::data(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"E0308\"}}]}\n\n",
+            ))),
+            Ok(hyper::body::Frame::data(Bytes::from_static(
+                b"data: [DONE]\n\n",
+            ))),
+        ]);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(StreamBody::new(stream).boxed_unsync())
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+
+    let mut payload = sample_chat_payload("Why did the build fail?");
+    payload["stream"] = json!(true);
+    let raw = Bytes::from(serde_json::to_vec(&payload).unwrap());
+    let (s, h, b) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[("x-tameru-session-id", "sse-1")],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get(CONTENT_TYPE).unwrap(), "text/event-stream");
+    assert_eq!(h.get("x-tameru-status").unwrap(), "compacted");
+    assert!(h.get("x-tameru-receipt-id").is_some());
+    assert!(String::from_utf8_lossy(&b).contains("data: [DONE]"));
+    assert!(seen.requests.lock().unwrap()[0].2.len() < raw.len());
 }
