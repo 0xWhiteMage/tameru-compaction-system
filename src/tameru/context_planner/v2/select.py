@@ -12,6 +12,8 @@ ADT01 — the comparator depends on event kind, never on convenience:
 ADT02 — candidates evaluate as ONE joint transaction: utility against the
 earliest changed rendered token, overlapping suffix reconstruction charged
 ONCE (union, not independent sum), rejected candidates earn zero credit.
+The transaction is the best suffix subset: every useful edit from one
+position onward, so an early edit never vetoes a profitable tail.
 """
 from __future__ import annotations
 
@@ -172,6 +174,36 @@ def joint_suffix_charge(positions: Iterable[int], total_tokens: int) -> int:
     return total_tokens - min(earliest, total_tokens)
 
 
+def _best_suffix(
+    candidates: tuple[CandidateAction, ...],
+    total_tokens: int,
+    cost_profile: CostProfile,
+) -> tuple[CandidateAction, ...]:
+    """The suffix subset with the highest utility net of its rebuild.
+
+    Only the earliest edit sets the rebuild charge, so once a position is
+    paid for, every positive-utility edit at or after it is free to join:
+    the optimum over all subsets is always a suffix. One right-to-left
+    sweep finds it in O(n log n). Ties keep the later start, which leaves
+    more of the warm prefix intact. ``candidates`` must all have positive
+    utility; input order is preserved.
+    """
+    def charge(c: CandidateAction) -> int:
+        return joint_suffix_charge((c.position,), total_tokens)
+
+    best_net: int | None = None
+    best_charge = 0
+    utility = 0
+    for c in sorted(candidates, key=charge):
+        # Inside a same-charge group the last member has the highest net,
+        # so the group never needs to be split or detected.
+        utility += c.utility_utok
+        net = utility - cost_profile.suffix_cost(charge(c))
+        if best_net is None or net > best_net:
+            best_net, best_charge = net, charge(c)
+    return tuple(c for c in candidates if charge(c) <= best_charge)
+
+
 def select(
     candidates: Iterable[CandidateAction],
     ctx: DecisionContext,
@@ -181,23 +213,25 @@ def select(
 ) -> PlannerDecision:
     """Evaluate candidates as one joint transaction against the comparator.
 
-    A candidate is chosen only when its marginal utility is positive under
-    the joint accounting — but the suffix charge is computed once over the
-    union of chosen positions, never per candidate. Rejected candidates earn
-    zero credit and zero cost. ``net_utok`` is utility minus cost in integer
-    µtok; acting requires a strictly positive net over the comparator,
-    otherwise the decision is a first-class no-op: ``chosen`` is empty,
-    ``acted`` is False and every candidate counts as rejected, while the
-    evaluated accounting is still reported.
+    The transaction is the suffix subset of positive-utility candidates
+    with the highest net: an early edit joins only when it pays for the
+    extra suffix it invalidates. The suffix charge is computed once over
+    the union of chosen positions, never per candidate. Rejected candidates
+    earn zero credit and zero cost. ``net_utok`` is utility minus cost in
+    integer µtok; acting requires a strictly positive net over the
+    comparator, otherwise the decision is a first-class no-op: ``chosen`` is
+    empty, ``acted`` is False and every candidate counts as rejected, while
+    the accounting of the best evaluated subset is still reported.
     """
     cands = tuple(candidates)
-    positive = tuple(c for c in cands if c.utility_utok > 0)
-    rejected = len(cands) - len(positive)
-    positions = [c.position for c in positive]
+    best = _best_suffix(
+        tuple(c for c in cands if c.utility_utok > 0),
+        ctx.total_tokens, cost_profile)
+    positions = [c.position for c in best]
     earliest = earliest_changed(positions)
     suffix = joint_suffix_charge(positions, ctx.total_tokens)
     cost = 0
-    if positive:
+    if best:
         # the suffix is reconstruction work — priced at the profile's
         # suffix rate, not as fresh prefill; reused prefix earns the
         # cached-read price only under warm/partial cache — cold and
@@ -206,13 +240,13 @@ def select(
                   if ctx.cache_state in ("warm", "partial")
                   else cost_profile.uncached_cost(reused_tokens))
         cost = cost_profile.suffix_cost(suffix) + reused
-    utility = sum(c.utility_utok for c in positive)
+    utility = sum(c.utility_utok for c in best)
     net = utility - cost
-    acted = bool(positive) and net > 0
+    acted = bool(best) and net > 0
     return PlannerDecision(
         comparator=comparator_for(ctx),
-        chosen=positive if acted else (),
-        rejected_count=rejected if acted else len(cands),
+        chosen=best if acted else (),
+        rejected_count=len(cands) - len(best) if acted else len(cands),
         earliest_changed_token=earliest if acted else None,
         suffix_charge_tokens=suffix,
         cost_utok=cost,

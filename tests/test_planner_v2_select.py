@@ -9,14 +9,17 @@ counts as rejected, and the evaluated accounting is still reported.
 """
 from __future__ import annotations
 
+import itertools
+import random
+
 import pytest
 
 from tameru.context_planner.v2.cost import (
-    CLOUD_CACHED, LOCAL_CONCURRENT, transaction_cost,
+    CLOUD_CACHED, LOCAL_CONCURRENT, PROFILES, transaction_cost,
 )
 from tameru.context_planner.v2.select import (
     CandidateAction, DecisionContext, HostTransaction, comparator_for,
-    select,
+    joint_suffix_charge, select,
 )
 
 TOTAL = 60_000
@@ -176,3 +179,88 @@ def test_select_prices_suffix_at_suffix_rate_not_uncached():
                            utility_utok=utility)
     assert select([cand], ctx, CLOUD_CACHED).acted is True
     assert (select([cand], ctx, LOCAL_CONCURRENT).acted is False)
+
+
+# ------------------------------------------------------------- suffix subsets
+
+
+def _cand(position: int, utility_tokens: int) -> CandidateAction:
+    return CandidateAction(position=position, kind="extract",
+                           utility_utok=utility_tokens * 1_000_000)
+
+
+def test_profitable_tail_survives_an_unprofitable_early_candidate():
+    # early alone: 1_000 - 59_000 tokens; tail alone: 5_000 - 1_000;
+    # bundled: 6_000 - 59_000. Only the tail edit pays for its rebuild.
+    early, tail = _cand(1_000, 1_000), _cand(59_000, 5_000)
+    d = select([early, tail], _ctx(), CLOUD_CACHED)
+    assert d.acted is True and d.chosen == (tail,)
+    assert d.rejected_count == 1
+    assert d.earliest_changed_token == 59_000
+    assert d.suffix_charge_tokens == 1_000
+    assert d.utility_utok == 5_000_000_000
+    assert d.cost_utok == 1_000_000_000
+    assert d.net_utok == 4_000_000_000
+
+
+def test_net_positive_bundle_still_drops_the_early_loss():
+    # the bundle nets +1_000 tokens, the tail alone nets +59_000
+    early, tail = _cand(0, 1_000), _cand(59_000, 60_000)
+    d = select([early, tail], _ctx(), CLOUD_CACHED)
+    assert d.chosen == (tail,) and d.net_utok == 59_000_000_000
+
+
+def test_early_candidate_that_pays_its_marginal_rebuild_joins_the_tail():
+    # moving the edit from 59_000 to 50_000 costs 9_000 more tokens
+    tail = _cand(59_000, 5_000)
+    joins, ties = _cand(50_000, 9_001), _cand(50_000, 9_000)
+    d = select([joins, tail], _ctx(), CLOUD_CACHED)
+    assert d.chosen == (joins, tail) and d.rejected_count == 0
+    # a tie keeps the longer warm prefix
+    assert select([ties, tail], _ctx(), CLOUD_CACHED).chosen == (tail,)
+
+
+def test_individually_unprofitable_candidates_can_act_jointly():
+    # each loses alone against its own suffix; sharing one rebuild pays
+    pair = (_cand(50_000, 6_000), _cand(50_000, 6_000))
+    assert select(pair[:1], _ctx(), CLOUD_CACHED).acted is False
+    d = select(pair, _ctx(), CLOUD_CACHED)
+    assert d.chosen == pair and d.net_utok == 2_000_000_000
+
+
+def test_noop_reports_the_best_evaluated_subset():
+    early, tail = _cand(1_000, 1_000), _cand(59_000, 900)
+    d = select([early, tail], _ctx(), CLOUD_CACHED)
+    assert d.acted is False and d.chosen == () and d.rejected_count == 2
+    assert d.suffix_charge_tokens == 1_000 and d.net_utok == -100_000_000
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=PROFILES)
+@pytest.mark.parametrize("cache_state", ("warm", "cold"))
+def test_select_matches_exhaustive_subset_search(profile, cache_state):
+    rng = random.Random(20270102)
+    ctx = _ctx(cache_state=cache_state)
+    for _ in range(100):
+        cands = [
+            _cand(rng.choice((-1, 0, TOTAL, TOTAL + 5,
+                              rng.randrange(TOTAL), 45_000)),
+                  rng.choice((-500, 0, rng.randrange(1, 30_000))))
+            for _ in range(rng.randrange(1, 8))]
+        reused = rng.choice((0, REUSED))
+        fixed = (profile.cached_cost(reused) if cache_state == "warm"
+                 else profile.uncached_cost(reused))
+        best = max(
+            sum(c.utility_utok for c in subset) - fixed
+            - profile.suffix_cost(
+                joint_suffix_charge([c.position for c in subset], TOTAL))
+            for size in range(1, len(cands) + 1)
+            for subset in itertools.combinations(cands, size))
+        d = select(cands, ctx, profile, reused_tokens=reused)
+        assert d.acted is (best > 0)
+        if d.acted:
+            assert d.net_utok == best
+            assert list(d.chosen) == [c for c in cands if c in d.chosen]
+            assert d.rejected_count == len(cands) - len(d.chosen)
+        flipped = select(cands[::-1], ctx, profile, reused_tokens=reused)
+        assert flipped.net_utok == d.net_utok
+        assert flipped.chosen == d.chosen[::-1]
