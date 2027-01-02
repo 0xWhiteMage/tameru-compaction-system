@@ -3,7 +3,7 @@
   "caveat": "Measures OFFLINE visibility (exact string presence in rendered output), NOT live-model retrieval or reasoning. Arm B uses pre-extracted oracle minimal_value strings to bound the representation format. Arm C visibility is measured on the head/tail preview only, excluding citation metadata.",
   "tokenizer_mode": "tiktoken",
   "token_counts_note": "Token counts are exact only when tokenizer_mode == 'tiktoken'; otherwise they are estimate:v2 and tokenizer-dependent.",
-  "script_sha256": "9d0ca6dc4c9d20c4f51ffd0216a95b5f5f69b771732e1e60154249d86ab51356",
+  "script_sha256": "6bc30e52b434c022631bef27050b365a4becde82052d17a85701bb79165c651d",
   "total_cases": 8,
   "total_required_facts": 31,
   "totals": {

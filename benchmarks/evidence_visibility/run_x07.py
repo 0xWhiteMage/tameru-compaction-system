@@ -556,6 +556,15 @@ def _eval_visibility(
     }
 
 
+def _lf_sha256(path: pathlib.Path) -> str:
+    data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def script_sha256() -> str:
+    return _lf_sha256(pathlib.Path(__file__))
+
+
 def run_benchmark() -> dict[str, Any]:
     counter = _TokenCounter()
     cases = build_cases()
@@ -703,7 +712,7 @@ def run_benchmark() -> dict[str, Any]:
             "Token counts are exact only when tokenizer_mode == 'tiktoken'; "
             "otherwise they are estimate:v2 and tokenizer-dependent."
         ),
-        "script_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+        "script_sha256": script_sha256(),
         "total_cases": n_cases,
         "total_required_facts": tot_req,
         "totals": {

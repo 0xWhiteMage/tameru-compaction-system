@@ -7,7 +7,6 @@ characterization tests so regressions or future spec decisions are visible.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 import sqlite3
@@ -324,8 +323,11 @@ def test_x07_benchmark_covers_8_cases_and_4_arms() -> None:
     assert arm_a["zero_roundtrip_facts"] == f"{n}/{n}"
     assert arm_a["fidelity_cases_passed"] == "8/8"
     assert arm_a["omission_coverage"] == "0/8"
-    reduction = 100.0 * (1 - arm_a["o200k_base_tokens"] / arm_d["o200k_base_tokens"])
-    assert round(reduction, 1) == 99.3
+    if summary["tokenizer_mode"] == "tiktoken":
+        reduction = 100.0 * (
+            1 - arm_a["o200k_base_tokens"] / arm_d["o200k_base_tokens"]
+        )
+        assert round(reduction, 1) == 99.3
 
     # Oracle minimal value + raw full inline both see every required fact.
     assert arm_b["facts_visible"] == n
@@ -347,7 +349,7 @@ def test_x07_benchmark_covers_8_cases_and_4_arms() -> None:
     committed = json.loads(
         (BENCH_DIR / "result.json").read_text(encoding="utf-8")
     )
-    script_sha = hashlib.sha256((BENCH_DIR / "run_x07.py").read_bytes()).hexdigest()
+    script_sha = run_x07.script_sha256()
     assert summary["script_sha256"] == script_sha
     assert committed["script_sha256"] == script_sha
     assert committed["tokenizer_mode"] == "tiktoken"
