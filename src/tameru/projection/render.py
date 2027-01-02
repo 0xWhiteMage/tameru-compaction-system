@@ -20,6 +20,7 @@ by digest handle — the blob itself never enters the digest).
 """
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -175,17 +176,49 @@ def _authority_render(authority: str) -> tuple[str, str]:
         "provider role — decline rather than promote to user")
 
 
-def _escape_record_id(record_id: str) -> str:
-    """Neutralise a model-supplied record id inside a ``|``-delimited
-    note line: control characters, every ``str.splitlines`` break and
-    the field separator itself become ``\\xNN``/``\\uNNNN`` escapes, so
-    an id can never inject extra lines or shift fields. Ordinary ids
-    pass through byte-identical."""
+# Bidirectional-override and format characters beyond the ASCII control
+# range: invisible or display-reordering inside a rendered line.  ZWJ /
+# ZWNJ are the sole exceptions — they carry legitimate meaning in emoji
+# sequences and Indic shaping.
+_BIDI_FORMAT_CHARS = frozenset(
+    chr(c) for c in (
+        0x061C, 0x200B, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D,
+        0x202E, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x2066, 0x2067,
+        0x2068, 0x2069, 0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
+        0xFEFF,
+    )
+)
+
+
+def _field_needs_escape(ch: str) -> bool:
+    code = ord(ch)
+    if ch in ("|", "\\") or code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    if code in (0x2028, 0x2029) or ch in _BIDI_FORMAT_CHARS:
+        return True
+    cat = unicodedata.category(ch)
+    # ZWNJ / ZWJ are the only legitimate format characters in user
+    # content (Indic shaping, emoji sequences) — everything else Cf is
+    # invisible or display-reordering inside a rendered field.
+    return cat == "Cf" and ch not in (chr(0x200C), chr(0x200D))
+
+
+def _escape_field(value: str) -> str:
+    """Neutralise one ``|``-delimited note/snippet field: backslash,
+    control characters, every ``str.splitlines`` break, bidirectional /
+    zero-width format characters and the field separator itself become
+    ``\\\\``/``\\xNN``/``\\uNNNN`` escapes, so hostile content can never
+    inject extra lines, shift fields, or hide behind invisible or
+    display-reordering characters.  The escaping is injective — a
+    literal ``\\`` in the input doubles, so no two distinct inputs ever
+    render identically.  Ordinary printable text (including emoji,
+    accented and CJK content) passes through byte-identical."""
     out: list[str] = []
-    for ch in record_id:
+    for ch in value:
         code = ord(ch)
-        if ch == "|" or code < 0x20 or 0x7F <= code <= 0x9F \
-                or code in (0x2028, 0x2029):
+        if ch == "\\":
+            out.append("\\\\")
+        elif _field_needs_escape(ch):
             out.append(
                 f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
         else:
@@ -193,22 +226,33 @@ def _escape_record_id(record_id: str) -> str:
     return "".join(out)
 
 
+def _escape_record_id(record_id: str) -> str:
+    """Neutralise a model-supplied record id inside a ``|``-delimited
+    note line — see ``_escape_field`` for the contract."""
+    return _escape_field(record_id)
+
+
 def _note_line(note: StateNote) -> str:
     return "|".join((
-        _escape_record_id(note.record_id), note.kind, note.status,
-        f"r{note.revision}", note.summary,
-        ",".join(note.evidence_refs), note.authority))
+        _escape_record_id(note.record_id), _escape_field(note.kind),
+        _escape_field(note.status),
+        f"r{note.revision}", _escape_field(note.summary),
+        ",".join(_escape_field(r) for r in note.evidence_refs),
+        note.authority))
 
 
 def _snippet_text(snippet: EvidenceSnippet) -> str:
     ref = snippet.ref
     lines = [
-        f"evidence:{ref.ref_id}|{ref.cls}|{ref.authority}"
+        f"evidence:{_escape_field(ref.ref_id)}|{ref.cls}|{ref.authority}"
         f"|{ref.evidence_digest}|{ref.span_start}-{ref.span_end}",
         snippet.text,
     ]
     if snippet.minimal_value is not None:
-        lines.append(f"minimal:{snippet.minimal_value}")
+        # the minimal value is a single-line field: control/format
+        # characters and line breaks escape rather than inject extra
+        # fake headers or content lines into the projection.
+        lines.append(f"minimal:{_escape_field(snippet.minimal_value)}")
     return "\n".join(lines)
 
 
@@ -349,11 +393,18 @@ def render(
                 schema, provenance="host_injected", authority="system")
                 for schema in tool_schemas)))
     for item in evidence_view.pinned:
-        # byte-exact protected content, caller order preserved
+        # byte-exact protected content, caller order preserved.  The role
+        # never exceeds the declared authority: pins at system/developer
+        # authority keep their honest roles, and pins at sub-user
+        # authority (imported tool/observation content) DECLINE rather
+        # than ride the ``user`` role — the wire cannot tell them apart
+        # from real user input, so rendering them there would launder
+        # untrusted bytes into user authority.
+        role, provenance = _authority_render(item.authority)
         stable.append(_MESSAGE(
-            role="user",
+            role=role,
             parts=(_PART.text_part(
-                item.text, provenance="user_authored",
+                item.text, provenance=provenance,
                 authority=item.authority),)))
     if evidence_view.active_snapshot:
         grouped: dict[str, list[str]] = {}
