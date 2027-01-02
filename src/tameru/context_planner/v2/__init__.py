@@ -36,6 +36,12 @@ from .diagnostics import validate_on_held_out as validate_on_held_out
 from .horizon import RemainingTurns as RemainingTurns
 from .horizon import amortized_cost as amortized_cost
 from .horizon import degenerate as degenerate
+from .lazysweep import SWEEP_REASONS as SWEEP_REASONS
+from .lazysweep import LazySweepState as LazySweepState
+from .lazysweep import SweepDecision as SweepDecision
+from .lazysweep import evaluate_sweep as evaluate_sweep
+from .lazysweep import hindsight_optimal_cost as hindsight_optimal_cost
+from .lazysweep import sweep_recompute_price_utok as sweep_recompute_price_utok
 from .observe import ADOPTION_STATUSES as ADOPTION_STATUSES
 from .observe import KEEP_REASONS as KEEP_REASONS
 from .observe import DecisionRecord as DecisionRecord
