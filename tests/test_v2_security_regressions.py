@@ -1815,7 +1815,3 @@ def test_import_manifest_fresh_session_blocks_empty_refs_claim_of_scope_tombston
     assert fresh_receiver._record_texts == {}
     assert fresh_receiver._recent_messages == []
     assert fresh_receiver._recall_refs == {}
-
-
-
-

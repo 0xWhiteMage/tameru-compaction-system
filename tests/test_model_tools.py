@@ -1056,4 +1056,3 @@ def test_cross_session_retracted_ref_search_reports_revoked_or_blocked() -> None
         auth_context=auth)
     assert resp.status == "rejected"
     assert resp.reason == "revoked_or_blocked"
-
