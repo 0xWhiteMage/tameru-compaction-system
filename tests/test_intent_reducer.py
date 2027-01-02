@@ -1197,3 +1197,115 @@ def test_duplicate_interleaved_replay_identical_state() -> None:
     assert messy == clean
 
 
+# ------------------------------------------- merge dedup & apply intervals
+
+
+def test_merge_repeated_merges_deduplicate_conflict_ids_and_avoid_false_cap() -> None:
+    target, source = _fork_pair()
+    target = _applied(target, _delta(target, "d2", Authority.USER,
+                                     DeltaOperation(op="update", target="t1",
+                                                    payload_digest="main-v")))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="dev-v")))
+
+    merged = target
+    for i in range(MAX_CONFLICTS + 5):
+        source = _applied(source, _delta_on(
+            source, "dev", f"ds-{i}", Authority.USER, _add(f"s{i}", digest=f"v{i}")))
+        out = merge(merged, source)
+        assert not isinstance(out, Rejection)
+        merged = out
+
+    assert len(merged.conflicts) == 1
+    assert merged.conflicts[0].conflict_id == "merge:main:dev:t1"
+    assert merged.needs_clarification is False
+    assert "dev" in merged.gc_roots
+
+
+def test_merge_max_conflicts_trips_only_on_distinct_conflicts() -> None:
+    target, source = _fork_pair()
+    target = _applied(target, _delta(target, "d2", Authority.USER,
+                                     DeltaOperation(op="update", target="t1",
+                                                    payload_digest="main-v")))
+    source = _applied(source, _delta_on(source, "dev", "d3", Authority.USER,
+                                        DeltaOperation(op="update", target="t1",
+                                                       payload_digest="dev-v")))
+    merged = merge(target, source)
+    assert not isinstance(merged, Rejection)
+    for i in range(MAX_CONFLICTS - 2):
+        merged = record_conflict(merged, f"other-{i}", "noise")
+    assert len(merged.conflicts) == MAX_CONFLICTS - 1
+    assert merged.needs_clarification is False
+
+    # re-merging the same unresolved divergence must not duplicate or trip the cap
+    again = merge(merged, source)
+    assert not isinstance(again, Rejection)
+    assert len(again.conflicts) == MAX_CONFLICTS - 1
+    assert again.needs_clarification is False
+
+    # a genuinely distinct divergence does push the count to MAX_CONFLICTS
+    merged_t2 = _applied(again, _delta(again, "d4", Authority.USER,
+                                       _add("t2", digest="main-t2")))
+    source_t2 = _applied(source, _delta_on(source, "dev", "d5", Authority.USER,
+                                           _add("t2", digest="dev-t2")))
+    tripped = merge(merged_t2, source_t2)
+    assert not isinstance(tripped, Rejection)
+    assert len(tripped.conflicts) == MAX_CONFLICTS
+    assert tripped.needs_clarification is True
+
+
+def test_apply_rejects_duplicate_target_in_single_delta() -> None:
+    base = _task_state()
+    ctx = TrustedContext(allowed_evidence_ids=frozenset({"e1"}),
+                         host_permission_grant=True)
+
+    cases = [
+        ("add+update", base, Authority.USER, "t2", (
+            _add("t2", digest="a"),
+            DeltaOperation(op="update", target="t2", payload_digest="b"),
+        )),
+        ("update+update", base, Authority.USER, "t1", (
+            DeltaOperation(op="update", target="t1", payload_digest="a"),
+            DeltaOperation(op="update", target="t1", payload_digest="b"),
+        )),
+        ("update+complete", base, Authority.USER, "t1", (
+            DeltaOperation(op="update", target="t1", payload_digest="a"),
+            DeltaOperation(op="complete", target="t1", evidence=("e1",)),
+        )),
+        ("add+add", base, Authority.USER, "t2", (
+            _add("t2", digest="a"),
+            _add("t2", digest="b"),
+        )),
+        ("retract+resurrect-perm", _perm_state(), Authority.SYSTEM, "perm.shell", (
+            DeltaOperation(op="retract", target="perm.shell"),
+            DeltaOperation(op="add", target="perm.shell", kind="permission"),
+        )),
+    ]
+
+    for label, state, authority, dup_target, ops in cases:
+        out = apply(state, _delta(state, f"d-{label}", authority, *ops), ctx)
+        assert isinstance(out, Rejection), f"{label}: expected Rejection, got {out}"
+        assert out.reason == "duplicate-target", f"{label}: {out}"
+        assert out.detail == dup_target, f"{label}: {out}"
+
+    # distinct targets in one multi-op delta still apply cleanly with valid intervals
+    ok = _applied(base, _delta(base, "d-distinct", Authority.USER,
+                               DeltaOperation(op="update", target="t1", payload_digest="y"),
+                               _add("t2", digest="z")))
+    assert ok.record("t1") is not None and ok.record("t1").payload_digest == "y"  # type: ignore[union-attr]
+    assert ok.record("t2") is not None and ok.record("t2").payload_digest == "z"  # type: ignore[union-attr]
+    assert all(r.valid_to_revision is None or r.valid_from_revision < r.valid_to_revision
+               for r in ok.records)
+
+
+def test_random_sequences_never_emit_zero_width_closed_intervals() -> None:
+    for seed in (1, 7, 42):
+        state, _ = _random_sequence(seed, 60)
+        assert all(
+            r.valid_to_revision is None or r.valid_from_revision < r.valid_to_revision
+            for r in state.records
+        )
+
+
+

@@ -220,6 +220,12 @@ def apply(state: IntentState, delta: StateDelta,
     if expected_parent_revision is not None and expected_parent_revision != state.revision:
         return Rejection(delta.delta_id, "stale-parent")
 
+    seen_targets: set[str] = set()
+    for op in delta.operations:
+        if op.target in seen_targets:
+            return Rejection(delta.delta_id, "duplicate-target", op.target)
+        seen_targets.add(op.target)
+
     ctx = trusted_ctx if trusted_ctx is not None else TrustedContext()
     records = list(state.records)
     conflicts = list(state.conflicts)
@@ -439,11 +445,14 @@ def merge(target: IntentState, source: IntentState) -> IntentState | Rejection:
             # divergent current: keep the target's whole chain; the source
             # chain stays reachable through its lineage (a GC root below).
             records.extend(t_versions)
-            merge_conflicts.append(Conflict(
-                conflict_id=f"merge:{target.branch}:{source.branch}:{record_id}",
-                record_id=record_id, reason="merge-conflict",
-                lineages=(target.branch, source.branch),
-            ))
+            conflict_id = f"merge:{target.branch}:{source.branch}:{record_id}"
+            if conflict_id not in seen_conflicts:
+                merge_conflicts.append(Conflict(
+                    conflict_id=conflict_id,
+                    record_id=record_id, reason="merge-conflict",
+                    lineages=(target.branch, source.branch),
+                ))
+                seen_conflicts.add(conflict_id)
             continue
         records.extend(t_versions)
         have = set(t_versions)
