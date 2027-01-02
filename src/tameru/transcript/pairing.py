@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .envelope import Envelope
+from .envelope import Envelope, Message
 
 
 @dataclass(frozen=True)
@@ -82,20 +82,38 @@ def _collect(envelope: Envelope, kind: str) -> list[ToolCallRef]:
     return refs
 
 
+def _is_tool_result_turn(message: Message) -> bool:
+    """Whether ``message`` delivers tool results without advancing the turn.
+
+    OpenAI Chat and Responses use ``role="tool"``; Anthropic Messages has no
+    ``tool`` role and delivers ``tool_result`` blocks inside ``role="user"``.
+    A ``role="user"`` message stays inside the tool-result window only when all
+    of its parts are ``tool_result`` — any user text or media means the
+    conversation moved on.
+    """
+    if message.role == "tool":
+        return True
+    return (
+        message.role == "user"
+        and bool(message.parts)
+        and all(part.kind == "tool_result" for part in message.parts)
+    )
+
+
 def _result_within_tool_turn(
     envelope: Envelope, call: ToolCallRef, result: ToolCallRef
 ) -> bool:
     """A result answers its call only inside the tool-turn run that follows.
 
-    Every message between the call and its result must still be a tool
-    turn; the first user, assistant, system or developer message closes the
-    window, so a later result is an orphan and an earlier one precedes its
-    call — neither can answer it.
+    Every message between the call and its result must still be a tool-result
+    turn; the first non-tool-result user, assistant, system or developer
+    message closes the window, so a later result is an orphan and an earlier
+    one precedes its call — neither can answer it.
     """
     if result.message_index <= call.message_index:
         return False
     return all(
-        message.role == "tool"
+        _is_tool_result_turn(message)
         for message in envelope.messages[call.message_index + 1 : result.message_index]
     )
 
@@ -147,13 +165,13 @@ def pair(envelope: Envelope) -> PairingReport:
             orphan_results.append(match)
 
     # Trailing-prefix rule: an open call stays legitimate only while every
-    # later message is still a tool turn delivering results. The first
-    # non-tool message after it means the conversation moved on without the
-    # result — the call is abandoned, not pending.
+    # later message is still a tool-result turn delivering results. The first
+    # non-tool-result message after it means the conversation moved on without
+    # the result — the call is abandoned, not pending.
     abandoned: list[ToolCallRef] = []
     for ref in open_calls:
         for message in envelope.messages[ref.message_index + 1 :]:
-            if message.role != "tool":
+            if not _is_tool_result_turn(message):
                 abandoned.append(ref)
                 break
 
