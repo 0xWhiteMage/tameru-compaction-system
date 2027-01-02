@@ -25,10 +25,14 @@ V5+ arrive with their own milestones; the gate list is closed per version.
 """
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
+
+from ..foundation.canonical_json import canonical_bytes, canonical_dumps
 
 from ..model.authority import Authority
 from ..model.records import (
@@ -104,6 +108,8 @@ class PreparedTransaction:
     expected_scope: tuple[str | None, str] | None = None
     required_right: str = "commit"
     revoked_principals: frozenset[str] = frozenset()
+    min_epoch: int | None = None
+    current_seq: int | None = None
     resource_budget: ResourceBudget | None = None
     resource_usage: ResourceUsage | None = None
     disclosure: DisclosureCheck | None = None
@@ -128,6 +134,13 @@ class VerificationOutcome:
     v5_attempts: int = 0
     v5_tokens_used: int = 0
     v5_llm_calls: int = 0
+    # Canonical digest of the PreparedTransaction that produced this verdict.
+    # Bound alongside the private ``_verified`` / ``_v5_hook`` markers set only
+    # by ``verify()`` so ``to_commit`` and ``build_receipt`` reject forged or
+    # mix-and-match outcomes (R-0074).
+    prep_digest: str | None = None
+    _verified: bool = field(default=False, init=False, repr=False, compare=False)
+    _v5_hook: Any = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def security_reject(self) -> bool:
@@ -204,6 +217,8 @@ def prepare(
     expected_scope: tuple[str | None, str] | None = None,
     required_right: str = "commit",
     revoked_principals: Iterable[str] = (),
+    min_epoch: int | None = None,
+    current_seq: int | None = None,
     resource_budget: ResourceBudget | None = None,
     resource_usage: ResourceUsage | None = None,
     disclosure: DisclosureCheck | None = None,
@@ -239,6 +254,8 @@ def prepare(
         expected_scope=expected_scope,
         required_right=required_right,
         revoked_principals=frozenset(revoked_principals),
+        min_epoch=min_epoch,
+        current_seq=current_seq,
         resource_budget=resource_budget,
         resource_usage=resource_usage,
         disclosure=disclosure,
@@ -360,6 +377,95 @@ _PRODUCTION_ORDER = (
     "V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10")
 
 
+def _canonical_prep_value(value: Any) -> Any:
+    """Type-tagged canonical JSON representation for any PreparedTransaction
+    field. Total: hostile or non-JSON values degrade to a tagged sentinel
+    rather than raising, and distinct Python types (e.g. ``True`` vs ``1``)
+    never collide."""
+    try:
+        if value is None:
+            return None
+        if type(value) is bool:
+            return ["bool", value]
+        if type(value) is int:
+            return ["int", value]
+        if type(value) is str:
+            return ["str", value]
+        if isinstance(value, Authority):
+            return ["authority", value.name.lower()]
+        if type(value) in (frozenset, set):
+            items = [_canonical_prep_value(v) for v in value]
+            items.sort(key=canonical_dumps)
+            return ["set", items]
+        if type(value) in (tuple, list):
+            return [type(value).__name__, [_canonical_prep_value(v) for v in value]]
+        if isinstance(value, Mapping):
+            pairs = [
+                [_canonical_prep_value(k), _canonical_prep_value(v)]
+                for k, v in value.items()
+            ]
+            pairs.sort(key=canonical_dumps)
+            return ["map", pairs]
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return [
+                type(value).__qualname__,
+                [
+                    [f.name, _canonical_prep_value(getattr(value, f.name))]
+                    for f in dataclasses.fields(value)
+                ],
+            ]
+        return ["other", type(value).__qualname__, repr(value)]
+    except Exception:
+        return ["unreadable", type(value).__qualname__, id(value)]
+
+
+def _prep_digest(prep: PreparedTransaction) -> str:
+    """Deterministic SHA-256 digest of a PreparedTransaction's full canonical
+    delta and evaluation context."""
+    payload = {
+        "delta": prep.delta.to_dict(),
+        "known_targets": _canonical_prep_value(prep.known_targets),
+        "known_evidence": _canonical_prep_value(prep.known_evidence),
+        "target_authorities": _canonical_prep_value(prep.target_authorities),
+        "pinned_targets": _canonical_prep_value(prep.pinned_targets),
+        "production_gates": _canonical_prep_value(prep.production_gates),
+        "has_v5_hook": prep.v5_hook is not None,
+        "v5_budget": _canonical_prep_value(prep.v5_budget),
+        "auth_context": _canonical_prep_value(prep.auth_context),
+        "expected_scope": _canonical_prep_value(prep.expected_scope),
+        "required_right": _canonical_prep_value(prep.required_right),
+        "revoked_principals": _canonical_prep_value(prep.revoked_principals),
+        "min_epoch": _canonical_prep_value(prep.min_epoch),
+        "current_seq": _canonical_prep_value(prep.current_seq),
+        "resource_budget": _canonical_prep_value(prep.resource_budget),
+        "resource_usage": _canonical_prep_value(prep.resource_usage),
+        "disclosure": _canonical_prep_value(prep.disclosure),
+        "provenance": _canonical_prep_value(prep.provenance),
+        "policy_digest": _canonical_prep_value(prep.policy_digest),
+        "current_payloads": _canonical_prep_value(prep.current_payloads),
+        "current_kinds": _canonical_prep_value(prep.current_kinds),
+    }
+    return hashlib.sha256(canonical_bytes(payload)).hexdigest()
+
+
+def _outcome_bound(
+    prep: PreparedTransaction,
+    outcome: VerificationOutcome,
+) -> bool:
+    """True iff ``outcome`` was returned by ``verify()`` for this exact
+    prepared transaction (same canonical digest and same V5 hook callable)."""
+    if not isinstance(prep, PreparedTransaction) or not isinstance(outcome, VerificationOutcome):
+        return False
+    if outcome._verified is not True:
+        return False
+    if outcome._v5_hook is not prep.v5_hook:
+        return False
+    return (
+        type(outcome.prep_digest) is str
+        and outcome.prep_digest == _prep_digest(prep)
+    )
+
+
 def _production_pipeline(prep: PreparedTransaction) -> bool:
     """True when the full V0–V10 pipeline must run.
 
@@ -373,6 +479,8 @@ def _production_pipeline(prep: PreparedTransaction) -> bool:
         prep.auth_context is not None,
         prep.expected_scope is not None,
         bool(prep.revoked_principals),
+        prep.min_epoch is not None,
+        prep.current_seq is not None,
         prep.resource_budget is not None,
         prep.disclosure is not None,
         prep.provenance is not None,
@@ -413,14 +521,18 @@ def verify(prep: PreparedTransaction) -> VerificationOutcome:
         if g.gate == "V5" and g.metrics:
             v5_metrics = dict(g.metrics)
             break
-    return VerificationOutcome(
+    outcome = VerificationOutcome(
         gates=tuple(results), passed=passed,
         rejecting_gate=rejecting, reason_codes=codes,
         policy_digest=prep.policy_digest,
         v5_attempts=v5_metrics.get("attempts", 0),
         v5_tokens_used=v5_metrics.get("tokens", 0),
         v5_llm_calls=v5_metrics.get("llm_calls", 0),
+        prep_digest=_prep_digest(prep),
     )
+    object.__setattr__(outcome, "_verified", True)
+    object.__setattr__(outcome, "_v5_hook", prep.v5_hook)
+    return outcome
 
 
 def to_commit(
@@ -430,16 +542,19 @@ def to_commit(
     correlation_id: str,
     auth_context_digest: str,
 ) -> dict[str, Any]:
-    """The only commit-request constructor. A rejected outcome raises —
-    there is no repair path for a failed verification, by design.
+    """The only commit-request constructor. A rejected, forged, or mismatched
+    outcome raises — there is no repair path for a failed verification, by
+    design.
 
     Returns the commit-request/1-shaped dict (schema-validated).
     """
+    if not _outcome_bound(prep, outcome):
+        raise PermissionError(
+            "verification outcome is not bound to this prepared transaction: "
+            "run verify(prep) first"
+        )
     if not outcome.passed:
         raise PermissionError(f"verification rejected at {outcome.rejecting_gate}")
-    import hashlib
-
-    from ..foundation.canonical_json import canonical_bytes
 
     # The decision digest binds the complete decision evidence: the full
     # canonical delta (branch, base revision, authority, ordered operations),
@@ -503,6 +618,11 @@ def build_receipt(
     policy digest, the ``policy:`` stamp binding the receipt to it. A
     security-gate rejection sets ``veto``.
     """
+    if not _outcome_bound(prep, outcome):
+        raise ValueError(
+            "verification outcome is not bound to this prepared transaction: "
+            "pass the VerificationOutcome returned by verify(prep)"
+        )
     codes = list(outcome.reason_codes)
     codes.append("gates:" + ",".join(
         g.gate for g in outcome.gates

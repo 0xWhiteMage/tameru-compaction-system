@@ -29,6 +29,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal
 
+from ..model.records import AuthContext
 from ..trust.trust_lines import contains_secret
 from .kernel import NOT_APPLICABLE, GateResult
 
@@ -338,12 +339,20 @@ def _v5_semantic(prep: "PreparedTransaction") -> GateResult:
     return GateResult("V5", False, failure, metrics())
 
 
-def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
-    """Principal/scope/tenant/branch/right/revocation — fail closed.
+def _non_neg_exact_int(value: object) -> bool:
+    """Exact non-negative ``int`` check — rejects ``bool``, ``int`` subclasses,
+    negatives, floats and strings."""
+    return type(value) is int and value >= 0
 
-    An absent ``auth_context`` only fails when ``production_gates`` demands
-    one; in the optional-input pipeline the gate is ``not_applicable`` with
-    nothing to check. An empty principal is treated as missing auth material.
+
+def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
+    """Principal/scope/tenant/branch/right/revocation/epoch/expiry — fail closed.
+
+    An absent ``auth_context`` only fails when ``production_gates`` or an
+    explicit V7 constraint (``expected_scope``, ``revoked_principals``,
+    ``min_epoch``, ``current_seq``) demands one; in the optional-input
+    pipeline the gate is ``not_applicable`` with nothing to check. An empty
+    principal is treated as missing auth material.
     """
     auth = prep.auth_context
     if auth is None:
@@ -351,20 +360,50 @@ def _v7_auth_scope(prep: "PreparedTransaction") -> GateResult:
             prep.production_gates
             or prep.expected_scope is not None
             or prep.revoked_principals
+            or prep.min_epoch is not None
+            or prep.current_seq is not None
         ):
             return GateResult("V7", False, "auth_missing")
         return GateResult("V7", True, NOT_APPLICABLE)
-    if not auth.principal:
+    if not isinstance(auth, AuthContext):
+        return GateResult("V7", False, "auth_invalid")
+    try:
+        principal = auth.principal
+        epoch = auth.epoch
+        expires_seq = auth.expires_seq
+        branch = auth.branch
+        tenant = auth.tenant
+        min_epoch = prep.min_epoch
+        current_seq = prep.current_seq
+        has_right = auth.permits(prep.required_right)
+    except Exception:
+        return GateResult("V7", False, "auth_invalid")
+    if not principal:
         return GateResult("V7", False, "auth_missing")
-    if auth.principal in prep.revoked_principals:
+    if not _non_neg_exact_int(epoch):
+        return GateResult("V7", False, "auth_invalid")
+    if expires_seq is not None and not _non_neg_exact_int(expires_seq):
+        return GateResult("V7", False, "auth_invalid")
+    if min_epoch is not None and not _non_neg_exact_int(min_epoch):
+        return GateResult("V7", False, "auth_invalid")
+    if current_seq is not None and not _non_neg_exact_int(current_seq):
+        return GateResult("V7", False, "auth_invalid")
+    if principal in prep.revoked_principals:
         return GateResult("V7", False, "principal_revoked")
-    if not auth.permits(prep.required_right):
+    if min_epoch is not None and epoch < min_epoch:
+        return GateResult("V7", False, "epoch_fenced")
+    if expires_seq is not None:
+        if current_seq is None:
+            return GateResult("V7", False, "auth_seq_unmeasured")
+        if current_seq >= expires_seq:
+            return GateResult("V7", False, "auth_expired")
+    if not has_right:
         return GateResult("V7", False, "missing_right")
-    if auth.branch != prep.delta.branch:
+    if branch != prep.delta.branch:
         return GateResult("V7", False, "branch_mismatch")
     if prep.expected_scope is not None:
-        tenant, branch = prep.expected_scope
-        if auth.tenant != tenant or auth.branch != branch:
+        expected_tenant, expected_branch = prep.expected_scope
+        if tenant != expected_tenant or branch != expected_branch:
             return GateResult("V7", False, "scope_mismatch")
     return GateResult("V7", True, "ok")
 

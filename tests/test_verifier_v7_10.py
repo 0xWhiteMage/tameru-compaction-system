@@ -16,11 +16,13 @@ from tameru.model.validate import load_schema, validate
 from tameru.verification import (
     GATE_CLASSIFICATION,
     DisclosureCheck,
+    GateResult,
     ProvenanceCheck,
     ResourceBudget,
     ResourceUsage,
     V5Budget,
     V5Response,
+    VerificationOutcome,
     build_receipt,
     is_security_gate,
     prepare,
@@ -1121,3 +1123,168 @@ def test_security_reject_property_only_for_service_gates() -> None:
         target_authorities={"sys": Authority.SYSTEM},
         auth_context=_auth()))
     assert v6.rejecting_gate == "V6" and v6.security_reject is True
+
+
+# ----------------------------------------- R-0074 outcome-to-prep binding
+
+
+def test_to_commit_rejects_forged_outcome() -> None:
+    prep = _prep(revoked_principals={"alice"})
+    real_digest = verify(prep).prep_digest
+    for digest in (None, real_digest):
+        forged = VerificationOutcome(
+            gates=tuple(GateResult(g, True, "ok") for g in PRODUCTION_ORDER),
+            passed=True,
+            rejecting_gate=None,
+            reason_codes=(),
+            prep_digest=digest,
+        )
+        with pytest.raises(PermissionError, match="not bound"):
+            to_commit(
+                prep, forged, correlation_id="c",
+                auth_context_digest="dd" * 32)
+
+
+def test_build_receipt_rejects_forged_outcome() -> None:
+    prep = _prep(revoked_principals={"alice"})
+    real_digest = verify(prep).prep_digest
+    for digest in (None, real_digest):
+        forged = VerificationOutcome(
+            gates=tuple(GateResult(g, True, "ok") for g in PRODUCTION_ORDER),
+            passed=True,
+            rejecting_gate=None,
+            reason_codes=(),
+            prep_digest=digest,
+        )
+        with pytest.raises(ValueError, match="not bound"):
+            build_receipt(
+                prep, forged, correlation_id="c",
+                input_digest="11" * 32, output_digest="22" * 32)
+
+
+def test_to_commit_rejects_mismatched_outcome_mix_and_match() -> None:
+    benign = _prep()
+    benign_out = verify(benign)
+    assert benign_out.passed
+
+    malicious = _prep(revoked_principals={"alice"})
+    assert verify(malicious).rejecting_gate == "V7"
+    with pytest.raises(PermissionError, match="not bound"):
+        to_commit(
+            malicious, benign_out, correlation_id="c",
+            auth_context_digest="dd" * 32)
+
+    # different V5 hook callable on an otherwise identical prep is also unbound
+    hook_pass = _prep(v5_hook=lambda p, b: V5Response(True, 1))
+    hook_pass_out = verify(hook_pass)
+    assert hook_pass_out.passed
+    hook_reject = _prep(v5_hook=lambda p, b: V5Response(False, 1))
+    with pytest.raises(PermissionError, match="not bound"):
+        to_commit(
+            hook_reject, hook_pass_out, correlation_id="c",
+            auth_context_digest="dd" * 32)
+
+
+def test_build_receipt_rejects_mismatched_outcome_mix_and_match() -> None:
+    benign = _prep()
+    benign_out = verify(benign)
+    malicious = _prep(revoked_principals={"alice"})
+    with pytest.raises(ValueError, match="not bound"):
+        build_receipt(
+            malicious, benign_out, correlation_id="c",
+            input_digest="11" * 32, output_digest="22" * 32)
+
+
+def test_outcome_carries_deterministic_prep_digest() -> None:
+    out_a = verify(_prep())
+    out_b = verify(_prep())
+    out_c = verify(_prep(policy_digest="aa" * 32))
+    assert isinstance(out_a.prep_digest, str) and len(out_a.prep_digest) == 64
+    assert out_a.prep_digest == out_b.prep_digest
+    assert out_a.prep_digest != out_c.prep_digest
+
+
+# ----------------------------------------- R-0075 V7 epoch & expires_seq
+
+
+def test_v7_epoch_fencing_rejects_stale_epoch_and_accepts_current() -> None:
+    stale = AuthContext(
+        principal="alice", rights=frozenset({"commit"}), branch="b", epoch=0)
+    out = verify(_prep(auth=stale, min_epoch=1))
+    assert not out.passed and out.rejecting_gate == "V7"
+    assert "epoch_fenced" in out.reason_codes
+    assert out.security_reject is True
+
+    exact = AuthContext(
+        principal="alice", rights=frozenset({"commit"}), branch="b", epoch=1)
+    assert verify(_prep(auth=exact, min_epoch=1)).passed
+
+    newer = AuthContext(
+        principal="alice", rights=frozenset({"commit"}), branch="b", epoch=5)
+    assert verify(_prep(auth=newer, min_epoch=1)).passed
+
+
+def test_v7_expires_seq_enforced_and_unmeasured_fails_closed() -> None:
+    expiring = AuthContext(
+        principal="alice", rights=frozenset({"commit"}), branch="b",
+        epoch=1, expires_seq=10)
+
+    # strictly before expiry passes
+    assert verify(_prep(auth=expiring, current_seq=9)).passed
+
+    # at or past expiry fails closed
+    for seq in (10, 11, 100):
+        out = verify(_prep(auth=expiring, current_seq=seq))
+        assert not out.passed and out.rejecting_gate == "V7", seq
+        assert "auth_expired" in out.reason_codes
+        assert out.security_reject is True
+
+    # declared expires_seq without current_seq fails closed (unmeasured)
+    unmeasured = verify(_prep(auth=expiring))
+    assert not unmeasured.passed and unmeasured.rejecting_gate == "V7"
+    assert "auth_seq_unmeasured" in unmeasured.reason_codes
+    assert unmeasured.security_reject is True
+
+    # non-expiring credential passes with current_seq supplied
+    assert verify(_prep(auth=_auth(), current_seq=100)).passed
+
+
+def test_v7_min_epoch_or_current_seq_without_auth_fails_closed() -> None:
+    for kw in ({"min_epoch": 1}, {"current_seq": 5}):
+        out = verify(prepare(_delta(), **kw))
+        assert not out.passed and out.rejecting_gate == "V7", kw
+        assert "auth_missing" in out.reason_codes
+        assert out.security_reject is True
+
+
+def test_v7_malformed_epoch_and_seq_types_fail_closed() -> None:
+    class EvilInt(int):
+        pass
+
+    bad_values: tuple[Any, ...] = (True, False, -1, EvilInt(5), "5")
+    for bad in bad_values:
+        bad_epoch = AuthContext(
+            principal="alice", rights=frozenset({"commit"}), branch="b",
+            epoch=bad)  # type: ignore[arg-type]
+        out = verify(_prep(auth=bad_epoch, min_epoch=0))
+        assert not out.passed and out.rejecting_gate == "V7", ("epoch", bad)
+        assert "auth_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+        bad_exp = AuthContext(
+            principal="alice", rights=frozenset({"commit"}), branch="b",
+            epoch=1, expires_seq=bad)  # type: ignore[arg-type]
+        out = verify(_prep(auth=bad_exp, current_seq=0))
+        assert not out.passed and out.rejecting_gate == "V7", ("expires_seq", bad)
+        assert "auth_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+        out = verify(_prep(min_epoch=bad))
+        assert not out.passed and out.rejecting_gate == "V7", ("min_epoch", bad)
+        assert "auth_invalid" in out.reason_codes
+        assert out.security_reject is True
+
+        out = verify(_prep(current_seq=bad))
+        assert not out.passed and out.rejecting_gate == "V7", ("current_seq", bad)
+        assert "auth_invalid" in out.reason_codes
+        assert out.security_reject is True
