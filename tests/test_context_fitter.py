@@ -325,3 +325,251 @@ def test_admit_repeated_call_records_read_back_strike():
     # Re-fitting the same rows does not double-count the strike.
     sess.fit([100, r1, r2], 100_000)
     assert sess._strikes.get("terminal", 0) == 1
+
+
+# -- broadened _learn() read-back regret detection ------------------------------------------------------------
+
+
+def test_regret_detects_rerun_with_volatile_timestamps_and_durations():
+    base_lines = [
+        f"2026-04-01T09:00:{i % 60:02d}Z FAILED tests/test_billing.py::test_case_{i} (1.20s)"
+        for i in range(40)
+    ]
+    base_lines.append("40 failed, 12 passed in 4.82s")
+    first = "\n".join(base_lines)
+    rerun_lines = [
+        f"2026-04-01T09:07:{(i + 3) % 60:02d}Z FAILED tests/test_billing.py::test_case_{i} (1.45s)"
+        for i in range(40)
+    ]
+    rerun_lines.append("40 failed, 12 passed in 5.19s")
+    second = "\n".join(rerun_lines)
+
+    session = FitSession()
+    a = row("a", first, tool="terminal", call="pytest tests/test_billing.py")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    b = row("b", second, age=0, tool="terminal", call="pytest tests/test_billing.py")
+    session.fit([100, a, b], 1_000_000)
+    assert session._strikes == {"terminal": 1}
+
+
+def test_regret_ignores_distinct_rerun_progress_after_fix():
+    failed = "\n".join(
+        f"2026-04-01T09:00:{i % 60:02d}Z FAILED tests/test_billing.py::test_case_{i} AssertionError"
+        for i in range(40)
+    ) + "\n40 failed, 0 passed in 4.82s"
+    passed = "\n".join(
+        f"2026-04-01T09:05:{i % 60:02d}Z PASSED tests/test_billing.py::test_case_{i} ok"
+        for i in range(40)
+    ) + "\n40 passed in 2.11s"
+
+    session = FitSession()
+    a = row("a", failed, tool="terminal", call="pytest tests/test_billing.py")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    b = row("b", passed, age=0, tool="terminal", call="pytest tests/test_billing.py")
+    session.fit([100, a, b], 1_000_000)
+    assert session._strikes == {}
+
+
+def test_regret_detects_partial_slice_and_line_numbered_read_back():
+    file_lines = [
+        f"def handler_{i}(req): return process_invoice(req, rule={i * 17 % 997})"
+        for i in range(180)
+    ]
+    full_file = "\n".join(file_lines)
+    # Re-read a dropped middle slice with line-number prefixes and a different call string.
+    numbered_slice = "\n".join(f"{ln}|{text}" for ln, text in enumerate(file_lines[70:95], start=71))
+
+    session = FitSession()
+    a = row("a", full_file, tool="read_file", call="read_file src/billing.py")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    b = row("b", numbered_slice, age=0, tool="read_file", call="read_file src/billing.py:71-95")
+    session.fit([100, a, b], 1_000_000)
+    assert session._strikes == {"read_file": 1}
+
+
+def test_regret_cross_tool_read_back_strikes_original_shortened_tool():
+    file_lines = [
+        f"def handler_{i}(req): return process_invoice(req, rule={i * 17 % 997})"
+        for i in range(180)
+    ]
+    full_file = "\n".join(file_lines)
+    sed_slice = "\n".join(file_lines[80:105])
+
+    session = FitSession()
+    a = row("a", full_file, tool="read_file", call="read_file src/billing.py")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    b = row("b", sed_slice, age=0, tool="terminal", call="sed -n '81,105p' src/billing.py")
+    session.fit([100, a, b], 1_000_000)
+    assert session._strikes == {"read_file": 1}
+
+
+def test_regret_detects_explicit_ref_recovery_without_prefix_false_positive():
+    session = FitSession()
+    a = row("a", PROSE, tool="read_file", call="read_file docs/spec.md")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    # Prefix-overlapping ref-ab must not match ref-a.
+    unrelated = row("u", "unrelated short text", age=0, tool="context", call="context.restore ref_id=ref-ab")
+    session.fit([100, a, unrelated], 1_000_000)
+    assert session._strikes == {}
+    # Exact delimited ref-a strikes the original shortened tool.
+    restored = row("r", "short restored excerpt", age=0, tool="context", call="context.restore ref_id=ref-a")
+    session.fit([100, a, unrelated, restored], 1_000_000)
+    assert session._strikes == {"read_file": 1}
+
+
+def test_regret_detects_single_line_substring_and_ignores_tiny_boilerplate():
+    single_line = " ".join(f"token_{i:04d}=value_{i * 13 % 991}" for i in range(250))
+    session = FitSession()
+    a = row("a", single_line, tool="terminal", call="cat dump.json")
+    session.fit([100, a], whole(session, a) * 2)
+    assert "a" in session.shown
+    # Tiny boilerplate (< 120 chars) must not strike.
+    tiny = row("t", "token_0100=value_309", age=0, tool="terminal", call="grep token_0100")
+    session.fit([100, a, tiny], 1_000_000)
+    assert session._strikes == {}
+    # Substantial dropped single-line slice strikes.
+    chunk = " ".join(f"token_{i:04d}=value_{i * 13 % 991}" for i in range(100, 120))
+    assert len(chunk) >= 120
+    big = row("b", chunk, age=0, tool="terminal", call="jq .slice dump.json")
+    session.fit([100, a, tiny, big], 1_000_000)
+    assert session._strikes == {"terminal": 1}
+    # Dropping rows prunes the regret line cache.
+    session.fit([100], 1_000_000)
+    assert not session._regret_lines
+
+
+# -- FitSession wired into ContextSession ---------------------------------------------------------------------
+
+
+def _make_context_session(*, budget_tokens: int = 2000, **kw):
+    from support.auth import mint_auth
+    from tameru.api import ContextSession, MemoryStore, PolicySnapshot
+    from tameru.storage.port import STORAGE_RIGHTS
+
+    auth = mint_auth("alice", STORAGE_RIGHTS, branch="main")
+    policy = PolicySnapshot(strategy="extract", budget_tokens=budget_tokens, pin_count=0)
+    return ContextSession(MemoryStore(), auth, policy, session_id="sess-fit", **kw)
+
+
+def test_context_session_fitter_validation_and_property():
+    with pytest.raises(ValueError, match="at most one"):
+        _make_context_session(fit_policy=FitPolicy(), fitter=FitSession())
+    plain = _make_context_session()
+    assert plain.fitter is None
+    with pytest.raises(RuntimeError, match="fitter is not configured"):
+        plain.fit_tool_results([100, row("a")])
+
+
+def test_context_session_step_fits_tool_results_and_recovery_records_regret():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    noisy = LOG + "\n" + ERROR + "\n" + LOG
+    # Pick a budget tight enough that raw LOG + ERROR + LOG overflows unless fitted.
+    session = _make_context_session(budget_tokens=2000, fit_policy=FitPolicy())
+    assert session.fitter is not None
+
+    ing = session.ingest(
+        IngestEvent(
+            event_id="tool-1",
+            role="tool",
+            text=noisy,
+            tool="terminal",
+            label="tail app.log",
+            call="tail app.log",
+            query="ConnectionRefusedError",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    blob_ref = ing.blob_ref
+
+    # Two assistant answers age the tool result past quiet=1.
+    for idx in (1, 2):
+        res = session.ingest(
+            IngestEvent(event_id=f"asst-{idx}", role="assistant", text=f"Reviewed step {idx}."),
+            TrustedIngestMeta(source_authority=Authority.ASSISTANT, branch="main"),
+        )
+        assert res.committed
+
+    decision = session.step(cache_state="cold")
+    assert decision.projection is not None
+    assert decision.fit is not None
+    assert "tool-1" in decision.fit.changes
+    assert decision.acted is True
+    assert "fitter-act" in decision.receipt.reason_codes
+    shown = session.fitter.shown["tool-1"]
+    assert blob_ref in shown.text
+    assert "ConnectionRefusedError" in shown.text
+    assert len(shown.text) < len(noisy)
+    env_tool = [m for m in session._envelope().messages if m.role == "tool"]
+    assert env_tool and env_tool[0].parts[0].text == shown.text
+
+    # Restoring the shortened ref returns the full original and records a read-back strike.
+    restored = session.restore(blob_ref)
+    assert not isinstance(restored, Exception) and isinstance(restored, tuple)
+    assert restored[0].decode("utf-8") == noisy
+    assert session.fitter._strikes == {"terminal": 1}
+
+    # search_original and recall on the shortened ref also record read-back strikes.
+    searched = session.search_original(blob_ref, "ConnectionRefusedError")
+    assert not isinstance(searched, Exception) and searched.total_matches == 1
+    assert session.fitter._strikes == {"terminal": 2}
+
+    recalled = session.recall("ConnectionRefusedError")
+    assert not isinstance(recalled, Exception) and recalled.hits
+    assert session.fitter._strikes == {"terminal": 3}
+
+
+def test_context_session_admit_reduces_at_ingest_while_preserving_l3_original():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    noisy = LOG + "\n" + ERROR + "\n" + LOG
+    session = _make_context_session(
+        budget_tokens=20_000,
+        fit_policy=FitPolicy(admit_ratio=0.25, telegraphic_headers=True),
+    )
+    ing = session.ingest(
+        IngestEvent(
+            event_id="tool-admit",
+            role="tool",
+            text=noisy,
+            tool="terminal",
+            label="app.log",
+            call="cat app.log",
+            query="ConnectionRefusedError",
+        ),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    assert "tool-admit" in session.fitter.shown
+    shown = session.fitter.shown["tool-admit"]
+    assert len(shown.text) < len(noisy)
+    assert "ConnectionRefusedError" in shown.text
+    env_tool = [m for m in session._envelope().messages if m.role == "tool"]
+    assert env_tool and env_tool[0].parts[0].text == shown.text
+    restored = session.restore(ing.blob_ref)
+    assert isinstance(restored, tuple) and restored[0].decode("utf-8") == noisy
+
+
+def test_context_session_fit_tool_results_binds_refs_for_restore_regret():
+    from tameru.api import Authority, IngestEvent, TrustedIngestMeta
+
+    session = _make_context_session(budget_tokens=20_000, fit_policy=FitPolicy())
+    ing = session.ingest(
+        IngestEvent(event_id="raw-1", role="tool", text=PROSE, tool="read_file"),
+        TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main"),
+    )
+    assert ing.committed and ing.blob_ref is not None
+    tr = ToolResult(key="ext-1", text=PROSE, ref=ing.blob_ref, tool="read_file", call="read_file x.py", age=5)
+    fit = session.fit_tool_results([100, tr], window=whole(session.fitter, tr) * 2)
+    assert "ext-1" in fit.changes
+    assert session.fitter._strikes == {}
+    restored = session.restore(ing.blob_ref)
+    assert isinstance(restored, tuple) and restored[0].decode("utf-8") == PROSE
+    assert session.fitter._strikes == {"read_file": 1}
+

@@ -1,6 +1,13 @@
 """Session runtime (C13): ``ContextSession`` and its value types."""
 from __future__ import annotations
 
+from .fitter import (
+    Fit as Fit,
+    FitPolicy as FitPolicy,
+    FitSession as FitSession,
+    Shown as Shown,
+    ToolResult as ToolResult,
+)
 from .handoff import (
     EffectReceipt as EffectReceipt,
     HandoffDecision as HandoffDecision,

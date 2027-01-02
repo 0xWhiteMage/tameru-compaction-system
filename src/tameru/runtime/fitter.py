@@ -103,6 +103,45 @@ _OUTLINE_RE = re.compile(
     r"|(?:export )?(?:default )?(?:function|interface|const) \w+|\[[\w.\" -]+\]\s*$)")
 _NUM_MASK_RE = re.compile(r"\d+")
 _DENSITY_LINE_CAP = 2000
+_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+    r"|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"
+)
+_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?(?:ms|us|ns|s)\b")
+_LINE_PREFIX_RE = re.compile(r"^\s*\d+[|\t:]\s*")
+_REGRET_LINE_CAP = 2000
+_REGRET_MIN_LINES = 3
+_REGRET_MIN_CHARS = 120
+_REGRET_JACCARD = 0.75
+_REGRET_CONTAINMENT = 0.80
+
+
+def _normalize_regret_line(line: str) -> str:
+    stripped = _LINE_PREFIX_RE.sub("", line)
+    stripped = _TIMESTAMP_RE.sub("<ts>", stripped)
+    stripped = _DURATION_RE.sub("<dur>", stripped)
+    return " ".join(stripped.split())
+
+
+def _extract_regret_lines(text: str) -> tuple[frozenset[str], int]:
+    lines: set[str] = set()
+    chars = 0
+    count = 0
+    for raw in text.splitlines():
+        norm = _normalize_regret_line(raw)
+        if norm:
+            lines.add(norm)
+            chars += len(norm)
+            count += 1
+            if count >= _REGRET_LINE_CAP:
+                break
+    return frozenset(lines), chars
+
+
+def _ref_mentioned(ref: str, text: str) -> bool:
+    if len(ref) < 4 or not text or ref not in text:
+        return False
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(ref)}(?![A-Za-z0-9_-])", text) is not None
 
 
 def result_density(text: str, *, error_count: int = 0) -> float:
@@ -162,6 +201,7 @@ class FitSession:
         self._seen: set[str] = set()
         self._strikes: dict[str, int] = {}
         self._densities: dict[str, float] = {}
+        self._regret_lines: dict[str, tuple[frozenset[str], int]] = {}
         self._calm = 0
         self._settled: int | None = None
         self._activation = policy.activation
@@ -303,12 +343,20 @@ class FitSession:
 
     def _learn(self, rows: Sequence[ToolResult]) -> None:
         present = {row.key for row in rows}
-        # Only the same answer again is regret; a re-run that says something new (tests after a fix) is progress.
+        # Only a read-back of shortened content is regret; a re-run that says something new (tests after a fix) is progress.
         # Compare against rows seen in prior fit() calls so pre-populated admit() entries still register regret.
-        known = {(row.call, row.text) for row in rows
-                 if row.call and row.key in self._seen and row.key in self.shown and not self.shown[row.key].superseded}
-        asked_again = {row.tool for row in rows if row.key not in self._seen and (row.call, row.text) in known}
-        for tool in asked_again:
+        known = [row for row in rows
+                 if row.key in self._seen and row.key in self.shown and not self.shown[row.key].superseded]
+        incoming = [row for row in rows if row.key not in self._seen]
+        asked_again: set[str] = set()
+        if known and incoming:
+            for new in incoming:
+                for prior in known:
+                    if self._is_read_back(prior, new):
+                        tool = prior.tool or new.tool
+                        if tool:
+                            asked_again.add(tool)
+        for tool in sorted(asked_again):
             self.note_read_back(tool)
         if not asked_again:
             self._calm += 1
@@ -320,6 +368,47 @@ class FitSession:
         self._sizes = {row.key: self._sizes[row.key] if row.key in self._sizes else self._count(row.text) for row in rows}
         self._seen = present
         self._densities = {key: val for key, val in self._densities.items() if key in present}
+        self._regret_lines = {key: val for key, val in self._regret_lines.items() if key in present}
+
+    def _norm_lines(self, row: ToolResult) -> tuple[frozenset[str], int]:
+        cached = self._regret_lines.get(row.key)
+        if cached is None:
+            cached = _extract_regret_lines(row.text)
+            self._regret_lines[row.key] = cached
+        return cached
+
+    def _is_read_back(self, prior: ToolResult, new: ToolResult) -> bool:
+        if prior.call and new.call == prior.call and new.text == prior.text:
+            return True
+        if _ref_mentioned(prior.ref, new.call) or _ref_mentioned(prior.ref, new.label):
+            return True
+        new_lines, new_chars = self._norm_lines(new)
+        if new_chars < _REGRET_MIN_CHARS:
+            return False
+        prior_lines, _ = self._norm_lines(prior)
+        if not prior_lines:
+            return False
+        if len(new_lines) < _REGRET_MIN_LINES:
+            new_norm = _normalize_regret_line(new.text)
+            if new_norm and new_norm in _normalize_regret_line(prior.text):
+                shown = self.shown.get(prior.key)
+                if shown is None or new_norm not in _normalize_regret_line(shown.text):
+                    return True
+            return False
+        overlap = len(prior_lines & new_lines)
+        if overlap == 0:
+            return False
+        union = len(prior_lines | new_lines)
+        if overlap / union >= _REGRET_JACCARD:
+            return True
+        if overlap / len(new_lines) >= _REGRET_CONTAINMENT:
+            shown = self.shown.get(prior.key)
+            if shown is None:
+                return True
+            shown_lines, _ = _extract_regret_lines(shown.text)
+            if (prior_lines & new_lines) - shown_lines:
+                return True
+        return False
 
     def _open(self, row: ToolResult, quiet: int) -> bool:
         return row.age > quiet and len(row.text) >= self.policy.min_chars
