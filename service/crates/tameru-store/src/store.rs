@@ -2473,17 +2473,21 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap();
         self.check_auth_key(auth, scope_key, Some("gc"))
             .map_err(StoreError::Rejected)?;
-        let scope = Self::ensure_scope(&conn, scope_key)?;
+        // Acquire the write lock BEFORE evaluating `blob_collectable` so no
+        // concurrent handle can pin a blob or open a snapshot in the gap
+        // between selection and deletion.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let scope = Self::ensure_scope(&tx, scope_key)?;
         self.check_auth(auth, &scope, Some("gc"))
             .map_err(StoreError::Rejected)?;
         let now = self.now();
-        let blobs = Self::scope_blobs(&conn, &scope.scope_id)?;
+        let blobs = Self::scope_blobs(&tx, &scope.scope_id)?;
         let mut reclaimed = 0i64;
         let mut reclaimed_bytes = 0i64;
         let mut retained = 0i64;
         let mut to_delete: Vec<String> = Vec::new();
         for b in blobs {
-            if self.blob_collectable(&conn, &scope, &b, now, live_refs)? {
+            if self.blob_collectable(&tx, &scope, &b, now, live_refs)? {
                 reclaimed += 1;
                 reclaimed_bytes += b.size_bytes;
                 to_delete.push(b.ref_id);
@@ -2491,16 +2495,13 @@ impl SqliteStore {
                 retained += 1;
             }
         }
-        if !to_delete.is_empty() {
-            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-            // commit_refs + source_keys rows survive: memory.py keeps
-            // the scope backrefs/index so a restored blob inherits
-            // commit retention and source-key binding immediately.
-            for ref_id in &to_delete {
-                tx.execute("DELETE FROM blobs WHERE ref_id=?1", params![ref_id])?;
-            }
-            tx.commit()?;
+        // commit_refs + source_keys rows survive: memory.py keeps
+        // the scope backrefs/index so a restored blob inherits
+        // commit retention and source-key binding immediately.
+        for ref_id in &to_delete {
+            tx.execute("DELETE FROM blobs WHERE ref_id=?1", params![ref_id])?;
         }
+        tx.commit()?;
         Ok(GCReport {
             reclaimed_blobs: reclaimed,
             reclaimed_bytes,

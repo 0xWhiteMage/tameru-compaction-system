@@ -603,3 +603,255 @@ fn sweep_idle_scopes_respects_tenant_isolation_idle_age_pins_and_budget() {
 
     cleanup_db(&path);
 }
+
+#[test]
+fn cleanup_scope_blocks_when_concurrent_handle_acquires_lease_before_write_lock() {
+    let path = temp_db("cleanup-concurrent-lease");
+    let (clock_now, clock) = make_clock(1_000.0);
+    let store_setup =
+        SqliteStore::open_with(&path, clock.clone(), 16 * 1024 * 1024, 8, 4).expect("open setup");
+    let store_cleanup =
+        SqliteStore::open_with(&path, clock, 16 * 1024 * 1024, 8, 4).expect("open cleanup");
+
+    let scope = ScopeKey {
+        tenant: Some("tenant-a".into()),
+        branch: "main".into(),
+        session: "s-race".into(),
+    };
+    let a = auth(Some("tenant-a"), "main", full_rights());
+    let blob = store_setup
+        .put_blob(&a, &scope, b"survive-if-leased", None)
+        .unwrap();
+
+    // Advance past the default grace window so the scope is initially eligible
+    // for cleanup.
+    *clock_now.lock().unwrap() = 1_100.0;
+
+    // Second SQLite handle holds the write lock BEFORE `cleanup_scope` starts.
+    // Under a TOCTOU implementation (guards outside `BEGIN IMMEDIATE`),
+    // `cleanup_scope` would read stale state (no lease), block on the delete
+    // transaction, and delete the newly acquired lease once we commit.
+    let blocker = Connection::open(&path).expect("open blocker");
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let scope_bg = scope.clone();
+    let auth_bg = a.clone();
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let handle = thread::spawn(move || {
+        started_bg.wait();
+        store_cleanup.cleanup_scope(&auth_bg, &scope_bg)
+    });
+
+    started.wait();
+    // Give `cleanup_scope` time to reach `BEGIN IMMEDIATE` and wait on the
+    // write lock.
+    thread::sleep(Duration::from_millis(80));
+
+    // Commit a fresh active lease from the blocking handle before releasing
+    // the write lock.
+    blocker
+        .execute(
+            "UPDATE scopes SET lease_holder='worker-2', lease_epoch=1,
+             lease_expires=1200.0, lease_counter=1 WHERE scope_id=?1",
+            rusqlite::params![scope.scope_id()],
+        )
+        .unwrap();
+    blocker.execute_batch("COMMIT;").unwrap();
+
+    let res = handle.join().expect("cleanup thread");
+    assert!(
+        matches!(
+            res,
+            Err(StoreError::Rejected(ref r)) if r.reason == "pinned" && r.detail == "active_lease"
+        ),
+        "cleanup_scope must observe the concurrently committed lease and refuse, got {res:?}"
+    );
+    assert!(store_setup.scope_exists(&scope).unwrap());
+    assert_eq!(
+        store_setup
+            .read_range(&a, &blob.ref_id, 0, None, None)
+            .unwrap(),
+        b"survive-if-leased"
+    );
+
+    cleanup_db(&path);
+}
+
+#[test]
+fn gc_bounded_and_gc_preserve_blob_pinned_by_concurrent_snapshot_before_write_lock() {
+    let path = temp_db("gc-concurrent-snapshot");
+    let (clock_now, clock) = make_clock(1_000.0);
+    let store_setup =
+        SqliteStore::open_with(&path, clock.clone(), 16 * 1024 * 1024, 8, 4).expect("open setup");
+    let store_gc =
+        SqliteStore::open_with(&path, clock, 16 * 1024 * 1024, 8, 4).expect("open gc handle");
+
+    let scope = ScopeKey {
+        tenant: Some("tenant-a".into()),
+        branch: "main".into(),
+        session: "s-gc-race".into(),
+    };
+    let a = auth(Some("tenant-a"), "main", full_rights());
+    let b1 = store_setup
+        .put_blob(&a, &scope, b"pinned-for-gc-bounded", None)
+        .unwrap();
+    let b2 = store_setup
+        .put_blob(&a, &scope, b"pinned-for-gc", None)
+        .unwrap();
+
+    // Advance past the grace window so both blobs are initially collectable.
+    *clock_now.lock().unwrap() = 1_100.0;
+
+    // 1. Race against `gc_bounded`: blocker holds `BEGIN IMMEDIATE`, then
+    //    inserts an open snapshot pinning `b1` and commits.
+    let blocker = Connection::open(&path).expect("open blocker");
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let scope_bg = scope.clone();
+    let auth_bg = a.clone();
+    let b2_live = b2.ref_id.clone();
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let store_gc = Arc::new(store_gc);
+    let store_gc_bg = Arc::clone(&store_gc);
+    let handle = thread::spawn(move || {
+        let mut live = BTreeSet::new();
+        live.insert(b2_live);
+        started_bg.wait();
+        store_gc_bg.gc_bounded(&auth_bg, &scope_bg, &live, &GcBudget::default())
+    });
+
+    started.wait();
+    thread::sleep(Duration::from_millis(80));
+
+    let pinned_b1 = serde_json::to_string(&vec![&b1.ref_id]).unwrap();
+    blocker
+        .execute(
+            "INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch, revision,
+                                   pinned_refs, closed, opener)
+             VALUES('snap-race-1', ?1, 'tenant-a', 'main', 0, ?2, 0, 'u1')",
+            rusqlite::params![scope.scope_id(), pinned_b1],
+        )
+        .unwrap();
+    blocker.execute_batch("COMMIT;").unwrap();
+
+    let report = handle.join().expect("gc_bounded thread").unwrap();
+    assert_eq!(report.reclaimed_blobs, 0);
+    assert_eq!(report.retained_roots, 2);
+    assert_eq!(
+        store_setup
+            .read_range(&a, &b1.ref_id, 0, None, None)
+            .unwrap(),
+        b"pinned-for-gc-bounded"
+    );
+
+    // 2. Race against `gc()`: blocker holds `BEGIN IMMEDIATE`, then inserts an
+    //    open snapshot pinning `b2` and commits.
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let scope_bg2 = scope.clone();
+    let auth_bg2 = a.clone();
+    let started2 = Arc::new(Barrier::new(2));
+    let started_bg2 = Arc::clone(&started2);
+    let store_gc_bg2 = Arc::clone(&store_gc);
+    let handle2 = thread::spawn(move || {
+        started_bg2.wait();
+        store_gc_bg2.gc(&auth_bg2, &scope_bg2, &BTreeSet::new())
+    });
+
+    started2.wait();
+    thread::sleep(Duration::from_millis(80));
+
+    let pinned_b2 = serde_json::to_string(&vec![&b2.ref_id]).unwrap();
+    blocker
+        .execute(
+            "INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch, revision,
+                                   pinned_refs, closed, opener)
+             VALUES('snap-race-2', ?1, 'tenant-a', 'main', 0, ?2, 0, 'u1')",
+            rusqlite::params![scope.scope_id(), pinned_b2],
+        )
+        .unwrap();
+    blocker.execute_batch("COMMIT;").unwrap();
+
+    let gc_report = handle2.join().expect("gc thread").unwrap();
+    assert_eq!(gc_report.reclaimed_blobs, 0);
+    assert_eq!(gc_report.retained_roots, 2);
+    assert_eq!(
+        store_setup
+            .read_range(&a, &b2.ref_id, 0, None, None)
+            .unwrap(),
+        b"pinned-for-gc"
+    );
+
+    cleanup_db(&path);
+}
+
+#[test]
+fn sweep_idle_scopes_skips_scope_opened_by_concurrent_snapshot_before_write_lock() {
+    let path = temp_db("sweep-concurrent-snapshot");
+    let (clock_now, clock) = make_clock(1_000.0);
+    let store_setup =
+        SqliteStore::open_with(&path, clock.clone(), 16 * 1024 * 1024, 8, 4).expect("open setup");
+    let store_sweep =
+        SqliteStore::open_with(&path, clock, 16 * 1024 * 1024, 8, 4).expect("open sweep handle");
+
+    let scope = ScopeKey {
+        tenant: Some("tenant-a".into()),
+        branch: "main".into(),
+        session: "s-sweep-race".into(),
+    };
+    let a = auth(Some("tenant-a"), "main", full_rights());
+    let blob = store_setup
+        .put_blob(&a, &scope, b"survive-sweep-if-snapshotted", None)
+        .unwrap();
+
+    // Advance well past grace and idle thresholds so the scope is initially
+    // eligible for sweeping.
+    *clock_now.lock().unwrap() = 2_000.0;
+
+    let blocker = Connection::open(&path).expect("open blocker");
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let admin = auth(Some("tenant-a"), "main", &["admin", "gc", "delete"]);
+    let budget = IdleSweepBudget {
+        min_idle_seconds: 500.0,
+        max_scopes: 10,
+        include_empty_scopes: true,
+        wal_checkpoint: false,
+    };
+
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let handle = thread::spawn(move || {
+        started_bg.wait();
+        store_sweep.sweep_idle_scopes(&admin, &budget)
+    });
+
+    started.wait();
+    thread::sleep(Duration::from_millis(80));
+
+    // Open a snapshot on the scope inside the blocking write transaction.
+    blocker
+        .execute(
+            "INSERT INTO snapshots(snapshot_id, scope_id, tenant, branch, revision,
+                                   pinned_refs, closed, opener)
+             VALUES('snap-sweep-race', ?1, 'tenant-a', 'main', 0, '[]', 0, 'u1')",
+            rusqlite::params![scope.scope_id()],
+        )
+        .unwrap();
+    blocker.execute_batch("COMMIT;").unwrap();
+
+    let report = handle.join().expect("sweep thread").unwrap();
+    assert_eq!(report.scopes_removed, 0);
+    assert_eq!(report.scopes_skipped_active, 1);
+    assert!(store_setup.scope_exists(&scope).unwrap());
+    assert_eq!(
+        store_setup
+            .read_range(&a, &blob.ref_id, 0, None, None)
+            .unwrap(),
+        b"survive-sweep-if-snapshotted"
+    );
+
+    cleanup_db(&path);
+}

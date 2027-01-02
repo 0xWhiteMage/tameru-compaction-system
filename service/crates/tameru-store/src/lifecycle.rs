@@ -124,18 +124,24 @@ impl SqliteStore {
         self.check_auth_key(auth, scope_key, Some("gc"))
             .map_err(StoreError::Rejected)?;
         let scope_id = scope_key.scope_id();
-        let Some(scope) = Self::scope_row(&conn, &scope_id)? else {
+
+        // Acquire the write lock BEFORE evaluating collectability, dedup
+        // expiry, or handle state so a concurrent connection cannot open a
+        // snapshot/export pin or update a blob policy in the gap between
+        // eligibility checks and row deletion.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let Some(scope) = Self::scope_row(&tx, &scope_id)? else {
             return Ok(BoundedGcReport::default());
         };
         self.check_auth(auth, &scope, Some("gc"))
             .map_err(StoreError::Rejected)?;
 
         let now = self.now();
-        let blobs = Self::scope_blobs(&conn, &scope.scope_id)?;
+        let blobs = Self::scope_blobs(&tx, &scope.scope_id)?;
         let mut collectable = Vec::new();
         let mut retained = 0i64;
         for b in blobs {
-            if self.blob_collectable(&conn, &scope, &b, now, live_refs)? {
+            if self.blob_collectable(&tx, &scope, &b, now, live_refs)? {
                 collectable.push(b);
             } else {
                 retained += 1;
@@ -155,7 +161,7 @@ impl SqliteStore {
         let blobs_to_delete = &collectable[..collectable.len().min(budget.max_blobs)];
 
         // Expired dedup rows (ordered deterministically by PK).
-        let expired_dedup = self.find_expired_dedup(&conn, &scope, now, budget.max_dedup_rows)?;
+        let expired_dedup = self.find_expired_dedup(&tx, &scope, now, budget.max_dedup_rows)?;
         if expired_dedup.has_more {
             has_more = true;
         }
@@ -163,7 +169,7 @@ impl SqliteStore {
         // Closed snapshot and export handle rows (`handle_counters` keeps the
         // monotonic sequence counter, so pruning closed rows never reuses IDs).
         let (closed_snaps, closed_exports, handles_more) =
-            Self::find_closed_handles(&conn, &scope.scope_id, budget.max_closed_handles)?;
+            Self::find_closed_handles(&tx, &scope.scope_id, budget.max_closed_handles)?;
         if handles_more {
             has_more = true;
         }
@@ -180,7 +186,6 @@ impl SqliteStore {
             || !closed_exports.is_empty();
 
         if any_mutations {
-            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
             for b in blobs_to_delete {
                 tx.execute("DELETE FROM blobs WHERE ref_id=?1", params![b.ref_id])?;
                 reclaimed_blobs += 1;
@@ -203,6 +208,8 @@ impl SqliteStore {
                 purged_closed_exports += n as i64;
             }
             tx.commit()?;
+        } else {
+            drop(tx);
         }
 
         let wal_checkpointed = if budget.wal_checkpoint && any_mutations {
@@ -241,7 +248,12 @@ impl SqliteStore {
         self.check_auth_key(auth, scope_key, Some("delete"))
             .map_err(StoreError::Rejected)?;
         let scope_id = scope_key.scope_id();
-        let Some(scope) = Self::scope_row(&conn, &scope_id)? else {
+
+        // Acquire the write lock BEFORE evaluating scope guards so no
+        // concurrent handle can acquire a lease, open a snapshot/export, or
+        // pin a blob between the guard check and deletion.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let Some(scope) = Self::scope_row(&tx, &scope_id)? else {
             return Ok(ScopeCleanupReport::default());
         };
         self.check_auth(auth, &scope, Some("gc"))
@@ -250,11 +262,13 @@ impl SqliteStore {
             .map_err(StoreError::Rejected)?;
 
         let now = self.now();
-        if let Some(reason) = self.scope_cleanup_blocker(&conn, &scope, now)? {
+        if let Some(reason) = self.scope_cleanup_blocker(&tx, &scope, now)? {
             return rej(Rejected::detail("pinned", reason));
         }
 
-        Self::delete_scope_rows(&conn, &scope.scope_id)
+        let report = Self::delete_scope_rows_in_tx(&tx, &scope.scope_id)?;
+        tx.commit()?;
+        Ok(report)
     }
 
     /// Bounded tenant-scoped sweep of idle scopes.
@@ -280,7 +294,6 @@ impl SqliteStore {
             }
         }
 
-        let now = self.now();
         let scope_ids: Vec<String> = {
             let mut stmt =
                 conn.prepare("SELECT scope_id FROM scopes WHERE tenant IS ?1 ORDER BY scope_id")?;
@@ -298,23 +311,31 @@ impl SqliteStore {
             .clone();
 
         for sid in scope_ids {
-            let Some(scope) = Self::scope_row(&conn, &sid)? else {
+            // Re-read the scope and evaluate every guard inside the same
+            // `BEGIN IMMEDIATE` write transaction that performs the deletion
+            // so concurrent handles cannot slip a lease, handle, or pin in
+            // between the guard check and removal.
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            let Some(scope) = Self::scope_row(&tx, &sid)? else {
                 continue;
             };
+            if scope.tenant != auth.tenant {
+                continue;
+            }
             let min_epoch = min_epochs.get(&scope.scope_id).copied().unwrap_or(0);
             if auth.epoch < min_epoch {
                 continue;
             }
             report.scopes_scanned += 1;
 
-            if Self::has_open_handles(&conn, &scope.scope_id)?
-                || Self::has_active_lease(&scope, now)
+            let now = self.now();
+            if Self::has_open_handles(&tx, &scope.scope_id)? || Self::has_active_lease(&scope, now)
             {
                 report.scopes_skipped_active += 1;
                 continue;
             }
 
-            let last_activity = Self::scope_last_activity(&conn, &scope)?;
+            let last_activity = Self::scope_last_activity(&tx, &scope)?;
             let is_idle = match last_activity {
                 Some(ts) => now - ts >= budget.min_idle_seconds,
                 None => budget.include_empty_scopes,
@@ -324,7 +345,7 @@ impl SqliteStore {
                 continue;
             }
 
-            if self.scope_has_retained_blobs(&conn, &scope, now)? {
+            if self.scope_has_retained_blobs(&tx, &scope, now)? {
                 report.scopes_skipped_pinned += 1;
                 continue;
             }
@@ -334,7 +355,8 @@ impl SqliteStore {
                 break;
             }
 
-            let cleaned = Self::delete_scope_rows(&conn, &scope.scope_id)?;
+            let cleaned = Self::delete_scope_rows_in_tx(&tx, &scope.scope_id)?;
+            tx.commit()?;
             if cleaned.cleaned {
                 report.scopes_removed += 1;
                 report.removed_blobs += cleaned.removed_blobs;
@@ -521,11 +543,10 @@ impl SqliteStore {
         Ok(latest)
     }
 
-    fn delete_scope_rows(
-        conn: &Connection,
+    fn delete_scope_rows_in_tx(
+        tx: &Transaction<'_>,
         scope_id: &str,
     ) -> Result<ScopeCleanupReport, StoreError> {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let (removed_blobs, removed_bytes): (i64, i64) = tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blobs WHERE scope_id=?1",
             params![scope_id],
@@ -556,7 +577,6 @@ impl SqliteStore {
             tx.execute("DELETE FROM exports WHERE scope_id=?1", params![scope_id])? as i64;
         let removed_scopes =
             tx.execute("DELETE FROM scopes WHERE scope_id=?1", params![scope_id])? as i64;
-        tx.commit()?;
 
         Ok(ScopeCleanupReport {
             cleaned: removed_scopes > 0,
