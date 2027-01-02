@@ -1992,13 +1992,18 @@ _MAX_SUPERSESSION_TOKENS = 120
 def _pure_assignments(text: str, scope: Any = None, confirmed_scopes: set[tuple[Any, ...]] | None = None,
                        start_segment_state: tuple[int, int | None, bool] | tuple[int, int | None] | None = None,
                        start_string_state: str | None = None,
-                       start_parser_state: tuple[Any, ...] = ()) -> bool:
+                       start_parser_state: tuple[Any, ...] = (),
+                       allow_comments: bool = False) -> bool:
     """Every non-blank line is a section header or a recognised assignment —
     a block mixing stale settings with notes/comments is NOT pure, so
     supersession keeps it rather than deleting content it never analysed.
     A block holding a multiline ``\"\"\"``/``'''`` value is not pure either:
     its string lines are unanalysed content, and approving the block for
-    deletion can strand half a value (an opener without its closer)."""
+    deletion can strand half a value (an opener without its closer).
+
+    ``allow_comments`` is only for the marker-scope guard, where comments do
+    not carry deletable content; the deletion-safety caller keeps comments
+    disqualifying so a stale block containing commentary is never dropped."""
     if start_string_state is not None:
         return False
     state = _scope_state(scope)
@@ -2022,6 +2027,8 @@ def _pure_assignments(text: str, scope: Any = None, confirmed_scopes: set[tuple[
         kind = _advance(state, line, confirmed_scopes)
         segment = _config_segment(state, line, kind, in_string, confirmed_scopes)
         code = _code_part(line)
+        if allow_comments and not in_string and kind != "yamlscalar" and not code.strip():
+            continue
         if _TQ_DELIM_RE.search(code) and _triple_state(None, code) is not None:
             return False
         if len(line) <= _MAX_HEADER_LINE and _PARENT_RE.match(line):
@@ -2030,7 +2037,8 @@ def _pure_assignments(text: str, scope: Any = None, confirmed_scopes: set[tuple[
             continue
         if kind == "yamlscalar":
             return False
-        m = cast(Match[str], _ASSIGN_RE.match(line))
+        parse_line = code.rstrip() if allow_comments else line
+        m = cast(Match[str], _ASSIGN_RE.match(parse_line))
         scoped = bool((state[0] and state[0] != _FENCED_SCOPE) or state[1])
         in_setting_scope = (scoped and (_scope_identity(state), segment) in confirmed_scopes
                             if confirmed_scopes is not None else positive_settings and scoped)
@@ -2038,7 +2046,7 @@ def _pure_assignments(text: str, scope: Any = None, confirmed_scopes: set[tuple[
             return False
         if m and (state[12] is not None or _in_prose_sequence(state)):
             return False
-        if m and not _spaced_equals_event(m, line, in_setting_scope) \
+        if m and not _spaced_equals_event(m, parse_line, in_setting_scope) \
                 and not m["val"].lstrip().startswith(("#", ";")) \
                 and _distinctive_key(m["key"], m["op"]):
             continue
@@ -2382,10 +2390,14 @@ def apply_supersession(scored: list[dict[str, Any]], kept: set[int],
             kv = block_kv.get(bid)
             if not kv:
                 return None
+            # Comments carry no live setting, so allow them only in this
+            # scope guard (never in the deletion-safety purity check above).
+            # Scope identity is the raw parent spelling; mixed-format blocks
+            # that happen to share a parent name are treated as one scope.
             if not _pure_assignments(
                 texts[bid], enters.get(bid), confirmed_scopes,
                 segment_enters.get(bid), string_enters.get(bid),
-                parser_enters[bid],
+                parser_enters[bid], allow_comments=True,
             ):
                 return None
             return {_key_parts(k)[0] for k in kv}

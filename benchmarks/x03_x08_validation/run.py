@@ -2,13 +2,23 @@
 
 Run from the worktree root:
     PYTHONPATH="$PWD/src" "$PY" benchmarks/x03_x08_validation/run.py
+
+The committed ``result.json`` contains only deterministic checks and local
+regex unit counts (not receiving-model token counts). Pass ``--check`` to
+verify it still matches a fresh run without rewriting it. Optional wall-clock
+and memory diagnostics are written to a separate ``--timings PATH`` file with
+runner metadata so they never make the committed evidence non-reproducible.
 """
 from __future__ import annotations
 
+import argparse
 import json
+import platform
+import re
 import sys
 import time
 import tracemalloc
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -40,22 +50,22 @@ from tameru.model.authority import Authority  # noqa: E402
 from tameru.storage.port import STORAGE_RIGHTS, Committed, Rejected  # noqa: E402
 
 
-def _token_encoders() -> dict[str, Any]:
-    encoders: dict[str, Any] = {}
-    try:
-        import tiktoken  # type: ignore[import-not-found]
-    except Exception:
-        return encoders
-    for name in ("cl100k_base", "o200k_base"):
-        try:
-            encoders[name] = tiktoken.get_encoding(name)
-        except Exception:
-            continue
-    return encoders
+_UNIT_METHOD = "regex-alnum-and-symbol-v1"
+_UNIT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
 
 
-def _tok_counts(text: str, encoders: dict[str, Any]) -> dict[str, int]:
-    return {name: len(enc.encode(text)) for name, enc in encoders.items()}
+def _unit_count(text: str) -> int:
+    """Deterministic local unit count; not a model tokenizer count."""
+    return len(_UNIT_RE.findall(text))
+
+
+def _runner_metadata() -> dict[str, str]:
+    return {
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "unidata_version": unicodedata.unidata_version,
+    }
 
 
 def _auth(
@@ -142,30 +152,27 @@ class _FaultStore:
         return self.inner.commit(auth_context, req)
 
 
-def run_x03(encoders: dict[str, Any]) -> dict[str, Any]:
+def run_x03() -> dict[str, Any]:
     # 1. Repeated identical CI output
     ci_line = "INFO [build] Compiling module alpha_beta_gamma_delta (step 1/10)"
     ci_text = "\n".join([ci_line] * 50)
     ci_folded, ci_stats = fold_lossless(ci_text)
     ci_pp_def = "\n".join(preprocess_logs([ci_line] * 50))
     ci_pp_str = "\n".join(preprocess_logs([ci_line] * 50, structural=True))
-    in_tok = _tok_counts(ci_text, encoders)
-    fold_tok = _tok_counts(ci_folded, encoders)
-    pp_tok = _tok_counts(ci_pp_def, encoders)
+    input_units = _unit_count(ci_text)
+    fold_units = _unit_count(ci_folded)
+    pp_units = _unit_count(ci_pp_def)
     ci_savings = {
+        "count_method": _UNIT_METHOD,
         "input_chars": len(ci_text),
         "fold_chars": len(ci_folded),
         "preprocess_chars": len(ci_pp_def),
         "fold_char_reduction_pct": round(100.0 * (1 - len(ci_folded) / len(ci_text)), 2),
-        "input_tokens": in_tok,
-        "fold_tokens": fold_tok,
-        "preprocess_tokens": pp_tok,
-        "fold_token_reduction_pct": {
-            k: round(100.0 * (1 - fold_tok[k] / in_tok[k]), 2) for k in in_tok
-        },
-        "preprocess_token_reduction_pct": {
-            k: round(100.0 * (1 - pp_tok[k] / in_tok[k]), 2) for k in in_tok
-        },
+        "input_units": input_units,
+        "fold_units": fold_units,
+        "preprocess_units": pp_units,
+        "fold_unit_reduction_pct": round(100.0 * (1 - fold_units / input_units), 2),
+        "preprocess_unit_reduction_pct": round(100.0 * (1 - pp_units / input_units), 2),
         "runs_collapsed": ci_stats["runs_collapsed"],
         "idempotent": fold_lossless(ci_folded)[0] == ci_folded,
         "structural_output_eq_default": ci_pp_str == ci_pp_def,
@@ -278,20 +285,13 @@ def run_x03(encoders: dict[str, Any]) -> dict[str, Any]:
             sup_failures += 1
         sup_results.append({"case": name, "kept": kept, "expected": expected_kept, "passed": ok})
 
-    # 4. Adversarial long repeated input
+    # 4. Adversarial long repeated input (deterministic fields only)
     adv_line = "INFO [worker] heartbeat status=ok subsystem=billing_pipeline"
     adv_text = "\n".join([adv_line] * 10_000)
-    tracemalloc.start()
-    t0 = time.perf_counter()
     adv_folded, adv_stats = fold_lossless(adv_text)
-    adv_ms = (time.perf_counter() - t0) * 1000.0
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
 
     adv_long = "a" * 20_000 + "/1/" + "b" * 20_000
-    t1 = time.perf_counter()
     masked_long = mask_template(adv_long[:2000])
-    mask_ms = (time.perf_counter() - t1) * 1000.0
 
     # Arabic error detection gap check
     ar_fp_count = len(error_fingerprints("خطأ فشل الاتصال 409"))
@@ -309,11 +309,8 @@ def run_x03(encoders: dict[str, Any]) -> dict[str, Any]:
         "pairs": pair_results,
         "supersession": {"failures": sup_failures, "cases": sup_results},
         "adversarial": {
-            "fold_10k_lines_ms": round(adv_ms, 2),
-            "fold_10k_peak_kb": round(peak_bytes / 1024.0, 1),
             "fold_10k_saved_chars": adv_stats["saved_chars"],
             "fold_10k_idempotent": fold_lossless(adv_folded)[0] == adv_folded,
-            "mask_2k_pathological_ms": round(mask_ms, 3),
             "mask_2k_output_len": len(masked_long),
         },
     }
@@ -565,23 +562,93 @@ def run_x08() -> dict[str, Any]:
     }
 
 
-def main() -> None:
-    encoders = _token_encoders()
-    result = {
+def build_result() -> dict[str, Any]:
+    """Deterministic committed evidence (no wall-clock or runner fields)."""
+    return {
         "experiment": "X03_X08_validation",
-        "tokenizers": sorted(encoders.keys()),
-        "x03": run_x03(encoders),
+        "count_method": _UNIT_METHOD,
+        "x03": run_x03(),
         "x08": run_x08(),
     }
+
+
+def collect_timings() -> dict[str, Any]:
+    """Optional non-deterministic diagnostics, kept out of result.json."""
+    adv_line = "INFO [worker] heartbeat status=ok subsystem=billing_pipeline"
+    adv_text = "\n".join([adv_line] * 10_000)
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    fold_lossless(adv_text)
+    fold_ms = (time.perf_counter() - t0) * 1000.0
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    adv_long = "a" * 20_000 + "/1/" + "b" * 20_000
+    t1 = time.perf_counter()
+    mask_template(adv_long[:2000])
+    mask_ms = (time.perf_counter() - t1) * 1000.0
+    return {
+        "note": "Non-deterministic timing/memory diagnostics; not part of committed result.json",
+        "runner": _runner_metadata(),
+        "fold_10k_lines_ms": round(fold_ms, 2),
+        "fold_10k_peak_kb": round(peak_bytes / 1024.0, 1),
+        "mask_2k_pathological_ms": round(mask_ms, 3),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="compare a fresh deterministic result with committed result.json without writing it",
+    )
+    parser.add_argument(
+        "--timings",
+        type=Path,
+        metavar="PATH",
+        help="write optional non-deterministic timing/memory diagnostics with runner metadata",
+    )
+    args = parser.parse_args(argv)
+    result = build_result()
     out_path = Path(__file__).resolve().parent / "result.json"
-    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Wrote {out_path}")
+    if args.check:
+        committed = json.loads(out_path.read_text(encoding="utf-8"))
+        if committed != result:
+            print(
+                f"{out_path} does not match the deterministic harness output; "
+                f"rerun {Path(__file__).name} to regenerate it",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{out_path} matches deterministic harness output")
+    else:
+        out_path.write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Wrote {out_path}")
+    if args.timings is not None:
+        timings = collect_timings()
+        args.timings.parent.mkdir(parents=True, exist_ok=True)
+        args.timings.write_text(
+            json.dumps(timings, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Wrote timings to {args.timings}")
     print("X03 false_merges:", result["x03"]["false_merges"])
     print("X03 supersession failures:", result["x03"]["supersession"]["failures"])
-    print("X03 ci fold token reduction %:", result["x03"]["ci_dedup"]["fold_token_reduction_pct"])
+    print(
+        "X03 ci fold local-unit reduction %:",
+        result["x03"]["ci_dedup"]["fold_unit_reduction_pct"],
+    )
     print("X08 counters:", result["x08"]["counters"])
-    print("X08 passed:", f"{result['x08']['passed_count']}/{result['x08']['scenario_count']}")
+    print(
+        "X08 passed:",
+        f"{result['x08']['passed_count']}/{result['x08']['scenario_count']}",
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

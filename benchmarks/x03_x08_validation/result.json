@@ -1,35 +1,18 @@
 {
   "experiment": "X03_X08_validation",
-  "tokenizers": [
-    "cl100k_base",
-    "o200k_base"
-  ],
+  "count_method": "regex-alnum-and-symbol-v1",
   "x03": {
     "ci_dedup": {
+      "count_method": "regex-alnum-and-symbol-v1",
       "input_chars": 3249,
       "fold_chars": 86,
       "preprocess_chars": 70,
       "fold_char_reduction_pct": 97.35,
-      "input_tokens": {
-        "cl100k_base": 900,
-        "o200k_base": 900
-      },
-      "fold_tokens": {
-        "cl100k_base": 24,
-        "o200k_base": 24
-      },
-      "preprocess_tokens": {
-        "cl100k_base": 22,
-        "o200k_base": 22
-      },
-      "fold_token_reduction_pct": {
-        "cl100k_base": 97.33,
-        "o200k_base": 97.33
-      },
-      "preprocess_token_reduction_pct": {
-        "cl100k_base": 97.56,
-        "o200k_base": 97.56
-      },
+      "input_units": 650,
+      "fold_units": 19,
+      "preprocess_units": 17,
+      "fold_unit_reduction_pct": 97.08,
+      "preprocess_unit_reduction_pct": 97.38,
       "runs_collapsed": 1,
       "idempotent": true,
       "structural_output_eq_default": true
@@ -252,11 +235,8 @@
       ]
     },
     "adversarial": {
-      "fold_10k_lines_ms": 8.53,
-      "fold_10k_peak_kb": 1666.7,
       "fold_10k_saved_chars": 609915,
       "fold_10k_idempotent": true,
-      "mask_2k_pathological_ms": 0.035,
       "mask_2k_output_len": 5
     }
   },

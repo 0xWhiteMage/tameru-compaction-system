@@ -6,8 +6,12 @@ Covers:
 """
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -217,6 +221,68 @@ def test_x03_cross_section_same_name_assignment_not_evicted_by_marker_value() ->
     ]
     kept2 = apply_supersession(scored2, {0, 1})
     assert kept2 == {0, 1}
+
+
+def test_x03_comment_bearing_sections_still_scope_safe() -> None:
+    """Regression: comments in either config block must not disable the guard."""
+    cases = [
+        # Comment-only line in the marker-bearing block (review reproducer).
+        [
+            "[database]\nhost_addr = db.internal",
+            "[cache]\n# override host_addr for local runs\nhost_addr = cache.internal",
+        ],
+        # Comment-only lines in both blocks.
+        [
+            "[database]\n# primary database\nhost_addr = db.internal",
+            "[cache]\n# local cache\nhost_addr = cache.internal",
+        ],
+        # Trailing comments in both blocks, including a marker word.
+        [
+            "[database]\nhost_addr = db.internal # db host",
+            "[cache]\nhost_addr = cache.internal # override",
+        ],
+        # Both forms combined; shares two terms across sections.
+        [
+            "[service_a]\nauth_mode = enabled\nretry_mode = auto",
+            "[service_b]\n# override auth in local runs\nauth_mode = disabled # local\nretry_mode = auto # timeout",
+        ],
+    ]
+    for blocks in cases:
+        scored = [{"text": block} for block in blocks]
+        kept = apply_supersession(scored, set(range(len(blocks))))
+        assert kept == set(range(len(blocks))), blocks
+
+
+def test_x03_commented_block_is_not_deleted_as_stale() -> None:
+    """Deletion safety stays conservative: comments prevent stale-block removal."""
+    scored = [
+        {"text": "[database]\n# keep this operator note\nhost_addr = db.internal"},
+        {"text": "[database]\nhost_addr = new.internal"},
+    ]
+    kept = apply_supersession(scored, {0, 1})
+    assert kept == {0, 1}
+
+
+def test_x03_x08_benchmark_evidence_is_reproducible() -> None:
+    root = Path(__file__).resolve().parents[1]
+    harness = root / "benchmarks" / "x03_x08_validation" / "run.py"
+    committed = json.loads(
+        (harness.parent / "result.json").read_text(encoding="utf-8")
+    )
+    assert committed["count_method"] == "regex-alnum-and-symbol-v1"
+    assert "tokenizers" not in committed
+    adversarial = committed["x03"]["adversarial"]
+    assert "fold_10k_lines_ms" not in adversarial
+    assert "fold_10k_peak_kb" not in adversarial
+    assert "mask_2k_pathological_ms" not in adversarial
+    proc = subprocess.run(
+        [sys.executable, str(harness), "--check"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
 
 
 def test_x03_adversarial_long_repeated_input_is_bounded() -> None:
