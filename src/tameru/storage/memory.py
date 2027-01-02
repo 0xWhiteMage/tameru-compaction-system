@@ -568,23 +568,42 @@ class MemoryStore:
         if prior is not None and not self._dedup_expired(prior, scope, now):
             if prior.fingerprint == fingerprint:
                 return replace(prior.committed, deduplicated=True)
-            if prior.fingerprint is not None and prior.fingerprint == legacy_fingerprint:
+            if prior.fingerprint is None:
+                # NULL fingerprint = pre-migration row: the request cannot
+                # be verified, so empty-delta replay stays available
+                # (fail-open on legacy data only) while tombstone deltas
+                # fail closed instead of being silently dropped (Rust
+                # `store.rs` parity).
+                if req.dead_refs or req.live_refs:
+                    return Rejected("malformed", detail="idempotency_conflict")
+                return replace(prior.committed, deduplicated=True)
+            if prior.fingerprint == legacy_fingerprint:
                 # Pre-tombstone row: normal USER/USER_PIN ingests now always
                 # carry non-empty live_refs, so verify the eight-field core
                 # request and apply its carried deltas at the stored commit's
                 # revision idempotently instead of rejecting the upgrade replay.
+                # The same frame binds the row to the full tombstone-aware
+                # fingerprint so a later retry with different deltas conflicts
+                # like any tombstone-aware row, before and after replay.
                 if req.dead_refs or req.live_refs:
-                    _apply_ref_epochs(
-                        scope, prior.committed.revision,
-                        req.dead_refs, req.live_refs)
                     self._durable_write(
                         "ref_epochs",
                         _ref_epochs_frame(
                             scope.scope_id, prior.committed.revision,
                             sorted(set(req.dead_refs)),
                             sorted(set(req.live_refs)),
+                            dedup={
+                                "session": req.scope.session,
+                                "branch": req.branch,
+                                "idempotency_key": req.idempotency_key,
+                                "fingerprint": fingerprint,
+                            },
                         ),
                     )
+                    _apply_ref_epochs(
+                        scope, prior.committed.revision,
+                        req.dead_refs, req.live_refs)
+                    prior.fingerprint = fingerprint
                 return replace(prior.committed, deduplicated=True)
             return Rejected("malformed", detail="idempotency_conflict")
         lease = scope.lease
@@ -1371,11 +1390,17 @@ def _journal_frame(entry: JournalEntry) -> bytes:
 def _ref_epochs_frame(
     scope_id: str, revision: int,
     dead_refs: list[str], live_refs: list[str],
+    *,
+    dedup: dict[str, str] | None = None,
 ) -> bytes:
-    return json.dumps({
+    doc: dict[str, object] = {
         "scope_id": scope_id, "revision": revision,
         "dead_refs": dead_refs, "live_refs": live_refs,
-    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    }
+    if dedup is not None:
+        doc["dedup"] = dedup
+    return json.dumps(
+        doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _commit_frame(

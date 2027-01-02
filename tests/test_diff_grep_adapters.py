@@ -3966,6 +3966,30 @@ def test_flat_non_path_line_like_tokens_do_not_abort_binding():
     assert "L25: build row 25 needle" in alias.text
 
 
+def test_flat_ambiguous_non_path_alias_line_reference_preserves_input():
+    # ``Makefile:25`` is not path-shaped, but two grouped headings answer
+    # that alias: the ambiguity must decline the whole input instead of
+    # skipping the reference and narrowing (or binding only a later real
+    # path), alone, beside a real reference, or in a tight comma list.
+    rows: list[str] = []
+    for path in ("src/Makefile", "lib/Makefile"):
+        rows.append(f"{path}  (30 matches)")
+        rows += [f"  L{i}: build row {i} needle" for i in range(1, 31)]
+    rows.append("src/auth.py  (30 matches)")
+    rows += [f"  L{i}: auth row {i} needle" for i in range(1, 31)]
+    text = "\n".join(rows)
+    for query in (
+        "Makefile:25",
+        "Makefile:25 src/auth.py:25",
+        "Makefile:25,src/auth.py:25",
+    ):
+        res = adapt_grep_lines(text, query, gap_marker=None)
+        assert res is not None, query
+        assert res.reason == "ambiguous line reference; unchanged", query
+        assert res.preserve_input, query
+        assert res.text == text, query
+
+
 def test_markdown_link_label_does_not_mask_line_request():
     # A Markdown link whose title looks like ``path:line`` must not park a
     # filename span when the path resolves to no result file: the ``L<N>``

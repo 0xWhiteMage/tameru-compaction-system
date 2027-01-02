@@ -989,7 +989,10 @@ impl SqliteStore {
                         // verified, and any carried deltas are applied at the
                         // stored commit's revision inside one transaction so
                         // the replay cannot acknowledge tombstones it never
-                        // recorded.
+                        // recorded. Bind the row to the full tombstone-aware
+                        // fingerprint in that same transaction so a later
+                        // retry with different deltas conflicts like any
+                        // tombstone-aware row.
                         if has_deltas {
                             let tx = conn.unchecked_transaction()?;
                             Self::apply_ref_epochs_tx(
@@ -998,6 +1001,18 @@ impl SqliteStore {
                                 prior.revision,
                                 &dead_sorted,
                                 &live_sorted,
+                            )?;
+                            tx.execute(
+                                "UPDATE dedup SET fingerprint=?1
+                                 WHERE scope_id=?2 AND session=?3
+                                   AND branch=?4 AND idem=?5",
+                                params![
+                                    fingerprint,
+                                    scope.scope_id,
+                                    req.scope.session,
+                                    req.branch,
+                                    req.idempotency_key
+                                ],
                             )?;
                             tx.commit()?;
                         }
@@ -3316,16 +3331,12 @@ mod tests {
         assert_eq!(again.revision, first.revision);
         assert_eq!(again.commit_id, "c1");
 
-        let legacy_replay = restarted
-            .commit(
-                &a,
-                &StoreCommitRequest {
-                    dead_refs: vec!["ref-dead".to_string()],
-                    live_refs: vec!["ref-live".to_string()],
-                    ..make_req("c1", lease.epoch)
-                },
-            )
-            .unwrap();
+        let replay_req = StoreCommitRequest {
+            dead_refs: vec!["ref-dead".to_string()],
+            live_refs: vec!["ref-live".to_string()],
+            ..make_req("c1", lease.epoch)
+        };
+        let legacy_replay = restarted.commit(&a, &replay_req).unwrap();
         assert!(legacy_replay.deduplicated);
         assert_eq!(legacy_replay.revision, first.revision);
         let restore_auth = auth(&["commit", "restore"]);
@@ -3333,28 +3344,68 @@ mod tests {
             .scope_dead_refs(&restore_auth, &s)
             .unwrap()
             .contains("ref-dead"));
-        {
-            let conn = restarted.conn.lock().unwrap();
-            let live_epoch: Option<i64> = conn
-                .query_row(
-                    "SELECT live_epoch FROM ref_epochs WHERE ref_id='ref-live'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(live_epoch, Some(first.revision));
-        }
-
-        for bad in [make_req("c2", lease.epoch)] {
-            match restarted.commit(&a, &bad) {
-                Err(StoreError::Rejected(r)) => {
-                    assert_eq!(r.reason, "malformed");
-                    assert_eq!(r.detail, "idempotency_conflict");
-                }
-                other => panic!("expected idempotency_conflict, got {other:?}"),
+        let bound_fp = sha256_canonical(&Value::Array(vec![
+            Value::String("c1".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::String(payload_digest.clone()),
+            Value::Array(vec![]),
+            Value::Bool(false),
+            Value::Null,
+            Value::Array(vec![]),
+            Value::Array(vec![Value::String("ref-dead".to_string())]),
+            Value::Array(vec![Value::String("ref-live".to_string())]),
+        ]));
+        assert_ne!(bound_fp, legacy);
+        let changed_dead = StoreCommitRequest {
+            dead_refs: vec!["ref-other".to_string()],
+            ..replay_req.clone()
+        };
+        let changed_live = StoreCommitRequest {
+            live_refs: vec!["ref-other".to_string()],
+            ..replay_req.clone()
+        };
+        let empty_retry = make_req("c1", lease.epoch);
+        let changed_core = make_req("c2", lease.epoch);
+        let check_binding = |st: &SqliteStore| {
+            {
+                let conn = st.conn.lock().unwrap();
+                let stored: String = conn
+                    .query_row("SELECT fingerprint FROM dedup WHERE idem='k1'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(stored, bound_fp);
+                let live_epoch: Option<i64> = conn
+                    .query_row(
+                        "SELECT live_epoch FROM ref_epochs WHERE ref_id='ref-live'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(live_epoch, Some(first.revision));
             }
-        }
+            let same = st.commit(&a, &replay_req).unwrap();
+            assert!(same.deduplicated);
+            assert_eq!(same.revision, first.revision);
+            for changed in [&changed_dead, &changed_live, &empty_retry, &changed_core] {
+                match st.commit(&a, changed) {
+                    Err(StoreError::Rejected(r)) => {
+                        assert_eq!(r.reason, "malformed");
+                        assert_eq!(r.detail, "idempotency_conflict");
+                    }
+                    other => panic!("expected idempotency_conflict, got {other:?}"),
+                }
+            }
+            let dead = st.scope_dead_refs(&restore_auth, &s).unwrap();
+            assert!(dead.contains("ref-dead"));
+            assert!(!dead.contains("ref-other"));
+        };
+        check_binding(&restarted);
+        let reopened = restarted.restart().unwrap();
         drop(restarted);
+        check_binding(&reopened);
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3406,11 +3457,8 @@ mod tests {
             conn.execute("UPDATE dedup SET fingerprint=NULL WHERE idem='k1'", [])
                 .unwrap();
         }
-        let empty_again = store.commit(&a, &req).unwrap();
-        assert!(empty_again.deduplicated);
-        assert_eq!(empty_again.revision, first.revision);
         let restore_auth = auth(&["commit", "restore"]);
-        for bad in [
+        let null_deltas = [
             StoreCommitRequest {
                 dead_refs: vec!["ref-null".to_string()],
                 ..make_req("c1", lease.epoch)
@@ -3419,17 +3467,27 @@ mod tests {
                 live_refs: vec!["ref-null".to_string()],
                 ..make_req("c1", lease.epoch)
             },
-        ] {
-            match store.commit(&a, &bad) {
-                Err(StoreError::Rejected(r)) => {
-                    assert_eq!(r.reason, "malformed");
-                    assert_eq!(r.detail, "idempotency_conflict");
+        ];
+        let check_null = |st: &SqliteStore| {
+            let empty_again = st.commit(&a, &req).unwrap();
+            assert!(empty_again.deduplicated);
+            assert_eq!(empty_again.revision, first.revision);
+            for bad in &null_deltas {
+                match st.commit(&a, bad) {
+                    Err(StoreError::Rejected(r)) => {
+                        assert_eq!(r.reason, "malformed");
+                        assert_eq!(r.detail, "idempotency_conflict");
+                    }
+                    other => panic!("expected idempotency_conflict, got {other:?}"),
                 }
-                other => panic!("expected idempotency_conflict, got {other:?}"),
             }
-        }
-        assert!(store.scope_dead_refs(&restore_auth, &s).unwrap().is_empty());
+            assert!(st.scope_dead_refs(&restore_auth, &s).unwrap().is_empty());
+        };
+        check_null(&store);
+        let reopened = store.restart().unwrap();
         drop(store);
+        check_null(&reopened);
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
 
         let path = temp_db("idem-aware");

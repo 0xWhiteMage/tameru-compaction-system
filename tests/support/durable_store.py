@@ -224,6 +224,13 @@ class SimulatedDurableStore(MemoryStore):
             _apply_ref_epochs(
                 scope, int(doc["revision"]),
                 doc.get("dead_refs") or (), doc.get("live_refs") or ())
+            binding = doc.get("dedup")
+            if binding:
+                dk = (doc["scope_id"], binding["session"],
+                      binding["branch"], binding["idempotency_key"])
+                prior = scope.dedup.get(dk)
+                if prior is not None:
+                    prior.fingerprint = binding["fingerprint"]
 
     def _restore_blob(self, doc: dict[str, Any]) -> None:
         pol = doc["policy"]

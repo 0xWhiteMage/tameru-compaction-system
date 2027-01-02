@@ -514,8 +514,6 @@ def adapt_grep_lines(
         for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
             matched_paths = line_ref_paths(match.group("ref"))
             if matched_paths is None:
-                if not _pathish(match.group("ref")):
-                    continue
                 return AdapterResult(
                     "grep", text, reason="ambiguous line reference; unchanged",
                     preserve_input=True)
@@ -577,8 +575,6 @@ def adapt_grep_lines(
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
         if matched_paths is None:
-            if not _pathish(reference):
-                continue
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged",
                 preserve_input=True)

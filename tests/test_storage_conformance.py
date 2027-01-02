@@ -19,6 +19,7 @@ through their own runners. This file interprets the versioned step notation:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -439,13 +440,52 @@ def _pre_tombstone_fingerprint(req: StoreCommitRequest) -> str:
     ]))
 
 
+def _tombstone_fingerprint(req: StoreCommitRequest) -> str:
+    """The tombstone-aware fingerprint payload when deltas are present."""
+    return sha256_bytes(canonical_bytes([
+        req.commit_id, req.parent_revision, req.parent_digest,
+        req.payload_digest, list(req.referenced_blobs),
+        req.is_fork, req.fork_parent_branch,
+        list(req.merged_branches),
+        sorted(set(req.dead_refs)), sorted(set(req.live_refs)),
+    ]))
+
+
+def _wal_without_commit_fingerprint(wal: bytearray) -> bytearray:
+    """Rewrite commit frames as a pre-migration build wrote them: the
+    dedup payload carries no ``fingerprint`` key."""
+    frames = bytearray()
+    pos = 0
+    while pos + 41 <= len(wal):
+        if bytes(wal[pos:pos + 4]) != b"TMR1":
+            break
+        kind = bytes(wal[pos + 4:pos + 5])
+        length = int.from_bytes(wal[pos + 5:pos + 9], "big")
+        end = pos + 9 + length
+        if end + 32 > len(wal):
+            break
+        payload = bytes(wal[pos + 9:end])
+        if kind == b"C":
+            doc = json.loads(payload.decode("utf-8"))
+            doc["dedup"].pop("fingerprint", None)
+            payload = json.dumps(
+                doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        head = b"TMR1" + kind + len(payload).to_bytes(4, "big")
+        frames += head + payload + hashlib.sha256(head + payload).digest()
+        pos = end + 32
+    return frames
+
+
 def test_empty_tombstone_commit_keeps_pre_tombstone_fingerprint() -> None:
     """Upgrade contract: with both tombstone lists empty the idempotency
     fingerprint stays byte-identical to the pre-tombstone payload, so a
     dedup row an older build wrote still replays the original commit
     after restart instead of answering ``idempotency_conflict`` — while a
     genuinely different request under the same key, including one that
-    only adds tombstone deltas, still conflicts."""
+    only adds tombstone deltas, still conflicts. The first legacy replay
+    carrying deltas binds that request: an identical retry stays
+    deduplicated, while changed dead_refs/live_refs conflict before and
+    after restart."""
     clock = [0.0]
     for make_store, durable in (
         (lambda: MemoryStore(clock=lambda: clock[0]), False),
@@ -472,7 +512,8 @@ def test_empty_tombstone_commit_keeps_pre_tombstone_fingerprint() -> None:
         # The stored fingerprint IS the pre-tombstone payload — exactly
         # what an older build wrote for this same request.
         st = store._scope_state(scope)
-        prior = st.dedup[(st.scope_id, scope.session, "main", "k1")]
+        dk = (st.scope_id, scope.session, "main", "k1")
+        prior = st.dedup[dk]
         assert prior.fingerprint == _pre_tombstone_fingerprint(req)
 
         if durable:
@@ -496,18 +537,102 @@ def test_empty_tombstone_commit_keeps_pre_tombstone_fingerprint() -> None:
         assert st.dead_ref_epoch.get("ref-dead") == first.revision
         assert st.live_ref_epoch.get("ref-live") == first.revision
         assert "ref-dead" in store.scope_dead_refs(auth, scope)
+        bound = st.dedup[dk].fingerprint
+        assert bound == _tombstone_fingerprint(normal_replay)
+        assert bound != _pre_tombstone_fingerprint(req)
+
+        def check_binding(current: Any) -> None:
+            same = current.commit(auth, normal_replay)
+            assert isinstance(same, Committed)
+            assert same.deduplicated and same.revision == first.revision
+            for changed in (
+                replace(normal_replay,
+                        dead_refs=frozenset({"ref-other"})),
+                replace(normal_replay,
+                        live_refs=frozenset({"ref-other"})),
+                req,
+            ):
+                res = current.commit(auth, changed)
+                assert isinstance(res, Rejected)
+                assert (res.reason, res.detail) == (
+                    "malformed", "idempotency_conflict")
+            state = current._scope_state(scope)
+            assert state.dedup[dk].fingerprint == bound
+            assert state.dead_ref_epoch.get("ref-dead") == first.revision
+            assert state.live_ref_epoch.get("ref-live") == first.revision
+            assert "ref-other" not in state.dead_ref_epoch
+            assert "ref-other" not in state.live_ref_epoch
+            assert current.scope_dead_refs(auth, scope) == frozenset(
+                {"ref-dead"})
+
+        check_binding(store)
         if durable:
             store = store.restart()
             st = store._scope_state(scope)
+            assert st.dedup[dk].fingerprint == bound
             assert st.dead_ref_epoch.get("ref-dead") == first.revision
             assert st.live_ref_epoch.get("ref-live") == first.revision
             assert "ref-dead" in store.scope_dead_refs(auth, scope)
+            check_binding(store)
 
         for bad in (replace(req, commit_id="c2"),):
             res = store.commit(auth, bad)
             assert isinstance(res, Rejected)
             assert res.reason == "malformed"
             assert res.detail == "idempotency_conflict"
+
+
+def test_null_fingerprint_row_empty_replay_and_delta_rejection_parity() -> None:
+    """Pre-migration NULL-fingerprint rows replay an empty-delta request
+    (fail-open on legacy data only) but reject tombstone deltas instead of
+    silently dropping them — the same contract as Rust ``SqliteStore``."""
+    clock = [0.0]
+    for make_store, durable in (
+        (lambda: MemoryStore(clock=lambda: clock[0]), False),
+        (lambda: SimulatedDurableStore(
+            bytearray(), clock=lambda: clock[0]), True),
+    ):
+        store = make_store()
+        auth = mint_auth("writer", _FULL_RIGHTS)
+        scope = ScopeKey(tenant=None, branch="main", session="s1")
+        lease = store.acquire_lease(auth, scope)
+        assert isinstance(lease, Lease)
+        cp = Checkpoint(
+            checkpoint_id="cp1", branch="main",
+            state_digest=sha256_text("cp1"), created_seq=1, record_count=1)
+        req = StoreCommitRequest(
+            commit_id="c1", idempotency_key="k1", scope=scope,
+            branch="main", parent_revision=None, parent_digest=None,
+            checkpoint=cp, payload_digest=sha256_canonical(cp.to_dict()),
+            lease_epoch=lease.epoch, policy_epoch=1)
+        first = store.commit(auth, req)
+        assert isinstance(first, Committed)
+        st = store._scope_state(scope)
+        dk = (st.scope_id, scope.session, "main", "k1")
+        if durable:
+            # Simulate a pre-migration WAL whose commit frame predates the
+            # dedup fingerprint field.
+            patched = _wal_without_commit_fingerprint(store._wal)
+            store = SimulatedDurableStore.recover(
+                patched, clock=lambda: clock[0])
+        else:
+            st.dedup[dk].fingerprint = None
+        assert store._scope_state(scope).dedup[dk].fingerprint is None
+
+        empty = store.commit(auth, req)
+        assert isinstance(empty, Committed)
+        assert empty.deduplicated and empty.revision == first.revision
+        for changed in (
+            replace(req, dead_refs=frozenset({"ref-dead"})),
+            replace(req, live_refs=frozenset({"ref-live"})),
+        ):
+            res = store.commit(auth, changed)
+            assert isinstance(res, Rejected)
+            assert (res.reason, res.detail) == (
+                "malformed", "idempotency_conflict")
+        assert store.scope_dead_refs(auth, scope) == frozenset()
+        assert not store._scope_state(scope).dead_ref_epoch
+        assert not store._scope_state(scope).live_ref_epoch
 
 
 def test_tombstone_aware_fingerprint_binds_exact_deltas() -> None:
