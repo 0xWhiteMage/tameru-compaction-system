@@ -1,0 +1,179 @@
+{
+  "schema": "tameru.minimal-extract-refold-bench/1",
+  "script_sha256": "3421f411b3906a56a241858f508dd0dfcc6a427e16f1a10db787d9977038a17e",
+  "minimal_extract": {
+    "cases": 10,
+    "query_mode": "zero_query_non_oracle",
+    "facts_visible": 37,
+    "facts_total": 37,
+    "byte_spans_verified": "27/27",
+    "omission_receipts": "10/10",
+    "wall_ms": 134.53,
+    "raw_tokens": {
+      "cl100k_base": 119938,
+      "o200k_base": 121243
+    },
+    "extract_tokens": {
+      "cl100k_base": 1631,
+      "o200k_base": 1635
+    },
+    "o200k_reduction_pct": 98.65,
+    "rows": [
+      {
+        "id": "X07-01-pytest",
+        "raw_tokens": {
+          "cl100k_base": 3543,
+          "o200k_base": 3545
+        },
+        "extract_tokens": {
+          "cl100k_base": 134,
+          "o200k_base": 136
+        },
+        "facts_visible": 4,
+        "facts_total": 4,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-02-180kb-build",
+        "raw_tokens": {
+          "cl100k_base": 67263,
+          "o200k_base": 67263
+        },
+        "extract_tokens": {
+          "cl100k_base": 161,
+          "o200k_base": 160
+        },
+        "facts_visible": 4,
+        "facts_total": 4,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-03-json-units",
+        "raw_tokens": {
+          "cl100k_base": 8549,
+          "o200k_base": 8730
+        },
+        "extract_tokens": {
+          "cl100k_base": 407,
+          "o200k_base": 410
+        },
+        "facts_visible": 4,
+        "facts_total": 4,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-04-constraint",
+        "raw_tokens": {
+          "cl100k_base": 5141,
+          "o200k_base": 5142
+        },
+        "extract_tokens": {
+          "cl100k_base": 133,
+          "o200k_base": 132
+        },
+        "facts_visible": 3,
+        "facts_total": 3,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-05-sec-finding",
+        "raw_tokens": {
+          "cl100k_base": 7231,
+          "o200k_base": 7594
+        },
+        "extract_tokens": {
+          "cl100k_base": 106,
+          "o200k_base": 107
+        },
+        "facts_visible": 3,
+        "facts_total": 3,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-06-version-sub",
+        "raw_tokens": {
+          "cl100k_base": 8452,
+          "o200k_base": 9210
+        },
+        "extract_tokens": {
+          "cl100k_base": 183,
+          "o200k_base": 181
+        },
+        "facts_visible": 5,
+        "facts_total": 5,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-07-unit-mismatch",
+        "raw_tokens": {
+          "cl100k_base": 5078,
+          "o200k_base": 5078
+        },
+        "extract_tokens": {
+          "cl100k_base": 107,
+          "o200k_base": 107
+        },
+        "facts_visible": 4,
+        "facts_total": 4,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-08-revoked-src",
+        "raw_tokens": {
+          "cl100k_base": 6476,
+          "o200k_base": 6476
+        },
+        "extract_tokens": {
+          "cl100k_base": 171,
+          "o200k_base": 171
+        },
+        "facts_visible": 4,
+        "facts_total": 4,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-09-mypy-strict",
+        "raw_tokens": {
+          "cl100k_base": 4536,
+          "o200k_base": 4536
+        },
+        "extract_tokens": {
+          "cl100k_base": 108,
+          "o200k_base": 109
+        },
+        "facts_visible": 3,
+        "facts_total": 3,
+        "omission_receipt": true
+      },
+      {
+        "id": "X07-10-cargo-borrow",
+        "raw_tokens": {
+          "cl100k_base": 3669,
+          "o200k_base": 3669
+        },
+        "extract_tokens": {
+          "cl100k_base": 121,
+          "o200k_base": 122
+        },
+        "facts_visible": 3,
+        "facts_total": 3,
+        "omission_receipt": true
+      }
+    ]
+  },
+  "refold": {
+    "total_turns": 10,
+    "folded_turns": 6,
+    "pinned_preserved": 2,
+    "lossless_restore_verified": "10/10",
+    "wall_ms": 0.11,
+    "tokens_before": {
+      "cl100k_base": 17720,
+      "o200k_base": 17720
+    },
+    "tokens_after": {
+      "cl100k_base": 4980,
+      "o200k_base": 4980
+    }
+  }
+}
