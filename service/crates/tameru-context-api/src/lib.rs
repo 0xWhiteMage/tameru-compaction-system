@@ -1,17 +1,28 @@
 //! Tameru Context API — the session-plane HTTP surface.
 //!
-//! Routes (all POST, JSON in/out):
+//! Routes (JSON in/out):
 //!
 //! ```text
 //! GET  /healthz
+//! POST /v1/context/measure
+//! GET  /v1/sessions/{session}/stats
 //! POST /v1/context/sessions/{session}/ingest
 //! POST /v1/context/sessions/{session}/step
 //! POST /v1/context/sessions/{session}/compress
 //! POST /v1/context/sessions/{session}/restore
+//! POST /v1/context/sessions/{session}/recall
+//! POST /v1/context/sessions/{session}/search
+//! POST /v1/context/sessions/{session}/fit
+//! POST /v1/context/sessions/{session}/fit_admit
+//! POST /v1/context/sessions/{session}/projection
 //! POST /v1/context/sessions/{session}/state
 //! POST /v1/context/sessions/{session}/receipts
+//! POST /v1/context/sessions/{session}/stats
+//! POST /v1/context/sessions/{session}/measure
 //! POST /v1/context/sessions/{session}/export
 //! POST /v1/context/sessions/{session}/import
+//! POST /v1/context/sessions/{session}/export_handoff
+//! POST /v1/context/sessions/{session}/import_handoff
 //! ```
 //!
 //! Every session op requires `Authorization: Bearer <token>`; the
@@ -64,14 +75,23 @@ const OP_MAP: &[(&str, &str)] = &[
     ("step", "step"),
     ("compress", "compress"),
     ("restore", "restore"),
+    ("recall", "recall"),
+    ("search", "search"),
+    ("fit", "fit"),
+    ("fit_admit", "fit_admit"),
+    ("projection", "projection"),
     ("state", "session_state"),
     ("receipts", "receipts"),
+    ("stats", "stats"),
+    ("measure", "measure"),
     ("export", "export_manifest"),
     ("import", "import_manifest"),
+    ("export_handoff", "export_handoff"),
+    ("import_handoff", "import_handoff"),
 ];
 
 /// Engine decision ops whose committed replies get CAS-mirrored.
-const DECISION_OPS: &[&str] = &["ingest", "step", "import"];
+const DECISION_OPS: &[&str] = &["ingest", "step", "import", "import_handoff"];
 
 /// Policy defaults for worker-side `ContextSession`s (mirrors the
 /// engine's reference `_policy()`).
@@ -143,6 +163,8 @@ impl ApiState {
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/context/measure", post(stateless_measure))
+        .route("/v1/sessions/{session}/stats", get(get_session_stats))
         .route("/v1/context/sessions/{session}/{op}", post(session_op))
         // No pre-handler body cap: auth/op/session validation must run
         // BEFORE any body bytes are buffered; session_op reads the body
@@ -194,6 +216,114 @@ async fn healthz(State(st): State<Arc<ApiState>>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (code, Json(json!({"ok": store_ok, "store": store_ok}))).into_response()
+}
+
+async fn get_session_stats(
+    state: State<Arc<ApiState>>,
+    Path(session): Path<String>,
+    req: Request,
+) -> Response {
+    session_op(state, Path((session, "stats".to_string())), req).await
+}
+
+async fn stateless_measure(State(st): State<Arc<ApiState>>, req: Request) -> Response {
+    let principal = match authenticate(&st, req.headers()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body = match tokio::time::timeout(
+        st.body_read_timeout,
+        axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+        Err(_) => return err(StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+    };
+    if exceeds_json_depth(&body, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let members = if body.is_empty() {
+        Vec::new()
+    } else {
+        match scan_object(&body) {
+            Ok(m) => m,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
+        }
+    };
+    let mut decoded: Vec<(String, &tameru_wire::Member<'_>)> = Vec::with_capacity(members.len());
+    for m in &members {
+        let quoted = format!("\"{}\"", m.key);
+        match serde_json::from_str::<String>(&quoted) {
+            Ok(k) => decoded.push((k, m)),
+            Err(_) => return err(StatusCode::BAD_REQUEST, "bad_request"),
+        }
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(decoded.len());
+    let mut kept: Vec<&tameru_wire::Member<'_>> = Vec::with_capacity(decoded.len());
+    let mut has_correlation = false;
+    for (k, m) in &decoded {
+        if k == "op" || k == "protocol" || k == "id" {
+            return err(StatusCode::BAD_REQUEST, "reserved_field");
+        }
+        if !seen.insert(k.as_str()) {
+            return err(StatusCode::BAD_REQUEST, "bad_request");
+        }
+        if k == "correlation_id" {
+            has_correlation = true;
+        }
+        kept.push(*m);
+    }
+    let seq = st.seq.fetch_add(1, Ordering::Relaxed);
+    let mut frame_bytes = Vec::with_capacity(body.len() + 192);
+    frame_bytes.extend_from_slice(b"{\"id\":\"ctx-");
+    frame_bytes.extend_from_slice(seq.to_string().as_bytes());
+    frame_bytes.extend_from_slice(b"\",\"op\":\"measure\",\"protocol\":4");
+    if !has_correlation {
+        let corr_seq = st.seq.fetch_add(1, Ordering::Relaxed);
+        frame_bytes.extend_from_slice(b",\"correlation_id\":\"corr-");
+        frame_bytes.extend_from_slice(corr_seq.to_string().as_bytes());
+        frame_bytes.push(b'"');
+    }
+    for m in &kept {
+        frame_bytes.push(b',');
+        frame_bytes.push(b'"');
+        frame_bytes.extend_from_slice(m.key.as_bytes());
+        frame_bytes.extend_from_slice(b"\":");
+        frame_bytes.extend_from_slice(member_bytes(&body, m));
+    }
+    frame_bytes.push(b'}');
+    if let Err(e) = validate_frame(&frame_bytes) {
+        return err(StatusCode::BAD_REQUEST, e.code());
+    }
+    if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+    }
+    if exceeds_json_depth(&frame_bytes, MAX_V4_JSON_DEPTH) {
+        return err(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let tenant = canonical_tenant_key(principal.tenant.as_deref());
+    let reply = match st
+        .pool
+        .call(&tenant, &frame_bytes, Some("__stateless__"))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return pool_error_response(&e),
+    };
+    let reply_json: Value = match serde_json::from_slice(&reply) {
+        Ok(v) => v,
+        Err(_) => return err(StatusCode::BAD_GATEWAY, "protocol_violation"),
+    };
+    if reply_json.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        return (StatusCode::OK, Json(reply_json)).into_response();
+    }
+    let code = reply_json
+        .get("error")
+        .and_then(|x| x.as_str())
+        .unwrap_or("engine_error");
+    engine_error_response(code)
 }
 
 async fn session_op(

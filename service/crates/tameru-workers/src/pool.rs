@@ -1027,7 +1027,12 @@ impl Pool {
                 .map_err(|_| PoolError::ProtocolViolation("replay_frame_invalid".into()))?;
             let kind_ok = match op.kind {
                 OpKind::Step => validated.op == "step",
-                OpKind::Commit => matches!(validated.op, "ingest" | "import_manifest"),
+                OpKind::Commit => {
+                    matches!(
+                        validated.op,
+                        "ingest" | "import_manifest" | "import_handoff"
+                    )
+                }
             };
             if !kind_ok {
                 return Err(PoolError::ProtocolViolation("replay_kind_mismatch".into()));

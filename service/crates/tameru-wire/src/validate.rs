@@ -119,10 +119,92 @@ const RESTORE_FIELDS: &[&str] = &[
     "end",
     "correlation_id",
 ];
+const RECALL_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "query",
+    "limit",
+    "max_bytes",
+    "exclude_refs",
+    "correlation_id",
+    "auth_context",
+];
+const SEARCH_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "handle",
+    "ref_id",
+    "pattern",
+    "regex",
+    "case_sensitive",
+    "start_line",
+    "end_line",
+    "context_lines",
+    "limit",
+    "max_bytes",
+    "correlation_id",
+    "auth_context",
+];
+const FIT_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "parts",
+    "window",
+    "cold",
+    "policy",
+    "notes",
+    "correlation_id",
+    "auth_context",
+];
+const FIT_ADMIT_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "result",
+    "policy",
+    "correlation_id",
+    "auth_context",
+];
 const IMPORT_FIELDS: &[&str] = &["id", "op", "protocol", "bundle", "correlation_id"];
+const EXPORT_HANDOFF_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "pending_effects",
+    "workspace_refs",
+    "correlation_id",
+    "auth_context",
+];
+const IMPORT_HANDOFF_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "bundle",
+    "host_capabilities",
+    "required_capabilities",
+    "effect_receipts",
+    "policy",
+    "turns_since_last_handoff",
+    "correlation_id",
+    "auth_context",
+];
+const MEASURE_FIELDS: &[&str] = &[
+    "id",
+    "op",
+    "protocol",
+    "text",
+    "texts",
+    "messages",
+    "budget_tokens",
+    "correlation_id",
+    "auth_context",
+];
 // Mirrors engine `BARE_SESSION_FIELDS` (v4.py): session_state,
-// receipts and export_manifest share the bare envelope plus the
-// optional wire auth_context the engine vets itself.
+// receipts, export_manifest, projection, and v4 stats share the bare
+// envelope plus the optional wire auth_context the engine vets itself.
 const BARE_SESSION_FIELDS: &[&str] = &["id", "op", "protocol", "correlation_id", "auth_context"];
 
 // Spike service ops layered on v4 (worker lifecycle + store-facing calls).
@@ -205,8 +287,15 @@ fn op_fields(op: &str) -> Option<HashSet<&'static str>> {
         "ingest" => field_set(&[INGEST_FIELDS]),
         "step" => field_set(&[STEP_FIELDS]),
         "restore" => field_set(&[RESTORE_FIELDS]),
+        "recall" => field_set(&[RECALL_FIELDS]),
+        "search" => field_set(&[SEARCH_FIELDS]),
+        "fit" => field_set(&[FIT_FIELDS]),
+        "fit_admit" => field_set(&[FIT_ADMIT_FIELDS]),
         "import_manifest" => field_set(&[IMPORT_FIELDS]),
-        "export_manifest" | "session_state" | "receipts" | "projection" => {
+        "export_handoff" => field_set(&[EXPORT_HANDOFF_FIELDS]),
+        "import_handoff" => field_set(&[IMPORT_HANDOFF_FIELDS]),
+        "measure" => field_set(&[MEASURE_FIELDS]),
+        "export_manifest" | "session_state" | "receipts" | "projection" | "stats" => {
             field_set(&[BARE_SESSION_FIELDS])
         }
         "hello" => field_set(&[HELLO_FIELDS]),
@@ -403,6 +492,64 @@ mod tests {
             validate_frame(br#"{"op":"projection","protocol":4,"bogus":1}"#),
             Err(ValidateError::UnknownField)
         ));
+    }
+
+    #[test]
+    fn new_v4_ops_enforce_closed_schemas() {
+        let valid_frames: &[(&str, &[u8])] = &[
+            (
+                "recall",
+                br#"{"op":"recall","protocol":4,"query":"timeout","limit":5,"max_bytes":4096,"exclude_refs":["r1"]}"#,
+            ),
+            (
+                "search",
+                br#"{"op":"search","protocol":4,"handle":"h1","pattern":"err","regex":false,"context_lines":2}"#,
+            ),
+            (
+                "fit",
+                br#"{"op":"fit","protocol":4,"parts":[100],"window":2000,"cold":true}"#,
+            ),
+            (
+                "fit_admit",
+                br#"{"op":"fit_admit","protocol":4,"result":{"key":"k","text":"x","ref":"r"}}"#,
+            ),
+            (
+                "export_handoff",
+                br#"{"op":"export_handoff","protocol":4,"pending_effects":[],"workspace_refs":["a.py"]}"#,
+            ),
+            (
+                "import_handoff",
+                br#"{"op":"import_handoff","protocol":4,"bundle":{},"host_capabilities":["git"]}"#,
+            ),
+            (
+                "measure",
+                br#"{"op":"measure","protocol":4,"text":"hello","budget_tokens":1000}"#,
+            ),
+            (
+                "stats",
+                br#"{"op":"stats","protocol":4,"correlation_id":"c1"}"#,
+            ),
+        ];
+        for (expected_op, frame) in valid_frames {
+            let v = validate_frame(frame).unwrap();
+            assert_eq!(v.op, *expected_op);
+        }
+        let bogus_frames: &[&[u8]] = &[
+            br#"{"op":"recall","protocol":4,"query":"x","bogus":1}"#,
+            br#"{"op":"search","protocol":4,"handle":"h","pattern":"p","bogus":1}"#,
+            br#"{"op":"fit","protocol":4,"parts":[],"window":10,"bogus":1}"#,
+            br#"{"op":"fit_admit","protocol":4,"result":{},"bogus":1}"#,
+            br#"{"op":"export_handoff","protocol":4,"bogus":1}"#,
+            br#"{"op":"import_handoff","protocol":4,"bundle":{},"bogus":1}"#,
+            br#"{"op":"measure","protocol":4,"text":"hi","bogus":1}"#,
+            br#"{"op":"stats","protocol":4,"bogus":1}"#,
+        ];
+        for frame in bogus_frames {
+            assert!(matches!(
+                validate_frame(frame),
+                Err(ValidateError::UnknownField)
+            ));
+        }
     }
 
     #[test]

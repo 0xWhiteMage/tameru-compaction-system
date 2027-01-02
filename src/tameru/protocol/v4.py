@@ -29,14 +29,18 @@ Rules mirror the v3 contract:
 from __future__ import annotations
 
 import json
+import math
 import platform
 import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from ..evidence.recall import MAX_CONTEXT_LINES, MAX_LIMIT, MAX_QUERY_CHARS
 from ..foundation.version import ENGINE_VERSION
 from ..model.validate import ValidationFailure, load_schema, validate
+from ..runtime.fitter import FitPolicy
+from ..runtime.handoff import EFFECT_STATUSES, RECEIPT_STATUSES
 from .schema import (
     ALL_FIELDS,
     MAX_PIN_CHARS,
@@ -54,8 +58,9 @@ CAPABILITIES_SCHEMA = "tameru.capabilities/1"
 
 V4_OPS = frozenset({
     "capabilities", "compress", "plan", "stats", "ingest", "step",
-    "restore", "export_manifest", "import_manifest", "session_state",
-    "receipts", "projection",
+    "restore", "recall", "search", "fit", "fit_admit",
+    "export_manifest", "import_manifest", "export_handoff", "import_handoff",
+    "session_state", "receipts", "projection", "measure",
 })
 
 # Fields that mark a compress request as v4 even when ``protocol`` is absent
@@ -76,6 +81,14 @@ _MAX_JSON_DEPTH = 64
 _MAX_TEXT_CHARS = 1_048_576
 _MAX_IMPORT_RECORDS = 1024
 _MAX_IMPORT_REFS = 4096
+_MAX_RECALL_BYTES = 262_144
+_MAX_EXCLUDE_REFS = 128
+_MAX_FIT_PARTS = 512
+_MAX_FIT_WINDOW = 100_000_000
+_MAX_HANDOFF_EFFECTS = 128
+_MAX_HANDOFF_REFS = 256
+_MAX_HANDOFF_CAPS = 128
+_MAX_MEASURE_ITEMS = 512
 
 _DELTA_OPS = frozenset({
     "add", "update", "complete", "supersede", "retract", "invalidate",
@@ -96,6 +109,36 @@ RESTORE_FIELDS = frozenset({
     "id", "op", "protocol", "handle", "ref_id", "start", "end",
     "correlation_id",
 })
+RECALL_FIELDS = frozenset({
+    "id", "op", "protocol", "query", "limit", "max_bytes", "exclude_refs",
+    "correlation_id", "auth_context",
+})
+SEARCH_FIELDS = frozenset({
+    "id", "op", "protocol", "handle", "ref_id", "pattern", "regex",
+    "case_sensitive", "start_line", "end_line", "context_lines",
+    "limit", "max_bytes", "correlation_id", "auth_context",
+})
+FIT_FIELDS = frozenset({
+    "id", "op", "protocol", "parts", "window", "cold", "policy", "notes",
+    "correlation_id", "auth_context",
+})
+FIT_ADMIT_FIELDS = frozenset({
+    "id", "op", "protocol", "result", "policy", "correlation_id",
+    "auth_context",
+})
+EXPORT_HANDOFF_FIELDS = frozenset({
+    "id", "op", "protocol", "pending_effects", "workspace_refs",
+    "correlation_id", "auth_context",
+})
+IMPORT_HANDOFF_FIELDS = frozenset({
+    "id", "op", "protocol", "bundle", "host_capabilities",
+    "required_capabilities", "effect_receipts", "policy",
+    "turns_since_last_handoff", "correlation_id", "auth_context",
+})
+MEASURE_FIELDS = frozenset({
+    "id", "op", "protocol", "text", "texts", "messages", "budget_tokens",
+    "correlation_id", "auth_context",
+})
 IMPORT_FIELDS = frozenset({
     "id", "op", "protocol", "bundle", "correlation_id",
 })
@@ -103,17 +146,47 @@ BARE_SESSION_FIELDS = frozenset({
     "id", "op", "protocol", "correlation_id", "auth_context",
 })
 
+_FIT_POLICY_FIELDS = frozenset({
+    "activation", "target", "retain", "urgent", "regrowth", "payback",
+    "quiet", "min_chars", "brief_share", "min_saving", "calm",
+    "density_weighted", "telegraphic_headers", "admit_ratio",
+    "admit_max_chars",
+})
+_TOOL_RESULT_FIELDS = frozenset({
+    "key", "text", "ref", "tool", "label", "call", "query", "age",
+})
+_FIT_NOTES_FIELDS = frozenset({"read_back", "host_compaction", "usage"})
+_FIT_USAGE_FIELDS = frozenset({"estimated", "actual"})
+_PENDING_EFFECT_FIELDS = frozenset({
+    "effect_id", "kind", "status", "target_record_id",
+})
+_EFFECT_RECEIPT_FIELDS = frozenset({
+    "effect_id", "observed_status", "host_confirmation_id",
+})
+_HANDOFF_POLICY_FIELDS = frozenset({
+    "max_workspace_refs", "min_handoff_interval_turns",
+})
+_MEASURE_MESSAGE_FIELDS = frozenset({"role", "text", "content"})
+
 _OP_FIELDS: dict[str, frozenset[str]] = {
     "capabilities": CAPABILITIES_FIELDS,
     "compress": COMPRESS_V4_FIELDS,
     "ingest": INGEST_FIELDS,
     "step": STEP_FIELDS,
     "restore": RESTORE_FIELDS,
+    "recall": RECALL_FIELDS,
+    "search": SEARCH_FIELDS,
+    "fit": FIT_FIELDS,
+    "fit_admit": FIT_ADMIT_FIELDS,
     "export_manifest": BARE_SESSION_FIELDS,
     "import_manifest": IMPORT_FIELDS,
+    "export_handoff": EXPORT_HANDOFF_FIELDS,
+    "import_handoff": IMPORT_HANDOFF_FIELDS,
     "session_state": BARE_SESSION_FIELDS,
     "receipts": BARE_SESSION_FIELDS,
     "projection": BARE_SESSION_FIELDS,
+    "measure": MEASURE_FIELDS,
+    "stats": BARE_SESSION_FIELDS,
 }
 
 
@@ -453,13 +526,463 @@ def _validate_v4_bare(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _str_list_id(
+    value: Any, max_items: int, max_chars: int, code: str = "invalid_request"
+) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > max_items:
+        raise ProtocolError(code)
+    out: list[str] = []
+    for item in value:
+        s = _opt_str(item, max_chars, code)
+        if s is None:
+            raise ProtocolError(code)
+        out.append(s)
+    return out
+
+
+def _validate_v4_recall(raw: Mapping[str, Any]) -> dict[str, Any]:
+    query = raw.get("query")
+    if not isinstance(query, str) or not query or len(query) > MAX_QUERY_CHARS:
+        raise ProtocolError("invalid_request")
+    limit = _int_field_opt(raw.get("limit"), 5, "invalid_request")
+    if not 1 <= limit <= MAX_LIMIT:
+        raise ProtocolError("invalid_request")
+    max_bytes = _int_field_opt(raw.get("max_bytes"), 16_384, "invalid_request")
+    if not 1 <= max_bytes <= _MAX_RECALL_BYTES:
+        raise ProtocolError("invalid_request")
+    exclude_refs = _str_list_id(
+        raw.get("exclude_refs"), _MAX_EXCLUDE_REFS, _MAX_ID_CHARS)
+    return {
+        "query": clean_text(query)[0],
+        "limit": limit,
+        "max_bytes": max_bytes,
+        "exclude_refs": exclude_refs,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_v4_search(raw: Mapping[str, Any]) -> dict[str, Any]:
+    handle = raw.get("handle")
+    ref_id = raw.get("ref_id")
+    if (handle is None) == (ref_id is None):
+        raise ProtocolError("invalid_request")
+    if handle is not None:
+        handle = _opt_str(handle, _MAX_HANDLE_CHARS, "invalid_request")
+    if ref_id is not None:
+        ref_id = _opt_str(ref_id, _MAX_ID_CHARS, "invalid_request")
+    pattern = raw.get("pattern")
+    if (not isinstance(pattern, str) or not pattern
+            or len(pattern) > MAX_QUERY_CHARS):
+        raise ProtocolError("invalid_request")
+    regex = _bool_field_opt(raw.get("regex"), False, "invalid_request")
+    case_sensitive = _bool_field_opt(
+        raw.get("case_sensitive"), False, "invalid_request")
+    start_line = _int_field_opt(raw.get("start_line"), 1, "invalid_request")
+    if start_line < 1:
+        raise ProtocolError("invalid_request")
+    end_line = raw.get("end_line")
+    if end_line is not None:
+        if (isinstance(end_line, bool) or not isinstance(end_line, int)
+                or end_line < start_line):
+            raise ProtocolError("invalid_request")
+    context_lines = _int_field_opt(
+        raw.get("context_lines"), 0, "invalid_request")
+    if not 0 <= context_lines <= MAX_CONTEXT_LINES:
+        raise ProtocolError("invalid_request")
+    limit = _int_field_opt(raw.get("limit"), MAX_LIMIT, "invalid_request")
+    if not 1 <= limit <= MAX_LIMIT:
+        raise ProtocolError("invalid_request")
+    max_bytes = _int_field_opt(raw.get("max_bytes"), 16_384, "invalid_request")
+    if not 1 <= max_bytes <= _MAX_RECALL_BYTES:
+        raise ProtocolError("invalid_request")
+    return {
+        "handle": handle,
+        "ref_id": ref_id,
+        "pattern": clean_text(pattern)[0],
+        "regex": regex,
+        "case_sensitive": case_sensitive,
+        "start_line": start_line,
+        "end_line": end_line,
+        "context_lines": context_lines,
+        "limit": limit,
+        "max_bytes": max_bytes,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_fit_policy(raw_policy: Any) -> FitPolicy | None:
+    if raw_policy is None:
+        return None
+    if not isinstance(raw_policy, Mapping):
+        raise ProtocolError("invalid_request")
+    if set(raw_policy) - _FIT_POLICY_FIELDS:
+        raise ProtocolError("unknown_field")
+    kwargs: dict[str, Any] = {}
+    float_keys = {
+        "activation", "target", "retain", "urgent", "regrowth", "payback",
+        "brief_share", "min_saving",
+    }
+    int_keys = {"quiet", "min_chars", "calm"}
+    bool_keys = {"density_weighted", "telegraphic_headers"}
+    for key, val in raw_policy.items():
+        if key in float_keys:
+            if (isinstance(val, bool) or not isinstance(val, (int, float))
+                    or not math.isfinite(val)):
+                raise ProtocolError("invalid_request")
+            kwargs[key] = float(val)
+        elif key in int_keys:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ProtocolError("invalid_request")
+            kwargs[key] = val
+        elif key in bool_keys:
+            if not isinstance(val, bool):
+                raise ProtocolError("invalid_request")
+            kwargs[key] = val
+        elif key == "admit_ratio":
+            if val is not None:
+                if (isinstance(val, bool) or not isinstance(val, (int, float))
+                        or not math.isfinite(val)):
+                    raise ProtocolError("invalid_request")
+                kwargs[key] = float(val)
+            else:
+                kwargs[key] = None
+        elif key == "admit_max_chars":
+            if val is not None and (
+                    isinstance(val, bool) or not isinstance(val, int)):
+                raise ProtocolError("invalid_request")
+            kwargs[key] = val
+    try:
+        return FitPolicy(**kwargs)
+    except (TypeError, ValueError):
+        raise ProtocolError("invalid_request") from None
+
+
+def _validate_tool_result(
+    item: Any, remaining_chars: int
+) -> tuple[dict[str, Any], int]:
+    if not isinstance(item, Mapping):
+        raise ProtocolError("invalid_request")
+    if set(item) - _TOOL_RESULT_FIELDS:
+        raise ProtocolError("unknown_field")
+    key = _opt_str(item.get("key"), _MAX_ID_CHARS, "invalid_request")
+    ref = _opt_str(item.get("ref"), _MAX_HANDLE_CHARS, "invalid_request")
+    if key is None or ref is None:
+        raise ProtocolError("invalid_request")
+    text = item.get("text")
+    if not isinstance(text, str) or len(text) > remaining_chars:
+        raise ProtocolError("invalid_request")
+    cleaned_text = clean_text(text)[0]
+    tool = item.get("tool", "")
+    if not isinstance(tool, str) or len(tool) > 256:
+        raise ProtocolError("invalid_request")
+    label = item.get("label", "")
+    if not isinstance(label, str) or len(label) > 256:
+        raise ProtocolError("invalid_request")
+    call = item.get("call", "")
+    if not isinstance(call, str) or len(call) > 1024:
+        raise ProtocolError("invalid_request")
+    query = item.get("query", "")
+    if not isinstance(query, str) or len(query) > MAX_QUERY_CHARS:
+        raise ProtocolError("invalid_request")
+    age = _int_field_opt(item.get("age"), 0, "invalid_request")
+    return {
+        "key": key,
+        "text": cleaned_text,
+        "ref": ref,
+        "tool": clean_text(tool)[0],
+        "label": clean_text(label)[0],
+        "call": clean_text(call)[0],
+        "query": clean_text(query)[0],
+        "age": age,
+    }, len(text)
+
+
+def _validate_v4_fit(raw: Mapping[str, Any]) -> dict[str, Any]:
+    parts_raw = raw.get("parts")
+    if not isinstance(parts_raw, list) or len(parts_raw) > _MAX_FIT_PARTS:
+        raise ProtocolError("invalid_request")
+    parts: list[int | dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    remaining = _MAX_TEXT_CHARS
+    for item in parts_raw:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if item < 0 or item > _MAX_FIT_WINDOW:
+                raise ProtocolError("invalid_request")
+            parts.append(item)
+        elif isinstance(item, Mapping):
+            tr, used = _validate_tool_result(item, remaining)
+            if tr["key"] in seen_keys:
+                raise ProtocolError("invalid_request")
+            seen_keys.add(tr["key"])
+            remaining -= used
+            parts.append(tr)
+        else:
+            raise ProtocolError("invalid_request")
+    window = raw.get("window")
+    if (isinstance(window, bool) or not isinstance(window, int)
+            or not 1 <= window <= _MAX_FIT_WINDOW):
+        raise ProtocolError("invalid_request")
+    cold = _bool_field_opt(raw.get("cold"), False, "invalid_request")
+    policy = _validate_fit_policy(raw.get("policy"))
+    notes_raw = raw.get("notes")
+    notes: dict[str, Any] = {}
+    if notes_raw is not None:
+        if not isinstance(notes_raw, Mapping):
+            raise ProtocolError("invalid_request")
+        if set(notes_raw) - _FIT_NOTES_FIELDS:
+            raise ProtocolError("unknown_field")
+        if "read_back" in notes_raw:
+            notes["read_back"] = _str_list_id(
+                notes_raw["read_back"], 64, 256)
+        if "host_compaction" in notes_raw:
+            notes["host_compaction"] = _bool_field_opt(
+                notes_raw["host_compaction"], False, "invalid_request")
+        if "usage" in notes_raw and notes_raw["usage"] is not None:
+            usage = notes_raw["usage"]
+            if not isinstance(usage, Mapping):
+                raise ProtocolError("invalid_request")
+            if set(usage) - _FIT_USAGE_FIELDS:
+                raise ProtocolError("unknown_field")
+            est = usage.get("estimated")
+            act = usage.get("actual")
+            if (isinstance(est, bool) or not isinstance(est, int) or est < 1
+                    or isinstance(act, bool) or not isinstance(act, int)
+                    or act < 1):
+                raise ProtocolError("invalid_request")
+            notes["usage"] = {"estimated": est, "actual": act}
+    return {
+        "parts": parts,
+        "window": window,
+        "cold": cold,
+        "policy": policy,
+        "notes": notes,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_v4_fit_admit(raw: Mapping[str, Any]) -> dict[str, Any]:
+    tr, _ = _validate_tool_result(raw.get("result"), _MAX_TEXT_CHARS)
+    policy = _validate_fit_policy(raw.get("policy"))
+    return {
+        "result": tr,
+        "policy": policy,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_v4_export_handoff(raw: Mapping[str, Any]) -> dict[str, Any]:
+    effects_raw = raw.get("pending_effects")
+    effects: list[dict[str, Any]] = []
+    if effects_raw is not None:
+        if (not isinstance(effects_raw, list)
+                or len(effects_raw) > _MAX_HANDOFF_EFFECTS):
+            raise ProtocolError("invalid_request")
+        seen: set[str] = set()
+        for item in effects_raw:
+            if not isinstance(item, Mapping):
+                raise ProtocolError("invalid_request")
+            if set(item) - _PENDING_EFFECT_FIELDS:
+                raise ProtocolError("unknown_field")
+            eid = _opt_str(
+                item.get("effect_id"), _MAX_ID_CHARS, "invalid_request")
+            kind = _opt_str(
+                item.get("kind"), _MAX_ID_CHARS, "invalid_request")
+            if eid is None or kind is None or eid in seen:
+                raise ProtocolError("invalid_request")
+            seen.add(eid)
+            status = item.get("status", "unknown")
+            if not isinstance(status, str) or status not in EFFECT_STATUSES:
+                raise ProtocolError("invalid_request")
+            target = item.get("target_record_id")
+            if target is not None:
+                target = _opt_str(target, _MAX_ID_CHARS, "invalid_request")
+            effects.append({
+                "effect_id": eid,
+                "kind": kind,
+                "status": status,
+                "target_record_id": target,
+            })
+    workspace_refs = _str_list_id(
+        raw.get("workspace_refs"), _MAX_HANDOFF_REFS, _MAX_HANDLE_CHARS)
+    return {
+        "pending_effects": effects,
+        "workspace_refs": workspace_refs,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_v4_import_handoff(raw: Mapping[str, Any]) -> dict[str, Any]:
+    bundle = raw.get("bundle")
+    if not isinstance(bundle, Mapping):
+        raise ProtocolError("invalid_request")
+    records = bundle.get("records")
+    if isinstance(records, (list, tuple)) \
+            and len(records) > _MAX_IMPORT_RECORDS:
+        raise ProtocolError("invalid_request")
+    refs = bundle.get("refs")
+    if isinstance(refs, (list, tuple)) and len(refs) > _MAX_IMPORT_REFS:
+        raise ProtocolError("invalid_request")
+    pe = bundle.get("pending_effects")
+    if isinstance(pe, (list, tuple)) and len(pe) > _MAX_HANDOFF_EFFECTS:
+        raise ProtocolError("invalid_request")
+    wrefs = bundle.get("workspace_refs")
+    if isinstance(wrefs, (list, tuple)) and len(wrefs) > _MAX_HANDOFF_REFS:
+        raise ProtocolError("invalid_request")
+    host_caps = _str_list_id(
+        raw.get("host_capabilities"), _MAX_HANDOFF_CAPS, _MAX_ID_CHARS)
+    req_caps = _str_list_id(
+        raw.get("required_capabilities"), _MAX_HANDOFF_CAPS, _MAX_ID_CHARS)
+    receipts_raw = raw.get("effect_receipts")
+    receipts: list[dict[str, Any]] = []
+    if receipts_raw is not None:
+        if (not isinstance(receipts_raw, list)
+                or len(receipts_raw) > _MAX_HANDOFF_EFFECTS):
+            raise ProtocolError("invalid_request")
+        for item in receipts_raw:
+            if not isinstance(item, Mapping):
+                raise ProtocolError("invalid_request")
+            if set(item) - _EFFECT_RECEIPT_FIELDS:
+                raise ProtocolError("unknown_field")
+            eid = _opt_str(
+                item.get("effect_id"), _MAX_ID_CHARS, "invalid_request")
+            conf = _opt_str(
+                item.get("host_confirmation_id"),
+                _MAX_ID_CHARS, "invalid_request")
+            obs = item.get("observed_status")
+            if (eid is None or conf is None
+                    or not isinstance(obs, str)
+                    or obs not in RECEIPT_STATUSES):
+                raise ProtocolError("invalid_request")
+            receipts.append({
+                "effect_id": eid,
+                "observed_status": obs,
+                "host_confirmation_id": conf,
+            })
+    policy_raw = raw.get("policy")
+    policy: dict[str, int] | None = None
+    if policy_raw is not None:
+        if not isinstance(policy_raw, Mapping):
+            raise ProtocolError("invalid_request")
+        if set(policy_raw) - _HANDOFF_POLICY_FIELDS:
+            raise ProtocolError("unknown_field")
+        policy = {}
+        if "max_workspace_refs" in policy_raw:
+            mwr = policy_raw["max_workspace_refs"]
+            if (isinstance(mwr, bool) or not isinstance(mwr, int)
+                    or not 1 <= mwr <= 1024):
+                raise ProtocolError("invalid_request")
+            policy["max_workspace_refs"] = mwr
+        if "min_handoff_interval_turns" in policy_raw:
+            mhi = policy_raw["min_handoff_interval_turns"]
+            if (isinstance(mhi, bool) or not isinstance(mhi, int)
+                    or not 0 <= mhi <= 10_000):
+                raise ProtocolError("invalid_request")
+            policy["min_handoff_interval_turns"] = mhi
+    turns = raw.get("turns_since_last_handoff")
+    if turns is not None:
+        if isinstance(turns, bool) or not isinstance(turns, int) or turns < 0:
+            raise ProtocolError("invalid_request")
+    return {
+        "bundle": dict(bundle),
+        "host_capabilities": host_caps,
+        "required_capabilities": req_caps,
+        "effect_receipts": receipts,
+        "policy": policy,
+        "turns_since_last_handoff": turns,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
+def _validate_v4_measure(raw: Mapping[str, Any]) -> dict[str, Any]:
+    remaining = _MAX_TEXT_CHARS
+    text_raw = raw.get("text")
+    text: str | None = None
+    if text_raw is not None:
+        if not isinstance(text_raw, str) or len(text_raw) > remaining:
+            raise ProtocolError("invalid_request")
+        remaining -= len(text_raw)
+        text = clean_text(text_raw)[0]
+    texts_raw = raw.get("texts")
+    texts: list[str] | None = None
+    if texts_raw is not None:
+        if (not isinstance(texts_raw, list)
+                or len(texts_raw) > _MAX_MEASURE_ITEMS):
+            raise ProtocolError("invalid_request")
+        texts = []
+        for item in texts_raw:
+            if not isinstance(item, str) or len(item) > remaining:
+                raise ProtocolError("invalid_request")
+            remaining -= len(item)
+            texts.append(clean_text(item)[0])
+    msgs_raw = raw.get("messages")
+    messages: list[dict[str, str]] | None = None
+    if msgs_raw is not None:
+        if (not isinstance(msgs_raw, list)
+                or len(msgs_raw) > _MAX_MEASURE_ITEMS):
+            raise ProtocolError("invalid_request")
+        messages = []
+        for item in msgs_raw:
+            if not isinstance(item, Mapping):
+                raise ProtocolError("invalid_request")
+            if set(item) - _MEASURE_MESSAGE_FIELDS:
+                raise ProtocolError("unknown_field")
+            role = _opt_str(
+                item.get("role"), 64, "invalid_request") or "user"
+            body = item.get("text")
+            if body is None:
+                body = item.get("content", "")
+            elif item.get("content") is not None:
+                raise ProtocolError("invalid_request")
+            if not isinstance(body, str) or len(body) > remaining:
+                raise ProtocolError("invalid_request")
+            remaining -= len(body)
+            messages.append({"role": role, "text": clean_text(body)[0]})
+    budget_tokens = raw.get("budget_tokens")
+    if budget_tokens is not None:
+        if (isinstance(budget_tokens, bool)
+                or not isinstance(budget_tokens, int)
+                or not 0 <= budget_tokens <= _MAX_FIT_WINDOW):
+            raise ProtocolError("invalid_request")
+    return {
+        "text": text,
+        "texts": texts,
+        "messages": messages,
+        "budget_tokens": budget_tokens,
+        "correlation_id": _key_field(
+            raw.get("correlation_id"), "invalid_idempotency_key"),
+        "auth_context": _auth_context_field(raw),
+    }
+
+
 _V4_VALIDATORS: dict[
     str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
     "compress": _validate_v4_compress,
     "ingest": _validate_v4_ingest,
     "step": _validate_v4_step,
     "restore": _validate_v4_restore,
+    "recall": _validate_v4_recall,
+    "search": _validate_v4_search,
+    "fit": _validate_v4_fit,
+    "fit_admit": _validate_v4_fit_admit,
     "import_manifest": _validate_v4_import,
+    "export_handoff": _validate_v4_export_handoff,
+    "import_handoff": _validate_v4_import_handoff,
+    "measure": _validate_v4_measure,
+    "stats": _validate_v4_bare,
     "capabilities": lambda raw: {},
     "export_manifest": _validate_v4_bare,
     "session_state": _validate_v4_bare,
@@ -471,10 +994,11 @@ _V4_VALIDATORS: dict[
 def validate_v4_request(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Validate one v4 request into ``{"op", "params"}``.
 
-    ``plan``/``stats`` stay v3-compatible: they validate through the v3
-    schema verbatim (``protocol`` 3 semantics) and return their v3 payloads.
-    Every other op requires ``protocol: 4`` and a closed per-op field set.
-    Raises ``ProtocolError`` with a fixed code only.
+    ``plan`` and v3 ``stats`` stay v3-compatible: they validate through the
+    v3 schema verbatim (``protocol`` 3 semantics) and return their v3
+    payloads. ``stats`` with ``protocol: 4`` validates as a v4 session
+    stats request. Every other op requires ``protocol: 4`` and a closed
+    per-op field set. Raises ``ProtocolError`` with a fixed code only.
     """
     if not isinstance(raw, Mapping):
         raise ProtocolError("invalid_request")
@@ -485,7 +1009,7 @@ def validate_v4_request(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ProtocolError("unknown_kind")
     if op == "plan":
         return {"op": op, "params": {"plan_input": validate_plan_request(raw)}}
-    if op == "stats":
+    if op == "stats" and raw.get("protocol") != PROTOCOL_V4_VERSION:
         validate_stats_request(raw)
         return {"op": op, "params": {}}
     allowed = _OP_FIELDS[op]
