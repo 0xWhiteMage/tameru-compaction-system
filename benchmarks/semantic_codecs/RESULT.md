@@ -85,12 +85,55 @@ hyp_vs_done 2/2, multilingual 3/3, negation 2/2, ordering 2/2, ref_binding 2/2,
 supersession 3/3. Every `modal_telegraphic_en` probe rendering additionally passed the
 strict-decode roundtrip gate inside the harness itself.
 
+## Measurement 4 — encoder-proposal + repeated-compaction drift (`encoder-drift.json`)
+
+The model-as-encoder experiment: pinned Qwen3-4B compresses 3 raw session transcripts,
+then re-compresses its own output plus small deterministic delta turns for 20 cycles,
+in two arms — freeform prose vs modal-m1-format proposals. Ground truth per scenario:
+byte-exact pins, prohibition polarity, evidence refs.
+
+**Truth survival at cycle 20** (fraction of cycle-0 ground truth, mean over scenarios):
+
+| arm | exact pins | prohibitions | evidence refs | output size |
+|---|---:|---:|---:|---|
+| prose | 0.62 | 0.75 | 0.80 | 78t → 220t (hits generation cap by c10) |
+| modal | 0.75 | **1.00** | **1.00** | 163t → 173t (stable fixed point) |
+
+Findings, scoped to the pinned profile:
+
+1. **The loss is mostly front-loaded**: both arms degrade at the first compression and
+   then plateau — re-compressing already-compressed text is a near-fixed-point operation.
+   Catastrophic cumulative drift is not the dominant failure at 20 cycles; the level
+   established at cycle 1 is. Prose additionally grows unboundedly into the generation
+   cap (truncation becomes the next loss mechanism), while modal output converges to a
+   byte-stable checkpoint (sla-units cycle 1 == cycle 20 exactly).
+2. **Operator-prefixed atomic lines preserve prohibition polarity perfectly** (1.00 at
+   every cycle) where prose drops one in four prohibitions at first compression — the
+   sla-units prose arm loses "do NOT send externally" at cycle 1 and never recovers it.
+   Evidence refs likewise: modal 6/6 at c20, prose 4/6.
+3. **Strict-parse acceptance of model-authored modal: 39/60 (65%)**, scenario-dependent
+   (deploy-conditional 19/20, sla-units 20/20, port-supersession 0/20). Dominant rejection:
+   `malformed bare modal value` (20/21) — the space-after-tag habit; one ordering error.
+   Every malformed proposal is a safe ValueError rejection, never a silent misparse —
+   but a 4B model cannot reliably author canonical wire format freehand. Encoder-side
+   generation needs grammar-constrained decoding or (the validated architecture) a
+   deterministic reducer/bridge producing the format, with model proposals treated as
+   untrusted input under strict-parse validation.
+4. **Freehand generation fabricates**: invented evidence ids (`ev:U1`, `ev:rollback`),
+   pseudo-references (`E:legal-sign-off-pending`), header revision drift, occasional
+   operator misuse (`INVALID` for a merely-pending state), pin paraphrase
+   (`port=9443` → "port 9443" — the one persistent modal pin loss). This is exactly
+   why the bridge binds record text by `payload_digest` and degrades unverifiable text
+   to opaque markers rather than letting the model regenerate content, and why exact
+   pins ride in counted verbatim spans instead of model-regenerated lines.
+
 ## Reproduction
 
 ```
 python benchmarks/semantic_codecs/codec_bench.py tokens       # exact tokenizer audit
 python benchmarks/semantic_codecs/codec_bench.py eval-qwen    # format-family screen (GPU)
 python benchmarks/semantic_codecs/codec_bench.py eval-codec   # shipped-codec validation (GPU)
+python benchmarks/semantic_codecs/encoder_drift_bench.py      # encoder-proposal + 20-cycle drift (GPU, ~27 min)
 ```
 
 `eval-qwen`/`eval-codec` require the pinned snapshot in the local HF cache and a CUDA GPU
@@ -98,8 +141,10 @@ python benchmarks/semantic_codecs/codec_bench.py eval-codec   # shipped-codec va
 
 ## Explicitly still UNMEASURED
 
-- Repeated-compaction drift (5/10/20 boundary trajectories).
-- Encoder-proposal validation (model-generated checkpoints as untrusted proposals:
-  strict-parse rejection rates, source-binding violations, extra-call accounting).
-- Cross-family recipients (DeepSeek/GLM/OpenAI), multilingual Tier-1 live screens.
+- Drift beyond 20 cycles, with larger transcripts, or with task-continuation turns
+  that require the model to ACT on the checkpoint rather than only re-compress it.
+- Encoder-proposal validation under grammar-constrained decoding (does constraint
+  raise acceptance without degrading fidelity?), and extra-call accounting.
+- Cross-family recipients (no non-Qwen chat model available locally), multilingual
+  Tier-1 live screens.
 - Any model, quantization or runtime other than the pinned profile above.
