@@ -68,6 +68,7 @@ from .formats.detectors import (
     _pathish as _pathish,
     detect_grep_lines as detect_grep_lines,
     detect_unified_diff as detect_unified_diff,
+    malformed_numeric_agent_row as malformed_numeric_agent_row,
 )
 from .formats.diff import (
     AdapterResult as AdapterResult,

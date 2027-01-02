@@ -640,9 +640,10 @@ def _classify_apt_upgradable(lines: list[str]) -> tuple[list[bool], list[int], l
 
 _DOCKER_CLASSIC_STEP_RE = re.compile(r"^Step \d+/\d+ : ")
 
-_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d+) ")
+_DOCKER_BUILDKIT_OVERSIZED_RE = re.compile(r"^#\d{19,}\s")
+_DOCKER_BUILDKIT_LINE_RE = re.compile(r"^#(\d{1,18}) ")
 
-_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d+ \[")
+_DOCKER_BUILDKIT_STAGE_RE = re.compile(r"^#\d{1,18} \[")
 
 _DOCKER_FAIL_RE = re.compile(
     r"\bERROR\b|\berror:|returned a non-zero code|"
@@ -663,6 +664,8 @@ def _docker_line_fails(line: str) -> bool:
 
 def _detect_docker_build(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
+    if any(_DOCKER_BUILDKIT_OVERSIZED_RE.match(ln) for ln in lines):
+        return False
     if len(lines) < 8:
         return False
     if sum(1 for ln in lines if _DOCKER_CLASSIC_STEP_RE.match(ln)) >= 3:

@@ -124,3 +124,35 @@ def test_runner_prefilter_keeps_detection():
     assert detect_test_runner("running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed") == "cargo"
     assert detect_test_runner("=== RUN   TestA\n--- PASS: TestA (0.00s)\nok  \tex.com/a\t0.01s") == "go"
     assert detect_test_runner("tests/t.py ..... [100%]\n5 passed in 0.10s") == "pytest"
+
+
+def test_maven_oversized_test_count_preserves_input():
+    big = "1" * 5000
+    text = "\n".join([
+        "[INFO] Running com.example.AlphaTest",
+        "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+        "[INFO] Running com.example.BetaTest",
+        "Tests run: " + big + ", Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+    ])
+    result = compress_context(text, "Tests run", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_maven_oversized_test_count_in_compressible_output_preserves_input():
+    big = "1" * 5000
+    lines = [
+        "[INFO] Running com.example.AlphaTest",
+        "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+        "[INFO] Running com.example.BetaTest",
+        "Tests run: " + big + ", Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+    ]
+    for index in range(100):
+        lines.extend([
+            f"[INFO] Running com.example.Test{index}",
+            "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s",
+        ])
+    text = "\n".join(lines)
+    result = compress_context(text, "needle", ccr=False, citations=False, content_hint="test")
+    assert result.fail_open
+    assert result.compressed_text == text

@@ -1,4 +1,5 @@
 """E5: unified-diff and grep/rg adapters."""
+import json
 import re
 import time
 
@@ -9,6 +10,7 @@ from tameru.agent_formats import (
     apply_agent_adapters,
     detect_grep_lines,
     detect_unified_diff,
+    malformed_numeric_agent_row,
 )
 from tameru.compress_context import compress_context
 from tameru.format_adapters import detect_format
@@ -571,6 +573,153 @@ class TestGrep:
         assert "call_321(arg)" in result.compressed_text
         assert len(result.compressed_text) < len(big) / 3
         assert not result.fail_open
+
+    def test_oversized_grouped_row_number_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle row{n}" for n in range(2, 10)]
+        text = "src/core.py  (10 matches)\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_in_compressible_output_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "src/core.py  (199 matches)\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_after_sparse_marker_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "[…]\nsrc/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_with_ansi_preserves_input(self):
+        number = "1" * 5000
+        coloured = "\x1b[31m" + "L" + number + "\x1b[0m"
+        rows = ["  L1: needle first", "  " + coloured + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        text = "src/core.py\n" + "\n".join(rows)
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_oversized_grouped_row_in_recovered_envelope_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        envelope = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        for prefix in ("[…]\n", "\x1b[31m"):
+            text = prefix + envelope
+            result = compress_context(text, "needle", ccr=False, citations=False)
+            assert result.fail_open
+            assert result.compressed_text == text
+
+    def test_escaped_oversized_row_in_obscured_envelope_preserves_input(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        envelope = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        encoded = envelope.replace(number, "\\u0031" * len(number))
+        assert encoded != envelope
+        text = "\x1b[31m" + encoded
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open
+        assert result.compressed_text == text
+
+    def test_color_split_oversized_row_in_envelope_preserves_input(self):
+        number = "\x1b[31m".join(["1" * 10] * 500)
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        envelope = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        assert "\\u001b" in envelope
+        for prefix in ("", "\x1b[32m", "[…]\n"):
+            text = prefix + envelope
+            result = compress_context(text, "needle", ccr=False, citations=False)
+            assert result.fail_open
+            assert result.compressed_text == text
+
+    def test_checkbox_marked_artifact_header_does_not_hide_oversized_row(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "core.py\n" + "\n".join(rows)
+        for marker in (
+            "[ ] stale.py  (1 match)",
+            "- [ ] stale.py  (2 matches)",
+            "[ ] stale.py  (2 matches)",
+            "[x] stale.py  (2 matches)",
+            "[ ] # core.py: +1 -2 in 3 hunks",
+        ):
+            text = marker + "\n" + payload
+            result = compress_context(text, "needle", ccr=False, citations=False)
+            assert result.fail_open
+            assert result.compressed_text == text
+
+    def test_nested_tool_record_does_not_trigger_outer_numeric_fail_open(self):
+        number = "1" * 5000
+        rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+        rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+        payload = "src/core.py\n" + "\n".join(rows)
+        nested = json.dumps({
+            "content": payload,
+            "exit_code": 0,
+            "tool": "grep",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        outer = json.dumps({
+            "content": nested,
+            "exit_code": 0,
+            "tool": "shell",
+            "status": "complete",
+            "host": "fixture",
+            "schema": "test",
+        }, indent=2)
+        result = compress_context(outer, "needle", ccr=False, citations=False)
+        assert not result.fail_open
+        assert len(result.compressed_text) < len(outer)
+        assert result.receipt["industrial"]["reason"] != "oversized grouped grep line number"
+
+    def test_oversized_digit_line_in_flat_grep_output_is_not_grouped_row(self):
+        number = "1" * 5000
+        rows = [f"src/core.py:{n}: needle ordinary row" for n in range(1, 20)]
+        rows.append(number + ": prose, not a path-grouped row")
+        text = "\n".join(rows)
+        assert malformed_numeric_agent_row(text, frozenset({"grep"})) is None
+
 
 
 def _grep_context_over_timestamped_logs() -> str:
@@ -2553,3 +2702,163 @@ def test_differently_indented_later_group_sections_do_not_pool():
     assert _grouped_grep_parsed(text, meta) is None
     assert "diagnostic" not in meta
     assert adapt_grep_lines(text, "needle") is None
+
+
+def test_counted_grouped_headings_keep_their_rows_file_attribution():
+    # A counted ``path  (N match[es])`` heading directly above grouped rows is
+    # provenance: stripping it orphans the rows into the preceding file's
+    # group. Singular and plural counts must both survive the artifact screen
+    # so each row stays under the file the heading names.
+    rows = ["src/a.py"]
+    rows += [f"  {n}: alpha filler row {n} padding text" for n in range(1, 9)]
+    rows += [
+        "src/b.py  (1 match)",
+        "  10: needle_target unique_b_row",
+        "src/c.py  (2 matches)",
+        "  20: needle_target unique_c_row_one",
+        "  21: needle_target unique_c_row_two",
+    ]
+    for file_no in range(3, 30):
+        rows.append(f"src/f{file_no}.py")
+        rows.append(f"  {file_no}: def handler_{file_no}(): pass")
+    result = compress_context("\n".join(rows), "needle_target", ccr=False, citations=False)
+    assert result.receipt["adapter"]["name"] == "grep"
+    text = result.compressed_text
+    assert "src/b.py  (1 match)" in text
+    assert "src/c.py  (2 matches)" in text
+    b_section = text.split("src/b.py  (1 match)", 1)[1].split("src/c.py", 1)[0]
+    assert "unique_b_row" in b_section
+    assert "unique_c_row" not in b_section
+    c_section = text.split("src/c.py  (2 matches)", 1)[1]
+    assert "unique_c_row_one" in c_section and "unique_c_row_two" in c_section
+    assert "unique_b_row" not in c_section
+
+
+def test_owned_counted_heading_with_sparse_marker_fail_opens_on_oversized_row():
+    # The sparse ``[…]`` line breaks the raw grouped parse, so the cleaned
+    # numeric view decides: the counted heading owns the row beneath it and
+    # must survive the strip or the sanitized parse loses its heading and the
+    # oversized row escapes the exact fail-open.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    text = "[…]\nsrc/core.py  (199 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_owned_counted_heading_above_oversized_first_row_fail_opens():
+    # Same cleaned-view path, but the grouped row beneath the heading is itself
+    # oversized: it is still the grouped-row shape, so the heading owns it and
+    # the sanitized parse keeps its file attribution for the fail-open.
+    number = "1" * 5000
+    rows = ["  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(1, 199)]
+    text = "[…]\nsrc/core.py  (199 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_orphan_counted_headings_still_fail_open_on_oversized_row():
+    # Orphan counted headings — bare and checkbox-marked — are still artifact
+    # noise: they must leave the sanitized view so the uncounted ``src/core.py``
+    # heading keeps owning the rows and the oversized row still exact-fail-opens.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    payload = "src/core.py\n" + "\n".join(rows)
+    for marker in (
+        "stale.py  (3 matches)",
+        "[ ] stale.py  (1 match)",
+        "- [x] stale.py  (2 matches)",
+        "[X] stale.py  (4 matches)",
+    ):
+        text = marker + "\n" + payload
+        result = compress_context(text, "needle", ccr=False, citations=False)
+        assert result.fail_open, marker
+        assert result.compressed_text == text
+
+
+def test_crlf_owned_counted_heading_with_sparse_marker_fail_opens():
+    # CRLF line endings are part of the grouped-row format, not a reason to
+    # disown an accurate counted heading before the malformed-row scan.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 199)]
+    text = "\r\n".join(["[…]", "src/core.py  (199 matches)"] + rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_inline_marker_inside_counted_group_does_not_hide_oversized_row():
+    # A sparse marker inside an otherwise accurate counted group disappears in
+    # the cleaned view. Ownership must count the rows across that noise line,
+    # or stripping the heading makes the sanitized grouped parse impossible.
+    number = "1" * 5000
+    rows = ["  L1: needle first", "[…]", "  L" + number + ": needle huge"]
+    rows += [f"  L{n}: needle same repeating row" for n in range(2, 198)]
+    text = "src/core.py  (198 matches)\n" + "\n".join(rows)
+    result = compress_context(text, "needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_diagnostic_banners_interrupt_counted_group_ownership():
+    # A foreign banner that also reads as a diagnostic is ambiguous and is
+    # kept by artifact cleanup. Ownership must not count rows across it: if it
+    # does, accurate headings stop counting as noise, the recursion screen
+    # misses a re-fed extract, and generic selection drops most file evidence.
+    banner = "⟪ERROR-COMPACTION: database failure⟫"
+    rows = []
+    for index in range(10):
+        rows.append(f"src/f{index}.py  (2 matches)")
+        rows.append(
+            f"  L{index * 2 + 1}: needle hit row {index} "
+            + "retained evidence text " * 15
+        )
+        rows.append(banner)
+        rows.append(
+            f"  L{index * 2 + 2}: needle second row {index} "
+            + "retained evidence text " * 15
+        )
+        rows.append("[…]")
+    text = "\n".join(rows)
+
+    result = compress_context(text, "needle", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.policy_name == "local-noop-recursion"
+    assert result.compressed_text == text
+
+
+def test_recompressed_counted_groups_with_omissions_do_not_drop_rows():
+    # A compressed grep extract's declared counts include matches now hidden
+    # behind omission markers, so those headings are not proven ownership of
+    # the surviving rows. They must still count as artifact noise: otherwise
+    # the recursion screen misses the extract, the cleaned counts fail grouped
+    # parsing, and generic extraction can drop retained rows and file names.
+    rows = []
+    for index in range(10):
+        rows.append(f"src/f{index}.py  (3 matches)")
+        rows.append(
+            f"  L{index * 10 + 1}: needle hit row {index} "
+            + "retained evidence text " * 20
+        )
+        rows.append(
+            f"  L{index * 10 + 2}- context row {index} "
+            + "ordinary surrounding detail " * 20
+        )
+        rows.append(
+            "  [… 2 matches omitted …]" if index % 2 == 0 else "  [… 1 match omitted …]"
+        )
+    text = "\n".join(rows)
+
+    result = compress_context(text, "needle", ccr=False, citations=False)
+
+    assert result.fail_open
+    assert result.policy_name == "local-noop-recursion"
+    assert result.compressed_text == text
+

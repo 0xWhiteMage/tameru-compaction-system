@@ -920,6 +920,8 @@ def _classify_maven(lines: list[str]) -> tuple[list[bool], list[int], list[int]]
             continue
         m = _SUREFIRE_RUN_RE.match(ln)
         if m:
+            if len(m.group(1)) > 18:
+                return [True] * len(lines), [0] * len(lines), [0] * len(lines)
             failures = m.group(2)
             errors = m.group(3)
             if failures == "0" and errors == "0" and "Time elapsed" in ln:

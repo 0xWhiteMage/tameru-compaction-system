@@ -138,3 +138,14 @@ def test_error_anchor_precedes_state_change_anchor():
     joined = "\n".join(regions)
     assert "connection refused" in joined
     assert "marked down" not in joined
+
+
+def test_state_change_anchor_oversized_summary_count_does_not_crash():
+    big = "1" * 5000
+    lines = _filler_lines(45)
+    lines.append(f"2026-10-18 09:00:45 INFO health: summary {big}/2 degraded")
+    lines.extend(_filler_lines(8, start=46))
+    result = _run_compress("\n".join(lines))
+    assert not result.fail_open
+    assert big in result.compressed_text
+    assert "degraded" in result.compressed_text

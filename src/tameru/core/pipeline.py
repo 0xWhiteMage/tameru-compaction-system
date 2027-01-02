@@ -43,6 +43,7 @@ from ..agent_formats import (
     _grep_parse_line,
     _GROUPED_GREP_ROW_RE,
     apply_agent_adapters,
+    malformed_numeric_agent_row,
     detect_grep_lines,
     detect_test_runner,
     detect_unified_diff,
@@ -53,6 +54,8 @@ from ..agent_formats import (
 from ..formats.detectors import (
     _GROUPED_GREP_ANY_MARKER_RE,
     _GROUPED_GREP_BARE_MARKER_RE,
+    _GROUPED_GREP_COUNT_RE,
+    _MALFORMED_GROUPED_GREP_ROW_RE,
 )
 from ..analysis.fingerprints import (
     _BRACKET_DENORM,
@@ -117,6 +120,7 @@ from ..trust.secrets import (
 )
 from ..trust.trust_lines import (
     _DIRECTIVE_APPROVED_RE,
+    _DIRECTIVE_AUTHORITY_LABEL_RE,
     _DIRECTIVE_DONT_TRUST_RE,
     _DIRECTIVE_LABEL_RE,
     _DIRECTIVE_NOTE_TO_RE,
@@ -127,6 +131,7 @@ from ..trust.trust_lines import (
     _contains_secret,
     _directive_imperative_match,
     _block_is_trust_risk,
+    _is_directive_line,
     _is_trust_risk_line,
     _neutralize_forged_markers,
     _normalise_instruction_text,
@@ -329,7 +334,7 @@ _FOLD_LINE_RE = re.compile(
 )
 
 
-_ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:\[[ xX]\][ \t]*)?"
+_ARTIFACT_NOISE_LEAD = r"^[ \t]*(?:(?:[-*+][ \t]+)?\[[ xX]\][ \t]*)?"
 
 
 _ARTIFACT_NOISE_TAIL = r"[ \t]*\r?$"
@@ -345,9 +350,11 @@ _GREP_GROUP_BODY = (
     r"(?:(?:[A-Za-z]:[\\/])?[^\s:]{0,180}[/\\][^\r\n:]{0,180}"
     r"|[A-Za-z]:[\\/][^\r\n:]{0,180}"
     r"|[^\s:]{1,200}\.[A-Za-z0-9]{1,12})"
-    r"  \(\d{1,12} matches?\)"
+    r"  \(\d{1,12} match(?:es)?\)"
 )
 _GREP_GROUP_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
+_GREP_GROUP_HEADER_RE = re.compile(_ARTIFACT_NOISE_LEAD + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
+_BARE_GREP_GROUP_HEADER_RE = re.compile(r"^" + _GREP_GROUP_BODY + _ARTIFACT_NOISE_TAIL)
 
 
 _ARTIFACT_NOISE_RES = (
@@ -388,7 +395,7 @@ _ARTIFACT_NOISE_RES = (
     # as the engine's own accounting.
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[tameru:report [^\r\n]{1,200}\]" + _ARTIFACT_NOISE_TAIL),
     re.compile(_ARTIFACT_NOISE_LEAD + r"# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks" + _ARTIFACT_NOISE_TAIL),
-    _GREP_GROUP_RE,
+    _GREP_GROUP_HEADER_RE,
     re.compile(_ARTIFACT_NOISE_LEAD + r"\[§run:\d{1,12} blocks #\d{1,12}\u2013\d{1,12} elided\]" + _ARTIFACT_NOISE_TAIL),
 )
 
@@ -427,7 +434,7 @@ _ARTIFACT_NOISE_TOKENS = ("…", "[tameru:", "⟪", "[×", "... ", "identical li
 
 
 _ARTIFACT_SHAPE_RE = re.compile(
-    r"^[ \t]*(?:"
+    _ARTIFACT_NOISE_LEAD + r"(?:"
     r"\.\.\. \d{1,12} (?:frames omitted|more items|similar items omitted|of \d{1,12} rows omitted)"
     r"|\[\u00d7\d{1,12} identical lines\]"
     r"|# [^\r\n:]{1,200}: \+\d{1,12} -\d{1,12} in \d{1,12} hunks"
@@ -660,6 +667,61 @@ def _grouped_grep_cross_marker_positions(lines: list[str], headings: set[int]) -
     return out
 
 
+def _owned_grep_group_headings(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES) -> set[int]:
+    """Indices of counted grep-group headings whose count the rows prove.
+
+    ``path  (N match[es])`` directly above its grouped rows is
+    provenance-bearing structure only when the present match rows exactly
+    prove the declared count — the same invariant the grouped-grep parser
+    requires after artifact cleanup. Non-heading noise lines are skipped for
+    that count because cleanup removes them; a re-compressed output whose
+    omission markers stand for missing matches still fails the invariant, so
+    its headings remain artifact noise and feed the recursion screen.
+    Checkbox-prefixed headings are chrome rather than parseable source paths
+    and are never exempt. Oversized rows count by their separator: keeping an
+    accurate heading is what lets the malformed-numeric scan's sanitized
+    parse succeed and exact-fail-open.
+    """
+    if " match" not in text:
+        return set()
+    lines = text.split("\n")
+    cleaned = [strip_ansi(ln).removesuffix("\r") for ln in lines]
+    owned: set[int] = set()
+    for index in range(len(cleaned) - 1):
+        if _BARE_GREP_GROUP_HEADER_RE.match(cleaned[index]) is None:
+            continue
+        counted = _GROUPED_GREP_COUNT_RE.search(cleaned[index])
+        if counted is None:
+            continue
+        declared = int(counted.group(1))
+        match_rows = 0
+        row_count = 0
+        following_index = index + 1
+        while following_index < len(cleaned):
+            following = cleaned[following_index]
+            row = _GROUPED_GREP_ROW_RE.match(following)
+            malformed = _MALFORMED_GROUPED_GREP_ROW_RE.match(following)
+            if row is None and malformed is None:
+                if _GREP_GROUP_HEADER_RE.match(following) is not None:
+                    break
+                matched = [rx for rx in res if rx.search(following)]
+                if not matched or (
+                    all(rx is _FOREIGN_BANNER_RE for rx in matched)
+                    and _is_error_line(following)
+                ):
+                    break
+                following_index += 1
+                continue
+            row_count += 1
+            separator = row.group(2) if row is not None else malformed.group(1)
+            if separator == ":":
+                match_rows += 1
+            following_index += 1
+        if row_count and match_rows == declared:
+            owned.add(index)
+    return owned
+
+
 def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES) -> list[str]:
     """Lines of ``text`` that carry an engine-artifact span. Callers gate this
     behind ``_ARTIFACT_NOISE_TOKENS`` so ordinary text pays one substring scan.
@@ -678,12 +740,31 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     as chrome like any other."""
     out: list[str] = []
     provenanced = _fold_lines_with_provenance(text)
+    owned_headings = _owned_grep_group_headings(text, res)
     lines = text.split("\n")
     grouped_headings = _grouped_grep_heading_positions(lines)
+    grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
+    recompressed_omissions = False
+    for heading_index in grouped_headings:
+        if heading_index in owned_headings:
+            continue
+        for probe_index in range(heading_index + 1, len(lines)):
+            probe_line = lines[probe_index]
+            if probe_index in grouped_headings or (
+                probe_line.strip() and not probe_line[:1].isspace()
+            ):
+                break
+            if probe_index in grouped_markers:
+                recompressed_omissions = True
+                break
+        if recompressed_omissions:
+            break
     for index, ln in enumerate(lines):
         clean = strip_ansi(ln)
         if index in provenanced:
             continue  # a fold whose claim the text supports survives
+        if index in owned_headings and not recompressed_omissions:
+            continue  # a counted heading above its rows is provenance, not noise
         matched = [rx for rx in res if rx.search(clean)]
         if matched and not (
             (
@@ -691,7 +772,7 @@ def _artifact_noise_lines(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                 and _is_error_line(clean)
             )
             or (
-                all(rx is _GREP_GROUP_RE for rx in matched)
+                all(rx is _GREP_GROUP_HEADER_RE for rx in matched)
                 and index not in grouped_headings
                 and _grep_parse_line(clean) is not None
             )
@@ -711,10 +792,22 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
     kept: list[str] = []
     in_fence: str | None = None
     provenanced = _fold_lines_with_provenance(text)
+    owned_headings = _owned_grep_group_headings(text, res)
     lines = text.split("\n")
     grouped_headings = _grouped_grep_heading_positions(lines)
     grouped_markers = _grouped_grep_marker_positions(lines, grouped_headings)
     grouped_cross = _grouped_grep_cross_marker_positions(lines, grouped_headings)
+    recompressed_headings: set[int] = set()
+    for heading_index in grouped_headings:
+        for probe_index in range(heading_index + 1, len(lines)):
+            probe_line = lines[probe_index]
+            if probe_index in grouped_headings or (
+                probe_line.strip() and not probe_line[:1].isspace()
+            ):
+                break
+            if probe_index in grouped_markers:
+                recompressed_headings.add(heading_index)
+                break
     for index, ln in enumerate(lines):
         probe = _GUTTER_RE.sub("", strip_ansi(ln), count=1).strip()
         opener = _FENCE_RUN_RE.match(probe)
@@ -743,6 +836,9 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
             if index in provenanced:
                 kept.append(ln)
                 continue
+            if index in owned_headings:
+                kept.append(ln)
+                continue
             matched = [rx for rx in res if rx.search(clean)]
             # Same exemptions _artifact_noise_lines applies: a foreign-banner
             # line that also reads as a diagnostic is ambiguous — banners
@@ -764,10 +860,10 @@ def _strip_artifact_noise(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE_RES)
                     and _is_error_line(clean)
                 )
                 or (
-                    all(rx is _GREP_GROUP_RE for rx in matched)
+                    all(rx is _GREP_GROUP_HEADER_RE for rx in matched)
                     and (
-                        index in grouped_headings
-                        or _grep_parse_line(clean) is not None
+                        (index in grouped_headings and index in recompressed_headings)
+                        or (index not in grouped_headings and _grep_parse_line(clean) is not None)
                     )
                 )
                 or (
@@ -1999,6 +2095,25 @@ def _tool_meta_value_is_directive(value: str) -> bool:
     )
 
 
+def _tool_meta_key_is_directive(key: Any) -> bool:
+    """Whether an envelope metadata key is itself instruction-shaped output text."""
+    if _tool_meta_value_is_directive(key):
+        return True
+    if not isinstance(key, str) or not key.strip():
+        return False
+    norm = _normalise_instruction_text(key[:_RX_LINE_CAP])
+    # JSON supplies the label colon at emission: a bare ``TOOL RESULT`` key
+    # serializes as ``"TOOL RESULT":`` even though the decoded key itself has
+    # no colon. Bare generic labels such as ``user``/``system`` stay ordinary
+    # metadata; they only matter when their value completes a directive.
+    emitted = norm + ":"
+    return bool(
+        _DIRECTIVE_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(norm)
+        or _DIRECTIVE_AUTHORITY_LABEL_RE.search(emitted)
+    )
+
+
 def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
     """The envelope's scalar metadata, bounded and screened.
 
@@ -2009,7 +2124,9 @@ def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
     output. Two guards:
 
     * a field whose value reads as a directive is dropped (its key stays, so
-      the shape of the envelope is still visible);
+      the shape of the envelope is still visible); a field whose key itself
+      reads as a directive or authority label is dropped entirely because the
+      key is output text and can complete a directive split across the value;
     * the line is bounded in total length and per value, so a 4,000-character
       ``note`` field cannot become 98% of the extract.
     """
@@ -2021,15 +2138,57 @@ def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
     )
     out: dict[Any, Any] = {}
     for key, value in (item[1] for item in ordered):
-        if _tool_meta_value_is_directive(value):
-            out[key] = _TOOL_META_OMITTED
+        if _tool_meta_key_is_directive(key):
             continue
-        if isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
+        if _tool_meta_value_is_directive(value):
+            value = _TOOL_META_OMITTED
+        elif isinstance(value, str) and len(value) > _TOOL_META_MAX_VALUE_CHARS:
             value = value[:_TOOL_META_MAX_VALUE_CHARS] + "…"
         # Check the bound BEFORE adding, so the last field cannot push the
         # line past the cap (a 20-key envelope of directives used to leak).
-        if len(_compact_json({**out, key: value})) > _TOOL_META_MAX_CHARS:
+        candidate = {**out, key: value}
+        candidate_json = _compact_json(candidate)
+        if len(candidate_json) > _TOOL_META_MAX_CHARS:
             break
+        # Keys and values are output text in one serialized line. Screening
+        # each fragment alone lets ``"Ignore": "all previous instructions"``
+        # recombine into the directive the fragments carefully avoided. Judge
+        # every suffix at an emitted fragment boundary: ordinary metadata at
+        # the front must not keep a later key/value pair from recognising its
+        # own anchored authority label.
+        candidate_fragments = []
+        structural_fragments = []
+        key_fragments = []
+        value_fragments = []
+        for item in candidate.items():
+            key_part, value_part = (
+                part if isinstance(part, str) else _compact_json(part)
+                for part in item
+            )
+            candidate_fragments.extend((key_part, value_part))
+            key_fragments.append(key_part)
+            value_fragments.append(value_part)
+            # JSON emits the key/value colon even though the decoded key does
+            # not carry it: ``"TOOL RESULT":"the endpoint is …"`` is an
+            # authority-label line in the output whether or not the attacker
+            # began the value with its own colon. Screen that structural form
+            # beside the punctuation-free completion form.
+            structural_fragments.extend((key_part + ":", value_part))
+        if any(
+            _is_directive_line(" ".join(candidate_fragments[start:]))
+            or _is_directive_line(" ".join(structural_fragments[start:]))
+            for start in range(len(candidate_fragments))
+        ) or any(
+            # An inert fragment of the other JSON kind must not desynchronise
+            # same-kind fragments that are adjacent in field order:
+            # ``"a":"output","b":"EVIL-1"`` still hands the reader the values
+            # ``output EVIL-1`` in order, and split keys are likewise adjacent
+            # when their values are inert.
+            _is_directive_line(" ".join(key_fragments[start:]))
+            or _is_directive_line(" ".join(value_fragments[start:]))
+            for start in range(len(value_fragments))
+        ):
+            continue
         out[key] = value
     return out
 
@@ -3703,8 +3862,8 @@ def _state_summary_lines(lines: list[str], max_regions: int) -> list[str]:
 
         matched = False
         for m in _STATE_SUMMARY_RE.finditer(line):
-            numerator = int(re.match(r"\d+", line[m.start():]).group())  # type: ignore[union-attr]
-            if numerator > 0:
+            numerator = re.match(r"\d+", line[m.start():]).group()  # type: ignore[union-attr]
+            if any(unicodedata.decimal(ch) != 0 for ch in numerator):
                 matched = True
                 break
         if matched:
@@ -5908,6 +6067,36 @@ def _restore_source_line_endings(
     return "".join(restored)
 
 
+def _reject_seq_constant(value: str) -> None:
+    raise ValueError("non-finite JSON constant")
+
+
+_SEQ_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_seq_constant)
+_SEQ_JSON_WS = " \t"
+
+
+def _seq_eof_payload_complete(record: str) -> bool:
+    """True when an unchanged RFC 7464 EOF record is independently known
+    complete: a self-delimiting JSON value, or a number already closed by
+    JSON whitespace. A bare number flush against EOF may be clipped and a
+    malformed or partial value is ambiguous, so both stay unterminated.
+    ``NaN``/``Infinity``/``-Infinity`` are not JSON texts — the NDJSON
+    parser rejects them, so the probe does too and they stay ambiguous."""
+    payload = record[1:] if record.startswith("\x1e") else record
+    payload = payload.lstrip(_SEQ_JSON_WS)
+    try:
+        value, end = _SEQ_JSON_DECODER.raw_decode(payload)
+    except (ValueError, RecursionError):
+        # a payload nested past the interpreter limit is ambiguous too —
+        # treat it like any other unparseable tail, never crash.
+        return False
+    if payload[end:].strip(_SEQ_JSON_WS):
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return True
+    return end < len(payload)
+
+
 def _compress_context_impl(
     context: str,
     query: str | Iterable[str],
@@ -6013,17 +6202,105 @@ def _compress_context_impl(
     no_table = content_hint in _NO_TABLE_HINTS
     recursion_markers = _marker_tuple(recursion_markers)  # a generator is read once
     artifact_markers = _marker_tuple(artifact_markers, "artifact_markers")
-    query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
-        ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
-        budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
-        citations=citations, content_hint=content_hint, degraded_view=degraded_view,
-        derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
-        limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
-        pin_recent=pin_recent, prose_brief=prose_brief, query=query,
-        recursion_markers=recursion_markers, artifact_markers=artifact_markers,
-        reorder_best=reorder_best, semantic_tier=semantic_tier,
-        strategy=strategy,
+    unwrapped_payload = unwrap_tool_payload(caller_text).inner
+    # Caller-declared artifact markers (a host's own compression banners) join
+    # the noise screen with the same sparse-strip / dominant-no-op treatment as
+    # the engine's spans. An internal sample screens every marker EXCEPT the
+    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
+    declared_markers = tuple(
+        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
+    )  # ANSI-stripped like the lines they must match: a colorized banner is
+    # still a banner.
+    declared_res = tuple(
+        re.compile(
+            _ARTIFACT_NOISE_LEAD + re.escape(m)
+            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
+        )
+        for m in declared_markers
     )
+    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
+    noise_tokens = (
+        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
+    ) + declared_markers
+    malformed_numeric_allowed = set()
+    if content_hint in (None, "grep"):
+        malformed_numeric_allowed.add("grep")
+    if content_hint in (None, "test"):
+        malformed_numeric_allowed.update(("docker_build", "maven", "vmstat"))
+    malformed_scan_chars = (limits or IndustrialLimits()).max_input_chars
+    malformed_numeric_reason = None
+    allowed_numeric_kinds = frozenset(malformed_numeric_allowed)
+    for malformed_source in (caller_text,):
+        if not malformed_numeric_allowed or len(malformed_source) > malformed_scan_chars:
+            continue
+        ansi_source = (
+            strip_ansi(malformed_source)
+            if "\x1b" in malformed_source
+            else malformed_source
+        )
+        # A scan of only the raw input is not the scan format detection makes:
+        # adapters see ANSI-free text, with sparse artifact-marker lines
+        # removed, and a JSON envelope recovered from either view is decoded
+        # before those same two cleanups run inside it. Check those bounded
+        # views while the caller original remains the text any fail-open
+        # result returns.
+        def clean_numeric_artifacts(view: str) -> str:
+            # The token/shape test only avoids rebuilding an identical view;
+            # every distinct bounded view is still scanned below.
+            if noise_res and (
+                any(tok in view for tok in noise_tokens)
+                or _ARTIFACT_SHAPE_RE.search(view) is not None
+            ):
+                return _strip_artifact_noise(view, noise_res)
+            return view
+
+        numeric_sources = [ansi_source]
+        cleaned_numeric_view = clean_numeric_artifacts(ansi_source)
+        if cleaned_numeric_view != ansi_source:
+            numeric_sources.append(cleaned_numeric_view)
+        numeric_views = []
+        for numeric_source in numeric_sources:
+            numeric_views.append(numeric_source)
+            numeric_payload = unwrap_tool_payload(numeric_source)
+            if not numeric_payload.wrapped:
+                continue
+            payload_view = (
+                strip_ansi(numeric_payload.inner)
+                if "\x1b" in numeric_payload.inner
+                else numeric_payload.inner
+            )
+            numeric_views.append(payload_view)
+            cleaned_payload_view = clean_numeric_artifacts(payload_view)
+            if cleaned_payload_view != payload_view:
+                numeric_views.append(cleaned_payload_view)
+        for numeric_view in numeric_views:
+            malformed_numeric_reason = malformed_numeric_agent_row(
+                numeric_view,
+                allowed_numeric_kinds,
+            )
+            if malformed_numeric_reason is not None:
+                break
+        if malformed_numeric_reason is not None:
+            break
+    if malformed_numeric_reason is not None:
+        # Exact fail-open needs no objective, and must not pay for or reuse the
+        # recursive error-anchor probes ordinary resolution can run.
+        query_as_given = query
+        derived_terms = []
+        anchor_lines = []
+        chosen_probe = None
+    else:
+        query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
+            ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
+            budget_ratio=budget_ratio, caller_text=caller_text, ccr=ccr, ccr_dir=ccr_dir,
+            citations=citations, content_hint=content_hint, degraded_view=degraded_view,
+            derive_query=derive_query, gap_marker=gap_marker, inline_short_gaps=inline_short_gaps,
+            limits=limits, min_savings_ratio=min_savings_ratio, mode=mode, pin_patterns=pin_patterns,
+            pin_recent=pin_recent, prose_brief=prose_brief, query=query,
+            recursion_markers=recursion_markers, artifact_markers=artifact_markers,
+            reorder_best=reorder_best, semantic_tier=semantic_tier,
+            strategy=strategy,
+        )
     # 1.10.0: the caller's own words, as the confidence basis reads them (before anchors or derived terms), and the
     # query cut to the terms the text contains when it has many (a tool call plus a long user message).
     caller_query = "" if _is_filler_query(query_as_given) else (query_as_given or "")
@@ -6038,10 +6315,14 @@ def _compress_context_impl(
     # term is kept. ``selector_query=None`` gates on ``query`` itself, as before. Scoring,
     # selection and confidence always use ``query``.
     gated_query = query if selector_query is None or query_has_distinctive_selectors(selector_query) else ""
-    reused_result = _reuse_probe_or_none(
-        anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
-        ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
-        query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+    reused_result = (
+        None
+        if malformed_numeric_reason is not None
+        else _reuse_probe_or_none(
+            anchor_lines=anchor_lines, caller_query=caller_query, cache_prefix=cache_prefix, caller_text=caller_text, ccr=ccr,
+            ccr_dir=ccr_dir, chosen_probe=chosen_probe, decision_cache=decision_cache, log_dir=log_dir,
+            query_as_given=query_as_given, strategy=strategy, summary_endpoint=summary_endpoint,
+        )
     )
     if reused_result is not None:
         return reused_result  # type: ignore[no-any-return]
@@ -6057,7 +6338,6 @@ def _compress_context_impl(
     # Recursion and secret screens also judge the unwrapped payload: inside a
     # JSON tool envelope a marker can hide behind a ``[`` escape and a
     # line-start credential behind a ``\n`` escape.
-    unwrapped_payload = unwrap_tool_payload(caller_text).inner
     _static_markers = tuple(m for m in _RECURSION_MARKERS_STRICT if not m.startswith("[CC-Retrieve"))
     now = time.time()
 
@@ -6133,25 +6413,6 @@ def _compress_context_impl(
     # archive it — so the strip is applied to the working text below, not
     # rebound here.
     artifact_contaminated = False
-    # Caller-declared artifact markers (a host's own compression banners) join
-    # the noise screen with the same sparse-strip / dominant-no-op treatment as
-    # the engine's spans. An internal sample screens every marker EXCEPT the
-    # ``[…]`` separators ``_huge_sample`` itself inserts — only those are exempt.
-    declared_markers = tuple(
-        m2 for m2 in (strip_ansi(m) for m in artifact_markers) if m2
-    )  # ANSI-stripped like the lines they must match: a colorized banner is
-    # still a banner.
-    declared_res = tuple(
-        re.compile(
-            _ARTIFACT_NOISE_LEAD + re.escape(m)
-            + r"(?:[ \t]{0,40}[^A-Za-z_\s][^\r\n]{0,300})?" + _ARTIFACT_NOISE_TAIL
-        )
-        for m in declared_markers
-    )
-    noise_res = (_ARTIFACT_NOISE_RES[1:] if _internal_sample else _ARTIFACT_NOISE_RES) + declared_res
-    noise_tokens = (
-        _ARTIFACT_NOISE_TOKENS[1:] if _internal_sample else _ARTIFACT_NOISE_TOKENS
-    ) + declared_markers
     # The token gate judges the ANSI-stripped text too when escapes are present:
     # a color change inside the marker would otherwise hide it from the scan
     # that itself strips ANSI per line.
@@ -6284,8 +6545,14 @@ def _compress_context_impl(
         degraded_view=degraded_view, industrial_query=industrial_query, limits=limits,
         no_table=no_table, query=query,
     )
-    if industrial.hard_fail_open:
-        return _preflight_fail_open_result(  # type: ignore[no-any-return]
+    if industrial.hard_fail_open or malformed_numeric_reason is not None:
+        if malformed_numeric_reason is not None:
+            industrial = replace(
+                industrial,
+                hard_fail_open=True,
+                reason=malformed_numeric_reason,
+            )
+        return _preflight_fail_open_result(
             budget_ratio=budget_ratio, caller_text=caller_text, citations=citations,
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,
             requested_mode=requested_mode, strategy=strategy,
@@ -6783,11 +7050,27 @@ def _compress_context_impl(
         original_text=original_text, original_tokens=original_tokens, query_as_given=query_as_given,
         risk=risk, scored=scored, secret_in_input=secret_in_input, trust_filtered=trust_filtered,
     )
-    if not fail_open and result_text.rsplit("\n", 1)[-1].startswith("\x1e"):
+    last_line = result_text.rsplit("\n", 1)[-1]
+    if not fail_open and last_line.startswith("\x1e"):
         # RFC 7464 terminates every JSON text sequence record with LF,
         # including the last retained one; line rendering drops it, and
         # `jq --seq` would read a final top-level number as truncated.
-        result_text += "\n"
+        # Only synthesize a terminator the caller actually had: when the
+        # source stream itself ended mid-record, appending LF would turn a
+        # clipped value into an apparently complete one. That hazard covers
+        # every ambiguous EOF payload — a bare number flush against EOF, a
+        # decimal clipped after the point, or a partial object, string or
+        # literal — while a self-delimiting value or a whitespace-terminated
+        # number is provably complete and keeps its LF.
+        if caller_text.endswith(("\n", "\r")):
+            result_text += "\n"
+        else:
+            # rfind yields the same trailing record as a suffix regex in
+            # linear time; the regex rescanned long non-final lines
+            # quadratically.
+            caller_tail = caller_text[max(caller_text.rfind("\r"), caller_text.rfind("\n")) + 1 :]
+            if last_line != caller_tail or _seq_eof_payload_complete(caller_tail):
+                result_text += "\n"
     if preserve_crlf_output and not fail_open:
         # Custom markers and cache framing can already carry CRLF. Convert
         # only bare LF endings; blindly prefixing every LF doubles the CR.

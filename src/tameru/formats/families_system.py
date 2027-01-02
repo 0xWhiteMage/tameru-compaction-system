@@ -653,6 +653,8 @@ def _classify_vmstat(lines: list[str]) -> tuple[list[bool], list[int], list[int]
         if i not in row_set:
             keep[i] = True
 
+    if any(len(part) > 18 for i in row_indices for part in lines[i].split()):
+        return [True] * n, [0] * n, [0] * n
     parsed_rows = [[int(part) for part in lines[i].split()] for i in row_indices]
     min_columns = min(len(row) for row in parsed_rows)
     medians = [
