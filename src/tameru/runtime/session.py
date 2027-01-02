@@ -100,6 +100,7 @@ from ..verification.gates import (
     V5Budget,
     V5Response,
 )
+from .fitter import FitPolicy, FitSession, Part as FitPart, ToolResult
 
 
 class _FunctionalFailure(RuntimeError):
@@ -303,6 +304,12 @@ _TOKEN_SOURCES = frozenset({
 # unless a live current record still claims the same digest.
 _DEAD_STATUSES = frozenset({"invalidated", "retracted", "superseded"})
 
+# The budget is a hard limit, not a window to keep mostly empty: nothing is
+# cut until the view stops fitting, and a cut then frees some headroom so the
+# next turns reuse the same shortened prefix instead of rewriting it.
+_BUDGET_FIT_POLICY = FitPolicy(
+    activation=0.99, target=0.75, urgent=1.0, min_chars=400)
+
 
 def _payload_bytes(text: str) -> bytes:
     """UTF-8 bytes of payload text; ``surrogatepass`` encodes lone
@@ -358,6 +365,22 @@ def _import_diverges(
         or a_status != b_status
         or a.payload_digest != b.payload_digest
         or a.evidence != b.evidence)
+
+
+class _CheckedTokenizer:
+    """The session's validated counts as the fitter's ``TokenizerPort``."""
+
+    def __init__(self, count: Callable[[str], TokenCount]) -> None:
+        self._checked_count = count
+
+    def count(self, text: str) -> TokenCount:
+        return self._checked_count(text)
+
+
+def _history_key(message: Message) -> str:
+    """Identity of one history entry; an updated record gets a new key."""
+    record_id = message.parts[0].meta("tameru.record_id") or ""
+    return f"{record_id}:{sha256_text(message.text)}"
 
 
 class ContextSession:
@@ -440,6 +463,8 @@ class ContextSession:
         self._last_valid_policy_digest = policy.digest()
         self._last_valid_policy_epoch = policy.policy_epoch
         self._mutation_lock = threading.Lock()
+        self._budget_fit = FitSession(
+            _BUDGET_FIT_POLICY, tokenizer=_CheckedTokenizer(self._token_count))
         self._retention_epoch = 1  # store RetentionPolicy.policy_epoch default
 
         current = RuntimeTriple.current()
@@ -746,10 +771,15 @@ class ContextSession:
             pinned=tuple(pinned), active_snapshot=snapshot,
             sparse_notes=sparse)
 
-    def _envelope(self, extra: tuple[Message, ...] = ()) -> Envelope:
-        history = self._recent_messages[-_MAX_HISTORY_MESSAGES:]
+    def _envelope(
+        self,
+        extra: tuple[Message, ...] = (),
+        history: tuple[Message, ...] | None = None,
+    ) -> Envelope:
+        if history is None:
+            history = tuple(self._recent_messages[-_MAX_HISTORY_MESSAGES:])
         return Envelope(
-            messages=tuple(history) + extra,
+            messages=history + extra,
             provider=self._target.provider)
 
     def _render_current(
@@ -757,6 +787,7 @@ class ContextSession:
         extra: tuple[Message, ...] = (),
         *,
         consolidated_revision: int | None = None,
+        history: tuple[Message, ...] | None = None,
     ) -> Projection:
         boundary = (self._consolidated_revision
                     if consolidated_revision is None
@@ -775,7 +806,7 @@ class ContextSession:
         return render_projection(
             checkpoint,
             self._evidence_view(consolidated_revision=consolidated_revision),
-            self._envelope(extra),
+            self._envelope(extra, history),
             target, system_prompt=self._system_prompt,
             tool_schemas=self._tool_schemas)
 
@@ -1254,6 +1285,11 @@ class ContextSession:
         Functional failures degrade to the last verified projection after
         re-validation; security rejects never reach this path's fallback.
 
+        A view over ``policy.budget_tokens`` has its older assistant
+        messages shortened until the whole view fits, each naming the ref
+        that restores it. ``budget_exceeded`` is returned only when what
+        must stay whole does not fit.
+
         ``projection_fits`` is an optional wire-side budget predicate the
         caller supplies (the v4 worker passes its reply caps): it runs on
         the rendered projection after the token budget check but before
@@ -1359,6 +1395,11 @@ class ContextSession:
         prev_projection = self._last_valid_projection
         projection = self._render_current(extra)
         projection_count = self._projection_count(projection)
+        shortened = 0
+        if projection_count.value > self._policy.budget_tokens:
+            fitted = self._fit_to_budget(auth, projection, extra, query)
+            if fitted is not None:
+                projection, projection_count, shortened = fitted
         total_tokens = projection_count.value
         if total_tokens > self._policy.budget_tokens:
             receipt = self._mint_receipt(
@@ -1459,6 +1500,7 @@ class ContextSession:
             reason_codes=(
                 ("planner-act",) if acted else ("keep-now",))
             + (change.reason,)
+            + ((f"budget_fit:{shortened}",) if shortened else ())
             + ((f"omitted:{len(projection.omitted)}",)
                if projection.omitted else ()),
             selected=(original_ref,) if original_ref is not None else ())
@@ -1469,6 +1511,92 @@ class ContextSession:
             committed=False, acted=acted, revision=self._state.revision,
             receipt=receipt, projection=projection, unsealed=self._unsealed,
             blob_ref=original_ref, planner=decision)
+
+    def _fit_to_budget(
+        self,
+        auth: AuthContext,
+        projection: Projection,
+        extra: tuple[Message, ...],
+        query: str,
+    ) -> tuple[Projection, TokenCount, int] | None:
+        """Shorten recoverable history until the whole view fits the budget.
+
+        Returns ``(projection, count, shortened_messages)``, or ``None`` when
+        the protected remainder cannot fit. Each entry steps through the
+        fitter's extract, brief and pointer forms, oldest first; the latest
+        assistant turn and anything after it is touched only if that was not
+        enough. Session history and state keep the originals.
+        """
+        budget = self._policy.budget_tokens
+        if budget <= 0 or not auth.permits("restore"):
+            return None  # the caller could not read back what was cut
+        dead = self._effective_dead_payload_refs(auth)
+        if isinstance(dead, Rejected):
+            return None
+        refs = {digest: ref_id for ref_id, digest in self._recall_refs.items()
+                if ref_id not in dead}
+        window = next(section for section in projection.layout_map
+                      if section.name == "history_window")
+
+        parts: list[FitPart] = []
+        fixed = turns_after = 0
+        for index in range(len(projection.messages) - 1, -1, -1):
+            message = projection.messages[index]
+            in_history = window.start_message <= index < window.end_message
+            ref_id = (self._fit_ref(auth, message, refs)
+                      if in_history else None)
+            if ref_id is None:
+                tokens = self._token_count(message.text).value
+                fixed += tokens
+                parts.append(tokens)
+            else:
+                parts.append(ToolResult(
+                    key=_history_key(message), text=message.text, ref=ref_id,
+                    label=f"earlier {message.role} message", query=query,
+                    age=turns_after))
+            if in_history and message.role == "assistant":
+                turns_after += 1
+        parts.reverse()
+        if fixed >= budget:
+            return None
+
+        for min_age in (0, 1):
+            self._budget_fit.fit(
+                [part if isinstance(part, int)
+                 else replace(part, age=max(part.age, min_age))
+                 for part in parts],
+                budget)
+            shown = self._budget_fit.shown
+            history = tuple(
+                replace(message, parts=(replace(
+                    message.parts[0], text=shown[key].text),))
+                if (key := _history_key(message)) in shown else message
+                for message in self._recent_messages[-_MAX_HISTORY_MESSAGES:])
+            fitted = self._render_current(extra, history=history)
+            count = self._projection_count(fitted)
+            if count.value <= budget:
+                return fitted, count, len(shown)
+        return None
+
+    def _fit_ref(
+        self, auth: AuthContext, message: Message, refs: dict[str, str]
+    ) -> str | None:
+        """The stored original behind a history entry that may be shortened.
+
+        ``None`` keeps the entry whole: it is an instruction, too short to
+        gain from a cut, or its original cannot be read back right now.
+        Only assistant text qualifies: higher authorities are instructions,
+        and tool or quarantined text has no rendered form to shorten."""
+        part = message.parts[0]
+        if (len(message.parts) != 1 or part.kind != "text"
+                or part.authority != "assistant"
+                or len(message.text) < _BUDGET_FIT_POLICY.min_chars):
+            return None
+        ref_id = refs.get(sha256_text(message.text))
+        if ref_id is None:
+            return None
+        probe = self._store_call("read_range", auth, ref_id, 0, 1)
+        return None if isinstance(probe, Rejected) else ref_id
 
     def _prepare_candidate(
         self, cost_profile: CostProfile

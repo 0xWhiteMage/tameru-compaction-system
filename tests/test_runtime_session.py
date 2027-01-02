@@ -1369,6 +1369,87 @@ def test_lossy_original_screens_credentials() -> None:
     assert b"[tameru:redacted]" in res[0]
 
 
+def _long_log(n: int) -> str:
+    rows = [f"10:{i // 60:02d}:{i % 60:02d} INFO worker-{n} handled request "
+            f"{i * 7919 % 10007} in {i % 90} ms" for i in range(200)]
+    return "\n".join([*rows, f"ERROR disk full on /var/data{n}"])
+
+
+def _over_budget_session(**kw: object) -> ContextSession:
+    s = _session(policy=_policy(budget_tokens=6000), **kw)  # type: ignore[arg-type]
+    s.ingest(_ev("goal", "Find the failing job. Never delete /var/data."),
+             _meta())
+    for n in range(6):
+        s.ingest(_ev(f"log{n}", _long_log(n), role="assistant"),
+                 _meta(AuthEnum.ASSISTANT))
+    return s
+
+
+def test_step_over_budget_shortens_recoverable_history() -> None:
+    s = _over_budget_session()
+    full = s._projection_count(s._render_current()).value
+    assert full > 6000
+
+    d = s.step(query="disk full")
+
+    assert d.reject_reason is None and d.projection is not None
+    assert s._projection_count(d.projection).value <= 6000
+    assert d.receipt.tokens_after.value <= 6000
+    assert "budget_fit:5" in d.receipt.reason_codes
+    texts = [m.text for m in d.projection.messages]
+    assert "Find the failing job. Never delete /var/data." in texts
+    assert _long_log(5) in texts  # the latest turn is whole
+    for n in range(5):
+        cut = next(t for t in texts if f"ERROR disk full on /var/data{n}" in t)
+        ref = cut.split("ref_id=")[1].split("]")[0]
+        restored = s.restore(ref)
+        assert isinstance(restored, tuple)
+        assert restored[0].decode() == _long_log(n)
+    # the cut is a view: session history keeps every original
+    assert s._projection_count(s._render_current()).value == full
+
+
+def test_step_budget_cut_is_stable_and_deterministic() -> None:
+    a, b = _over_budget_session(), _over_budget_session()
+    first, second = a.step(query="disk full"), a.step(query="disk full")
+    other = b.step(query="disk full")
+    assert first.projection is not None and second.projection is not None
+    assert other.projection is not None
+
+    def history(d: SessionDecision) -> list[str]:
+        assert d.projection is not None
+        return [m.text for m in d.projection.messages if "tameru:" in m.text]
+
+    assert history(first) == history(second) == history(other)
+
+
+def test_step_budget_cut_shortens_latest_turn_only_when_needed() -> None:
+    s = _session(policy=_policy(budget_tokens=1000))
+    s.ingest(_ev("only", _long_log(0), role="assistant"),
+             _meta(AuthEnum.ASSISTANT))
+    d = s.step()
+    assert d.projection is not None
+    assert s._projection_count(d.projection).value <= 1000
+    assert "ERROR disk full on /var/data0" in d.projection.messages[0].text
+
+
+def test_step_over_budget_never_shortens_user_instructions() -> None:
+    s = _session(policy=_policy(budget_tokens=6000))
+    s.ingest(_ev("big", "\n".join(_long_log(n) for n in range(4))), _meta())
+    s.ingest(_ev("log", _long_log(5), role="assistant"),
+             _meta(AuthEnum.ASSISTANT))
+    d = s.step()
+    assert d.projection is None
+    assert d.reject_reason == "budget_exceeded"
+
+
+def test_step_over_budget_refuses_when_originals_cannot_be_restored() -> None:
+    s = _over_budget_session()
+    d = s.step(auth_context=_auth(rights=("read",)))
+    assert d.projection is None
+    assert d.reject_reason == "budget_exceeded"
+
+
 def test_step_over_budget_refuses_projection() -> None:
     """The documented budget binds the normal step path too — an over-
     budget projection is refused, not silently served."""
