@@ -23,7 +23,13 @@ Covers:
 from __future__ import annotations
 
 from fractions import Fraction
+import ast
 import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
 
 import pytest
 
@@ -62,6 +68,12 @@ from tameru.projection.render import (
     render,
 )
 from tameru.transcript.envelope import Envelope, Message, Part
+
+BENCH_DIR = pathlib.Path(__file__).resolve().parent.parent / "benchmarks" / "kv_accounting"
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+import run_kv08_09  # noqa: E402
 
 GIB = 1 << 30
 ORIGINAL_LEN = 65536
@@ -215,6 +227,11 @@ def test_kv08_deepseek_mla_and_unknown_forbidden() -> None:
         kv_payload_bytes(16384, mla)
     with pytest.raises(LatentGeometryForbidden):
         kv_payload_bytes(16384, unk)
+    # Direct public helper calls must enforce the same forbidden-class guard.
+    with pytest.raises(LatentGeometryForbidden):
+        full_attention_bytes_per_position(mla)
+    with pytest.raises(LatentGeometryForbidden):
+        full_attention_bytes_per_position(unk)
 
 
 @pytest.mark.parametrize(
@@ -260,6 +277,16 @@ def test_kv08_sliding_window_requires_positive_window_and_caps() -> None:
     swa = ArchitectureProfile(**{**zero_win.__dict__, "sliding_window_tokens": 4096})
     assert kv_payload_bytes(4096, swa) == kv_payload_bytes(65536, swa)
 
+    zero_layers = ArchitectureProfile(
+        **{**swa.__dict__, "layers_full_attention": 0}
+    )
+    with pytest.raises(ValueError, match="layers_full_attention must be positive"):
+        kv_payload_bytes(1024, zero_layers)
+    for field in ("kv_heads", "head_dim", "bits_key", "bits_value"):
+        bad = ArchitectureProfile(**{**swa.__dict__, field: 0})
+        with pytest.raises(ValueError, match=f"{field} must be positive"):
+            kv_payload_bytes(1024, bad)
+
 
 def test_kv08_positions_rejects_bool_and_float() -> None:
     profile = _qwen3_8b(16)
@@ -289,6 +316,34 @@ def test_kv08_pure_recurrent_and_asymmetric_kv_bits() -> None:
 
     asym = ArchitectureProfile(**{**_qwen3_8b(16).__dict__, "bits_key": 8, "bits_value": 4})
     assert full_attention_bytes_per_position(asym) == 8 * (128 * 12 // 8)
+
+
+def test_kv08_pure_hybrid_recurrent_requires_positive_recurrent_state() -> None:
+    zero_rec = ArchitectureProfile(
+        model_ref="pure-rec-zero",
+        backend_ref="test",
+        template_ref="t",
+        attention_class="hybrid_recurrent",
+        layers_total=32,
+        layers_full_attention=0,
+        sliding_window_tokens=0,
+        kv_heads=0,
+        head_dim=0,
+        bits_key=0,
+        bits_value=0,
+        max_positions=131072,
+        cache_block_size=16,
+        recurrent_state_bytes=0,
+    )
+    with pytest.raises(ValueError, match="recurrent_state_bytes must be positive"):
+        kv_payload_bytes(65536, zero_rec)
+
+    # Defensive branch: even if a frozen profile is mutated past __post_init__,
+    # a negative hybrid full-attention layer count must not produce negative bytes.
+    tampered = _qwen35_27b(16)
+    object.__setattr__(tampered, "layers_full_attention", -1)
+    with pytest.raises(ValueError, match="layers_full_attention must be nonnegative"):
+        kv_payload_bytes(16384, tampered)
 
 
 # ------------------------------------------------------------------ KV09 tests
@@ -507,3 +562,55 @@ def test_adt03_transaction_cost_fail_closed_on_non_verified_states(
         rebuild_tokens=16384,
     )
     assert htxn.net_cost(profile, bad_state) == got
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [CLOUD_CACHED, LOCAL_SINGLE_STREAM, LOCAL_CONCURRENT, MEMORY_CONSTRAINED],
+    ids=lambda p: p.name,
+)
+def test_adt03_transaction_cost_partial_state_earns_reuse_credit(profile) -> None:
+    kwargs = dict(
+        profile=profile,
+        reused_tokens=32768,
+        reprocessed_tokens=0,
+        suffix_rebuilt_tokens=16384,
+    )
+    warm = transaction_cost(**kwargs, cache_state="warm")
+    partial = transaction_cost(**kwargs, cache_state="partial")
+    cold = transaction_cost(**kwargs, cache_state="cold")
+    assert partial == warm < cold
+
+
+def test_kv08_09_benchmark_report_matches_committed_evidence() -> None:
+    committed = json.loads(
+        (BENCH_DIR / "result.json").read_text(encoding="utf-8")
+    )
+    fresh = run_kv08_09.build_report()
+    script_sha = hashlib.sha256((BENCH_DIR / "run_kv08_09.py").read_bytes()).hexdigest()
+    assert fresh["script_sha256"] == script_sha
+    assert committed == fresh
+
+
+def test_kv08_09_benchmark_has_no_bare_asserts_and_passes_under_optimize() -> None:
+    source = (BENCH_DIR / "run_kv08_09.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert not [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+
+    root = BENCH_DIR.parent.parent
+    env = {**os.environ, "PYTHONPATH": str(root / "src")}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(BENCH_DIR / "run_kv08_09.py"),
+            "--check",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "matches deterministic generator output" in proc.stdout

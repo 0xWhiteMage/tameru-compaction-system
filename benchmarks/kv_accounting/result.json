@@ -1,5 +1,6 @@
 {
   "schema": "tameru.kv08-09-diagnostic-report/1",
+  "script_sha256": "afac5ee066aac5c6b6df696c811db996cbdf601aa195ac6c5fc95ece6a3eefad",
   "evidence_class": "offline_synthetic_exact_arithmetic",
   "gpu_used": false,
   "network_used": false,
@@ -12,8 +13,8 @@
     "KV13 (observed lifecycle-aware advisory scheduling)"
   ],
   "fixed_in_branch": [
-    "src/tameru/context_planner/v2/cost.py:113 \u2014 transaction_cost now uses allowlist ('warm', 'partial') instead of denylist ('unknown', 'cold'), preventing unrecognized cache states from silently receiving cached-read credit.",
-    "src/tameru/context_planner/v2/capability.py:72-129 \u2014 kv_payload_bytes/full_attention_bytes_per_position now reject bool/non-int positions and incomplete zero-filled geometry fields instead of silently returning 0 bytes."
+    "src/tameru/context_planner/v2/cost.py \u2014 transaction_cost uses the verified allowlist ('warm', 'partial') and documents that every other cache state is priced uncached.",
+    "src/tameru/context_planner/v2/capability.py \u2014 full_attention_bytes_per_position and kv_payload_bytes reject latent/unknown attention classes and incomplete/zero geometry; pure hybrid_recurrent requires positive recurrent_state_bytes."
   ],
   "gaps_flagged_not_fixed": [
     "src/tameru/runtime/session.py:1434 \u2014 passes only (self._tokenizer_ref == self._target.tokenizer_id) as identity_matches instead of full CacheIdentity comparison (model, backend, template, adapter, scope, modality, codec). Outside this branch's edit scope.",

@@ -15,6 +15,11 @@ backend qualification of KV08-09) remain UNMEASURED.
 Usage:
     PYTHONPATH=src python benchmarks/kv_accounting/run_kv08_09.py
     PYTHONPATH=src python benchmarks/kv_accounting/run_kv08_09.py --out result.json
+    PYTHONPATH=src python benchmarks/kv_accounting/run_kv08_09.py --check
+
+Without ``--out`` the deterministic JSON report goes to stdout and tracked
+``result.json`` is not overwritten. ``--check`` compares fresh output with
+the committed ``result.json`` without writing.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 from tameru.context_planner.v2.cache import (
@@ -66,6 +72,13 @@ BLOCK_SIZES = (16, 64)
 ORIGINAL_LEN = 65536
 EDIT_SKIP = 16384
 CANDIDATE_LEN = 49152
+REPORT_PATH = Path(__file__).resolve().parent / "result.json"
+
+
+def _require(condition: bool, message: str) -> None:
+    """Evidence check that stays active under python -O."""
+    if not condition:
+        raise RuntimeError(message)
 
 
 def _gib_str(byte_count: int) -> str:
@@ -91,7 +104,7 @@ def _oracle_full_attention_bytes(
     total_bits = positions * layers_full * kv_heads * (
         head_dim * bits_key + head_dim * bits_value
     )
-    assert total_bits % 8 == 0
+    _require(total_bits % 8 == 0, 'KV diagnostic check failed: total_bits % 8 == 0')
     return total_bits // 8
 
 
@@ -169,11 +182,11 @@ def run_kv08() -> dict[str, Any]:
                     bits,
                     bits,
                 )
-                assert got_bytes == oracle_bytes
+                _require(got_bytes == oracle_bytes, 'KV diagnostic check failed: got_bytes == oracle_bytes')
                 if prec_label == "FP8_ideal":
-                    assert got_bytes * 2 == bf16_bytes
+                    _require(got_bytes * 2 == bf16_bytes, 'KV diagnostic check failed: got_bytes * 2 == bf16_bytes')
                 elif prec_label == "INT4_ideal":
-                    assert got_bytes * 4 == bf16_bytes
+                    _require(got_bytes * 4 == bf16_bytes, 'KV diagnostic check failed: got_bytes * 4 == bf16_bytes')
                 rows.append({
                     "model": model_label,
                     "attention_class": profile.attention_class,
@@ -197,7 +210,7 @@ def run_kv08() -> dict[str, Any]:
     qwen3_32k = kv_payload_bytes(32768, _make_qwen3_8b(16))
     qwen35_32k = kv_payload_bytes(32768, _make_qwen35_27b(16))
     reduction_frac = Fraction(qwen3_32k - qwen35_32k, qwen3_32k)
-    assert reduction_frac == Fraction(5, 9)
+    _require(reduction_frac == Fraction(5, 9), 'KV diagnostic check failed: reduction_frac == Fraction(5, 9)')
 
     # Guardrail checks: latent_attention, unknown, and partial/missing metadata
     guardrails: list[dict[str, Any]] = []
@@ -333,7 +346,7 @@ def run_kv08() -> dict[str, Any]:
         recurrent_state_bytes=16 * 1024 * 1024,
     )
     pure_rec_bytes = kv_payload_bytes(65536, pure_recurrent)
-    assert pure_rec_bytes == 16 * 1024 * 1024
+    _require(pure_rec_bytes == 16 * 1024 * 1024, 'KV diagnostic check failed: pure_rec_bytes == 16 * 1024 * 1024')
 
     # Sliding window caps at window size
     swa_profile = ArchitectureProfile(
@@ -353,7 +366,7 @@ def run_kv08() -> dict[str, Any]:
     )
     swa_4k = kv_payload_bytes(4096, swa_profile)
     swa_64k = kv_payload_bytes(65536, swa_profile)
-    assert swa_4k == swa_64k
+    _require(swa_4k == swa_64k, 'KV diagnostic check failed: swa_4k == swa_64k')
 
     # Asymmetric K/V bit widths (K=FP8, V=INT4)
     asym_profile = ArchitectureProfile(
@@ -372,7 +385,7 @@ def run_kv08() -> dict[str, Any]:
         cache_block_size=16,
     )
     asym_16k = kv_payload_bytes(16384, asym_profile)
-    assert asym_16k == _oracle_full_attention_bytes(16384, 36, 8, 128, 8, 4)
+    _require(asym_16k == _oracle_full_attention_bytes(16384, 36, 8, 128, 8, 4), 'KV diagnostic check failed: asym_16k == _oracle_full_attention_bytes(16384, 36, 8, 128, 8, 4)')
 
     return {
         "rows": rows,
@@ -468,15 +481,15 @@ def run_kv09() -> dict[str, Any]:
     for block_size in BLOCK_SIZES:
         for pos in EDIT_POSITIONS:
             candidate_ids = old_ids[:pos] + [-1] + old_ids[pos + EDIT_SKIP + 1:]
-            assert len(candidate_ids) == CANDIDATE_LEN
+            _require(len(candidate_ids) == CANDIDATE_LEN, 'KV diagnostic check failed: len(candidate_ids) == CANDIDATE_LEN')
             change = projection_diff(
                 base_proj,
                 cand_proj,
                 tokenizer_ref="qwen3-tok-v1",
                 provider_tokens=(old_ids, candidate_ids),
             )
-            assert change.exact is True
-            assert change.index == pos
+            _require(change.exact is True, 'KV diagnostic check failed: change.exact is True')
+            _require(change.index == pos, 'KV diagnostic check failed: change.index == pos')
             reuse = reusable_prefix(
                 total_tokens=len(candidate_ids),
                 earliest_changed_token=change.index,
@@ -484,8 +497,8 @@ def run_kv09() -> dict[str, Any]:
                 identity_matches=True,
             )
             expected_eligible = (pos // block_size) * block_size
-            assert reuse.eligible_tokens == expected_eligible
-            assert reuse.unmatched_tokens == CANDIDATE_LEN - expected_eligible
+            _require(reuse.eligible_tokens == expected_eligible, 'KV diagnostic check failed: reuse.eligible_tokens == expected_eligible')
+            _require(reuse.unmatched_tokens == CANDIDATE_LEN - expected_eligible, 'KV diagnostic check failed: reuse.unmatched_tokens == CANDIDATE_LEN - expected_eligible')
             edit_rows.append({
                 "block_size": block_size,
                 "edit_start": pos,
@@ -513,7 +526,7 @@ def run_kv09() -> dict[str, Any]:
             cache_block_size=block_size,
             identity_matches=True,
         )
-        assert ru_app.eligible_tokens == ORIGINAL_LEN
+        _require(ru_app.eligible_tokens == ORIGINAL_LEN, 'KV diagnostic check failed: ru_app.eligible_tokens == ORIGINAL_LEN')
         append_tail_rows.append({
             "case": "append_4096",
             "block_size": block_size,
@@ -537,7 +550,7 @@ def run_kv09() -> dict[str, Any]:
             cache_block_size=block_size,
             identity_matches=True,
         )
-        assert ru_trunc.eligible_tokens == CANDIDATE_LEN
+        _require(ru_trunc.eligible_tokens == CANDIDATE_LEN, 'KV diagnostic check failed: ru_trunc.eligible_tokens == CANDIDATE_LEN')
         append_tail_rows.append({
             "case": "remove_tail_16384",
             "block_size": block_size,
@@ -598,13 +611,13 @@ def run_kv09() -> dict[str, Any]:
         == pb.messages[hw_b.start_message:hw_b.end_message]
         and hw_a.digest == hw_b.digest
     )
-    assert stable_identical is True
-    assert history_identical is True
-    assert sn_a.digest != sn_b.digest
-    assert ch_sparse_exact.index == len(sa)
-    assert ch_sparse_exact.exact is True
-    assert ch_sparse_cons.index == 0
-    assert ch_sparse_cons.exact is False
+    _require(stable_identical is True, 'KV diagnostic check failed: stable_identical is True')
+    _require(history_identical is True, 'KV diagnostic check failed: history_identical is True')
+    _require(sn_a.digest != sn_b.digest, 'KV diagnostic check failed: sn_a.digest != sn_b.digest')
+    _require(ch_sparse_exact.index == len(sa), 'KV diagnostic check failed: ch_sparse_exact.index == len(sa)')
+    _require(ch_sparse_exact.exact is True, 'KV diagnostic check failed: ch_sparse_exact.exact is True')
+    _require(ch_sparse_cons.index == 0, 'KV diagnostic check failed: ch_sparse_cons.index == 0')
+    _require(ch_sparse_cons.exact is False, 'KV diagnostic check failed: ch_sparse_cons.exact is False')
 
     sparse_append_check = {
         "stable_prefix_identical": stable_identical,
@@ -647,9 +660,9 @@ def run_kv09() -> dict[str, Any]:
             cache_block_size=16,
             identity_matches=matches,
         )
-        assert matches is False
-        assert ru.eligible_tokens == 0
-        assert ru.state == "cold"
+        _require(matches is False, 'KV diagnostic check failed: matches is False')
+        _require(ru.eligible_tokens == 0, 'KV diagnostic check failed: ru.eligible_tokens == 0')
+        _require(ru.state == "cold", 'KV diagnostic check failed: ru.state == "cold"')
         identity_rows.append({
             "changed_field": field,
             "identity_matches": matches,
@@ -718,7 +731,7 @@ def run_kv09() -> dict[str, Any]:
             cache_block_size=16,
             identity_matches=True,
         )
-        assert ch.index == 0 and ch.exact is True and ru.eligible_tokens == 0
+        _require(ch.index == 0 and ch.exact is True and ru.eligible_tokens == 0, 'KV diagnostic check failed: ch.index == 0 and ch.exact is True and ru.eligible_tokens == 0')
         prefix_input_rows.append({
             "changed_input": label,
             "diff_index": ch.index,
@@ -732,9 +745,9 @@ def run_kv09() -> dict[str, Any]:
     independent_sum = sum(ORIGINAL_LEN - p for p in edits)
     union_charge = joint_suffix_charge(edits, ORIGINAL_LEN)
     overcount_frac = Fraction(independent_sum - union_charge, union_charge)
-    assert independent_sum == 94208
-    assert union_charge == 61440
-    assert overcount_frac == Fraction(8, 15)
+    _require(independent_sum == 94208, 'KV diagnostic check failed: independent_sum == 94208')
+    _require(union_charge == 61440, 'KV diagnostic check failed: union_charge == 61440')
+    _require(overcount_frac == Fraction(8, 15), 'KV diagnostic check failed: overcount_frac == Fraction(8, 15)')
 
     overlap_check = {
         "original_tokens": ORIGINAL_LEN,
@@ -764,7 +777,7 @@ def run_kv09() -> dict[str, Any]:
         cache_block_size=16,
         identity_matches=True,
     )
-    assert ch_wrap_sys.index == 0 and ru_wrap_sys.eligible_tokens == 0
+    _require(ch_wrap_sys.index == 0 and ru_wrap_sys.eligible_tokens == 0, 'KV diagnostic check failed: ch_wrap_sys.index == 0 and ru_wrap_sys.eligible_tokens == 0')
 
     wrapped_stream = [999999] + old_ids[:-1]
     ch_wrap_tok = projection_diff(
@@ -779,7 +792,7 @@ def run_kv09() -> dict[str, Any]:
         cache_block_size=16,
         identity_matches=True,
     )
-    assert ch_wrap_tok.index == 0 and ru_wrap_tok.eligible_tokens == 0
+    _require(ch_wrap_tok.index == 0 and ru_wrap_tok.eligible_tokens == 0, 'KV diagnostic check failed: ch_wrap_tok.index == 0 and ru_wrap_tok.eligible_tokens == 0')
 
     volatile_wrapper_check = {
         "system_prompt_wrapper": {
@@ -798,7 +811,7 @@ def run_kv09() -> dict[str, Any]:
 
     # 6. Unknown cache state prices as uncached (conservative ADT03)
     unk = unknown_prefix(CANDIDATE_LEN)
-    assert unk.state == "unknown" and unk.eligible_tokens == 0 and unk.verified is False
+    _require(unk.state == "unknown" and unk.eligible_tokens == 0 and unk.verified is False, 'KV diagnostic check failed: unk.state == "unknown" and unk.eligible_tokens == 0 and unk.verified is False')
     cost_checks: list[dict[str, Any]] = []
     htxn = HostTransaction(
         action="compact",
@@ -836,10 +849,10 @@ def run_kv09() -> dict[str, Any]:
             suffix_rebuilt_tokens=16384,
             cache_state="stale",
         )
-        assert cold_cost == unk_cost == stale_cost > warm_cost
-        assert htxn.net_cost(prof, "warm") == warm_cost
-        assert htxn.net_cost(prof, "unknown") == unk_cost
-        assert htxn.net_cost(prof, "stale") == stale_cost
+        _require(cold_cost == unk_cost == stale_cost > warm_cost, 'KV diagnostic check failed: cold_cost == unk_cost == stale_cost > warm_cost')
+        _require(htxn.net_cost(prof, "warm") == warm_cost, 'KV diagnostic check failed: htxn.net_cost(prof, "warm") == warm_cost')
+        _require(htxn.net_cost(prof, "unknown") == unk_cost, 'KV diagnostic check failed: htxn.net_cost(prof, "unknown") == unk_cost')
+        _require(htxn.net_cost(prof, "stale") == stale_cost, 'KV diagnostic check failed: htxn.net_cost(prof, "stale") == stale_cost')
         cost_checks.append({
             "profile": prof.name,
             "warm_utok": warm_cost,
@@ -876,6 +889,7 @@ def run_kv09() -> dict[str, Any]:
 def build_report() -> dict[str, Any]:
     return {
         "schema": "tameru.kv08-09-diagnostic-report/1",
+        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "evidence_class": "offline_synthetic_exact_arithmetic",
         "gpu_used": False,
         "network_used": False,
@@ -888,8 +902,8 @@ def build_report() -> dict[str, Any]:
             "KV13 (observed lifecycle-aware advisory scheduling)",
         ],
         "fixed_in_branch": [
-            "src/tameru/context_planner/v2/cost.py:113 — transaction_cost now uses allowlist ('warm', 'partial') instead of denylist ('unknown', 'cold'), preventing unrecognized cache states from silently receiving cached-read credit.",
-            "src/tameru/context_planner/v2/capability.py:72-129 — kv_payload_bytes/full_attention_bytes_per_position now reject bool/non-int positions and incomplete zero-filled geometry fields instead of silently returning 0 bytes.",
+            "src/tameru/context_planner/v2/cost.py — transaction_cost uses the verified allowlist ('warm', 'partial') and documents that every other cache state is priced uncached.",
+            "src/tameru/context_planner/v2/capability.py — full_attention_bytes_per_position and kv_payload_bytes reject latent/unknown attention classes and incomplete/zero geometry; pure hybrid_recurrent requires positive recurrent_state_bytes.",
         ],
         "gaps_flagged_not_fixed": [
             "src/tameru/runtime/session.py:1434 — passes only (self._tokenizer_ref == self._target.tokenizer_id) as identity_matches instead of full CacheIdentity comparison (model, backend, template, adapter, scope, modality, codec). Outside this branch's edit scope.",
@@ -905,25 +919,44 @@ def build_report() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--out",
         type=Path,
-        default=Path(__file__).resolve().parent / "result.json",
-        help="Path to write JSON report (default: alongside this script).",
+        default=None,
+        help="Write JSON report to PATH (default: stdout; tracked result.json untouched).",
+    )
+    output.add_argument(
+        "--check",
+        action="store_true",
+        help="Compare fresh deterministic report with committed result.json without writing.",
     )
     args = parser.parse_args()
     report = build_report()
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(
-        json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8"
-    )
-    print(f"Wrote {args.out}")
-    print(f"KV08 rows: {report['kv08']['row_count']}, guardrails: {len(report['kv08']['guardrails'])}")
-    print(
-        f"KV09 edit rows: {len(report['kv09']['edit_rows'])}, "
-        f"identity mismatch rows: {len(report['kv09']['identity_mismatch_rows'])}, "
-        f"overlap overcount avoided: {report['kv09']['overlap_check']['overcount_pct']}"
-    )
+    rendered = json.dumps(report, indent=2, sort_keys=False) + "\n"
+    if args.check:
+        committed = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
+        if committed != report:
+            print(
+                f"{REPORT_PATH} does not match the deterministic generator output; "
+                "rerun with --out to regenerate it",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{REPORT_PATH} matches deterministic generator output")
+    elif args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+        print(f"Wrote {args.out}")
+    else:
+        sys.stdout.write(rendered)
+    if args.check or args.out is not None:
+        print(f"KV08 rows: {report['kv08']['row_count']}, guardrails: {len(report['kv08']['guardrails'])}")
+        print(
+            f"KV09 edit rows: {len(report['kv09']['edit_rows'])}, "
+            f"identity mismatch rows: {len(report['kv09']['identity_mismatch_rows'])}, "
+            f"overlap overcount avoided: {report['kv09']['overlap_check']['overcount_pct']}"
+        )
     return 0
 
 

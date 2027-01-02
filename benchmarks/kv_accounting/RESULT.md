@@ -30,10 +30,11 @@
 - At 32K BF16, Qwen3.5-27B's growing full-attention portion (2 GiB) is `5/9` (`55.56%`) smaller than Qwen3-8B (4.5 GiB). Not a claim of lower total memory, lower compute, or higher speed.
 - FP8/INT4 figures are ideal payloads excluding quantization scales, zero-points, and allocator/block metadata.
 - **Guardrails verified:**
-  - DeepSeek-V3 MLA (`attention_class="latent_attention"`) raises `LatentGeometryForbidden` (never applies GQA formula).
-  - `attention_class="unknown"` raises `LatentGeometryForbidden`.
-  - Zero-filled partial geometry (`layers_full_attention=0`, `kv_heads=0`, `head_dim=0`, `bits_key=0`, `bits_value=0` on `full_attention`; `sliding_window_tokens=0` on `sliding_window`) raises `ValueError` instead of silently returning `0` bytes.
-  - Pure recurrent (`hybrid_recurrent` with `layers_full_attention=0`) returns fixed `recurrent_state_bytes` only.
+  - DeepSeek-V3 MLA (`attention_class="latent_attention"`) raises `LatentGeometryForbidden` from both `kv_payload_bytes` and direct `full_attention_bytes_per_position` calls (never applies GQA formula).
+  - `attention_class="unknown"` raises `LatentGeometryForbidden` from both helpers.
+  - Zero-filled partial geometry (`layers_full_attention=0`, `kv_heads=0`, `head_dim=0`, `bits_key=0`, `bits_value=0` on `full_attention` or `sliding_window`; `sliding_window_tokens=0` on `sliding_window`) raises `ValueError` instead of silently returning `0` bytes.
+  - Pure recurrent (`hybrid_recurrent` with `layers_full_attention=0`) returns fixed `recurrent_state_bytes` only, and requires `recurrent_state_bytes > 0` so a zero-filled profile cannot return `0` bytes.
+  - Hybrid profiles reject negative `layers_full_attention` explicitly.
   - Sliding window caps positions at `sliding_window_tokens`.
   - Asymmetric K/V bit widths (8-bit K / 4-bit V at `head_dim=128`) compute integer-exactly.
 
@@ -72,8 +73,18 @@
 
 ## Fixes Applied in This Branch
 
-1. `src/tameru/context_planner/v2/cost.py:113` — `transaction_cost` now checks `if cache_state not in ("warm", "partial"):` (matching `select.py:128,198`) instead of `if cache_state in ("unknown", "cold"):`, so unrecognized cache states cannot silently earn cached-read credit.
-2. `src/tameru/context_planner/v2/capability.py:72-129` — `kv_payload_bytes` and `full_attention_bytes_per_position` now reject `bool`/non-int `positions` and zero-filled partial geometry fields instead of silently returning `0` bytes.
+1. `src/tameru/context_planner/v2/cost.py` — `transaction_cost` uses the verified allowlist `cache_state in ("warm", "partial")` for reuse credit; every other state is priced uncached. Its docstring now states that contract explicitly.
+2. `src/tameru/context_planner/v2/capability.py` — `full_attention_bytes_per_position` rejects `latent_attention`/`unknown` directly with `LatentGeometryForbidden`; `kv_payload_bytes` rejects bad `positions`, incomplete/zero geometry, zero-filled pure `hybrid_recurrent` (`recurrent_state_bytes <= 0`), and negative hybrid `layers_full_attention` explicitly.
+
+## Reproduction
+
+```bash
+PYTHONPATH=src python benchmarks/kv_accounting/run_kv08_09.py --check
+PYTHONPATH=src python benchmarks/kv_accounting/run_kv08_09.py --out /tmp/kv_result.json
+PYTHONPATH=src python -m pytest -q tests/test_exp_kv08_09.py tests/test_planner_v2_contract.py tests/test_planner_v2_select.py tests/test_planner_v2_worked.py tests/test_projection.py tests/test_v2_audit_hardening.py
+```
+
+`run_kv08_09.py` writes the deterministic report to stdout by default and never overwrites tracked `result.json`; `--check` verifies the committed `result.json` matches fresh output (including the script digest). Evidence checks use explicit raises so `python -O` cannot skip them.
 
 ## Gaps Flagged (Not Fixed Here)
 
@@ -82,10 +93,3 @@
 3. `src/tameru/context_planner/v2/cache.py:66-72` — `reusable_prefix` always sets `verified=True` and does not propagate `EarliestChange.exact` from `projection.diff`.
 4. `src/tameru/context_planner/v2/capability.py:28-44` — `ArchitectureProfile` lacks separate `key_head_dim`/`value_head_dim`, per-layer local/global window splits, quantization scale/metadata overhead bytes, and a `recurrent_state_unknown` flag (`0` conflates excluded vs measured zero).
 5. `src/tameru/projection/diff.py:88-96` — `diff()` checks `prefix_inputs` only, not `target.model`/`target.provider` (intentional per `test_diff_matching_digest_does_not_hide_token_differences`; callers must gate with `CacheIdentity` separately).
-
-## Reproduction
-
-```bash
-PYTHONPATH=src D:/Development\ Projects/Tameru/.venv/Scripts/python.exe benchmarks/kv_accounting/run_kv08_09.py
-PYTHONPATH=src D:/Development\ Projects/Tameru/.venv/Scripts/python.exe -m pytest -q tests/test_exp_kv08_09.py tests/test_planner_v2_contract.py tests/test_planner_v2_select.py tests/test_planner_v2_worked.py tests/test_projection.py tests/test_v2_audit_hardening.py
-```
