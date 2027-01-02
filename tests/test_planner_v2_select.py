@@ -158,6 +158,7 @@ def test_select_prices_reused_uncached_when_not_warm_or_partial():
     cost_cold = (CLOUD_CACHED.suffix_cost(suffix)
                  + CLOUD_CACHED.uncached_cost(REUSED))
     utility = cost_warm + 1  # clears warm, loses cold
+    assert cost_warm < utility < cost_cold
     cand = CandidateAction(position=30_000, kind="extract",
                            utility_utok=utility)
     assert select([cand], ctx_warm, CLOUD_CACHED,

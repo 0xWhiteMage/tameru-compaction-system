@@ -842,8 +842,6 @@ def test_omitted_history_messages_are_digested_in_order() -> None:
     assert clean.omitted == ()
     # digest binds prefix inputs + rendered messages only — recomputing
     # the documented formula reproduces it without ``omitted``
-    import hashlib as _hl
-    import json as _js
     from tameru.foundation.digest import sha256_canonical as _sc
     expected = _sc({
         "prefix_inputs": proj.prefix_inputs.digest(),

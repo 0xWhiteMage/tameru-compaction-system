@@ -8,17 +8,14 @@ from __future__ import annotations
 
 import unicodedata
 import re
-from typing import Any, cast
+from typing import cast
 
 from ..error_lines import _OUTCOME_ERR_NEAR_RE, _outcome_is_error_line
 from ..formats.families_system import _env_is_sensitive, _env_match
 from ..foundation.content_cache import CACHE as _CONTENT, _MEMO_MAX_CHARS, _MISS
-from ..foundation.scan_cache import _RX_LINE_CAP
-from ..foundation.text import _DIGITS_RE
 from ..trust.secrets import (
     _SECRET_FOLDED_LITERALS,
     _SECRET_LITERALS,
-    _SECRET_LITERALS_CASEFOLDED,
 )
 from ..trust.trust_lines import _is_trust_risk_line
 from .classify import _is_progress_bar, _is_sink_noise
