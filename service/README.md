@@ -107,7 +107,9 @@ caller together with the upstream key.
 ### Endpoints
 
 - `GET /healthz` — liveness + store reachability.
-- `POST /v1/context/sessions/{session}/{ingest,step,compress,restore,state,receipts,export,import}` — session ops, `Authorization: Bearer` required.
+- `POST /v1/context/measure` — stateless token/budget measurement, `Authorization: Bearer` required.
+- `GET /v1/sessions/{session}/stats` — session stats (`Authorization: Bearer` required).
+- `POST /v1/context/sessions/{session}/{ingest,step,compress,restore,recall,search,fit,fit_admit,projection,state,receipts,stats,measure,export,import,export_handoff,import_handoff}` — session ops, `Authorization: Bearer` required.
 - `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — provider passthrough (byte-transparent request/response, SSE streaming preserved).
 
 ## Verification

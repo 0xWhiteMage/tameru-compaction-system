@@ -2572,3 +2572,119 @@ async fn new_v4_endpoints_end_to_end() {
     let (s, _) = call(&api, Method::GET, "/v1/sessions/s-v4/stats", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn stateless_measure_admission_permit_bounds_before_body() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A single-slot pool: drain its only admission permit, then prove
+    // /v1/context/measure refuses BEFORE body parsing — a malformed body
+    // must yield 429 queue_saturated, not 400 bad_request.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store, auth).await.expect("api");
+
+    let permit = api.state.pool.try_acquire_admission().expect("permit");
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/measure",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"], "queue_saturated", "{v}");
+
+    drop(permit);
+    // Permit released → malformed body now reaches validation.
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/measure",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request", "{v}");
+
+    // Valid measure succeeds on the single-slot pool (proving the handler
+    // reuses its admission permit instead of double-acquiring max_inflight).
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        Some(TOKEN),
+        Some(json!({"text": "hello world"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["total_tokens"].as_u64().unwrap() >= 1, "{v}");
+}
+
+#[tokio::test]
+async fn stateless_measure_stalled_upload_times_out_and_releases_admission() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // One admission slot + a 150 ms body-read budget: a stalled
+    // authenticated upload to /v1/context/measure must 408 and release
+    // the permit.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let mut state = ApiState::new(pool, store, auth, SessionDefaults::default());
+    state.body_read_timeout = Duration::from_millis(150);
+    let api = serve(Arc::new(state)).await;
+
+    // Headers only, then stall — never send the declared body.
+    let mut s = tokio::net::TcpStream::connect(api.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/context/measure HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Authorization: Bearer {TOKEN}\r\n\
+         Content-Length: 1024\r\n\
+         Connection: close\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before response");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(buf.len() < 65536, "response headers too large");
+        }
+    })
+    .await
+    .expect("timed out waiting for 408");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
+
+    // The permit was released: the single-slot pool still serves.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        Some(TOKEN),
+        Some(json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+}

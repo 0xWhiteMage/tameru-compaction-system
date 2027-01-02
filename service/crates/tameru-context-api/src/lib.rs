@@ -231,6 +231,13 @@ async fn stateless_measure(State(st): State<Arc<ApiState>>, req: Request) -> Res
         Ok(p) => p,
         Err(r) => return r,
     };
+    // Bounded admission BEFORE the body is buffered: concurrent
+    // authenticated uploads can never exceed `max_inflight` or pile up
+    // unbounded bodies in memory.
+    let admission = match st.pool.try_acquire_admission() {
+        Ok(p) => p,
+        Err(_) => return err(StatusCode::TOO_MANY_REQUESTS, "queue_saturated"),
+    };
     let body = match tokio::time::timeout(
         st.body_read_timeout,
         axum::body::to_bytes(req.into_body(), MAX_V4_FRAME_BYTES),
@@ -306,7 +313,7 @@ async fn stateless_measure(State(st): State<Arc<ApiState>>, req: Request) -> Res
     let tenant = canonical_tenant_key(principal.tenant.as_deref());
     let reply = match st
         .pool
-        .call(&tenant, &frame_bytes, Some("__stateless__"))
+        .call_admitted(&tenant, &frame_bytes, Some("__stateless__"), &admission)
         .await
     {
         Ok(r) => r,
