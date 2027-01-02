@@ -8,15 +8,21 @@
 //! assert), injectable clock, fault injection for crash vectors.
 
 use crate::types::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tameru_wire::{canonical_bytes, sha256_bytes, sha256_canonical};
 
 const BLOCK: usize = 4096;
 const PAGE_CAP: i64 = 500;
+/// Explicit default SQLite busy timeout (ms) applied before schema init /
+/// migrations so concurrent workers wait instead of failing immediately with
+/// `SQLITE_BUSY` (`database is locked`).
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -30,14 +36,15 @@ pub enum FailPoint {
 }
 
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
-    path: String,
-    clock: Clock,
+    pub(crate) conn: Mutex<Connection>,
+    pub(crate) path: String,
+    pub(crate) clock: Clock,
     bytes_quota: i64,
     max_open_snapshots: i64,
     max_open_exports: i64,
+    busy_timeout_ms: AtomicU64,
     revoked: Mutex<BTreeSet<String>>,
-    min_auth_epoch: Mutex<BTreeMap<String, i64>>,
+    pub(crate) min_auth_epoch: Mutex<BTreeMap<String, i64>>,
     fail_next_at: Mutex<Option<FailPoint>>,
 }
 
@@ -135,35 +142,35 @@ CREATE TABLE IF NOT EXISTS handle_counters(
 // some fields — the unused ones document the schema, not dead state.
 #[allow(dead_code)]
 #[derive(Clone)]
-struct ScopeRow {
-    scope_id: String,
-    tenant: Option<String>,
-    branch: String,
-    policy: RetentionPolicy,
-    journal_seq: i64,
-    lease_holder: Option<String>,
-    lease_epoch: Option<i64>,
-    lease_expires: Option<f64>,
-    lease_counter: i64,
+pub(crate) struct ScopeRow {
+    pub(crate) scope_id: String,
+    pub(crate) tenant: Option<String>,
+    pub(crate) branch: String,
+    pub(crate) policy: RetentionPolicy,
+    pub(crate) journal_seq: i64,
+    pub(crate) lease_holder: Option<String>,
+    pub(crate) lease_epoch: Option<i64>,
+    pub(crate) lease_expires: Option<f64>,
+    pub(crate) lease_counter: i64,
 }
 
 #[allow(dead_code)]
 #[derive(Clone)]
-struct BlobRow {
-    ref_id: String,
-    scope_id: String,
-    tenant: Option<String>,
-    branch: String,
-    digest: String,
-    size_bytes: i64,
-    data: Vec<u8>,
-    block_digests: Vec<String>,
-    policy: BlobPolicy,
-    created_at: f64,
-    grace_until: f64,
-    expires_at: Option<f64>,
-    source_key: Option<String>,
-    tombstoned: bool,
+pub(crate) struct BlobRow {
+    pub(crate) ref_id: String,
+    pub(crate) scope_id: String,
+    pub(crate) tenant: Option<String>,
+    pub(crate) branch: String,
+    pub(crate) digest: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) data: Vec<u8>,
+    pub(crate) block_digests: Vec<String>,
+    pub(crate) policy: BlobPolicy,
+    pub(crate) created_at: f64,
+    pub(crate) grace_until: f64,
+    pub(crate) expires_at: Option<f64>,
+    pub(crate) source_key: Option<String>,
+    pub(crate) tombstoned: bool,
 }
 
 #[allow(dead_code)]
@@ -193,6 +200,21 @@ struct CommitRow {
 }
 
 impl SqliteStore {
+    fn clamp_busy_timeout_ms(ms: u64) -> u64 {
+        ms.min(i32::MAX as u64)
+    }
+
+    /// Apply `busy_timeout` BEFORE `SCHEMA` / `migrate` so opening a second
+    /// handle while another worker holds a write transaction waits instead of
+    /// failing immediately with `SQLITE_BUSY`.
+    fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), StoreError> {
+        let clamped = Self::clamp_busy_timeout_ms(busy_timeout_ms);
+        conn.busy_timeout(Duration::from_millis(clamped))?;
+        conn.execute_batch(SCHEMA)?;
+        Self::migrate(conn)?;
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::open_with(path, default_clock(), 16 * 1024 * 1024, 8, 4)
     }
@@ -204,9 +226,27 @@ impl SqliteStore {
         max_open_snapshots: i64,
         max_open_exports: i64,
     ) -> Result<Self, StoreError> {
+        Self::open_with_busy_timeout(
+            path,
+            clock,
+            bytes_quota,
+            max_open_snapshots,
+            max_open_exports,
+            DEFAULT_BUSY_TIMEOUT_MS,
+        )
+    }
+
+    pub fn open_with_busy_timeout(
+        path: &Path,
+        clock: Clock,
+        bytes_quota: i64,
+        max_open_snapshots: i64,
+        max_open_exports: i64,
+        busy_timeout_ms: u64,
+    ) -> Result<Self, StoreError> {
+        let clamped = Self::clamp_busy_timeout_ms(busy_timeout_ms);
         let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
-        Self::migrate(&conn)?;
+        Self::configure_connection(&conn, clamped)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_string_lossy().to_string(),
@@ -214,6 +254,7 @@ impl SqliteStore {
             bytes_quota,
             max_open_snapshots,
             max_open_exports,
+            busy_timeout_ms: AtomicU64::new(clamped),
             revoked: Mutex::new(BTreeSet::new()),
             min_auth_epoch: Mutex::new(BTreeMap::new()),
             fail_next_at: Mutex::new(None),
@@ -223,8 +264,7 @@ impl SqliteStore {
     /// In-memory store for tests/benchmarks that never touch disk.
     pub fn open_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
-        Self::migrate(&conn)?;
+        Self::configure_connection(&conn, DEFAULT_BUSY_TIMEOUT_MS)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: ":memory:".into(),
@@ -232,18 +272,34 @@ impl SqliteStore {
             bytes_quota: 16 * 1024 * 1024,
             max_open_snapshots: 8,
             max_open_exports: 4,
+            busy_timeout_ms: AtomicU64::new(DEFAULT_BUSY_TIMEOUT_MS),
             revoked: Mutex::new(BTreeSet::new()),
             min_auth_epoch: Mutex::new(BTreeMap::new()),
             fail_next_at: Mutex::new(None),
         })
     }
 
+    /// Configured SQLite busy timeout for this store handle.
+    pub fn busy_timeout(&self) -> Duration {
+        Duration::from_millis(self.busy_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Update the SQLite busy timeout on the live connection (also preserved
+    /// across `restart()`).
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), StoreError> {
+        let ms = Self::clamp_busy_timeout_ms(timeout.as_millis().min(u64::MAX as u128) as u64);
+        let conn = self.conn.lock().unwrap();
+        conn.busy_timeout(Duration::from_millis(ms))?;
+        self.busy_timeout_ms.store(ms, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// `restart` — close and reopen the same DB file (WAL recovery),
     /// carrying host-side state exactly like SimulatedDurableStore.restart.
     pub fn restart(&self) -> Result<SqliteStore, StoreError> {
+        let timeout_ms = self.busy_timeout_ms.load(Ordering::Relaxed);
         let conn = Connection::open(Path::new(&self.path))?;
-        conn.execute_batch(SCHEMA)?;
-        Self::migrate(&conn)?;
+        Self::configure_connection(&conn, timeout_ms)?;
         Ok(SqliteStore {
             conn: Mutex::new(conn),
             path: self.path.clone(),
@@ -251,6 +307,7 @@ impl SqliteStore {
             bytes_quota: self.bytes_quota,
             max_open_snapshots: self.max_open_snapshots,
             max_open_exports: self.max_open_exports,
+            busy_timeout_ms: AtomicU64::new(timeout_ms),
             revoked: Mutex::new(self.revoked.lock().unwrap().clone()),
             min_auth_epoch: Mutex::new(self.min_auth_epoch.lock().unwrap().clone()),
             fail_next_at: Mutex::new(None),
@@ -423,7 +480,7 @@ impl SqliteStore {
         *self.fail_next_at.lock().unwrap()
     }
 
-    fn now(&self) -> f64 {
+    pub(crate) fn now(&self) -> f64 {
         (self.clock)()
     }
 
@@ -465,7 +522,10 @@ impl SqliteStore {
         })
     }
 
-    fn scope_row(conn: &Connection, scope_id: &str) -> Result<Option<ScopeRow>, StoreError> {
+    pub(crate) fn scope_row(
+        conn: &Connection,
+        scope_id: &str,
+    ) -> Result<Option<ScopeRow>, StoreError> {
         let row = conn
             .query_row(
                 "SELECT tenant, branch, policy_ttl, policy_dedup_s, policy_dedup_r,
@@ -512,7 +572,7 @@ impl SqliteStore {
 
     // ----------------------------------------------------------- auth
 
-    fn check_caller(&self, auth: &AuthContext) -> Result<(), Rejected> {
+    pub(crate) fn check_caller(&self, auth: &AuthContext) -> Result<(), Rejected> {
         if let Some(u) = auth.first_unknown_right() {
             return Err(Rejected::detail("malformed", format!("unknown_right:{u}")));
         }
@@ -525,7 +585,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn check_auth(
+    pub(crate) fn check_auth(
         &self,
         auth: &AuthContext,
         scope: &ScopeRow,
@@ -557,7 +617,7 @@ impl SqliteStore {
     /// — runs BEFORE `ensure_scope` so an unauthorized caller can never
     /// allocate a `scopes` row. The post-`ensure_scope` `check_auth`
     /// still runs afterwards (defense in depth).
-    fn check_auth_key(
+    pub(crate) fn check_auth_key(
         &self,
         auth: &AuthContext,
         scope_key: &ScopeKey,
@@ -636,16 +696,55 @@ impl SqliteStore {
         }))
     }
 
-    fn scope_blobs(conn: &Connection, scope_id: &str) -> Result<Vec<BlobRow>, StoreError> {
-        let mut stmt = conn.prepare("SELECT ref_id FROM blobs WHERE scope_id=?1")?;
-        let ids: Vec<String> = stmt
-            .query_map(params![scope_id], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(b) = Self::blob_row(conn, &id)? {
-                out.push(b);
-            }
+    /// Metadata-only scan of all blobs in a scope (excludes `data` and
+    /// `block_digests` so GC, eviction, snapshot pinning, and usage queries
+    /// run in one SQL statement without loading payload bytes into RAM).
+    pub(crate) fn scope_blobs(
+        conn: &Connection,
+        scope_id: &str,
+    ) -> Result<Vec<BlobRow>, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT ref_id, scope_id, tenant, branch, digest, size_bytes,
+                    policy, created_at, grace_until, expires_at,
+                    source_key, tombstoned
+             FROM blobs WHERE scope_id=?1",
+        )?;
+        let rows = stmt.query_map(params![scope_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, f64>(7)?,
+                r.get::<_, f64>(8)?,
+                r.get::<_, Option<f64>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let t = row?;
+            let policy_v: Value = serde_json::from_str(&t.6)?;
+            out.push(BlobRow {
+                ref_id: t.0,
+                scope_id: t.1,
+                tenant: t.2,
+                branch: t.3,
+                digest: t.4,
+                size_bytes: t.5,
+                data: Vec::new(),
+                block_digests: Vec::new(),
+                policy: BlobPolicy::from_json(&policy_v),
+                created_at: t.7,
+                grace_until: t.8,
+                expires_at: t.9,
+                source_key: t.10,
+                tombstoned: t.11 != 0,
+            });
         }
         Ok(out)
     }
@@ -699,7 +798,7 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
-    fn blob_collectable(
+    pub(crate) fn blob_collectable(
         &self,
         conn: &Connection,
         scope: &ScopeRow,
@@ -996,7 +1095,10 @@ impl SqliteStore {
             .map_err(|e| StoreError::Io(e.to_string()))?;
 
         // Durability order: journal frame durable before commit ack.
-        let tx = conn.unchecked_transaction()?;
+        // Use IMMEDIATE so SQLite acquires the write lock upfront and
+        // honours `busy_timeout` instead of failing immediately with
+        // `SQLITE_BUSY` on a deferred read->write upgrade under WAL.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         // journal row first — torn_journal / after_journal_before_checkpoint
         // roll back here, discarding even the journal row (replay parity:
         // journal frames alone never restore state).
@@ -1121,7 +1223,13 @@ impl SqliteStore {
         Ok(row)
     }
 
-    fn dedup_expired(&self, scope: &ScopeRow, created_at: f64, prior_jseq: i64, now: f64) -> bool {
+    pub(crate) fn dedup_expired(
+        &self,
+        scope: &ScopeRow,
+        created_at: f64,
+        prior_jseq: i64,
+        now: f64,
+    ) -> bool {
         // Both windows must have passed (memory.py `_dedup_expired`).
         if now - created_at <= scope.policy.dedup_window_seconds {
             return false;
@@ -1767,7 +1875,11 @@ impl SqliteStore {
 
     // -------------------------------------------------------- snapshots
 
-    fn open_count(conn: &Connection, kind: &str, scope_id: &str) -> Result<i64, StoreError> {
+    pub(crate) fn open_count(
+        conn: &Connection,
+        kind: &str,
+        scope_id: &str,
+    ) -> Result<i64, StoreError> {
         let table = if kind == "snapshot" {
             "snapshots"
         } else {
@@ -2361,26 +2473,35 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap();
         self.check_auth_key(auth, scope_key, Some("gc"))
             .map_err(StoreError::Rejected)?;
-        let scope = Self::ensure_scope(&conn, scope_key)?;
+        // Acquire the write lock BEFORE evaluating `blob_collectable` so no
+        // concurrent handle can pin a blob or open a snapshot in the gap
+        // between selection and deletion.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let scope = Self::ensure_scope(&tx, scope_key)?;
         self.check_auth(auth, &scope, Some("gc"))
             .map_err(StoreError::Rejected)?;
         let now = self.now();
-        let blobs = Self::scope_blobs(&conn, &scope.scope_id)?;
+        let blobs = Self::scope_blobs(&tx, &scope.scope_id)?;
         let mut reclaimed = 0i64;
         let mut reclaimed_bytes = 0i64;
         let mut retained = 0i64;
+        let mut to_delete: Vec<String> = Vec::new();
         for b in blobs {
-            if self.blob_collectable(&conn, &scope, &b, now, live_refs)? {
+            if self.blob_collectable(&tx, &scope, &b, now, live_refs)? {
                 reclaimed += 1;
                 reclaimed_bytes += b.size_bytes;
-                // commit_refs + source_keys rows survive: memory.py keeps
-                // the scope backrefs/index so a restored blob inherits
-                // commit retention and source-key binding immediately.
-                conn.execute("DELETE FROM blobs WHERE ref_id=?1", params![b.ref_id])?;
+                to_delete.push(b.ref_id);
             } else {
                 retained += 1;
             }
         }
+        // commit_refs + source_keys rows survive: memory.py keeps
+        // the scope backrefs/index so a restored blob inherits
+        // commit retention and source-key binding immediately.
+        for ref_id in &to_delete {
+            tx.execute("DELETE FROM blobs WHERE ref_id=?1", params![ref_id])?;
+        }
+        tx.commit()?;
         Ok(GCReport {
             reclaimed_blobs: reclaimed,
             reclaimed_bytes,
