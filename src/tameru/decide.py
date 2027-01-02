@@ -21,6 +21,7 @@ from .context_planner.v1.decide import (
     dataclass as dataclass,
     decide as decide,
     ev_terms as ev_terms,
+    expected_value as expected_value,
     isfinite as isfinite,
     surviving_fingerprints as surviving_fingerprints,
 )

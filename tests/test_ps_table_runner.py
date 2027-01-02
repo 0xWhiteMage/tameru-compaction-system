@@ -78,3 +78,76 @@ def test_ps_table_negatives():
         + "".join(f"Running  Svc{i:<15d} Example Service {i}\n" for i in range(10))
     )
     assert detect_test_runner(no_dash) != "ps_table"
+
+
+def _scheduled_tasks() -> str:
+    rows = "".join(
+        f"nightly-{i:03d}     {1 if i == 17 else 0}\n" for i in range(40)
+    )
+    return (
+        "TaskName        LastResult\n"
+        "--------        ----------\n"
+        + rows
+    )
+
+
+def test_ps_table_keeps_nonzero_failing_row():
+    table = _scheduled_tasks()
+    assert detect_test_runner(table) == "ps_table"
+    for query in ("which scheduled task failed?", "nonzero LastResult", ""):
+        out = compress_context(table, query, ccr=False, citations=False).compressed_text
+        assert "nightly-017" in out
+        assert "nightly-017     1" in out
+        assert "TaskName" in out
+        assert "--------" in out
+        assert len(out) < 0.4 * len(table)
+
+
+def test_ps_table_keeps_multiple_distinct_nonzero_and_hex_codes():
+    codes = {5: "1", 17: "2147942401", 29: "2"}
+    table = (
+        "TaskName        LastResult\n"
+        "--------        ----------\n"
+        + "".join(f"nightly-{i:03d}     {codes.get(i, '0')}\n" for i in range(40))
+    )
+    out = compress_context(table, "", ccr=False, citations=False).compressed_text
+    assert "nightly-005     1" in out
+    assert "nightly-017     2147942401" in out
+    assert "nightly-029     2" in out
+    assert len(out) < 0.5 * len(table)
+
+    hex_table = (
+        "TaskName        LastResult\n"
+        "--------        ----------\n"
+        + "".join(
+            f"nightly-{i:03d}     {'0x80070005' if i == 17 else '0x0'}\n"
+            for i in range(40)
+        )
+    )
+    hex_out = compress_context(hex_table, "", ccr=False, citations=False).compressed_text
+    assert "nightly-017     0x80070005" in hex_out
+    assert len(hex_out) < 0.4 * len(hex_table)
+
+
+def test_ps_table_keeps_zero_outlier_in_nonzero_baseline_column():
+    table = (
+        "Name      Free(GB)\n"
+        "----      --------\n"
+        + "".join(f"node-{i:02d}   {0 if i == 17 else 100}\n" for i in range(40))
+    )
+    out = compress_context(table, "which node is out of disk space?", ccr=False, citations=False).compressed_text
+    assert "node-17   0" in out
+    assert len(out) < 0.4 * len(table)
+
+
+def test_ps_table_keeps_all_categories_in_balanced_numeric_column():
+    table = (
+        "TaskName        ExitCode\n"
+        "--------        --------\n"
+        + "".join(f"job-{i:03d}         {i // 10}\n" for i in range(30))
+    )
+    out = compress_context(table, "", ccr=False, citations=False).compressed_text
+    assert "job-000         0" in out
+    assert "job-010         1" in out
+    assert "job-020         2" in out
+    assert len(out) < 0.6 * len(table)

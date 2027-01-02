@@ -69,19 +69,8 @@ def _detect_slowlog(text: str) -> bool:
                 return True
     return False
 
-def _classify_slowlog(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+def _slowlog_entry_starts(lines: list[str]) -> list[int]:
     total = len(lines)
-    if any(
-        len(line) > _LINE_CAP and line.startswith(("# Query_time:", "# Time:", "# User@Host:"))
-        for line in lines
-    ):
-        return [True] * total, [0] * total, [0] * total
-    keep = [False] * total
-    tests = [0] * total
-    suites = [0] * total
-    if total == 0:
-        return keep, tests, suites
-
     prev_nonblank = [-1] * total
     last = -1
     for i, line in enumerate(lines):
@@ -89,7 +78,7 @@ def _classify_slowlog(lines: list[str]) -> tuple[list[bool], list[int], list[int
         if line.strip():
             last = i
 
-    starts = []
+    starts: list[int] = []
     for i, line in enumerate(lines):
         if not line.strip():
             continue
@@ -103,6 +92,23 @@ def _classify_slowlog(lines: list[str]) -> tuple[list[bool], list[int], list[int
             p = prev_nonblank[i]
             if p == -1 or (not lines[p].startswith("# User@Host:") and not lines[p].startswith("# Time:")):
                 starts.append(i)
+    return starts
+
+
+def _classify_slowlog(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
+    total = len(lines)
+    if any(
+        len(line) > _LINE_CAP and line.startswith(("# Query_time:", "# Time:", "# User@Host:"))
+        for line in lines
+    ):
+        return [True] * total, [0] * total, [0] * total
+    keep = [False] * total
+    tests = [0] * total
+    suites = [0] * total
+    if total == 0:
+        return keep, tests, suites
+
+    starts = _slowlog_entry_starts(lines)
 
     if not starts:
         for j, line in enumerate(lines):
@@ -452,6 +458,32 @@ def _detect_ps_table(text: str) -> bool:
         return False
     return sum(1 for line in lines[d + 1:] if line.strip()) >= 10
 
+def _ps_split_discriminating_columns(
+    lines: list[str], indices: list[int]
+) -> list[list[int]]:
+    row_tokens = [lines[i].split() for i in indices]
+    width = len(row_tokens[0])
+    count = len(indices)
+    split_cols: list[int] = []
+    for col in range(width):
+        freq: dict[str, int] = {}
+        for toks in row_tokens:
+            val = toks[col]
+            freq[val] = freq.get(val, 0) + 1
+        if len(freq) <= 1:
+            continue
+        max_freq = max(freq.values())
+        if max_freq * 2 >= count or (len(freq) <= 5 and max_freq >= 3):
+            split_cols.append(col)
+    if not split_cols:
+        return [indices]
+    subgroups: dict[tuple[str, ...], list[int]] = {}
+    for i, toks in zip(indices, row_tokens):
+        key = tuple(toks[col] for col in split_cols)
+        subgroups.setdefault(key, []).append(i)
+    return list(subgroups.values())
+
+
 def _classify_ps_table(lines: list[str]) -> tuple[list[bool], list[int], list[int]]:
     n = len(lines)
     keep = [True] * n
@@ -465,9 +497,12 @@ def _classify_ps_table(lines: list[str]) -> tuple[list[bool], list[int], list[in
             groups.setdefault(_ps_row_signature(lines[i]), []).append(i)
 
     for indices in groups.values():
-        if len(indices) >= 5:
-            for i in indices[1:-1]:
-                keep[i] = False
+        if len(indices) < 5:
+            continue
+        for subgroup in _ps_split_discriminating_columns(lines, indices):
+            if len(subgroup) >= 5:
+                for i in subgroup[1:-1]:
+                    keep[i] = False
 
     return keep, [0] * n, [0] * n
 

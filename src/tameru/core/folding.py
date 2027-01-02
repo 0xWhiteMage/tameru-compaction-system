@@ -449,7 +449,28 @@ def _json_brief(text: str, *, budget_chars: int, query: str = "") -> str | None:
             tot += sum(len(dumped[i]) + 1 for i in grp)
         return tot
 
-    notable_all = _notable_order(rows, dumped, _query_terms(query))
+    head1, tail1 = parts(1)
+    shown1 = set(head1) | set(tail1)
+    min_notable_overhead = len(
+        _json_brief_body(
+            n,
+            dumped_keys,
+            ",".join(dumped[i] for i in head1),
+            ",".join(dumped[i] for i in tail1),
+            "",
+            max(0, n - len(shown1) - 1),
+        )
+    )
+    max_notable_len = inner_budget - min_notable_overhead
+    notable_all = (
+        [
+            i
+            for i in _notable_order(rows, dumped, _query_terms(query))
+            if i not in shown1 and len(dumped[i]) <= max_notable_len
+        ]
+        if max_notable_len >= 2
+        else []
+    )
 
     def build(k: int, notable_cap: int) -> tuple[str, int] | None:
         head, tail = parts(k)
@@ -468,7 +489,7 @@ def _json_brief(text: str, *, budget_chars: int, query: str = "") -> str | None:
         )
         return (body, len(body)) if len(body) <= inner_budget else None
 
-    for cap in (_MAX_NOTABLE, 2, 0):
+    for cap in range(min(_MAX_NOTABLE, len(notable_all)), -1, -1):
         # Largest K that fits (size grows with K): binary search, K in [1, n].
         lo, hi, best = 1, max(1, n // 2 + 1), None
         minimum = build(1, cap)

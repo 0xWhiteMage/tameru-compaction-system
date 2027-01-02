@@ -31,6 +31,7 @@ from ..foundation.regex_cache import cached_compile
 from .coverage_reports import select_lcov
 from .junit_reports import select_junit
 from .structured_reports import (
+    _decoded_match,
     _iter_json_records,
     _json_hex_array_shape,
     _json_literal_array_shape,
@@ -473,7 +474,63 @@ _TAB_NOT_YAML_RE = re.compile(r"(?m)^[ ]*\t[ \t]*(?![-?][ \t])(?![^\s:#][^:\n]{0
 _XML_DECLARATION_RE = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE | re.ASCII)
 
 
-def detect_format(text: str) -> str:
+def _first_non_ws(text: str) -> str:
+    head = text[:64].lstrip()
+    if head:
+        return head[0]
+    for char in text[64:]:
+        if not char.isspace():
+            return char
+    return ""
+
+
+def _last_non_ws(text: str) -> str:
+    tail = text[-64:].rstrip()
+    if tail:
+        return tail[-1]
+    index = len(text) - 65
+    while index >= 0:
+        char = text[index]
+        if not char.isspace():
+            return char
+        index -= 1
+    return ""
+
+
+def _detect_truncated_format(value: str, sample: str) -> str:
+    """Detect format when ``sample`` is a head+tail splice of ``value``.
+
+    Whole-document parsers (XML, JSON) fail on a mid-document splice, so check
+    them against the full ``value`` in ``detect_format()`` precedence order
+    before falling back to line-based heuristics on ``sample``.
+    """
+    first = _first_non_ws(value)
+    if first == "<" and _last_non_ws(value) == ">":
+        stripped_head = value.lstrip()
+        if re.search(r"<!doctype\s+html|<html\b", stripped_head[:512], re.IGNORECASE):
+            return "html"
+        if _XML_DECLARATION_RE.search(value):
+            return "xml"
+        try:
+            ET.fromstring(stripped_head)
+        except (ET.ParseError, RecursionError, UnicodeError):
+            pass
+        else:
+            return "xml"
+    elif (
+        (first == "{" and _last_non_ws(value) == "}")
+        or (first == "[" and _last_non_ws(value) == "]")
+    ):
+        if _looks_ndjson(sample):
+            return "ndjson"
+        if _json_loads(value) is not None:
+            return "json"
+    return detect_format(sample)
+
+
+def detect_format(text: str, *, full_text: str | None = None) -> str:
+    if full_text is not None:
+        return _detect_truncated_format(full_text, str(text or ""))
     value = str(text or "")
     stripped = value.lstrip()
     if re.search(r"<!doctype\s+html|<html\b", stripped[:512], re.IGNORECASE):
@@ -521,8 +578,9 @@ def detect_format(text: str) -> str:
     if len(re.findall(r"(?im)^[^\S\n]*(?:CREATE|INSERT|UPDATE|DELETE|SELECT|ALTER|DROP|WITH)\b", value)) >= 2:
         return "sql"
     if (
-        len(re.findall(r"(?m)^[^\S\n]*\[[^\]\n]+\]\s*$", value)) >= 2
+        "[" in value
         and re.search(r"(?m)^[^\S\n]*[A-Za-z_][\w.-]*\s*=", value)
+        and len(_scan_ini_sections(value.splitlines())[0]) >= 2
     ):
         return "ini"
     if _PROM_TYPE_LINE_RE.search(value) and re.search(r"(?m)^# HELP ", value):
@@ -606,13 +664,17 @@ def _adapt_ndjson(
     def reject_constant(value: str) -> None:
         raise ValueError("non-finite JSON constant")
 
+    def matches(value: str) -> bool:
+        return _contains_selector(value, selectors)
+
     for line in lines:
         try:
             if len(line) > limits.max_record_chars:
                 raise ValueError("record size limit exceeded")
             # A leading record separator is RFC 7464 framing, not content.
             parseable = line[1:] if line.startswith("\x1e") else line
-            if json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant) is None:
+            parsed = json.loads(parseable, object_pairs_hook=checked_object, parse_constant=reject_constant)
+            if parsed is None:
                 raise ValueError("null record is not selectable")
         except (ValueError, RecursionError):
             return _decline(
@@ -622,7 +684,10 @@ def _adapt_ndjson(
                 total_records=len(lines),
                 structurally_valid=False,
             )
-        flags.append(_contains_selector(line, selectors))
+        hit = bool(selectors) and (
+            matches(line) or ("\\" in parseable and _decoded_match(parsed, matches))
+        )
+        flags.append(hit)
     flags = _include_error_context(lines, flags)
     kept = [line for line, hit in zip(lines, flags) if hit]
     if not kept or len(kept) == len(lines):
@@ -886,6 +951,9 @@ def _selector_is_distinctive(selector: str) -> bool:
     return any(ch.isdigit() or ch in "._:/-" or ord(ch) > 127 for ch in selector)
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+")
+
+
 def _adapt_markdown(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
@@ -916,7 +984,7 @@ def _adapt_markdown(
                 in_fence = False
             current.append(line)
             continue
-        heading = None if in_fence else re.match(r"^(#{1,6})\s+", line)
+        heading = None if in_fence else _MD_HEADING_RE.match(line)
         if heading:
             flush()
             level = len(heading.group(1))
@@ -935,6 +1003,16 @@ def _adapt_markdown(
     if limited is not None:
         return limited
     flags = [_contains_selector(record, selectors) for record in records]
+    matched_headings = {
+        start
+        for (_, body, start), hit in zip(sections, flags)
+        if hit and body and _MD_HEADING_RE.match(body[0])
+    }
+    if matched_headings:
+        flags = [
+            hit or any(parent_id in matched_headings for parent_id, _ in parents)
+            for (parents, _, _), hit in zip(sections, flags)
+        ]
     selected = [section for section, hit in zip(sections, flags) if hit]
     if not selected or len(selected) == len(sections):
         return _decline(text, "markdown", "no selective section match", total_records=len(sections))
@@ -2141,11 +2219,158 @@ def _adapt_sql(
     )
 
 
+_TOML_AOT_KEY_SEG = r"""(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^\s.\[\]"'#;,=]+)"""
+_INI_AOT_HEADER_RE = re.compile(
+    rf"^[^\S\n]*\[\[[^\S\n]*(?P<name>{_TOML_AOT_KEY_SEG}(?:[^\S\n]*\.[^\S\n]*{_TOML_AOT_KEY_SEG})*)[^\S\n]*\]\][^\S\n]*(?:[#;].*)?$"
+)
+_INI_TABLE_HEADER_RE = re.compile(
+    r"""^[^\S\n]*\[(?P<name>[^\[\]"'\r\n]*(?:(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')[^\[\]"'\r\n]*)*)\][^\S\n]*(?:[#;].*)?$"""
+)
+_TOML_DOTTED_PART_RE = re.compile(
+    r"""[^\S\n]*(?:"(?P<dq>[^"\\]*(?:\\.[^"\\]*)*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s.\[\]"'#;]+))[^\S\n]*"""
+)
+
+
+def _split_toml_key_path(raw: str) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    pos = 0
+    length = len(raw)
+    while pos < length:
+        match = _TOML_DOTTED_PART_RE.match(raw, pos)
+        if match is None:
+            return None
+        segment = match.group("dq")
+        if segment is None:
+            segment = match.group("sq")
+        if segment is None:
+            segment = match.group("bare")
+        parts.append(segment)
+        pos = match.end()
+        if pos == length:
+            return tuple(parts)
+        if raw[pos] != ".":
+            return None
+        pos += 1
+    return None
+
+
+def _parse_ini_header(line: str) -> tuple[bool, tuple[str, ...] | None] | None:
+    aot = _INI_AOT_HEADER_RE.match(line)
+    if aot is not None:
+        return True, _split_toml_key_path(aot.group("name"))
+    table = _INI_TABLE_HEADER_RE.match(line)
+    if table is not None:
+        raw = table.group("name").strip()
+        if not raw:
+            return None
+        return False, _split_toml_key_path(raw)
+    return None
+
+
+def _odd_backslashes(text: str, pos: int) -> bool:
+    count = 0
+    index = pos - 1
+    while index >= 0 and text[index] == "\\":
+        count += 1
+        index -= 1
+    return count % 2 == 1
+
+
+def _toml_triple_state(open_kind: str | None, line: str) -> str | None:
+    """Return the still-open TOML triple-quote delimiter after ``line``, or ``None``.
+
+    ``'''`` toggles unconditionally (TOML literal strings do not escape);
+    ``\"\"\"`` toggles only when not preceded by an odd run of backslashes.
+    Single-line quoted strings and ``#``/``;`` comments outside an open
+    multiline string are skipped so they never open a multiline literal.
+    """
+    index = 0
+    length = len(line)
+    while index < length:
+        if open_kind is not None:
+            found = line.find(open_kind, index)
+            if found < 0:
+                return open_kind
+            if open_kind == '"""' and _odd_backslashes(line, found):
+                index = found + 1
+                continue
+            index = found + 3
+            quote_char = open_kind[0]
+            while index < length and line[index] == quote_char:
+                index += 1
+            open_kind = None
+            continue
+        char = line[index]
+        if char in "#;" and (index == 0 or line[index - 1] in " \t"):
+            return None
+        if line.startswith('"""', index):
+            open_kind = '"""'
+            index += 3
+            continue
+        if line.startswith("'''", index):
+            open_kind = "'''"
+            index += 3
+            continue
+        if char == '"':
+            index += 1
+            while index < length:
+                if line[index] == "\\":
+                    index += 2
+                    continue
+                if line[index] == '"':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "'":
+            close = line.find("'", index + 1)
+            if close < 0:
+                return None
+            index = close + 1
+            continue
+        index += 1
+    return open_kind
+
+
+def _scan_ini_sections(lines: list[str]) -> tuple[list[int], bool]:
+    """Return INI/TOML section start line indices and whether a triple-quoted
+    multiline string remains unterminated at EOF.
+
+    Sub-tables (``[name.sub]`` / ``[[name.sub]]``) under an active ``[[name]]``
+    array-of-tables element stay attached to that element so selective
+    extraction never orphans a sub-table onto another array entry.
+    """
+    starts: list[int] = []
+    tq: str | None = None
+    active_aot: tuple[str, ...] | None = None
+    for index, line in enumerate(lines):
+        if tq is not None:
+            tq = _toml_triple_state(tq, line)
+            continue
+        header = _parse_ini_header(line)
+        if header is not None:
+            is_aot, path = header
+            if (
+                active_aot is not None
+                and path is not None
+                and len(path) > len(active_aot)
+                and path[: len(active_aot)] == active_aot
+            ):
+                continue
+            starts.append(index)
+            active_aot = path if is_aot else None
+        else:
+            tq = _toml_triple_state(None, line)
+    return starts, tq is not None
+
+
 def _adapt_ini(
     text: str, selectors: tuple[str, ...], limits: FormatLimits, gap_marker: Callable[[int, int], str] | None = None
 ) -> FormatResult:
     lines = text.splitlines()
-    starts = [index for index, line in enumerate(lines) if re.match(r"^\s*\[[^\]]+\]\s*$", line)]
+    starts, unterminated = _scan_ini_sections(lines)
+    if unterminated:
+        return _decline(text, "ini", "unterminated multiline string", structurally_valid=False)
     if len(starts) < 2:
         return _decline(text, "ini", "fewer than two complete sections")
     sections: list[str] = []

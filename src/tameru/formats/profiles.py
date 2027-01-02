@@ -114,10 +114,14 @@ def _profile_input(text: str, limits: IndustrialLimits | None = None) -> InputPr
                 f"bidi override limit exceeded: {overrides} > "
                 f"{resolved.max_bidi_overrides}"
             )
+    detected_format = detect_format(
+        sample,
+        full_text=value if truncated and not limit_reason else None,
+    )
     return InputProfile(
         characters=len(value),
         lines=line_count,
-        format=detect_format(sample),
+        format=detected_format,
         direction=unicode.direction,
         scripts=tuple(sorted(unicode.scripts)),
         graphemes=unicode.grapheme_count,

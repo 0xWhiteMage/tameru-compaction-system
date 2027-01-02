@@ -104,8 +104,14 @@ def beta_cdf(x: float, a: float, b: float) -> float:
 
 def beta_ppf(q: float, a: float, b: float) -> float:
     """The ``q`` quantile of Beta(a, b), by bisection on :func:`beta_cdf` (to 1e-12)."""
-    if not 0.0 < q < 1.0:
-        raise ValueError("q must be within (0, 1)")
+    if not (math.isfinite(q) and 0.0 <= q <= 1.0):
+        raise ValueError("q must be within [0, 1]")
+    if not (math.isfinite(a) and math.isfinite(b) and a > 0.0 and b > 0.0):
+        raise ValueError("a and b must be finite and > 0")
+    if q == 0.0:
+        return 0.0
+    if q == 1.0:
+        return 1.0
     lo, hi = 0.0, 1.0
     for _ in range(200):
         mid = (lo + hi) / 2.0
@@ -156,8 +162,10 @@ def p_hat(
     """P(the extract kept every needed line) for one accepted result.
 
     ``quantile`` 0.5 is the point estimate (the posterior mean, the value expected utility needs); any other level in
-    (0, 1) is that quantile of the stratum's Beta, the conservatism a host's EV policy may ask for. A stratum the table
+    (0, 1] is that quantile of the stratum's Beta, the conservatism a host's EV policy may ask for. A stratum the table
     lacks uses the prior alone, which is wide on purpose."""
+    if not (math.isfinite(quantile) and 0.0 < quantile <= 1.0):
+        raise ValueError("quantile must be within (0, 1]")
     if fact_lines_dropped and fact_lines_dropped > 0:
         return 0.0
     cal = table or load()

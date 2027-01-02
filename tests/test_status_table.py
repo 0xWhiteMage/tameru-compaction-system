@@ -94,3 +94,74 @@ def test_full_row_with_spaced_mount_survives():
         assert '/dev/data 100G 95G 5G 95% /data' in out
         assert 'Filesystem Size Used Avail Use% Mounted on' in out
         assert len(out) < len(source) / 2
+
+
+def test_status_table_normalizes_duration_units_ms_and_s():
+    for p95 in ("45000ms", "45s"):
+        rows = [f"api-{i:02d}  Healthy  {110 + i % 30}ms  {2 + i % 3}" for i in range(40)]
+        rows[23] = f"ledger-sync  Healthy  {p95}  3"
+        rows[31] = "report-gen  Healthy  900ms  3"
+        text = "SERVICE  STATUS  P95  REPLICAS\n" + "\n".join(rows) + "\n"
+        r = compress_context(text, "which service is slow", ccr=False, citations=False)
+        assert not r.fail_open
+        assert "ledger-sync" in r.compressed_text
+        assert "report-gen" in r.compressed_text
+        assert len(r.compressed_text) < 0.3 * len(text)
+
+
+def test_status_table_duration_smaller_unit_is_not_false_outlier():
+    rows = [f"api-{i:02d}  Healthy  {1 + (i % 2) * 0.5:.1f}s" for i in range(30)]
+    rows[5] = "fast-svc  Healthy  200ms"
+    rows[20] = "slow-svc  Healthy  10s"
+    lines = ["SERVICE  STATUS  P95"] + rows
+    keep, _, _ = _classify_status_table(lines)
+    assert keep[0]
+    assert not keep[6]  # 200ms < 1s..1.5s median, not a high outlier
+    assert keep[21]  # 10s >= 5 * median
+
+
+def test_status_table_normalizes_byte_units_mi_and_gi():
+    rows = [f"web-{i:02d}  {20 + i}m  {100 + i}Mi" for i in range(30)]
+    rows[10] = "tiny-pod  25m  512Ki"
+    rows[18] = "leak-pod  25m  4Gi"
+    lines = ["NAME  CPU(cores)  MEMORY(bytes)"] + rows
+    keep, _, _ = _classify_status_table(lines)
+    assert keep[0]
+    assert not keep[11]  # 512Ki is smaller than ~115Mi
+    assert keep[19]  # 4Gi >> 5 * ~115Mi
+
+
+def test_status_table_disambiguates_minutes_vs_millicores():
+    # Duration column: 'm' means minutes when time units are present.
+    dur_rows = [f"api-{i:02d}  Healthy  {110 + i % 20}ms" for i in range(30)]
+    dur_rows[12] = "stuck-job  Healthy  2m"
+    dur_lines = ["SERVICE  STATUS  P95"] + dur_rows
+    keep_dur, _, _ = _classify_status_table(dur_lines)
+    assert keep_dur[13]
+    assert not keep_dur[1]
+
+    # CPU column: 'm' means millicores when paired with bare cores.
+    cpu_rows = [f"web-{i:02d}  {20 + i}m  150Mi" for i in range(30)]
+    cpu_rows[12] = "heavy-pod  2  150Mi"
+    cpu_lines = ["NAME  CPU(cores)  MEMORY(bytes)"] + cpu_rows
+    keep_cpu, _, _ = _classify_status_table(cpu_lines)
+    assert keep_cpu[13]
+    assert not keep_cpu[1]
+
+
+def test_status_table_exact_5x_boundary_across_units():
+    # Exact 300ms median with >5 distinct values so categorical rule does not trigger.
+    vals = [f"{293 + (i % 7)}ms" for i in range(14)] + ["300ms", "300ms"] + [f"{301 + (i % 7)}ms" for i in range(13)] + ["1.5s"]
+    rows = [f"api-{i:02d}  Healthy  {v}" for i, v in enumerate(vals)]
+    lines = ["SERVICE  STATUS  P95"] + rows
+    keep, _, _ = _classify_status_table(lines)
+    assert keep[30]
+    assert not keep[1]
+
+
+def test_status_table_incompatible_unit_families_fail_safe():
+    rows = [f"item-{i:02d}  {100 + i}ms" for i in range(29)]
+    rows.append("weird-row  5000G")
+    lines = ["ITEM  METRIC"] + rows
+    keep, _, _ = _classify_status_table(lines)
+    assert all(keep)

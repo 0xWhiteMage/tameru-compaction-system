@@ -2014,6 +2014,7 @@
         "_original_fingerprints": "tameru.decide",
         "decide": "tameru.decide",
         "ev_terms": "tameru.decide",
+        "expected_value": "tameru.decide",
         "surviving_fingerprints": "tameru.decide"
       },
       "private": [
@@ -2036,6 +2037,7 @@
         "dataclass",
         "decide",
         "ev_terms",
+        "expected_value",
         "isfinite",
         "surviving_fingerprints"
       ]

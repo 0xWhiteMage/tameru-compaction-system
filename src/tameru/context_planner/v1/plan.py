@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any as Any, Callable, cast
 
-from .decide import EVPolicy as EVPolicy, ForcedAlternative, Policy, decide, ev_terms
+from .decide import EVPolicy as EVPolicy, ForcedAlternative, Policy, decide, ev_terms, expected_value
 
 EVENTS = ("trigger", "cache_cold", "prefix_rewritten", "step")
 """Moments a plan may be asked for. The first three are cache-broken: the suffix is rewritten anyway."""
@@ -190,12 +190,34 @@ def _veto(item: PlanItem, policy: Policy) -> str | None:
     return None
 
 
+def _remnant_saved_tokens(item: PlanItem) -> float:
+    """Tokens saved when ``item`` falls back to its stock remnant."""
+    if item.chars <= 0:
+        return 0.0
+    kept = min(item.stock_kept_chars, item.chars)
+    return item.tokens * (1.0 - kept / item.chars)
+
+
+def _extract_saved_tokens(item: PlanItem) -> float:
+    """Conservative tokens saved when ``item`` takes its precomputed extract.
+
+    Uses the smaller of the character-ratio estimate and ``candidate.tokens_saved`` so denser
+    retained text (such as CJK) is not underpriced against token targets, while larger
+    ``tokens_saved`` counts cannot underprice a longer extract."""
+    c = item.candidate
+    if c is None:
+        return 0.0
+    char_saved = (
+        item.tokens * (1.0 - c.compressed_chars / item.chars)
+        if item.chars > 0 else 0.0
+    )
+    return min(char_saved, float(c.tokens_saved))
+
+
 def _forced_alternative(item: PlanItem, host_mode: str) -> ForcedAlternative:
     """The stock remnant a forced event leaves in place of the item: ``stub`` under prune, the
     demote remnant ``header`` under compact (plan P5). A bare remnant carries no fact lines."""
-    kept = min(item.stock_kept_chars, item.chars)
-    saved = item.tokens * (1.0 - kept / item.chars) if item.chars > 0 else 0.0
-    return ForcedAlternative(saved_tokens=saved, kept_facts=0.0,
+    return ForcedAlternative(saved_tokens=_remnant_saved_tokens(item), kept_facts=0.0,
                              name="stub" if host_mode == "prune" else "header")
 
 
@@ -221,7 +243,7 @@ def _evaluate(item: PlanItem, policy: Policy, *, n_eff: float, suffix_tokens: fl
             return "low_confidence", (None, None, None, None)
         p_hat, V, L = terms
         alt_name = "stub" if host_mode == "prune" else "header"
-        if p_hat * V - (1 - p_hat) * L <= 0:
+        if expected_value(p_hat, V, L) <= 0:
             return "negative_ev", (p_hat, V, L, alt_name)
         verdict = decide(result, replace(policy, ev=None, min_confidence=None), fingerprints={})
         return verdict.reason, (p_hat, V, L, alt_name)
@@ -255,19 +277,15 @@ def _stand_down(inp: PlanInput, gate: str) -> Plan:
 
 
 def _projected_tokens_after(inp: PlanInput, planned: Plan) -> float:
-    """Prompt tokens after the plan commits: every rewritten item keeps the token share its
-    kept characters imply (extracts their compressed size, other rungs the stock remnant)."""
+    """Prompt tokens after the plan commits: extracts use conservative token savings
+    (``min`` of character-ratio estimate and ``candidate.tokens_saved``), other rewritten rungs
+    use the stock remnant."""
     saved = 0.0
     for item, action in zip(inp.items, planned.actions):
-        if item.chars <= 0:
-            continue
         if action.action == "extract":
-            kept = cast(Candidate, item.candidate).compressed_chars
-        elif action.action == "keep":
-            kept = item.chars
-        else:
-            kept = min(item.stock_kept_chars, item.chars)
-        saved += item.tokens * (1.0 - kept / item.chars)
+            saved += _extract_saved_tokens(item)
+        elif action.action != "keep":
+            saved += _remnant_saved_tokens(item)
     return inp.prompt_tokens - saved
 
 
@@ -342,11 +360,11 @@ def _plan_prune(inp: PlanInput) -> Plan:
         verdict, (p_hat, V, L, alt) = _evaluate(item, inp.policy, n_eff=inp.cache.n_eff,
                                                 suffix_tokens=S, cache_broken=cache_broken,
                                                 host_mode=inp.host_mode)
-        if V is not None:
-            V_total += V
-            L_total += L or 0.0
         if verdict == "ok" and c.compressed_chars <= stub_chars:
             chars_after += c.compressed_chars
+            if V is not None:
+                V_total += V
+                L_total += L or 0.0
             actions.append(PlanAction(item.id, inp.event, "extract", "ok", p_hat, V, L, alt))
             continue
         chars_after += stub_chars
@@ -374,7 +392,7 @@ def _score_demote(inp: PlanInput) -> tuple[dict[str, tuple[str, float, float | N
         verdict, (p_hat, V, L, alt) = _evaluate(item, inp.policy, n_eff=inp.cache.n_eff,
                                                 suffix_tokens=S, cache_broken=cache_broken,
                                                 host_mode=inp.host_mode)
-        scored[item.id] = (verdict, (p_hat * cast(float, V) - (1 - p_hat) * cast(float, L)) / max(1, item.candidate.compressed_chars)
+        scored[item.id] = (verdict, expected_value(p_hat, cast(float, V), cast(float, L)) / max(1, item.candidate.compressed_chars)
                            if p_hat is not None else float("-inf"), p_hat, V, L, alt)
     return scored, demote
 
@@ -404,11 +422,11 @@ def _assemble_compact(inp: PlanInput, decisions: dict[str, PlanAction], *, reach
             continue
         if action.action == "extract":
             chars_after += cast(Candidate, item.candidate).compressed_chars
+            if action.V is not None:
+                V_total += action.V
+                L_total += action.L or 0.0
         else:
             chars_after += min(item.stock_kept_chars, item.chars)
-        if action.V is not None:
-            V_total += action.V
-            L_total += action.L or 0.0
         actions.append(action)
     return Plan(inp.event, inp.host_mode, True, "acted", tuple(actions), chars_after,
                 _stock_chars(inp.items, inp.host_mode), V_total, L_total, reaches_target)
@@ -427,8 +445,7 @@ def _plan_compact_replace(inp: PlanInput) -> Plan:
     # Floor: the projected prompt when every demotable row falls to its stock remnant.
     floor_after = float(inp.prompt_tokens)
     for item in ordered:
-        if item.chars > 0:
-            floor_after -= item.tokens * (1.0 - min(item.stock_kept_chars, item.chars) / item.chars)
+        floor_after -= _remnant_saved_tokens(item)
     if floor_after > target:
         return _plan_compact(inp)
 
@@ -446,9 +463,7 @@ def _plan_compact_replace(inp: PlanInput) -> Plan:
                                             _veto(item, inp.policy) or "no_candidate")
             continue
         verdict, _epc, p_hat, V, L, alt = entry
-        kept = min(item.stock_kept_chars, item.chars)
-        cost = (item.tokens * max(0, cast(Candidate, item.candidate).compressed_chars - kept) / item.chars
-                if item.chars > 0 else 0.0)
+        cost = max(0.0, _remnant_saved_tokens(item) - _extract_saved_tokens(item))
         if verdict == "ok" and cast(Candidate, item.candidate).compressed_chars <= room and cost <= slack:
             room -= cast(Candidate, item.candidate).compressed_chars
             slack -= cost

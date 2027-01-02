@@ -249,7 +249,7 @@ def test_negative_ev_basis_is_codes_and_numbers():
 
 # --- P5: EV at forced events — priced against the forced alternative --------
 
-from tameru.decide import ForcedAlternative, ev_terms
+from tameru.decide import ForcedAlternative, ev_terms, expected_value
 
 
 def evres(saved=10_000, conf=0.95, dropped=0):
@@ -329,6 +329,57 @@ def test_warm_step_keeps_the_marginal_suffix_cost():
                     cache_broken=True, **kw)
     assert warm.reason == "negative_ev" and broken.accept
     assert "alt=stub" in warm.basis
+
+
+def test_forced_event_ev_monotone_in_p_hat_when_v_and_l_negative():
+    # Extract preserves facts the header stub destroys (L < 0) at a small token cost over
+    # the stub (V < 0). Higher confidence must raise EV, never invert acceptance.
+    ev = EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21")
+    stub = ForcedAlternative(saved_tokens=950, kept_facts=0.0, name="header")
+    _, V, L = ev_terms(evres(800, 0.99, dropped=0), ev, 800, n_eff=20, suffix_tokens=0,
+                       item_tokens=1000, cache_broken=True, alternative=stub, item_facts=5)
+    assert V < 0 and L < 0
+
+    decisions = {
+        p / 20: decide(evres(800, p / 20, dropped=0), Policy(ev=ev), n_eff=20, suffix_tokens=0,
+                       item_tokens=1000, cache_broken=True, alternative=stub, item_facts=5)
+        for p in range(21)
+    }
+    accepted_at = [p for p, d in decisions.items() if d.accept]
+    assert accepted_at
+    assert all(d.accept for p, d in decisions.items() if p >= min(accepted_at))
+    assert not decisions[0.0].accept and decisions[0.0].reason == "negative_ev"
+    assert not decisions[0.05].accept and decisions[0.05].reason == "negative_ev"
+    assert decisions[0.5].accept and decisions[0.9].accept and decisions[1.0].accept
+    high = decide(evres(800, 0.99, dropped=0), Policy(ev=ev), n_eff=20, suffix_tokens=0,
+                  item_tokens=1000, cache_broken=True, alternative=stub, item_facts=5)
+    assert high.accept and high.reason == "ok"
+
+
+def test_forced_event_declines_when_fact_benefit_cannot_cover_token_cost():
+    # Even at confidence=1.0, if extra token cost |V| >= fact-preservation benefit |L|, decline.
+    ev = EVPolicy("anthropic-haiku-5.5-1h", "replay-2026-11-21")
+    stub = ForcedAlternative(saved_tokens=990, kept_facts=0.0, name="header")
+    # High n_eff makes the marginal token cost dominate the 1-of-5 preserved fact benefit
+    _, V, L = ev_terms(evres(100, 1.0, dropped=4), ev, 100, n_eff=500, suffix_tokens=0,
+                       item_tokens=1000, cache_broken=True, alternative=stub, item_facts=5)
+    assert V < 0 and L < 0 and abs(V) >= abs(L)
+    d = decide(evres(100, 1.0, dropped=4), Policy(ev=ev), n_eff=500, suffix_tokens=0,
+               item_tokens=1000, cache_broken=True, alternative=stub, item_facts=5)
+    assert not d.accept and d.reason == "negative_ev"
+
+
+def test_expected_value_monotone_across_all_sign_quadrants():
+    # For every sign combination of (V, L), EV must be non-decreasing in p_hat, and
+    # must match p_hat * V - (1 - p_hat) * L whenever V >= 0 and L >= 0.
+    ps = [i / 20 for i in range(21)]
+    for V in (-500.0, 0.0, 500.0):
+        for L in (-1000.0, 0.0, 1000.0):
+            vals = [expected_value(p, V, L) for p in ps]
+            assert vals == sorted(vals), (V, L, vals)
+            if V >= 0.0 and L >= 0.0:
+                for p, v in zip(ps, vals):
+                    assert v == pytest.approx(p * V - (1.0 - p) * L)
 
 
 def test_a_screened_fail_open_result_is_accepted_past_quality_gates():

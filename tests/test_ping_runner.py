@@ -1,4 +1,4 @@
-from tameru.agent_formats import detect_test_runner, _classify_ping
+from tameru.agent_formats import detect_test_runner, preprocess_test_output, _classify_ping
 from tameru.compress_context import compress_context
 
 
@@ -51,3 +51,92 @@ def test_ping_requires_at_least_eight_reply_lines():
     )
 
     assert detect_test_runner(text) != "ping"
+
+
+def test_ping_malformed_time_tokens_do_not_raise_and_fail_open():
+    malformed_multi_dot = "64 bytes from 10.0.0.1: icmp_seq=5 ttl=64 time=1.4.2 ms"
+    malformed_lone_dot = "64 bytes from 10.0.0.1: icmp_seq=6 ttl=64 time=. ms"
+    text = (
+        "PING h (10.0.0.1) 56(84) bytes of data.\n"
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms\n"
+            for i in range(5)
+        )
+        + f"{malformed_multi_dot}\n"
+        + f"{malformed_lone_dot}\n"
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms\n"
+            for i in range(7, 13)
+        )
+    )
+
+    out = preprocess_test_output(text)
+    assert out is not None
+    assert malformed_multi_dot in out
+    assert malformed_lone_dot in out
+
+    keep, _, _ = _classify_ping(text.splitlines())
+    lines = text.splitlines()
+    assert keep[lines.index(malformed_multi_dot)] is True
+    assert keep[lines.index(malformed_lone_dot)] is True
+
+
+def test_ping_all_malformed_time_tokens_fail_open():
+    text = (
+        "PING h (10.0.0.1) 56(84) bytes of data.\n"
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.4.{i} ms\n"
+            for i in range(5)
+        )
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=. ms\n"
+            for i in range(5, 10)
+        )
+    )
+
+    assert detect_test_runner(text) != "ping"
+    assert preprocess_test_output(text) is None
+
+
+def test_ping_keeps_dup_reply_lines():
+    dup_line = "64 bytes from 10.0.0.1: icmp_seq=3 ttl=64 time=1.5 ms (DUP!)"
+    text = (
+        "PING db.internal (10.0.0.1) 56(84) bytes of data.\n"
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms\n"
+            for i in range(4)
+        )
+        + f"{dup_line}\n"
+        + "".join(
+            f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms\n"
+            for i in range(4, 15)
+        )
+        + "\n--- db.internal ping statistics ---\n"
+        + "15 packets transmitted, 15 received, +1 duplicates, 0% packet loss, time 14012ms\n"
+    )
+
+    out = preprocess_test_output(text)
+    assert out is not None
+    assert dup_line in out
+
+    lines = text.splitlines()
+    keep, _, _ = _classify_ping(lines)
+    assert keep[lines.index(dup_line)] is True
+
+    compressed = compress_context(text, "", ccr=False, citations=False).compressed_text
+    assert dup_line in compressed
+
+
+def test_ping_keeps_other_trailing_annotations_and_allows_trailing_whitespace():
+    annotated_line = "64 bytes from 10.0.0.2: icmp_seq=4 ttl=64 time=1.2 ms (DIFFERENT ADDRESS!)"
+    lines = (
+        ["PING h (10.0.0.1) 56(84) bytes of data."]
+        + [f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms  " for i in range(5)]
+        + [annotated_line]
+        + [f"64 bytes from 10.0.0.1: icmp_seq={i} ttl=64 time=1.{i} ms\r" for i in range(5, 11)]
+    )
+
+    keep, _, _ = _classify_ping(lines)
+    assert keep[lines.index(annotated_line)] is True
+    # Ordinary replies with trailing spaces/CR are still reduced
+    assert keep.count(False) > 0

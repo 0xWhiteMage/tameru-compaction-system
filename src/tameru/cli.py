@@ -104,6 +104,11 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         # the explicit guard.
         if path.is_dir() or not os.access(path, os.R_OK):
             p.error(f"argument context_file: cannot read '{args.context_file}'")
+    if args.decision_cache and Path(args.decision_cache).is_dir():
+        p.error(
+            f"argument --decision-cache: '{args.decision_cache}' is a "
+            "directory; pass a JSON file path"
+        )
 
     from .foundation.limits import IndustrialLimits
 
@@ -184,6 +189,13 @@ def _run_cli(args) -> int:
     # degrades to an empty cache.
     decision_cache = None
     dc_path = Path(args.decision_cache) if args.decision_cache else None
+    if dc_path is not None and dc_path.is_dir():
+        print(
+            f"tameru-compress: error: cannot use decision cache "
+            f"'{args.decision_cache}': path is a directory; pass a JSON file path",
+            file=_sys.stderr,
+        )
+        return 2
     dc_refused = dc_path is not None and dc_path.is_symlink()
     max_dcache = 16 * 1024 * 1024
     if dc_path is not None:
@@ -223,6 +235,18 @@ def _run_cli(args) -> int:
         derive_query=args.derive_query,
         limits=limits,
     )
+    # Persist decision cache before printing output so a cache write error
+    # never leaves compressed output on stdout before exiting non-zero.
+    if dc_path is not None and decision_cache is not None and not dc_refused:
+        try:
+            _write_private_atomic(
+                dc_path,
+                json.dumps(decision_cache, ensure_ascii=True),
+            )
+        except OSError as exc:
+            print(f"tameru-compress: error: cannot write decision cache "
+                  f"'{args.decision_cache}': {exc}", file=_sys.stderr)
+            return 2
     if args.stats:
         stats = out.to_dict()
         stats.pop("compressed_text", None)
@@ -315,19 +339,6 @@ def _run_cli(args) -> int:
         # codepage host): re-emit with JSON-aware ``\uXXXX`` escapes for
         # the unencodable characters instead of crashing with no output.
         print(_cli_stdout_safe(out.compressed_text))
-    # Persist decision cache if provided — ensure_ascii keeps lone
-    # surrogates encodable, and a failed write is a clean error, not a
-    # traceback after the result was already printed.
-    if dc_path is not None and decision_cache is not None and not dc_refused:
-        try:
-            _write_private_atomic(
-                dc_path,
-                json.dumps(decision_cache, ensure_ascii=True),
-            )
-        except OSError as exc:
-            print(f"tameru-compress: error: cannot write decision cache "
-                  f"'{args.decision_cache}': {exc}", file=_sys.stderr)
-            return 2
     return 0
 
 
