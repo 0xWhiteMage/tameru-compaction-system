@@ -587,7 +587,7 @@ def test_kv08_09_benchmark_report_matches_committed_evidence() -> None:
         (BENCH_DIR / "result.json").read_text(encoding="utf-8")
     )
     fresh = run_kv08_09.build_report()
-    script_sha = hashlib.sha256((BENCH_DIR / "run_kv08_09.py").read_bytes()).hexdigest()
+    script_sha = run_kv08_09.script_sha256()
     assert fresh["script_sha256"] == script_sha
     assert committed == fresh
 

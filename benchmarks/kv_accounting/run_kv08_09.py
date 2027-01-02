@@ -886,10 +886,19 @@ def run_kv09() -> dict[str, Any]:
     }
 
 
+def _lf_sha256(path: Path) -> str:
+    data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def script_sha256() -> str:
+    return _lf_sha256(Path(__file__))
+
+
 def build_report() -> dict[str, Any]:
     return {
         "schema": "tameru.kv08-09-diagnostic-report/1",
-        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "script_sha256": script_sha256(),
         "evidence_class": "offline_synthetic_exact_arithmetic",
         "gpu_used": False,
         "network_used": False,
