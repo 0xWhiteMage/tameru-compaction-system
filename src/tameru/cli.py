@@ -104,12 +104,6 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         # the explicit guard.
         if path.is_dir() or not os.access(path, os.R_OK):
             p.error(f"argument context_file: cannot read '{args.context_file}'")
-    if args.decision_cache and Path(args.decision_cache).is_dir():
-        p.error(
-            f"argument --decision-cache: '{args.decision_cache}' is a "
-            "directory; pass a JSON file path"
-        )
-
     from .foundation.limits import IndustrialLimits
 
     values = vars(args)
@@ -191,8 +185,8 @@ def _run_cli(args) -> int:
     dc_path = Path(args.decision_cache) if args.decision_cache else None
     if dc_path is not None and dc_path.is_dir():
         print(
-            f"tameru-compress: error: cannot use decision cache "
-            f"'{args.decision_cache}': path is a directory; pass a JSON file path",
+            f"tameru-compress: error: cannot write decision cache "
+            f"'{args.decision_cache}': path is a directory",
             file=_sys.stderr,
         )
         return 2
