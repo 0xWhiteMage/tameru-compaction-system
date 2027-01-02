@@ -575,6 +575,19 @@ impl Pool {
         self.call_scoped(tenant, frame, session, None).await
     }
 
+    /// `call` for a caller already holding an admission permit — never
+    /// double-acquires `max_inflight`.
+    pub async fn call_admitted(
+        self: &Arc<Self>,
+        tenant: &str,
+        frame: &[u8],
+        session: Option<&str>,
+        permit: &OwnedSemaphorePermit,
+    ) -> Result<Vec<u8>, PoolError> {
+        self.call_scoped_admitted(tenant, frame, session, None, permit)
+            .await
+    }
+
     /// `call` plus an optional `session_config` object embedded in the
     /// session-switch `reset` frame. The worker uses it to (re)build its
     /// `ContextSession` (auth, policy, scope); a changed config under the
@@ -585,6 +598,21 @@ impl Pool {
         frame: &[u8],
         session: Option<&str>,
         session_config: Option<&Value>,
+    ) -> Result<Vec<u8>, PoolError> {
+        let permit = self.try_acquire_admission()?;
+        self.call_scoped_admitted(tenant, frame, session, session_config, &permit)
+            .await
+    }
+
+    /// `call_scoped` for a caller already holding an admission permit —
+    /// never double-acquires `max_inflight`.
+    pub async fn call_scoped_admitted(
+        self: &Arc<Self>,
+        tenant: &str,
+        frame: &[u8],
+        session: Option<&str>,
+        session_config: Option<&Value>,
+        _permit: &OwnedSemaphorePermit,
     ) -> Result<Vec<u8>, PoolError> {
         // The trailing `\n` written by roundtrip_inner counts against the
         // worker's frame cap.
@@ -624,12 +652,6 @@ impl Pool {
                 }
             }
         }
-
-        let _permit = self
-            .inflight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| PoolError::QueueFull)?;
 
         let mut slot = self
             .acquire_worker(tenant, preferred_tag.as_deref())
@@ -1027,7 +1049,12 @@ impl Pool {
                 .map_err(|_| PoolError::ProtocolViolation("replay_frame_invalid".into()))?;
             let kind_ok = match op.kind {
                 OpKind::Step => validated.op == "step",
-                OpKind::Commit => matches!(validated.op, "ingest" | "import_manifest"),
+                OpKind::Commit => {
+                    matches!(
+                        validated.op,
+                        "ingest" | "import_manifest" | "import_handoff"
+                    )
+                }
             };
             if !kind_ok {
                 return Err(PoolError::ProtocolViolation("replay_kind_mismatch".into()));

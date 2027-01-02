@@ -33,6 +33,7 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from ..core.pipeline import cache_stats, compress_context
+from ..core.tokenizer import DEFAULT_TOKENIZER, TokenizerPort
 from ..foundation.canonical_json import canonical_bytes
 from ..foundation.digest import sha256_canonical
 from ..intent.state import IntentState
@@ -42,6 +43,14 @@ from ..model.validate import ValidationFailure
 from ..plan import plan as run_plan
 from ..projection import Projection
 from ..projection.render import _message_doc
+from ..runtime.fitter import FitPolicy, FitSession, Shown, ToolResult
+from ..runtime.handoff import (
+    EffectReceipt,
+    HandoffPolicy,
+    PendingEffect,
+    export_handoff_bundle,
+    import_handoff_bundle,
+)
 from ..runtime.session import (
     ContextSession,
     IngestEvent,
@@ -190,6 +199,81 @@ def _state_dict(state: IntentState) -> dict[str, Any]:
             }
             for c in state.conflicts
         ],
+    }
+
+
+def _shown_dict(shown: Shown) -> dict[str, Any]:
+    return {
+        "level": shown.level,
+        "text": shown.text,
+        "tokens": shown.tokens,
+        "superseded": shown.superseded,
+    }
+
+
+def measure_payload(
+    params: Mapping[str, Any],
+    *,
+    tokenizer: TokenizerPort = DEFAULT_TOKENIZER,
+) -> dict[str, Any]:
+    """Stateless token measurement for ``measure`` requests."""
+    items: list[dict[str, Any]] = []
+    total_tokens = 0
+    total_chars = 0
+    exact = True
+    provenance = ""
+    if params.get("text") is not None:
+        text = params["text"]
+        tc = tokenizer.count(text)
+        total_tokens += tc.value
+        total_chars += len(text)
+        exact = exact and tc.exact
+        provenance = tc.source
+        items.append({"kind": "text", "tokens": tc.value, "chars": len(text)})
+    if params.get("texts") is not None:
+        for i, text in enumerate(params["texts"]):
+            tc = tokenizer.count(text)
+            total_tokens += tc.value
+            total_chars += len(text)
+            exact = exact and tc.exact
+            provenance = tc.source
+            items.append({
+                "kind": "text", "index": i,
+                "tokens": tc.value, "chars": len(text),
+            })
+    if params.get("messages") is not None:
+        for i, msg in enumerate(params["messages"]):
+            text = msg["text"]
+            tc = tokenizer.count(text)
+            total_tokens += tc.value
+            total_chars += len(text)
+            exact = exact and tc.exact
+            provenance = tc.source
+            items.append({
+                "kind": "message", "index": i, "role": msg["role"],
+                "tokens": tc.value, "chars": len(text),
+            })
+    if not provenance:
+        probe = tokenizer.count("")
+        exact = probe.exact
+        provenance = probe.source
+    budget = params.get("budget_tokens")
+    budget_val = budget if isinstance(budget, int) else 0
+    return {
+        "tokenizer": provenance,
+        "exact": exact,
+        "budget_tokens": budget_val,
+        "input": {
+            "item_count": len(items),
+            "total_tokens": total_tokens,
+            "total_chars": total_chars,
+            "items": items,
+        },
+        "total_tokens": total_tokens,
+        "remaining_tokens": max(0, budget_val - total_tokens) if budget_val > 0 else 0,
+        "utilization": (
+            round(total_tokens / budget_val, 6) if budget_val > 0 else 0.0
+        ),
     }
 
 
@@ -392,6 +476,7 @@ class WorkerV4:
         self._session = session
         self._auth = auth_context
         self._v3 = WorkerV3()
+        self._fitter: FitSession | None = None
         self._trusted_meta = trusted_meta or TrustedIngestMeta(
             source_authority=Authority.OBSERVATION,
             branch=session.state().branch,
@@ -423,6 +508,8 @@ class WorkerV4:
             if isinstance(op, str) and (
                 op in _V4_ONLY_OPS
                 or (op == "compress" and _v4_marked(request))
+                or (op == "stats"
+                    and request.get("protocol") == PROTOCOL_V4_VERSION)
             ):
                 return self._handle_v4(request, req_id)
             return self._v3.handle_request(request)
@@ -476,6 +563,14 @@ class WorkerV4:
             return reply
         if op == "restore":
             return self._v4_restore(req_id, params, auth)
+        if op == "recall":
+            return self._v4_recall(req_id, params, auth)
+        if op == "search":
+            return self._v4_search(req_id, params, auth)
+        if op == "fit":
+            return self._v4_fit(req_id, params, auth)
+        if op == "fit_admit":
+            return self._v4_fit_admit(req_id, params, auth)
         if op == "export_manifest":
             result = self._session.export_manifest(auth)
             if isinstance(result, Rejected):
@@ -490,6 +585,10 @@ class WorkerV4:
             decision = self._session.import_manifest(
                 auth, params["bundle"])
             return _decision_reply(req_id, decision)
+        if op == "export_handoff":
+            return self._v4_export_handoff(req_id, params, auth)
+        if op == "import_handoff":
+            return self._v4_import_handoff(req_id, params, auth)
         if op == "session_state":
             err = self._session.check_read_auth(auth, "read")
             if err is not None:
@@ -523,7 +622,11 @@ class WorkerV4:
             if projected is None:
                 return _error(req_id, "projection_too_large")
             return {"id": req_id, "ok": True, "projection": projected}
-        # plan/stats are unreachable here (routing keeps them on v3) but
+        if op == "measure":
+            return self._v4_measure(req_id, params, auth)
+        if op == "stats":
+            return self._v4_stats(req_id, auth)
+        # plan/v3 stats are unreachable here (routing keeps them on v3) but
         # validate_v4_request supports them — stay consistent if reached.
         return self._v3.handle_request(request)
 
@@ -624,6 +727,294 @@ class WorkerV4:
             "data_b64": base64.b64encode(data).decode("ascii"),
             "lines": [_line_dict(line) for line in lines],
         }
+
+    def _v4_recall(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        outcome = self._session.recall(
+            params["query"],
+            limit=params["limit"],
+            max_bytes=params["max_bytes"],
+            exclude_refs=frozenset(params["exclude_refs"]),
+            auth_context=auth,
+        )
+        if isinstance(outcome, Rejected):
+            return _error(req_id, outcome.reason)
+        return {
+            "id": req_id,
+            "ok": True,
+            "hits": [
+                {
+                    "ref_id": hit.ref_id,
+                    "handle": self._mint_handle(hit.ref_id),
+                    "start": hit.start,
+                    "end": hit.end,
+                    "score": hit.score,
+                    "lines": [_line_dict(line) for line in hit.lines],
+                }
+                for hit in outcome.hits
+            ],
+            "scanned_refs": outcome.scanned_refs,
+            "skipped_refs": outcome.skipped_refs,
+            "truncated": outcome.truncated,
+            "unmatched_terms": list(outcome.unmatched_terms),
+        }
+
+    def _v4_search(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        handle = params.get("handle")
+        if handle is not None:
+            ref_id = self._resolve_handle(handle)
+        else:
+            ref_id = params["ref_id"]
+        try:
+            outcome = self._session.search_original(
+                ref_id,
+                params["pattern"],
+                regex=params["regex"],
+                case_sensitive=params["case_sensitive"],
+                start_line=params["start_line"],
+                end_line=params["end_line"],
+                context_lines=params["context_lines"],
+                limit=params["limit"],
+                max_bytes=params["max_bytes"],
+                block_dead=True,
+                auth_context=auth,
+            )
+        except ValueError:
+            raise ProtocolError("invalid_request") from None
+        if isinstance(outcome, Rejected):
+            return _error(req_id, outcome.detail or outcome.reason)
+        return {
+            "id": req_id,
+            "ok": True,
+            "ref_id": outcome.ref_id,
+            "handle": self._mint_handle(outcome.ref_id),
+            "total_matches": outcome.total_matches,
+            "line_count": outcome.line_count,
+            "truncated": outcome.truncated,
+            "hits": [
+                {
+                    "line_number": hit.line_number,
+                    "start": hit.start,
+                    "end": hit.end,
+                    "matched": hit.matched,
+                    "line": _line_dict(hit.line),
+                }
+                for hit in outcome.hits
+            ],
+        }
+
+    def _get_fitter(self, policy: FitPolicy | None) -> FitSession:
+        if self._fitter is None:
+            self._fitter = FitSession(
+                policy if policy is not None else FitPolicy())
+        elif policy is not None and policy != self._fitter.policy:
+            self._fitter = FitSession(policy)
+        return self._fitter
+
+    def _v4_fit(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        err = self._session.check_read_auth(auth, "read")
+        if err is not None:
+            return _error(req_id, err.reason or "unauthorised")
+        fitter = self._get_fitter(params["policy"])
+        notes = params["notes"]
+        for tool in notes.get("read_back", ()):
+            fitter.note_read_back(tool)
+        if notes.get("host_compaction"):
+            fitter.note_host_compaction()
+        usage = notes.get("usage")
+        if usage is not None:
+            fitter.note_usage(usage["estimated"], usage["actual"])
+        parts: list[int | ToolResult] = [
+            item if isinstance(item, int) else ToolResult(**item)
+            for item in params["parts"]
+        ]
+        fit_res = fitter.fit(parts, params["window"], cold=params["cold"])
+        return {
+            "id": req_id,
+            "ok": True,
+            "reason": fit_res.reason,
+            "before": fit_res.before,
+            "after": fit_res.after,
+            "target": fit_res.target,
+            "changes": {k: _shown_dict(v) for k, v in fit_res.changes.items()},
+            "shown": {k: _shown_dict(v) for k, v in fitter.shown.items()},
+            "refused": dict(fit_res.refused),
+        }
+
+    def _v4_fit_admit(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        err = self._session.check_read_auth(auth, "read")
+        if err is not None:
+            return _error(req_id, err.reason or "unauthorised")
+        fitter = self._get_fitter(params["policy"])
+        shown = fitter.admit(ToolResult(**params["result"]))
+        return {
+            "id": req_id,
+            "ok": True,
+            "admitted": shown is not None,
+            "shown": _shown_dict(shown) if shown is not None else None,
+        }
+
+    def _v4_export_handoff(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        effects = tuple(PendingEffect(**e) for e in params["pending_effects"])
+        result = export_handoff_bundle(
+            self._session,
+            auth,
+            pending_effects=effects,
+            workspace_refs=tuple(params["workspace_refs"]),
+        )
+        if isinstance(result, Rejected):
+            return _error(req_id, result.reason)
+        if (len(result["records"]) > _MAX_IMPORT_RECORDS
+                or len(result["refs"]) > _MAX_IMPORT_REFS):
+            return _error(req_id, "manifest_too_large")
+        return {"id": req_id, "ok": True, "bundle": result}
+
+    def _v4_import_handoff(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        receipts = tuple(
+            EffectReceipt(**r) for r in params["effect_receipts"])
+        policy = (
+            HandoffPolicy(**params["policy"])
+            if params["policy"] is not None else None
+        )
+        hd = import_handoff_bundle(
+            self._session,
+            auth,
+            params["bundle"],
+            host_capabilities=frozenset(params["host_capabilities"]),
+            required_capabilities=frozenset(params["required_capabilities"]),
+            effect_receipts=receipts,
+            policy=policy,
+            turns_since_last_handoff=params["turns_since_last_handoff"],
+        )
+        sd = hd.session_decision
+        return {
+            "id": req_id,
+            "ok": True,
+            "accepted": hd.accepted,
+            "reason": hd.reason,
+            "blocked_effects": list(hd.blocked_effects),
+            "needs_clarification": hd.needs_clarification,
+            "merged_lineage": list(hd.merged_lineage),
+            "resolved_effects": [[eid, st] for eid, st in hd.resolved_effects],
+            "committed": bool(sd is not None and sd.committed),
+            "revision": (
+                sd.revision if sd is not None
+                else self._session.state().revision
+            ),
+            "state_digest": sd.receipt.output_digest if sd is not None else None,
+            "receipt_id": sd.receipt.receipt_id if sd is not None else None,
+        }
+
+    def _v4_measure(
+        self, req_id: Any, params: Mapping[str, Any], auth: AuthContext
+    ) -> dict[str, Any]:
+        err = self._session.check_read_auth(auth, "read")
+        if err is not None:
+            return _error(req_id, err.reason or "unauthorised")
+        state = self._session.state()
+        projection = self._session.render_committed()
+        tokenizer = DEFAULT_TOKENIZER
+        proj_tokens = 0
+        proj_chars = 0
+        for message in projection.messages:
+            doc = _message_doc(message)
+            for part in doc["parts"]:
+                text = part.get("text") or ""
+                if text:
+                    proj_tokens += tokenizer.count(text).value
+                    proj_chars += len(text)
+        records_by_kind: dict[str, int] = {}
+        active_count = 0
+        pinned_count = 0
+        for rec in state.records:
+            if rec.current:
+                active_count += 1
+                records_by_kind[rec.kind] = records_by_kind.get(rec.kind, 0) + 1
+                if rec.pinned:
+                    pinned_count += 1
+        budget = (
+            params["budget_tokens"]
+            if params.get("budget_tokens") is not None
+            else self._session.policy.budget_tokens
+        )
+        measured = measure_payload(
+            {**params, "budget_tokens": budget}, tokenizer=tokenizer)
+        total_tokens = proj_tokens + measured["input"]["total_tokens"]
+        return {
+            "id": req_id,
+            "ok": True,
+            "tokenizer": measured["tokenizer"],
+            "exact": measured["exact"],
+            "budget_tokens": budget,
+            "session": {
+                "branch": state.branch,
+                "revision": state.revision,
+                "record_count": len(state.records),
+                "active_records": active_count,
+                "pinned_records": pinned_count,
+                "records_by_kind": dict(sorted(records_by_kind.items())),
+                "projection_messages": len(projection.messages),
+                "projection_tokens": proj_tokens,
+                "projection_chars": proj_chars,
+                "omitted_count": projection.omitted,
+                "receipt_count": len(self._session.receipts()),
+            },
+            "input": measured["input"],
+            "total_tokens": total_tokens,
+            "remaining_tokens": max(0, budget - total_tokens) if budget > 0 else 0,
+            "utilization": (
+                round(total_tokens / budget, 6) if budget > 0 else 0.0
+            ),
+        }
+
+    def _v4_stats(self, req_id: Any, auth: AuthContext) -> dict[str, Any]:
+        err = self._session.check_read_auth(auth, "read")
+        if err is not None:
+            return _error(req_id, err.reason or "unauthorised")
+        state = self._session.state()
+        policy = self._session.policy
+        receipts = self._session.receipts()
+        reply: dict[str, Any] = {
+            "id": req_id,
+            "ok": True,
+            "scope": {
+                "tenant": self._session.scope.tenant,
+                "branch": self._session.scope.branch,
+                "session": self._session.scope.session,
+            },
+            "branch": state.branch,
+            "revision": state.revision,
+            "record_count": len(state.records),
+            "active_records": sum(1 for r in state.records if r.current),
+            "pinned_records": sum(
+                1 for r in state.records if r.current and r.pinned),
+            "conflict_count": len(state.conflicts),
+            "needs_clarification": state.needs_clarification,
+            "receipt_count": len(receipts),
+            "policy": {
+                "strategy": policy.strategy,
+                "budget_tokens": policy.budget_tokens,
+                "pin_count": policy.pin_count,
+                "policy_epoch": policy.policy_epoch,
+            },
+            "cache": cache_stats(),
+        }
+        if self._session.check_read_auth(auth, "journal") is None:
+            reply["receipts"] = [r.to_dict() for r in receipts]
+        else:
+            reply["receipts_redacted"] = True
+        return reply
 
     # ------------------------------------------------------- opaque handles
 

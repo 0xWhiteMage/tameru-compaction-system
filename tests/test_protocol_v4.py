@@ -1168,3 +1168,214 @@ def test_ingest_role_never_raises_the_default_observation_ceiling() -> None:
     for role in ("system", "developer", "user", "user_pin",
                  "assistant", "tool", "function", "root"):
         assert records[f"o-{role}"].authority == "observation", role
+
+
+def test_v4_capabilities_advertises_all_new_ops() -> None:
+    reply = _worker().handle_request(_v4("capabilities"))
+    assert reply["ok"] is True
+    for op in (
+        "projection", "recall", "search", "fit", "fit_admit",
+        "export_handoff", "import_handoff", "measure", "stats",
+    ):
+        assert op in reply["supported_ops"], op
+
+
+def test_v4_recall_and_search_roundtrip_and_auth() -> None:
+    session = _session()
+    w = _worker(session=session)
+    # Pin an evidence blob via lossy step so recall & search can hit it.
+    long_log = "\n".join(
+        f"line {i}: worker heartbeat ok" if i != 42
+        else "line 42: ERROR database connection timeout on shard-7"
+        for i in range(1, 220)
+    )
+    step = w.handle_request(_v4(
+        "step",
+        event_kind="turn",
+        cache_state="cold",
+        lossy_compress=True,
+        original_input=long_log,
+        query="database connection timeout",
+    ))
+    assert step["ok"] is True and "handle" in step, step
+
+    # Recall finds the pinned blob and mints an opaque handle.
+    rec = w.handle_request(_v4("recall", query="database timeout", limit=5))
+    assert rec["ok"] is True, rec
+    assert len(rec["hits"]) >= 1
+    hit = rec["hits"][0]
+    assert hit["ref_id"] and hit["handle"]
+
+    # Search by opaque handle finds line 42.
+    srch = w.handle_request(_v4(
+        "search",
+        handle=hit["handle"],
+        pattern="shard-7",
+        context_lines=1,
+    ))
+    assert srch["ok"] is True, srch
+    assert srch["total_matches"] == 1
+    assert any(h["line_number"] == 42 and h["matched"] for h in srch["hits"])
+
+    # Search rejects both handle and ref_id supplied together.
+    bad = w.handle_request(_v4(
+        "search", handle=hit["handle"], ref_id=hit["ref_id"], pattern="shard-7"))
+    assert bad["ok"] is False and bad["error"] == "invalid_request"
+
+    # Recall and search refuse unknown fields and unauthorised callers.
+    assert w.handle_request(_v4("recall", query="x", extra=1))["error"] == "unknown_field"
+    denied = _worker(
+        session=session,
+        auth=AuthContext(principal="nobody", rights=frozenset(), branch="main", epoch=1),
+    )
+    assert denied.handle_request(_v4("recall", query="shard-7"))["ok"] is False
+    assert denied.handle_request(
+        _v4("search", ref_id=hit["ref_id"], pattern="shard-7"))["ok"] is False
+
+
+def test_v4_fit_and_fit_admit_roundtrip() -> None:
+    w = _worker()
+    big_text = "\n".join(f"item {i}: telemetry record value={i * 7}" for i in range(400))
+    res = w.handle_request(_v4(
+        "fit",
+        parts=[
+            200,
+            {
+                "key": "t1",
+                "text": big_text,
+                "ref": "ref-t1",
+                "tool": "read_file",
+                "label": "telemetry.log",
+                "query": "telemetry",
+                "age": 3,
+            },
+        ],
+        window=800,
+        cold=True,
+        policy={"activation": 0.1, "target": 0.05},
+        notes={"read_back": ["read_file"], "usage": {"estimated": 500, "actual": 520}},
+    ))
+    assert res["ok"] is True, res
+    assert res["before"] > 0 and res["after"] <= res["before"]
+    assert "t1" in res["shown"]
+
+    admit = w.handle_request(_v4(
+        "fit_admit",
+        result={
+            "key": "t2",
+            "text": big_text,
+            "ref": "ref-t2",
+            "tool": "read_file",
+            "label": "telemetry2.log",
+        },
+        policy={"admit_max_chars": 200},
+    ))
+    assert admit["ok"] is True and admit["admitted"] is True
+    assert admit["shown"]["level"] != "raw"
+
+    # Closed schema & duplicate key validation.
+    assert w.handle_request(_v4("fit", parts=[], window=100, bogus=1))["error"] == "unknown_field"
+    assert w.handle_request(_v4(
+        "fit",
+        parts=[
+            {"key": "dup", "text": "a", "ref": "r1"},
+            {"key": "dup", "text": "b", "ref": "r2"},
+        ],
+        window=100,
+    ))["error"] == "invalid_request"
+
+
+def test_v4_export_and_import_handoff_roundtrip() -> None:
+    store = MemoryStore()
+    src_session = _session(store=store)
+    w_src = _worker(session=src_session)
+    ing = w_src.handle_request(_ingest_req("h-1", "goal: migrate storage"))
+    assert ing["ok"] is True and ing["committed"] is True
+
+    exp = w_src.handle_request(_v4(
+        "export_handoff",
+        pending_effects=[{
+            "effect_id": "eff-1",
+            "kind": "deploy",
+            "status": "unknown",
+            "target_record_id": "h-1",
+        }],
+        workspace_refs=["src/tameru/protocol/v4.py"],
+    ))
+    assert exp["ok"] is True, exp
+    bundle = exp["bundle"]
+    assert isinstance(bundle["handoff_digest"], str) and len(bundle["handoff_digest"]) == 64
+
+    # Without effect receipt, import into a session in the same scope
+    # blocks on the unconfirmed effect.
+    dst_session = ContextSession(
+        store, _auth(), src_session.policy,
+        session_id=src_session.scope.session, scope=src_session.scope,
+    )
+    w_dst = _worker(session=dst_session)
+    blocked = w_dst.handle_request(_v4(
+        "import_handoff",
+        bundle=bundle,
+        host_capabilities=["git"],
+        required_capabilities=["git"],
+    ))
+    assert blocked["ok"] is True
+    assert blocked["accepted"] is False
+    assert "eff-1" in blocked["blocked_effects"]
+
+    # With confirmed effect receipt, import succeeds and commits.
+    accepted = w_dst.handle_request(_v4(
+        "import_handoff",
+        bundle=bundle,
+        host_capabilities=["git"],
+        required_capabilities=["git"],
+        effect_receipts=[{
+            "effect_id": "eff-1",
+            "observed_status": "completed",
+            "host_confirmation_id": "conf-42",
+        }],
+        policy={"max_workspace_refs": 16, "min_handoff_interval_turns": 0},
+        turns_since_last_handoff=5,
+    ))
+    assert accepted["ok"] is True, accepted
+    assert accepted["accepted"] is True
+    assert accepted["committed"] is True
+    assert accepted["revision"] >= 1
+    assert accepted["state_digest"] is not None
+
+
+def test_v4_measure_and_stats_and_v3_stats_compat() -> None:
+    session = _session()
+    w = _worker(session=session)
+    w.handle_request(_ingest_req("m-1", "remember: keep deterministic"))
+
+    meas = w.handle_request(_v4(
+        "measure",
+        text="extra prompt text",
+        messages=[{"role": "user", "content": "check budget"}],
+        budget_tokens=4000,
+    ))
+    assert meas["ok"] is True, meas
+    assert meas["budget_tokens"] == 4000
+    assert meas["session"]["record_count"] >= 1
+    assert meas["input"]["item_count"] == 2
+    assert meas["total_tokens"] >= meas["input"]["total_tokens"] > 0
+
+    # v4 stats (protocol: 4) returns session metrics + receipts when journal right present.
+    st4 = w.handle_request(_v4("stats"))
+    assert st4["ok"] is True, st4
+    assert st4["revision"] >= 1
+    assert st4["record_count"] >= 1
+    assert "receipts" in st4 and "cache" in st4
+
+    # Read-only caller without journal right gets redacted receipts.
+    ro_auth = AuthContext(
+        principal="reader", rights=frozenset({"read"}), branch="main", epoch=1)
+    st4_ro = _worker(session=session, auth=ro_auth).handle_request(_v4("stats"))
+    assert st4_ro["ok"] is True
+    assert "receipts" not in st4_ro and st4_ro["receipts_redacted"] is True
+
+    # v3 stats (no protocol: 4) stays 100% v3-compatible.
+    st3 = w.handle_request({"id": 7, "op": "stats"})
+    assert st3["ok"] is True and st3["id"] == 7
+    assert "stats" in st3 and "content" in st3["stats"] and "scope" not in st3

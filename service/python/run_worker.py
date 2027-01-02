@@ -38,8 +38,9 @@ MAX_FRAME = 64 * 1024 * 1024
 # installed by `reset`. Stateless ops (compress/verify_prepare/canary)
 # never need one.
 SESSION_OPS = frozenset({
-    "ingest", "step", "restore", "export_manifest", "import_manifest",
-    "session_state", "receipts", "projection",
+    "ingest", "step", "restore", "recall", "search", "fit", "fit_admit",
+    "export_manifest", "import_manifest", "export_handoff", "import_handoff",
+    "session_state", "receipts", "projection", "stats",
 })
 
 # Ops whose frames the service plane durably replays. ``_replay_frame``
@@ -47,7 +48,9 @@ SESSION_OPS = frozenset({
 # or a step that acted or pinned lossy evidence without rejection
 # (denied/rejected/no-op steps persist nothing and must never diverge
 # on replay).
-_REPLAYABLE_OPS = frozenset({"ingest", "step", "import_manifest"})
+_REPLAYABLE_OPS = frozenset({
+    "ingest", "step", "import_manifest", "import_handoff",
+})
 
 # Version of the credential screen applied to replayable request fields
 # before the engine sees them. Every durable op records the writer's
@@ -59,13 +62,14 @@ _SCREEN_VERSION = 1
 # The exact top-level fields `ContextSession` itself redacts before
 # writing — the ONLY places `_redact_value` may differ from the live
 # request. Every other string is screened fail-closed instead, so live
-# commit and replay can never diverge. `import_manifest` redacts
-# nothing (its bundle is integrity-sealed), so ANY credential-shaped
-# string in it refuses the request.
+# commit and replay can never diverge. `import_manifest` and
+# `import_handoff` redact nothing (their bundles are integrity-sealed),
+# so ANY credential-shaped string in them refuses the request.
 _REDACTABLE_FIELDS = {
     "ingest": frozenset({"text"}),
     "step": frozenset({"original_input", "query"}),
     "import_manifest": frozenset(),
+    "import_handoff": frozenset(),
 }
 _SECRET_SCAN_MAX_DEPTH = 64
 
@@ -222,7 +226,7 @@ class Worker:
             encode_raw_json_frame,
             validate_v4_request,
         )
-        from tameru.protocol.worker import WorkerV4
+        from tameru.protocol.worker import WorkerV4, measure_payload
         from tameru.trust.secrets import (
             _env_key_is_sensitive,
             redact_secrets_in,
@@ -241,6 +245,7 @@ class Worker:
         self._encode_raw_json_frame = encode_raw_json_frame
         self._validate_v4_request = validate_v4_request
         self._WorkerV4 = WorkerV4
+        self._measure_payload = measure_payload
         self._contains_secret = contains_secret
         self._env_key_is_sensitive = _env_key_is_sensitive
         self._redact_secrets_in = redact_secrets_in
@@ -276,10 +281,12 @@ class Worker:
         # Ops this worker actually dispatches — capabilities must not
         # advertise anything else.
         self._supported_ops = [
-            "canary", "capabilities", "compress", "export_manifest",
-            "hello", "import_manifest", "ingest", "ping", "projection",
-            "receipts", "reset", "restore", "session_state", "set_auth",
-            "shutdown", "step", "verify_prepare", "version",
+            "canary", "capabilities", "compress", "export_handoff",
+            "export_manifest", "fit", "fit_admit", "hello", "import_handoff",
+            "import_manifest", "ingest", "measure", "ping", "projection",
+            "recall", "receipts", "reset", "restore", "search",
+            "session_state", "set_auth", "shutdown", "stats", "step",
+            "verify_prepare", "version",
         ]
 
     # ------------------------------------------------------- session build
@@ -419,7 +426,9 @@ class Worker:
             op = request.get("op", "compress")
             if not isinstance(op, str):
                 return _error(req_id, "bad_request")
-            if op in SESSION_OPS:
+            if op == "measure" and self._v4 is not None:
+                reply = self._v4.handle_request(request)
+            elif op in SESSION_OPS:
                 if self._v4 is None:
                     return _error(req_id, "no_session")
                 replaying = (self._replay_remaining > 0
@@ -489,6 +498,7 @@ class Worker:
                     "version": self._version,
                     "capabilities": self._capabilities,
                     "compress": self._compress,
+                    "measure": self._measure,
                     "verify_prepare": self._verify_prepare,
                     "reset": self._reset,
                     "set_auth": self._set_auth,
@@ -534,6 +544,16 @@ class Worker:
         body = dict(self._capabilities_response())
         body["supported_ops"] = list(self._supported_ops)
         return {"id": req_id, "ok": True, **body}
+
+    def _measure(self, req: dict, req_id) -> dict:
+        validated = self._validate_v4_request(req)
+        if validated["op"] != "measure":
+            return _error(req_id, "unknown_kind")
+        return {
+            "id": req_id,
+            "ok": True,
+            **self._measure_payload(validated["params"]),
+        }
 
     def _compress(self, req: dict, req_id) -> dict:
         # v4-marked requests (protocol:4 or v4 extra fields) go through the

@@ -2352,3 +2352,339 @@ async fn ingest_authority_ceiling_bounds_roles_and_replays() {
     assert_eq!(v2["projection"]["digest"], digest_late, "{v2}");
     assert_eq!(v2["projection"]["omitted"], 2, "{v2}");
 }
+
+#[tokio::test]
+async fn new_v4_endpoints_end_to_end() {
+    let Some(api) = build_api().await else {
+        return;
+    };
+
+    // 1. Ingest + lossy step to create committed state and pinned evidence.
+    let (s, ing) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/ingest",
+        Some(TOKEN),
+        Some(json!({"event_id": "e1", "text": "goal: ship protocol v4 endpoints"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{ing}");
+    assert_eq!(ing["committed"], true, "{ing}");
+
+    let long_log: String = (1..=220)
+        .map(|i| {
+            if i == 77 {
+                "line 77: ERROR circuit breaker tripped on pool-alpha".to_string()
+            } else {
+                format!("line {i}: worker tick ok")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (s, step) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/step",
+        Some(TOKEN),
+        Some(json!({
+            "event_kind": "turn",
+            "cache_state": "cold",
+            "lossy_compress": true,
+            "original_input": long_log,
+            "query": "circuit breaker pool-alpha",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{step}");
+    assert_eq!(step["ok"], true, "{step}");
+
+    // 2. Projection endpoint.
+    let (s, proj) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/projection",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{proj}");
+    assert_eq!(proj["ok"], true, "{proj}");
+    assert!(proj["projection"]["digest"].is_string(), "{proj}");
+
+    // 3. Recall + Search endpoints.
+    let (s, rec) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/recall",
+        Some(TOKEN),
+        Some(json!({"query": "circuit breaker", "limit": 5})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{rec}");
+    let handle = rec["hits"][0]["handle"].as_str().unwrap().to_string();
+
+    let (s, srch) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/search",
+        Some(TOKEN),
+        Some(json!({"handle": handle, "pattern": "pool-alpha", "context_lines": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{srch}");
+    assert_eq!(srch["total_matches"], 1, "{srch}");
+
+    // 4. FitSession endpoints (`fit` + `fit_admit`).
+    let big_tool_output: String = (0..300)
+        .map(|i| format!("row {i}: metric_value={}", i * 3))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (s, fit) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/fit",
+        Some(TOKEN),
+        Some(json!({
+            "parts": [
+                128,
+                {"key": "tr1", "text": big_tool_output, "ref": "r1", "tool": "query_db", "age": 2}
+            ],
+            "window": 600,
+            "cold": true,
+            "policy": {"activation": 0.1, "target": 0.05},
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{fit}");
+    assert_eq!(fit["ok"], true, "{fit}");
+    assert!(fit["shown"]["tr1"].is_object(), "{fit}");
+
+    let (s, admit) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/fit_admit",
+        Some(TOKEN),
+        Some(json!({
+            "result": {"key": "tr2", "text": big_tool_output, "ref": "r2", "tool": "query_db"},
+            "policy": {"admit_max_chars": 200},
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{admit}");
+    assert_eq!(admit["admitted"], true, "{admit}");
+
+    // 5. Handoff bundle export + import across sessions.
+    let (s, exp) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/export_handoff",
+        Some(TOKEN),
+        Some(json!({
+            "pending_effects": [{"effect_id": "eff-1", "kind": "migrate", "status": "unknown"}],
+            "workspace_refs": ["src/tameru/protocol/v4.py"],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{exp}");
+    let bundle = exp["bundle"].clone();
+    assert!(bundle["handoff_digest"].is_string(), "{exp}");
+
+    let (s, imp) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/import_handoff",
+        Some(TOKEN),
+        Some(json!({
+            "bundle": bundle,
+            "effect_receipts": [{
+                "effect_id": "eff-1",
+                "observed_status": "completed",
+                "host_confirmation_id": "conf-1",
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{imp}");
+    assert_eq!(imp["accepted"], true, "{imp}");
+    assert_eq!(imp["committed"], true, "{imp}");
+
+    // 6. Session measure + stateless POST /v1/context/measure.
+    let (s, sm) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/measure",
+        Some(TOKEN),
+        Some(json!({"text": "draft prompt", "budget_tokens": 4000})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sm}");
+    assert!(sm["session"]["record_count"].as_u64().unwrap() >= 1, "{sm}");
+    assert!(sm["total_tokens"].as_u64().unwrap() > 0, "{sm}");
+
+    let (s, stateless_m) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        Some(TOKEN),
+        Some(json!({"texts": ["hello world", "second chunk"], "budget_tokens": 1000})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{stateless_m}");
+    assert!(stateless_m.get("session").is_none(), "{stateless_m}");
+    assert_eq!(stateless_m["input"]["item_count"], 2, "{stateless_m}");
+
+    // Unauthenticated POST /v1/context/measure fails closed with 401.
+    let (s, _) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        None,
+        Some(json!({"text": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // 7. GET /v1/sessions/{id}/stats and POST /v1/context/sessions/{id}/stats.
+    let (s, gst) = call(
+        &api,
+        Method::GET,
+        "/v1/sessions/s-v4/stats",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{gst}");
+    assert!(gst["revision"].as_u64().unwrap() >= 1, "{gst}");
+    assert!(gst["cache"].is_object(), "{gst}");
+
+    let (s, pst) = call(
+        &api,
+        Method::POST,
+        "/v1/context/sessions/s-v4/stats",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{pst}");
+    assert_eq!(pst["revision"], gst["revision"], "{pst}");
+
+    // Unauthenticated GET /v1/sessions/{id}/stats fails closed with 401.
+    let (s, _) = call(&api, Method::GET, "/v1/sessions/s-v4/stats", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn stateless_measure_admission_permit_bounds_before_body() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    // A single-slot pool: drain its only admission permit, then prove
+    // /v1/context/measure refuses BEFORE body parsing — a malformed body
+    // must yield 429 queue_saturated, not 400 bad_request.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let api = build_api_with(pool, store, auth).await.expect("api");
+
+    let permit = api.state.pool.try_acquire_admission().expect("permit");
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/measure",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"], "queue_saturated", "{v}");
+
+    drop(permit);
+    // Permit released → malformed body now reaches validation.
+    let (s, v) = call_raw(
+        &api,
+        "/v1/context/measure",
+        Some(TOKEN),
+        b"{not json at all".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request", "{v}");
+
+    // Valid measure succeeds on the single-slot pool (proving the handler
+    // reuses its admission permit instead of double-acquiring max_inflight).
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        Some(TOKEN),
+        Some(json!({"text": "hello world"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["total_tokens"].as_u64().unwrap() >= 1, "{v}");
+}
+
+#[tokio::test]
+async fn stateless_measure_stalled_upload_times_out_and_releases_admission() {
+    let Some(_src) = engine_src() else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // One admission slot + a 150 ms body-read budget: a stalled
+    // authenticated upload to /v1/context/measure must 408 and release
+    // the permit.
+    let mut cfg = worker_config();
+    cfg.max_inflight = 1;
+    let pool = Pool::new(cfg).expect("pool");
+    let store = Arc::new(SqliteStore::open_memory().expect("store"));
+    let auth = Arc::new(TokenRegistry::single_token(TOKEN).unwrap());
+    let mut state = ApiState::new(pool, store, auth, SessionDefaults::default());
+    state.body_read_timeout = Duration::from_millis(150);
+    let api = serve(Arc::new(state)).await;
+
+    // Headers only, then stall — never send the declared body.
+    let mut s = tokio::net::TcpStream::connect(api.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/context/measure HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Authorization: Bearer {TOKEN}\r\n\
+         Content-Length: 1024\r\n\
+         Connection: close\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before response");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(buf.len() < 65536, "response headers too large");
+        }
+    })
+    .await
+    .expect("timed out waiting for 408");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
+
+    // The permit was released: the single-slot pool still serves.
+    let (s, v) = call(
+        &api,
+        Method::POST,
+        "/v1/context/measure",
+        Some(TOKEN),
+        Some(json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+}
