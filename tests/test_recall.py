@@ -914,6 +914,11 @@ def test_search_lines_regex_and_redos_guards() -> None:
         r"a*a*a*a*a*b",
         r"a+a+b",
         r"(a+)(a+)b",
+        r"a?a?b",
+        r"a{0,1}a{0,1}b",
+        "a?" * 25 + "b",
+        r"a?a+b",
+        r"a+a?b",
         r".*.*b",
         r"\w+\d+b",
         r"\w+\s*\w+b",
@@ -940,6 +945,8 @@ def test_search_lines_regex_and_redos_guards() -> None:
     assert search_lines(b"error: timeout\n", r"(?:error|warn|fatal):\s+\w+", regex=True).total_matches == 1
     assert search_lines(b"abcde\n", r"(?:ab|cd)+e", regex=True).total_matches == 1
     assert search_lines(b"order=ZH-9\n", r"(?:order=[A-Z]+-\d+)?", regex=True).total_matches == 1
+    assert search_lines(b"https://example.com\n", r"https?://\S+", regex=True).total_matches == 1
+    assert search_lines(b"-42.5\n", r"[+-]?\d+(?:\.\d+)?", regex=True).total_matches == 1
     assert search_lines(b"error: slow timeout\n", r"error.*timeout", regex=True).total_matches == 1
     assert search_lines(b"date 2026-04-12\n", r"\d{4}-\d{2}-\d{2}", regex=True).total_matches == 1
     assert search_lines(b"literal \\1 here\n", r"\\1", regex=True).total_matches == 1
@@ -956,6 +963,7 @@ def test_search_lines_regex_bounded_execution_on_8kib_lines() -> None:
         r"(a|a)+b",
         r"(a|ab)+b",
         r"a*a*a*a*a*b",
+        "a?" * 25 + "b",
     ):
         t0 = time.perf_counter()
         with pytest.raises(ValueError):

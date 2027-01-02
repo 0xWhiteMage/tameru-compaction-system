@@ -638,8 +638,16 @@ def _validate_subpattern(
             else:
                 i_null, i_lead, i_trail = _validate_subpattern(inner, flags, in_repeat)
                 c_null = min_rep == 0 or i_null
-                c_lead = i_lead if max_rep > 0 else []
-                c_trail = i_trail if max_rep > 0 else []
+                if max_rep == 0:
+                    c_lead = []
+                    c_trail = []
+                elif min_rep == 0:
+                    _, inner_first = _first_set(inner, flags)
+                    c_lead = [*i_lead, inner_first]
+                    c_trail = [*i_trail, inner_first]
+                else:
+                    c_lead = i_lead
+                    c_trail = i_trail
         else:
             c_null = False
             c_lead = []
