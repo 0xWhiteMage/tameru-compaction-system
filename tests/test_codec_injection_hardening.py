@@ -815,6 +815,49 @@ def test_verify_sgr_state_handles_color_arguments_colon_forms_and_newlines() -> 
         assert verify_verbatim_spans(hostile, spans) == ("exact_pin",)
 
 
+def test_verify_sgr_overlong_parameters_fail_closed_without_raising() -> None:
+    """Review follow-up: digit tokens over Python's 4300-digit int-string
+    limit (and any overlong SGR parameter) must fail closed as unsupported
+    instead of raising ValueError or behaving differently across supported
+    Python runtimes."""
+    overlong = "9" * 4301
+    spans = (VerbatimSpan("exact_pin", "pin"),)
+    for hostile in (
+        f"\x1b[{overlong}mpin",          # plain code
+        f"\x1b[{overlong}:2mpin",        # colon-leading token
+        f"\x1b[38;{overlong}mpin",       # extended-colour mode
+        f"\x1b[38;5;{overlong}mpin",     # extended-colour argument
+        f"\x1b[31;{overlong}:2mpin",     # colon-leading after a code
+    ):
+        assert verify_verbatim_spans(hostile, spans) == ("exact_pin",)
+
+
+@pytest.mark.parametrize("hostile_prefix", [
+    "\x1b[" + "9" * 4301 + "m",
+    "\x1b[" + "9" * 4301 + ":2m",
+])
+def test_registry_overlong_sgr_span_falls_back_without_raising(
+    hostile_prefix: str,
+) -> None:
+    """Review follow-up: an overlong SGR parameter in an earlier raw span
+    block must return the canonical fallback instead of escaping
+    CodecRegistry.select_and_render."""
+    registry = _qualified_registry()
+    payload = _payload(
+        verbatim_spans=(
+            VerbatimSpan("raw_log", hostile_prefix),
+            VerbatimSpan("exact_pin", "pin"),
+        ),
+    )
+    decision = registry.select_and_render(
+        payload, requested_codec="telegraphic_en",
+        opt_in=True, positive_ev=True, **_render_args())
+    assert decision.reason == "excluded_span_mutated"
+    assert decision.fallback_used is True
+    assert decision.applied is False
+    assert decision.codec_id == "canonical_en"
+
+
 # ------------------------------------------------------------ benign proof
 
 

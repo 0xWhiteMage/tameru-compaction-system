@@ -865,6 +865,32 @@ _BIDI_PDI = 0x2069
 _PARAGRAPH_BREAKS = frozenset("\n\r\x85\u2028\u2029")
 _EXTENDED_COLOR_CODES = frozenset({38, 48, 58})
 _EXTENDED_COLOR_MODES = {2: 3, 5: 1}
+_MAX_SGR_PARAM_DIGITS = 9
+
+
+def _parse_sgr_uint(token: str, *, max_value: int | None = None) -> int | None:
+    """Parse a bounded ASCII-decimal SGR parameter token.
+
+    Returns ``None`` for empty or non-ASCII/non-digit tokens, digit runs
+    longer than ``_MAX_SGR_PARAM_DIGITS`` (well below Python's default
+    4300-digit int-string limit, so overlong input fails closed
+    identically on every supported runtime) and values above
+    ``max_value``.
+    """
+    if (
+        not token
+        or len(token) > _MAX_SGR_PARAM_DIGITS
+        or not token.isascii()
+        or not token.isdigit()
+    ):
+        return None
+    try:
+        value = int(token)
+    except ValueError:
+        return None
+    if max_value is not None and value > max_value:
+        return None
+    return value
 
 
 def _apply_sgr_params(params: str, active: bool) -> bool | None:
@@ -883,14 +909,10 @@ def _apply_sgr_params(params: str, active: bool) -> bool | None:
         token = tokens[pos]
         if ":" in token:
             parts = token.split(":")
-            if (
-                not parts[0].isascii()
-                or not parts[0].isdigit()
-                or int(parts[0]) == 0
-                or any(
-                    part and (not part.isascii() or not part.isdigit())
-                    for part in parts[1:]
-                )
+            leading = _parse_sgr_uint(parts[0])
+            if leading is None or leading == 0 or any(
+                part and _parse_sgr_uint(part) is None
+                for part in parts[1:]
             ):
                 return None
             active = True
@@ -900,9 +922,9 @@ def _apply_sgr_params(params: str, active: bool) -> bool | None:
             active = False
             pos += 1
             continue
-        if not token.isascii() or not token.isdigit():
+        value = _parse_sgr_uint(token)
+        if value is None:
             return None
-        value = int(token)
         if value == 0:
             active = False
             pos += 1
@@ -911,22 +933,17 @@ def _apply_sgr_params(params: str, active: bool) -> bool | None:
             pos += 1
             if pos >= len(tokens):
                 return None
-            mode_token = tokens[pos]
-            if not mode_token.isascii() or not mode_token.isdigit():
+            mode = _parse_sgr_uint(tokens[pos])
+            if mode is None:
                 return None
-            arg_count = _EXTENDED_COLOR_MODES.get(int(mode_token))
+            arg_count = _EXTENDED_COLOR_MODES.get(mode)
             if arg_count is None:
                 return None
             pos += 1
             for _ in range(arg_count):
                 if pos >= len(tokens):
                     return None
-                arg = tokens[pos]
-                if (
-                    not arg.isascii()
-                    or not arg.isdigit()
-                    or int(arg) > 255
-                ):
+                if _parse_sgr_uint(tokens[pos], max_value=255) is None:
                     return None
                 pos += 1
             active = True
