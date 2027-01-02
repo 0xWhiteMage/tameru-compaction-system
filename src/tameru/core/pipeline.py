@@ -126,6 +126,7 @@ from ..trust.trust_lines import (
     _TRUST_RISK_RE,
     _contains_secret,
     _directive_imperative_match,
+    _block_is_trust_risk,
     _is_trust_risk_line,
     _neutralize_forged_markers,
     _normalise_instruction_text,
@@ -198,6 +199,7 @@ from .pins import (
 )
 from .preprocess.json import (
     _compact_json,
+    _is_json_document,
     _json_lines_parse,
     _preprocess_json,
     preprocess_json,
@@ -940,7 +942,7 @@ def _protected_error_exemplars(text: str) -> tuple[str, ...]:
 def _error_protected_set(lines: list[str]) -> set[int]:
     """Indices of ``lines`` that are protected error exemplars (``_ERR_PROTECTED``)."""
     prot = _ERR_PROTECTED.get()
-    return {i for i, ln in enumerate(lines) if ln in frozenset(prot)} if prot else set()  # type: ignore[comparison-overlap]
+    return {i for i, ln in enumerate(lines) if ln in frozenset(prot)} if prot else set()
 
 
 _FRAME_HIT_SLOTS = 1
@@ -1306,7 +1308,7 @@ def preprocess_logs(lines: list[str], query: str = "", *, structural: bool = Fal
             if fp in exemplar_idx:
                 seen[fp] += 1
                 last_seen[fp] = line
-                if prot_texts and line in prot_texts and fp not in protected_inst:  # type: ignore[comparison-overlap]
+                if prot_texts and line in prot_texts and fp not in protected_inst:
                     protected_inst[fp] = line
                 i += 1
                 continue
@@ -4993,6 +4995,52 @@ def _split_into_lines(
     return lines, content_type, recall_base
 
 
+def _screen_json_instructions(value: Any) -> Any:
+    """Replace instruction-shaped strings in place, so the trust screen keeps the document whole."""
+    if isinstance(value, dict):
+        return {
+            key: _screen_json_instructions(item)
+            for key, item in value.items()
+            if not _is_trust_risk_line(json.dumps(key, ensure_ascii=False))
+        }
+    if isinstance(value, list):
+        return [_screen_json_instructions(item) for item in value]
+    if isinstance(value, str) and _is_trust_risk_line(json.dumps(value, ensure_ascii=False)):
+        return f"[{len(value)} chars omitted]"
+    return value
+
+
+def _json_needs_trust_screen(text: str) -> bool:
+    return any(_block_is_trust_risk(b["text"]) for b in _segment_blocks_memo(text.split("\n")))
+
+
+def _select_json_document(
+    text: str, query: str, *, route_hint: str | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Crush a whole JSON document and claim the result as the final selection, because dropping
+    lines from it would leave unparseable JSON. Returns ``(text, None)`` when nothing was crushed
+    or when instruction-shaped text cannot be screened out of the result."""
+    lines = _norm_newlines(text).split("\n")
+    if (_HINT_ROUTES.get(route_hint or "") or route_content_type(lines)) != "json":
+        return text, None
+    if unwrap_tool_payload(text).inner != text:
+        return text, None
+    crushed = preprocess_json(text, query)
+    if crushed == text or not _is_json_document(crushed):
+        return text, None
+    if _json_needs_trust_screen(crushed):
+        screened = _screen_json_instructions(loads_for_rewrite(crushed))
+        crushed = json.dumps(screened, ensure_ascii=False, indent=2)
+        if _json_needs_trust_screen(crushed):
+            return text, None
+    return crushed, {
+        "name": "json_document",
+        "total_records": None,
+        "kept_records": None,
+        "reason": "matching JSON items selected; document structure preserved",
+    }
+
+
 def _preprocess_for_selectors(
     *,
     adapter_gap: Any,
@@ -5093,7 +5141,7 @@ def _select_format_adapter(
             hint=content_hint,
             gap_marker=adapter_gap,
             weak_query=not query_has_distinctive_selectors(query or ""),
-            protected_lines=tuple(_ERR_PROTECTED.get()),  # type: ignore[arg-type]
+            protected_lines=tuple(_ERR_PROTECTED.get()),
         )
     return text, adapter_info
 
@@ -6220,7 +6268,7 @@ def _compress_context_impl(
     # adapters below (independent of ``fact_dense``). Kept as a position-ordered tuple so the
     # restores append in original line order, deterministically.
     _ERR_PROTECTED.set(tuple(
-        _protected_error_exemplars(protected_source)  # type: ignore[arg-type]
+        _protected_error_exemplars(protected_source)
     ))
     # 1.10.0 (E12, floor-only calibration): outcome/landmark lines are carried
     # by the budget-bounded restores (``_restore_facts`` / ``_restore_fact_lines``)
@@ -6229,7 +6277,7 @@ def _compress_context_impl(
     # cost compounds past the host's compaction threshold (the oncall replay
     # flipped 1 -> 2 compactions, cost +2.8% over stock); the floor re-adds the
     # same bytes at line granularity without breaking folds.
-    _OUTCOME_PROTECTED.set(frozenset(f[3] for f in outcome_lines))  # type: ignore[misc]
+    _OUTCOME_PROTECTED.set(frozenset(f[3] for f in outcome_lines))
     industrial, degraded, payload_industrial = _industrial_preflight(
         adapter_gap=adapter_gap, analysis_text=analysis_text,
         caller_text=caller_text, degraded=degraded,
@@ -6388,6 +6436,16 @@ def _compress_context_impl(
         )
     ambiguity_fail_open = bool(ambiguity_fail_open)
 
+    strategy_norm = (strategy or "extract").strip().lower()
+    json_selected = False
+    if adapter_info is None and not code_hint:
+        # The clear strategy judges the caller's payload, never the rewritten document.
+        json_source = _clear_tool_payloads(text) if strategy_norm == "clear" else text
+        selected, json_info = _select_json_document(
+            json_source, str(gated_query or ""), route_hint=route_hint
+        )
+        if json_info is not None:
+            text, adapter_info, json_selected = selected, json_info, True
     text, adapter_info = _preprocess_for_selectors(
         adapter_gap=adapter_gap,
         adapter_info=adapter_info,
@@ -6405,7 +6463,6 @@ def _compress_context_impl(
     #                 produce a faithful summary. Falls back to 'extract'
     #                 on any LLM failure (model down, timeout, empty response).
     #                 Highest quality, highest cost.
-    strategy_norm = (strategy or "extract").strip().lower()
     if strategy_norm not in {"clear", "extract", "summarise", "auto"}:
         raise ValueError(
             f"unknown strategy {strategy!r} (expected clear/extract/summarise/auto)"
@@ -6427,7 +6484,7 @@ def _compress_context_impl(
             summary_models=summary_models, summary_timeout=summary_timeout,
         )
 
-    if strategy_norm == "clear":
+    if strategy_norm == "clear" and not json_selected:
         text = _clear_tool_payloads(text)
     elif strategy_norm == "summarise":
         summary_result = _summarise_result_or_none(

@@ -48,6 +48,31 @@ _NO_SPACE_SCRIPTS = frozenset({"han", "kana", "hangul", "thai", "lao", "khmer", 
 _LINE_CONTENT_RE = re.compile(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 _FULL_RUN_MAX_CHARS = 64
 
+# Complete Unicode Default_Ignorable_Code_Point set (Unicode 18.0.0
+# DerivedCoreProperties.txt; its 27 entries merge into these 17 contiguous
+# ranges, identical in 17.0.0). Enumerated rather than derived from the Cf
+# category because several Cf controls are NOT default-ignorable
+# (U+0600..U+0605, U+06DD, U+070F, U+FFF9..U+FFFB, U+110BD, U+13430..U+1343F).
+_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),    # SOFT HYPHEN
+    (0x034F, 0x034F),    # COMBINING GRAPHEME JOINER
+    (0x061C, 0x061C),    # ARABIC LETTER MARK
+    (0x115F, 0x1160),    # HANGUL CHOSEONG/JUNGSEONG FILLER
+    (0x17B4, 0x17B5),    # KHMER VOWEL INHERENT AQ/AA
+    (0x180B, 0x180F),    # MONGOLIAN FVS1-3, VOWEL SEPARATOR, FVS4
+    (0x200B, 0x200F),    # ZWSP, ZWNJ, ZWJ, LRM, RLM
+    (0x202A, 0x202E),    # bidi embeddings, overrides, pop directional
+    (0x2060, 0x206F),    # word joiner..invisible operators, reserved 2065, isolates
+    (0x3164, 0x3164),    # HANGUL FILLER
+    (0xFE00, 0xFE0F),    # VARIATION SELECTOR-1..16
+    (0xFEFF, 0xFEFF),    # ZERO WIDTH NO-BREAK SPACE
+    (0xFFA0, 0xFFA0),    # HALFWIDTH HANGUL FILLER
+    (0xFFF0, 0xFFF8),    # reserved specials
+    (0x1BCA0, 0x1BCA3),  # SHORTHAND FORMAT controls
+    (0x1D173, 0x1D17A),  # MUSICAL SYMBOL format controls
+    (0xE0000, 0xE0FFF),  # plane 14: tags, VS17-256, reserved
+)
+
 
 @dataclass(frozen=True)
 class UnicodeProfile:
@@ -159,6 +184,21 @@ def unicode_safety_counts(text: str) -> tuple[int, int, bool]:
             controls += 1
             overrides += int(char in _BIDI_OVERRIDES)
     return controls, overrides, malformed
+
+
+@functools.lru_cache(maxsize=16384)
+def is_default_ignorable(char: str) -> bool:
+    """True when ``char`` is a Unicode Default_Ignorable_Code_Point.
+
+    Membership comes from the enumerated Unicode 18.0.0 range table rather
+    than the Cf category, so format controls outside the property (Arabic
+    number signs, interlinear annotation anchors, ...) keep their meaning
+    while every default-ignorable code point stays covered.
+    """
+    return len(char) == 1 and _in_ranges(ord(char), _DEFAULT_IGNORABLE_RANGES)
+
+
+register("unicode_profile.is_default_ignorable", __name__, "lru_cache", is_default_ignorable.cache_clear)
 
 
 @functools.lru_cache(maxsize=16384)

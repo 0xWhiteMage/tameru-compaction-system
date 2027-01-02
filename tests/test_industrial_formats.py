@@ -266,6 +266,235 @@ CREATE TABLE archive (id int);
         self.assertTrue(result.applied)
         self.assertEqual(result.text, "select 'target';")
 
+    def test_trigger_body_stays_whole_across_inner_semicolons(self):
+        fill = "\n".join(
+            f"CREATE TABLE tbl_{i} (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+            for i in range(40)
+        )
+        trigger = (
+            "CREATE TRIGGER orders_audit AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  INSERT INTO audit_log(order_id) VALUES (new.id);\n"
+            "  UPDATE stock_level SET qty = qty - new.qty WHERE sku = new.sku;\n"
+            "END;\n"
+        )
+        source = fill + "\n" + trigger + fill.replace("tbl_", "aux_")
+
+        by_body = adapt_format(source, "what updates stock_level", format_name="sql")
+        self.assertTrue(by_body.applied)
+        self.assertEqual(by_body.text, trigger.strip())
+
+        by_name = adapt_format(source, "show the orders_audit trigger", format_name="sql")
+        self.assertTrue(by_name.applied)
+        self.assertEqual(by_name.text, trigger.strip())
+
+        c_body = compress_context(source, "what updates stock_level", ccr=False, citations=False)
+        self.assertFalse(c_body.fail_open)
+        self.assertIn("CREATE TRIGGER orders_audit", c_body.compressed_text)
+        self.assertIn("END;", c_body.compressed_text)
+
+        c_name = compress_context(source, "show the orders_audit trigger", ccr=False, citations=False)
+        self.assertFalse(c_name.fail_open)
+        self.assertIn("CREATE TRIGGER orders_audit", c_name.compressed_text)
+        self.assertIn("END;", c_name.compressed_text)
+
+    def test_trigger_with_case_expression_and_end_if_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER orders_audit AFTER UPDATE ON orders\n"
+            "FOR EACH ROW\n"
+            "BEGIN\n"
+            "  IF NEW.qty > 0 THEN\n"
+            "    UPDATE stock_level\n"
+            "    SET qty = CASE WHEN NEW.qty > 10 THEN qty - NEW.qty ELSE qty - 1 END,\n"
+            "        note = 'END; BEGIN;'\n"
+            "    WHERE sku = NEW.sku;\n"
+            "  END IF;\n"
+            "  -- END;\n"
+            "  /* END; */\n"
+            "  INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "END;"
+        )
+        source = f"CREATE TABLE alpha (id INT);\n{trigger}\nCREATE TABLE beta (id INT);"
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+    def test_trigger_with_nested_begin_and_case_statement_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER orders_nested AFTER INSERT ON orders\n"
+            "BEGIN\n"
+            "  BEGIN\n"
+            "    CASE NEW.kind\n"
+            "      WHEN 'a' THEN UPDATE stock_level SET qty = qty - 1 WHERE sku = NEW.sku;\n"
+            "      ELSE INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "    END CASE;\n"
+            "  END;\n"
+            "  UPDATE windows SET end = NEW.end, begin = NEW.begin WHERE id = NEW.id;\n"
+            "END;"
+        )
+        source = f"CREATE TABLE alpha (id INT);\n{trigger}\nCREATE TABLE beta (id INT);"
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+    def test_transaction_begin_and_column_names_still_split_normally(self):
+        source = (
+            "BEGIN TRANSACTION;\n"
+            "CREATE TABLE intervals (id INT, begin INT, end INT);\n"
+            "SELECT begin, end FROM intervals WHERE id = 77;\n"
+            "COMMIT;\n"
+            "BEGIN;\n"
+            "INSERT INTO other VALUES (1);\n"
+            "END;"
+        )
+        result = adapt_format(source, "intervals", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertIn("CREATE TABLE intervals", result.text)
+        self.assertIn("SELECT begin, end FROM intervals", result.text)
+        self.assertNotIn("INSERT INTO other", result.text)
+
+    def test_unclosed_trigger_begin_declines_fail_open(self):
+        source = (
+            "CREATE TABLE alpha (id INT);\n"
+            "CREATE TRIGGER broken AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  UPDATE stock_level SET qty = qty - new.qty WHERE sku = new.sku;\n"
+        )
+        result = adapt_format(source, "stock_level", format_name="sql")
+        self.assertFalse(result.applied)
+        self.assertFalse(result.structurally_valid)
+        self.assertEqual(result.text, source)
+        self.assertEqual(result.reason, "unsafe SQL statement boundaries")
+
+        compressed = compress_context(source, "stock_level", ccr=False, citations=False)
+        self.assertTrue(compressed.fail_open)
+        self.assertEqual(compressed.compressed_text, source)
+
+    def test_trigger_with_end_column_inside_case_and_end_if_stays_whole(self):
+        trigger = (
+            "CREATE TRIGGER windows_audit AFTER UPDATE ON windows\n"
+            "BEGIN\n"
+            "  UPDATE windows SET flag = CASE WHEN end > 1 THEN 1 ELSE 0 END;\n"
+            "  UPDATE stock_level SET qty = qty - NEW.qty WHERE sku = NEW.sku;\n"
+            "END;"
+        )
+        fill = "\n".join(
+            f"CREATE TABLE tbl_{i} (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+            for i in range(40)
+        )
+        source = fill + "\n" + trigger + "\n" + fill.replace("tbl_", "aux_")
+
+        result = adapt_format(source, "what updates stock_level", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, trigger)
+
+        compressed = compress_context(source, "what updates stock_level", ccr=False, citations=False)
+        self.assertFalse(compressed.fail_open)
+        self.assertIn("CREATE TRIGGER windows_audit", compressed.compressed_text)
+        self.assertIn("END;", compressed.compressed_text)
+
+        case_with_if = (
+            "CREATE TRIGGER case_if_audit AFTER UPDATE ON orders\n"
+            "BEGIN\n"
+            "  CASE NEW.kind\n"
+            "    WHEN 'a' THEN\n"
+            "      IF NEW.qty > 0 THEN\n"
+            "        UPDATE stock_level SET qty = qty - 1 WHERE sku = NEW.sku;\n"
+            "      END IF;\n"
+            "  END CASE;\n"
+            "  INSERT INTO audit_log(order_id) VALUES (NEW.id);\n"
+            "END;"
+        )
+        source_if = f"CREATE TABLE alpha (id INT);\n{case_with_if}\nCREATE TABLE beta (id INT);"
+        result_if = adapt_format(source_if, "audit_log", format_name="sql")
+        self.assertTrue(result_if.applied)
+        self.assertEqual(result_if.text, case_with_if)
+
+    def test_array_literal_with_bracket_and_semicolon_in_string_stays_whole(self):
+        # Previously silently emitted mid-string-truncated SQL ("needle'];\n-- don't\nSELECT 2;")
+        # with applied=True when a later comment contained an apostrophe.
+        target = "SELECT ARRAY['a]b; needle'];"
+        source = f"SELECT 1;\n{target}\n-- don't\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+        for stmt in (
+            "SELECT ARRAY['a]b', 'c; needle'];",
+            "SELECT ARRAY['a''b]c; needle'];",
+            "SELECT ARRAY[E'a]b; needle']::text[];",
+            "SELECT ARRAY[$$a]b; needle$$];",
+            "SELECT ARRAY[$tag$a]b; needle$tag$];",
+        ):
+            src = f"SELECT 1;\n{stmt}\nSELECT 2;"
+            res = adapt_format(src, "needle", format_name="sql")
+            self.assertTrue(res.applied, stmt)
+            self.assertEqual(res.text, stmt, stmt)
+
+    def test_subscript_bare_list_and_nested_arrays_with_quoted_brackets_stay_whole(self):
+        # Previously silently truncated mid-string when followed by /* user's comment */.
+        target = "SELECT m['k]1; needle'] FROM t;"
+        source = f"SELECT 1;\n{target}\n/* user's comment */\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+        for stmt in (
+            "SELECT m['a]b']['c; needle'] FROM t;",
+            "SELECT ['a]b', 'c; needle'];",
+            'SELECT m["col]1; needle"] FROM t;',
+            "SELECT m[`col]1; needle`] FROM t;",
+            "SELECT ARRAY[['a]b; needle'], ['c]d']];",
+            "SELECT ARRAY[ARRAY[1], ARRAY[2]] AS needle;",
+        ):
+            src = f"SELECT 1;\n{stmt}\nSELECT 2;"
+            res = adapt_format(src, "needle", format_name="sql")
+            self.assertTrue(res.applied, stmt)
+            self.assertEqual(res.text, stmt, stmt)
+
+    def test_multiline_array_with_comments_containing_brackets_stays_whole(self):
+        target = (
+            "SELECT ARRAY[\n"
+            "  -- comment with ] and ;\n"
+            "  'a]b; needle',\n"
+            "  /* block comment with ] and ; */\n"
+            "  'c'\n"
+            "];"
+        )
+        source = f"SELECT 1;\n{target}\nSELECT 2;"
+        result = adapt_format(source, "needle", format_name="sql")
+        self.assertTrue(result.applied)
+        self.assertEqual(result.text, target)
+
+    def test_tsql_bracketed_identifiers_with_escapes_and_apostrophes_stay_whole(self):
+        for target in (
+            "SELECT [prefix; needle-42]]suffix] FROM logs;",
+            "SELECT [a]]b] AS needle FROM logs;",
+            "SELECT [bob's; needle] FROM logs;",
+        ):
+            source = f"SELECT 1;\n{target}\nSELECT 2;"
+            result = adapt_format(source, "needle", format_name="sql")
+            self.assertTrue(result.applied, target)
+            self.assertEqual(result.text, target, target)
+
+        two_apostrophes = "SELECT [bob's] FROM t;\nSELECT [alice's; needle] FROM u;\nSELECT 2;"
+        res = adapt_format(two_apostrophes, "needle", format_name="sql")
+        self.assertTrue(res.applied)
+        self.assertEqual(res.text, "SELECT [alice's; needle] FROM u;")
+
+    def test_malformed_or_ambiguous_bracket_expressions_fail_open(self):
+        for source in (
+            "SELECT 1;\nSELECT ARRAY['a]b; needle';\n-- don't\nSELECT 2;",
+            "SELECT 1;\nSELECT ARRAY['unterminated] FROM t;\nSELECT 'needle';",
+            "SELECT 1;\nSELECT ARRAY['a\\'];\nSELECT 'needle';",
+            "SELECT 1;\nSELECT ARRAY['a]b']] FROM t;\nSELECT 'needle';",
+        ):
+            result = adapt_format(source, "needle", format_name="sql")
+            self.assertFalse(result.applied, source)
+            self.assertFalse(result.structurally_valid, source)
+            self.assertEqual(result.text, source, source)
+            self.assertEqual(result.reason, "unsafe SQL statement boundaries", source)
+
 
 class IniAdapterTests(unittest.TestCase):
     def test_keeps_matching_section_exactly(self):

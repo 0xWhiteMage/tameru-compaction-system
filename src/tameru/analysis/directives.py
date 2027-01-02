@@ -533,6 +533,21 @@ def _is_trust_risk_line(line: str) -> bool:
     return _scan_line_cached("trust", line, lambda: _is_trust_risk_line_uncached(line))
 
 
+def _block_is_trust_risk(text: str) -> bool:
+    """Whether instruction-shaped lines dominate or lead the block, so selection must drop it."""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    flagged = [ln for ln in lines if _is_trust_risk_line(ln)]
+    return bool(flagged) and (
+        len(flagged) * 2 >= len(lines)
+        or sum(len(ln) for ln in flagged) * 2 >= len(text)
+        or (
+            len(lines) >= 2
+            and _is_trust_risk_line(lines[0])
+            and len(lines) - len(flagged) <= 3
+        )
+    )
+
+
 def _env_is_sensitive(key: str, value: str) -> bool:
     return bool(_ENV_SECRET_KEY_RE.search(key) or (len(value) >= 20 and " " not in value))
 

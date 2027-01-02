@@ -61,7 +61,7 @@ def _upstream_version() -> str:
 
 
 def _stamped(text: str, version: str) -> str:
-    return re.sub(r"Tameru \d+\.\d+\.\d+", f"Tameru {version}", text)
+    return re.sub(r"Tameru \d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?", f"Tameru {version}", text)
 
 
 def _stamp_manifest(manifest: Path, version: str, *, write: bool = True) -> bool:

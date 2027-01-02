@@ -807,6 +807,30 @@ def _select_table_outliers(
             for row_index, _, number in parsed_values:
                 if number >= threshold:
                     outlier_flags[row_index] = True
+        elif median == 0:
+            positives = [number for number in numbers if number > 0]
+            flagged = False
+            if positives:
+                pos_mid = len(positives) // 2
+                if len(positives) % 2:
+                    pos_median = positives[pos_mid]
+                else:
+                    pos_median = (positives[pos_mid - 1] + positives[pos_mid]) / 2
+                threshold = 5 * pos_median
+                for row_index, _, number in parsed_values:
+                    if number >= threshold:
+                        outlier_flags[row_index] = True
+                        flagged = True
+            if not flagged:
+                zero_count = sum(1 for number in numbers if number == 0)
+                if zero_count * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number != 0:
+                            outlier_flags[row_index] = True
+                elif positives and (len(parsed_values) - len(positives)) * 100 >= len(parsed_values) * 75:
+                    for row_index, _, number in parsed_values:
+                        if number > 0:
+                            outlier_flags[row_index] = True
         for row_index, value, number in parsed_values:
             if value.endswith("%") and number >= 90:
                 outlier_flags[row_index] = True
@@ -963,6 +987,181 @@ def _ends_yaml_mapping_key(line: str) -> bool:
     return line.rstrip().endswith(":") or bool(_YAML_MAPPING_COMMENT_RE.match(line))
 
 
+def _yaml_skip_tag(line: str, pos: int) -> int:
+    m = len(line)
+    if pos < m and line[pos] == "!":
+        while pos < m and line[pos] not in " \t":
+            pos += 1
+        while pos < m and line[pos] in " \t":
+            pos += 1
+    return pos
+
+
+def _yaml_block_flow_start(line: str, start: int = 0) -> int | None:
+    """Return the index where a block-level YAML line enters a flow collection (``[`` or ``{``), or None."""
+    m = len(line)
+    pos = start
+    while pos < m and line[pos] in " \t":
+        pos += 1
+    if pos >= m or line[pos] == "#":
+        return None
+    while pos < m and line[pos] in "-?" and (pos + 1 == m or line[pos + 1] in " \t"):
+        pos += 1
+        while pos < m and line[pos] in " \t":
+            pos += 1
+    pos = _yaml_skip_tag(line, pos)
+    if pos < m and line[pos] in "[{":
+        return pos
+    if pos < m and line[pos] in ('"', "'"):
+        q = line[pos]
+        pos += 1
+        while pos < m:
+            ch = line[pos]
+            if q == '"':
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == '"':
+                    pos += 1
+                    break
+            else:
+                if ch == "'":
+                    if pos + 1 < m and line[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+            pos += 1
+        else:
+            return None
+        while pos < m and line[pos] in " \t":
+            pos += 1
+        if pos < m and line[pos] == ":" and (pos + 1 == m or line[pos + 1] in " \t"):
+            pos += 1
+            while pos < m and line[pos] in " \t":
+                pos += 1
+            pos = _yaml_skip_tag(line, pos)
+            if pos < m and line[pos] in "[{":
+                return pos
+        return None
+    j = pos
+    while j < m:
+        ch = line[j]
+        if ch == "#" and j > pos and line[j - 1] in " \t":
+            return None
+        if ch == ":" and (j + 1 == m or line[j + 1] in " \t"):
+            v = j + 1
+            while v < m and line[v] in " \t":
+                v += 1
+            v = _yaml_skip_tag(line, v)
+            if v < m and line[v] in "[{":
+                return v
+            return None
+        j += 1
+    return None
+
+
+def _yaml_flow_spans(lines: list[str]) -> tuple[list[tuple[int, int] | None], bool]:
+    """Identify multiline YAML flow collection spans ``(start, end)`` (half-open).
+
+    Returns ``(flow_span, unbalanced)``. Each line ``i`` belonging to a multiline
+    flow sequence ``[...]`` or mapping ``{...}`` maps to its enclosing atomic
+    ``(start, end)`` span; single-line flow collections are left as ``None``.
+    """
+    n = len(lines)
+    flow_span: list[tuple[int, int] | None] = [None] * n
+    stack: list[str] = []
+    quote: str | None = None
+    open_line = -1
+    for idx, line in enumerate(lines):
+        m = len(line)
+        if stack:
+            pos = 0
+        else:
+            start_pos = _yaml_block_flow_start(line)
+            if start_pos is None:
+                continue
+            pos = start_pos
+        while pos < m:
+            ch = line[pos]
+            if quote is not None:
+                if quote == '"':
+                    if ch == "\\":
+                        pos += 2
+                        continue
+                    if ch == '"':
+                        quote = None
+                else:
+                    if ch == "'":
+                        if pos + 1 < m and line[pos + 1] == "'":
+                            pos += 2
+                            continue
+                        quote = None
+                pos += 1
+                continue
+            if ch == "#" and (pos == 0 or line[pos - 1] in " \t"):
+                break
+            if ch in ('"', "'") and (pos == 0 or line[pos - 1] in " \t,[{:"):
+                quote = ch
+                pos += 1
+                continue
+            if ch == "[":
+                if not stack:
+                    open_line = idx
+                stack.append("]")
+            elif ch == "{":
+                if not stack:
+                    open_line = idx
+                stack.append("}")
+            elif ch in "]}":
+                if not stack or stack[-1] != ch:
+                    return flow_span, True
+                stack.pop()
+                if not stack:
+                    if idx > open_line:
+                        prev = flow_span[open_line]
+                        span_start = prev[0] if prev is not None else open_line
+                        span = (span_start, idx + 1)
+                        for line_i in range(span_start, idx + 1):
+                            flow_span[line_i] = span
+                    open_line = -1
+                    rest = pos + 1
+                    while rest < m and line[rest] in " \t":
+                        rest += 1
+                    if rest < m and line[rest] == ":" and (rest + 1 == m or line[rest + 1] in " \t"):
+                        rest += 1
+                        while rest < m and line[rest] in " \t":
+                            rest += 1
+                        rest = _yaml_skip_tag(line, rest)
+                        if rest < m and line[rest] in "[{":
+                            pos = rest
+                            continue
+                    break
+            pos += 1
+    if stack or quote is not None:
+        return flow_span, True
+    return flow_span, False
+
+
+def _yaml_document_bounds(lines: list[str]) -> list[tuple[int, int]]:
+    starts = [0]
+    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
+    bounds = [
+        (start, starts[i + 1] if i + 1 < len(starts) else len(lines))
+        for i, start in enumerate(starts)
+    ]
+    return [
+        (start, end)
+        for start, end in bounds
+        if any(
+            line.strip()
+            and not line.lstrip().startswith("#")
+            and not _YAML_EMPTY_START_RE.fullmatch(line)
+            for line in lines[start:end]
+        )
+    ]
+
+
 def _adapt_yaml_documents(
     text: str, selectors: tuple[str, ...], limits: FormatLimits,
     gap_marker: Callable[[int, int], str] | None = None,
@@ -970,12 +1169,7 @@ def _adapt_yaml_documents(
     lines = text.splitlines()
     if any(line.startswith("%") for line in lines):
         return _decline(text, "yaml", "document directives require the original stream")
-    starts = [0]
-    starts.extend(i for i, line in enumerate(lines) if i and _YAML_DOCUMENT_START_RE.match(line))
-    bounds = [(start, starts[i + 1] if i + 1 < len(starts) else len(lines))
-              for i, start in enumerate(starts)]
-    bounds = [(start, end) for start, end in bounds
-              if any(line.strip() and not _YAML_EMPTY_START_RE.fullmatch(line) for line in lines[start:end])]
+    bounds = _yaml_document_bounds(lines)
     if len(bounds) > limits.max_records:
         return _decline(text, "yaml", "document count exceeds format limit", total_records=len(bounds))
     documents = ["\n".join(lines[start:end]) for start, end in bounds]
@@ -1022,6 +1216,15 @@ def _adapt_yaml(
     limited = _record_limit_result(text, "yaml", [lines[index] for index in nonblank], limits)
     if limited is not None:
         return limited
+    flow_span, flow_unbalanced = _yaml_flow_spans(lines)
+    if flow_unbalanced:
+        return _decline(
+            text,
+            "yaml",
+            "unbalanced YAML flow collection",
+            total_records=len(nonblank),
+            structurally_valid=False,
+        )
     matches = [index for index in nonblank if _contains_selector(lines[index], selectors)]
     has_document_separator = any(line.rstrip() == "---" for line in lines)
     indents = [_indent(line) for line in lines]
@@ -1031,10 +1234,23 @@ def _adapt_yaml(
         index for index in nonblank
         if not lines[index].lstrip().startswith("#") and lines[index].strip() != "[…]"
     ]
-    is_list = {index: re.match(r"^\s*-\s+", lines[index]) is not None for index in content}
-    is_colon = {index: _ends_yaml_mapping_key(lines[index]) for index in content}
-    colon_nonblank = [index for index in nonblank
-                     if is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":"))]
+    is_flow_interior = [False] * n
+    for index, span in enumerate(flow_span):
+        if span is not None and span[0] < index:
+            is_flow_interior[index] = True
+    is_list = {
+        index: (not is_flow_interior[index]) and re.match(r"^\s*-\s+", lines[index]) is not None
+        for index in content
+    }
+    is_colon = {
+        index: (not is_flow_interior[index]) and _ends_yaml_mapping_key(lines[index])
+        for index in content
+    }
+    colon_nonblank = [
+        index for index in nonblank
+        if not is_flow_interior[index]
+        and (is_colon.get(index) or (index not in is_colon and lines[index].rstrip().endswith(":")))
+    ]
     separators = [index for index, line in enumerate(lines) if line.rstrip() == "---"] if has_document_separator else []
     # Next YAML content line (strictly after i, ignoring comments) whose indent
     # is <= indents[i]; n when none. Root-level comments must not close a parent
@@ -1087,8 +1303,10 @@ def _adapt_yaml(
     lpos = 0                            # next entry of `content` not yet pushed on the list stack
     cpos = 0                            # next entry of `content` not yet pushed on the colon stack
     for match in matches:
-        match_indent = indents[match]
-        while lpos < len(content) and content[lpos] <= match:
+        match_flow = flow_span[match]
+        match_line = match_flow[0] if match_flow is not None else match
+        match_indent = indents[match_line]
+        while lpos < len(content) and content[lpos] <= match_line:
             line_index = content[lpos]
             lpos += 1
             d = indents[line_index]
@@ -1101,7 +1319,7 @@ def _adapt_yaml(
             if is_list[line_index]:
                 list_stack.append(line_index)
                 list_indents.append(d)
-        while cpos < len(content) and content[cpos] < match:
+        while cpos < len(content) and content[cpos] < match_line:
             line_index = content[cpos]
             cpos += 1
             if is_colon[line_index]:
@@ -1111,7 +1329,7 @@ def _adapt_yaml(
                     colon_stack.pop()
                 colon_stack.append(line_index)
                 colon_indents.append(d)
-        anchor = match
+        anchor = match_line
         list_anchor_found = False
         # nearest list item at or before the match with indent <= match_indent
         k = bisect.bisect_right(list_indents, match_indent) - 1
@@ -1125,16 +1343,23 @@ def _adapt_yaml(
                 anchor = colon_stack[k]
         anchor_indent = indents[anchor]
         if anchor_indent == 0 and has_document_separator:
-            at = bisect.bisect_left(separators, match)
+            at = bisect.bisect_left(separators, match_line)
             doc_start = separators[at - 1] + 1 if at > 0 else 0
-            at = bisect.bisect_right(separators, match)
+            at = bisect.bisect_right(separators, match_line)
             doc_end = separators[at] if at < len(separators) else n
             if doc_end - doc_start <= 60:
                 selected.update(range(doc_start, doc_end))
                 continue
         if prefix_anchor.get(anchor_indent, -1) < anchor:
             prefix_anchor[anchor_indent] = anchor
-        spans.append((anchor, max(anchor + 1, next_le[anchor])))
+        span_end = max(anchor + 1, next_le[anchor], match_flow[1] if match_flow is not None else anchor + 1)
+        while span_end < n:
+            tail_flow = flow_span[span_end]
+            if tail_flow is not None and tail_flow[0] < span_end:
+                span_end = tail_flow[1]
+            else:
+                break
+        spans.append((anchor, span_end))
     if prefix_anchor:
         anchor_indents = sorted(prefix_anchor)
         latest = [prefix_anchor[depth] for depth in anchor_indents]
@@ -1268,6 +1493,7 @@ def _adapt_yaml_documents_outliers(text: str, gap_marker: _GapMarker, limits: Fo
         group_size = len(idxs)
         positions = len(docs[idxs[0]]["template"])
         dominant: dict[int, str] = {}
+        has_non_dominant = False
         for pos in range(positions):
             counts: dict[str, int] = {}
             for idx in idxs:
@@ -1283,6 +1509,14 @@ def _adapt_yaml_documents_outliers(text: str, gap_marker: _GapMarker, limits: Fo
                     best_count = count
             if best_count * 5 >= group_size * 3:
                 dominant[pos] = cast(str, best_value)  # best_count > 0 implies a value won
+            else:
+                has_non_dominant = True
+                break
+
+        if has_non_dominant:
+            for idx in idxs:
+                keep[idx] = True
+            continue
 
         for idx in idxs[1:]:
             for pos, value in dominant.items():
@@ -1376,6 +1610,305 @@ _SQL_CLIENT_LINE_RE = re.compile(
     r"(?:go(?:[ \t]+[1-9][0-9]*)?[ \t]*(?:--[^\r\n]*)?|delimiter[ \t]+[^ \t\r\n]+[^\r\n]*)(?=[\r\n]|$)",
     re.IGNORECASE,
 )
+_SQL_TXN_AFTER_BEGIN = frozenset(
+    {
+        "",
+        ";",
+        "TRANSACTION",
+        "TRAN",
+        "WORK",
+        "DEFERRED",
+        "IMMEDIATE",
+        "EXCLUSIVE",
+        "ISOLATION",
+        "READ",
+        "DEFERRABLE",
+        "DISTRIBUTED",
+    }
+)
+_SQL_NON_BLOCK_AFTER_BEGIN = frozenset(
+    {
+        ";",
+        ",",
+        ")",
+        "=",
+        ".",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "JOIN",
+        "ON",
+        "UNION",
+        "AND",
+        "OR",
+        "AS",
+    }
+)
+_SQL_EXPR_BEFORE_IDENT = frozenset(
+    {
+        ".",
+        ",",
+        "(",
+        "=",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        "SELECT",
+        "WHERE",
+        "AND",
+        "OR",
+        "SET",
+        "BY",
+        "ON",
+        "HAVING",
+        "INTO",
+        "VALUES",
+        "FROM",
+        "JOIN",
+    }
+)
+_SQL_NON_END_AFTER_BLOCK_END = frozenset(
+    {
+        "=",
+        ",",
+        ".",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        ">",
+        ")",
+        "FROM",
+        "WHERE",
+        "AND",
+        "OR",
+        "AS",
+    }
+)
+_SQL_SUBBLOCK_AFTER_END = frozenset({"IF", "LOOP", "WHILE", "REPEAT", "FOR"})
+_SQL_BEFORE_CASE_END_EXCL = _SQL_EXPR_BEFORE_IDENT | frozenset({"CASE", "WHEN", "THEN", "ELSE", "NOT"})
+_SQL_NON_END_AFTER_CASE_END = frozenset(
+    {"=", "<", ">", "!", "WHEN", "THEN", "ELSE", "IS", "IN", "LIKE", "BETWEEN"}
+)
+_SQL_STRING_PREFIXES = frozenset({"E", "B", "X", "N", "R", "RB", "BR"})
+
+
+def _is_sql_quote_start(text: str, quote_pos: int, open_pos: int, quote_char: str) -> bool:
+    """Return True if ``quote_char`` at ``quote_pos`` can start a SQL quoted literal/identifier."""
+    if quote_pos <= open_pos + 1:
+        return True
+    prev = text[quote_pos - 1]
+    if quote_char == "'":
+        if prev == "&" and quote_pos - 2 > open_pos and text[quote_pos - 2] in "uU":
+            before_u = quote_pos - 3
+            return before_u <= open_pos or not (text[before_u].isalnum() or text[before_u] == "_")
+        if prev.isalnum() or prev == "_":
+            word_start = quote_pos - 1
+            while word_start > open_pos + 1 and (
+                text[word_start - 1].isalnum() or text[word_start - 1] == "_"
+            ):
+                word_start -= 1
+            return text[word_start:quote_pos].upper() in _SQL_STRING_PREFIXES
+        return True
+    return not (prev.isalnum() or prev == "_")
+
+
+def _scan_tsql_bracket_ident(text: str, start: int) -> int | None:
+    """Scan a T-SQL ``[ident]`` span (with ``]]`` escapes) and return the end offset."""
+    pos = start + 1
+    n = len(text)
+    while pos < n:
+        if text[pos] == "]":
+            if pos + 1 < n and text[pos + 1] == "]":
+                pos += 2
+                continue
+            return pos + 1
+        pos += 1
+    return None
+
+
+def _scan_sql_bracket(text: str, start: int, prev_sig: str) -> int | None:
+    """Scan a SQL ``[...]`` array/subscript expression or T-SQL bracketed identifier."""
+    n = len(text)
+    pos = start + 1
+    depth = 1
+    paren_depth = 0
+    saw_expr_syntax = prev_sig == "ARRAY"
+
+    while pos < n:
+        if text.startswith("--", pos):
+            if pos + 2 >= n or text[pos + 2] not in " \t\r\n\v\f":
+                return None
+            saw_expr_syntax = True
+            pos += 2
+            while pos < n and text[pos] not in "\r\n":
+                pos += 1
+            continue
+        if text.startswith("/*", pos):
+            if text.startswith(("/*!", "/*M!"), pos):
+                return None
+            saw_expr_syntax = True
+            pos += 2
+            closed = False
+            while pos < n:
+                if text.startswith("/*", pos):
+                    return None
+                if text.startswith("*/", pos):
+                    pos += 2
+                    closed = True
+                    break
+                pos += 1
+            if not closed:
+                return None
+            continue
+        char = text[pos]
+        if char in " \t\r\n\v\f":
+            pos += 1
+            continue
+        if char in {"#", "\\"}:
+            return None
+        if char in "gGdD" and _SQL_CLIENT_LINE_RE.match(text, pos):
+            before = pos
+            while before and text[before - 1] in " \t":
+                before -= 1
+            if not before or text[before - 1] in "\r\n":
+                return None
+        if char in {"［", "《"}:
+            marker = _NEUTRAL_MARKER_RE.match(text, pos)
+            if marker:
+                pos = marker.end()
+                continue
+            close_marker = "］" if char == "［" else "》"
+            pos += 1
+            while pos < n:
+                if text[pos] == close_marker:
+                    if pos + 1 < n and text[pos + 1] == close_marker:
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                pos += 1
+            else:
+                return None
+            continue
+        if char in {"'", '"', "`"}:
+            if not _is_sql_quote_start(text, pos, start, char):
+                return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+            q = char
+            pos += 1
+            closed = False
+            while pos < n:
+                if text[pos] == q:
+                    backslashes = 0
+                    probe = pos - 1
+                    while probe >= 0 and text[probe] == "\\":
+                        backslashes += 1
+                        probe -= 1
+                    if backslashes % 2:
+                        return None
+                    if pos + 1 < n and text[pos + 1] == q:
+                        pos += 2
+                        continue
+                    if pos + 1 < n and (text[pos + 1].isalnum() or text[pos + 1] == "_"):
+                        return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+                    pos += 1
+                    closed = True
+                    break
+                pos += 1
+            if not closed:
+                return None
+            saw_expr_syntax = True
+            continue
+        if char == "$":
+            match = _SQL_DOLLAR_TAG_RE.match(text, pos)
+            if match:
+                if pos and text[pos - 1] not in " \t\r\n(,[:":
+                    return None
+                tag = match.group(0)
+                close = text.find(tag, match.end())
+                if close < 0:
+                    return None
+                saw_expr_syntax = True
+                pos = close + len(tag)
+                continue
+        if char == "(":
+            paren_depth += 1
+            pos += 1
+            continue
+        if char == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            pos += 1
+            continue
+        if char == "[":
+            depth += 1
+            saw_expr_syntax = True
+            pos += 1
+            continue
+        if char == "]":
+            if depth == 1:
+                if paren_depth != 0 or (pos + 1 < n and text[pos + 1] == "]"):
+                    return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+                return pos + 1
+            depth -= 1
+            pos += 1
+            continue
+        if char == ";":
+            return None if saw_expr_syntax else _scan_tsql_bracket_ident(text, start)
+        pos += 1
+    return None
+
+
+def _peek_sql_token(text: str, pos: int) -> tuple[str, int]:
+    """Return the next significant uppercase word or punctuation char and its end offset."""
+    n = len(text)
+    while pos < n:
+        char = text[pos]
+        if char in " \t\r\n\v\f":
+            pos += 1
+            continue
+        if text.startswith("--", pos):
+            if pos + 2 >= n or text[pos + 2] not in " \t\r\n\v\f":
+                return ("?", pos)
+            newline = text.find("\n", pos + 2)
+            cr = text.find("\r", pos + 2)
+            if newline < 0:
+                pos = cr + 1 if cr >= 0 else n
+            elif cr < 0:
+                pos = newline + 1
+            else:
+                pos = min(newline, cr) + 1
+            continue
+        if text.startswith("/*", pos):
+            if text.startswith(("/*!", "/*M!"), pos):
+                return ("?", pos)
+            close = text.find("*/", pos + 2)
+            if close < 0:
+                return ("?", pos)
+            if text.find("/*", pos + 2, close) >= 0:
+                return ("?", pos)
+            pos = close + 2
+            continue
+        if char.isascii() and (char.isalpha() or char == "_"):
+            end = pos + 1
+            while end < n and text[end].isascii() and (text[end].isalnum() or text[end] == "_"):
+                end += 1
+            return (text[pos:end].upper(), end)
+        return (char, pos + 1)
+    return ("", n)
 
 
 def _split_sql_statements(text: str) -> list[str] | None:
@@ -1385,6 +1918,9 @@ def _split_sql_statements(text: str) -> list[str] | None:
     quote = ""
     line_comment = False
     block_comment = False
+    paren_depth = 0
+    block_stack: list[str] = []
+    prev_sig = ""
     while index < len(text):
         if line_comment:
             if text[index] in "\r\n":
@@ -1403,7 +1939,7 @@ def _split_sql_statements(text: str) -> list[str] | None:
         if quote:
             char = text[index]
             if char == quote:
-                if quote not in {"]", "］", "》"}:
+                if quote not in {"］", "》"}:
                     backslashes = 0
                     probe = index - 1
                     while probe >= 0 and text[probe] == "\\":
@@ -1419,6 +1955,7 @@ def _split_sql_statements(text: str) -> list[str] | None:
                     index += 2
                     continue
                 quote = ""
+                prev_sig = "LITERAL"
             index += 1
             continue
         if text.startswith("--", index):
@@ -1436,6 +1973,9 @@ def _split_sql_statements(text: str) -> list[str] | None:
             index += 2
             continue
         char = text[index]
+        if char in " \t\r\n\v\f":
+            index += 1
+            continue
         if char == "#":
             # ``#`` starts a MySQL comment but also starts SQL Server
             # temporary-table identifiers. The boundary grammar is therefore
@@ -1456,13 +1996,21 @@ def _split_sql_statements(text: str) -> list[str] | None:
             # bracketed identifier — quote it like ``[…]``.
             marker = _NEUTRAL_MARKER_RE.match(text, index)
             if marker:
+                prev_sig = "LITERAL"
                 index = marker.end()
                 continue
             quote = "］" if char == "［" else "》"
             index += 1
             continue
-        if char in {"'", '"', "`", "["}:
-            quote = "]" if char == "[" else char
+        if char == "[":
+            bracket_end = _scan_sql_bracket(text, index, prev_sig)
+            if bracket_end is None:
+                return None
+            prev_sig = "]"
+            index = bracket_end
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
             index += 1
             continue
         if char == "$":
@@ -1476,15 +2024,91 @@ def _split_sql_statements(text: str) -> list[str] | None:
                 close = text.find(tag, match.end())
                 if close < 0:
                     return None
+                prev_sig = "LITERAL"
                 index = close + len(tag)
                 continue
+        if char == "(":
+            paren_depth += 1
+            prev_sig = "("
+            index += 1
+            continue
+        if char == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            prev_sig = ")"
+            index += 1
+            continue
+        if char.isascii() and (char.isalpha() or char == "_"):
+            word_end = index + 1
+            while (
+                word_end < len(text)
+                and text[word_end].isascii()
+                and (text[word_end].isalnum() or text[word_end] == "_")
+            ):
+                word_end += 1
+            word = text[index:word_end].upper()
+            if word == "BEGIN" and paren_depth == 0 and prev_sig not in _SQL_EXPR_BEFORE_IDENT:
+                next_tok, next_end = _peek_sql_token(text, word_end)
+                is_txn = False
+                if not block_stack and prev_sig == "":
+                    if next_tok in _SQL_TXN_AFTER_BEGIN:
+                        is_txn = True
+                    elif next_tok == "NOT":
+                        after_not, _ = _peek_sql_token(text, next_end)
+                        is_txn = after_not == "DEFERRABLE"
+                if not is_txn and next_tok not in _SQL_NON_BLOCK_AFTER_BEGIN:
+                    block_stack.append("BEGIN")
+            elif word == "CASE" and block_stack and prev_sig not in {".", "AS"}:
+                next_tok, _ = _peek_sql_token(text, word_end)
+                if next_tok not in {",", ")", ";", "=", ".", "FROM", "WHERE"}:
+                    block_stack.append("CASE")
+            elif word == "END" and block_stack and prev_sig not in {".", "AS"}:
+                next_tok, next_end = _peek_sql_token(text, word_end)
+                if block_stack[-1] == "CASE":
+                    if next_tok == "CASE":
+                        block_stack.pop()
+                        word_end = next_end
+                        word = "CASE"
+                    elif next_tok in _SQL_SUBBLOCK_AFTER_END:
+                        word_end = next_end
+                        word = next_tok
+                    elif (
+                        prev_sig not in _SQL_BEFORE_CASE_END_EXCL
+                        and next_tok not in _SQL_NON_END_AFTER_CASE_END
+                    ):
+                        block_stack.pop()
+                elif next_tok in _SQL_SUBBLOCK_AFTER_END:
+                    word_end = next_end
+                    word = next_tok
+                elif next_tok == "CASE":
+                    return None  # Unbalanced END CASE without an open CASE.
+                elif next_tok in {"TRY", "CATCH"}:
+                    block_stack.pop()
+                    word_end = next_end
+                    word = next_tok
+                elif (
+                    paren_depth == 0
+                    and prev_sig not in _SQL_EXPR_BEFORE_IDENT
+                    and next_tok not in _SQL_NON_END_AFTER_BLOCK_END
+                ):
+                    block_stack.pop()
+            prev_sig = word
+            index = word_end
+            continue
         if char == ";":
-            statement = text[start : index + 1].strip()
-            if statement:
-                statements.append(statement)
-            start = index + 1
+            if not block_stack and paren_depth == 0:
+                statement = text[start : index + 1].strip()
+                if statement:
+                    statements.append(statement)
+                start = index + 1
+                prev_sig = ""
+            else:
+                prev_sig = ";"
+            index += 1
+            continue
+        prev_sig = char
         index += 1
-    if quote or block_comment:
+    if quote or block_comment or block_stack:
         return None
     tail = text[start:].strip()
     if tail:
@@ -1853,9 +2477,12 @@ def adapt_format(
     if resolved_format == "yaml" and "---" in value and any(
         _YAML_DOCUMENT_START_RE.match(line) for line in value.splitlines()
     ):
+        resolved_limits = limits or FormatLimits()
         if not selectors:
-            return _adapt_yaml_documents_outliers(value, gap_marker, limits or FormatLimits())
-        return _adapt_yaml_documents(value, selectors, limits or FormatLimits(), gap_marker)
+            return _adapt_yaml_documents_outliers(value, gap_marker, resolved_limits)
+        lines = value.splitlines()
+        if any(line.startswith("%") for line in lines) or len(_yaml_document_bounds(lines)) != 1:
+            return _adapt_yaml_documents(value, selectors, resolved_limits, gap_marker)
     if not selectors:
         return _decline(value, resolved_format, "query has no distinctive selectors")
     adapter = _ADAPTERS.get(resolved_format)
