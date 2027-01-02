@@ -154,14 +154,9 @@ def has_secret_for_persistence(text: str) -> bool:
     value = text if isinstance(text, str) else str(text)
     if _secret_scan(value):
         return True
-    if not value.isascii():
-        probe = unicodedata.normalize("NFKC", value)
-        if _secret_scan(probe):
-            return True
-        if any(_secret_line_hit(line) for line in value.splitlines()):
-            return True
-    else:
-        probe = value
+    probe = value if value.isascii() else unicodedata.normalize("NFKC", value)
+    if not value.isascii() and _secret_scan(probe):
+        return True
     if "=" in probe:
         return any(_env_key_is_sensitive(line) for line in probe.splitlines())
     return False

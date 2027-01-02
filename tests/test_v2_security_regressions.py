@@ -898,9 +898,14 @@ def test_secret_screening_parity_for_nfkc_and_env_secrets() -> None:
     multiline_env = "context line\nDB_PASSWORD=synthetic_pw_123\ntrailer"
     innocent_id = "build=01234567890123456789"
 
+    fullwidth_env = "ＤＢ＿ＰＡＳＳＷＯＲＤ＝hunter2secretvalue"
+
     assert has_secret_for_persistence(fullwidth_key) is True
+    assert has_secret_for_persistence(fullwidth_env) is True
     assert has_secret_for_persistence(multiline_env) is True
     assert has_secret_for_persistence(innocent_id) is False
+    assert has_secret_for_persistence("café\n" + innocent_id) is False
+    assert has_secret_for_persistence("上下文\nDB_PASSWORD=synthetic_pw_123") is True
 
     # V9 disclosure gate blocks both NFKC and .env secrets.
     class _Prep:
@@ -976,6 +981,91 @@ def test_secret_screening_parity_for_nfkc_and_env_secrets() -> None:
     rw = run_worker.Worker(src_dir)
     assert rw._has_secret(multiline_env) is True
     assert rw._has_secret(innocent_id) is False
+
+
+def test_persistence_paths_preserve_benign_identifier_while_redacting_secrets() -> None:
+    """Narrow key-sensitive persistence gate: ingest, lossy-compression pin
+    and functional fallback preserve a benign 20-char non-secret assignment
+    unchanged, while NFKC-obfuscated credentials and credential-named
+    assignments are still redacted."""
+    from tameru.model.authority import Authority
+    from tameru.model.records import AuthContext
+    from tameru.runtime.session import (
+        ContextSession,
+        IngestEvent,
+        PolicySnapshot,
+        TrustedIngestMeta,
+    )
+    from tameru.storage.memory import MemoryStore
+    from tameru.storage.port import STORAGE_RIGHTS, ScopeKey
+
+    innocent_id = "build=01234567890123456789"
+    fullwidth_key = (
+        "\uff21\uff2b\uff29\uff21\uff29\uff2f\uff33\uff26\uff2f\uff24"
+        "\uff2e\uff2e\uff17\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25"
+    )
+    store = MemoryStore()
+    auth = AuthContext(
+        principal="alice",
+        rights=STORAGE_RIGHTS,
+        branch="main",
+        epoch=1,
+        tenant="t-sec-gate",
+    )
+    policy = PolicySnapshot(strategy="extractive", budget_tokens=4096, pin_count=8)
+    meta = TrustedIngestMeta(source_authority=Authority.OBSERVATION, branch="main")
+    sess = ContextSession(
+        store, auth, policy, session_id="sess-gate",
+        scope=ScopeKey(tenant="t-sec-gate", branch="main", session="sess-gate"),
+    )
+
+    # Ingest persists the benign assignment byte-for-byte unchanged.
+    ing = sess.ingest(
+        IngestEvent(event_id="e-benign", role="observation", text=innocent_id),
+        meta,
+    )
+    assert ing.committed and ing.blob_ref is not None
+    stored = store.read_range(auth, ing.blob_ref)
+    assert isinstance(stored, bytes)
+    assert innocent_id.encode("utf-8") in stored
+    assert b"[tameru:redacted]" not in stored
+
+    # Lossy compression keeps the screened original unchanged.
+    lossy = sess._lossy_compress(auth, innocent_id, "build identifier")
+    assert lossy is not None
+    _compressed, raw, _quarantined = lossy
+    assert raw == innocent_id
+    assert "[tameru:redacted]" not in raw
+
+    # Functional fallback renders the original input unchanged.
+    fallback = sess.step(
+        original_input=innocent_id,
+        _inject_functional_failure=True,
+    )
+    assert fallback.reject_reason == "functional_fallback_original"
+    assert fallback.projection is not None
+    marked = [
+        part for m in fallback.projection.messages for part in m.parts
+        if part.meta("tameru.step_result") == "1"
+    ]
+    assert marked and marked[0].text == innocent_id
+
+    # NFKC-obfuscated and credential-named secrets are still redacted on ingest.
+    for idx, secret_text in enumerate((
+        fullwidth_key,
+        "DB_PASSWORD=01234567890123456789",
+    )):
+        decision = sess.ingest(
+            IngestEvent(
+                event_id=f"e-secret-{idx}", role="observation", text=secret_text,
+            ),
+            meta,
+        )
+        assert decision.committed and decision.blob_ref is not None
+        stored_secret = store.read_range(auth, decision.blob_ref)
+        assert isinstance(stored_secret, bytes)
+        assert secret_text.encode("utf-8") not in stored_secret
+        assert b"[tameru:redacted]" in stored_secret
 
 
 def test_forged_non_bracket_markers_neutralized() -> None:
@@ -1146,6 +1236,24 @@ def test_manifest_replay_key_no_prefix_truncation_collision() -> None:
     replay_b = receiver.import_manifest(auth, bundle_b)
     assert not replay_b.committed and replay_b.security_reject
     assert replay_b.reject_reason == "manifest_replay"
+
+    # A persisted pre-upgrade state recorded the truncated legacy marker for
+    # long manifest IDs; replaying that same manifest must still be rejected.
+    from dataclasses import replace
+
+    legacy_mid = shared_prefix + "-legacy-99"
+    bundle_legacy = _with_manifest_id(base_bundle, legacy_mid)
+    legacy_receiver = ContextSession(
+        store, auth, policy, session_id="sess-legacy",
+        scope=ScopeKey(tenant="t-m", branch="main", session="sess-legacy"),
+    )
+    legacy_receiver._state = replace(
+        legacy_receiver._state,
+        applied_delta_ids=frozenset({f"import:{legacy_mid[:80]}"}),
+    )
+    legacy_replay = legacy_receiver.import_manifest(auth, bundle_legacy)
+    assert not legacy_replay.committed and legacy_replay.security_reject
+    assert legacy_replay.reject_reason == "manifest_replay"
 
 
 def test_memory_store_unauthorized_calls_do_not_allocate_scope_state() -> None:

@@ -92,7 +92,7 @@ from ..trust.quarantine import (
     strip_quarantined,
 )
 from ..trust.secrets import redact_secrets_in
-from ..trust.trust_lines import contains_secret
+from ..trust.trust_lines import has_secret_for_persistence
 from ..verification import kernel as verification
 from ..verification.gates import (
     ResourceBudget,
@@ -615,7 +615,10 @@ class ContextSession:
         # receipt identifiers are durable: screen credentials exactly like
         # ingest payloads before any part of them reaches a blob or the
         # in-memory ledger.
-        cid = redact_secrets_in(correlation_id)[:100]
+        cid = correlation_id
+        if has_secret_for_persistence(cid):
+            cid = redact_secrets_in(cid)
+        cid = cid[:100]
         return Receipt(
             receipt_id=f"rcpt:{cid}:{seq}"[:128],
             correlation_id=cid[:128],
@@ -860,7 +863,9 @@ class ContextSession:
         # content never rides inside a part labelled with higher authority.
         source = trusted_meta.source_authority.name.lower()
         labelled = label_lines(event.text.splitlines(), source_authority=source)
-        screened = redact_secrets_in(event.text)
+        screened = event.text
+        if has_secret_for_persistence(screened):
+            screened = redact_secrets_in(screened)
         any_quarantined = any(line.quarantined for line in labelled)
 
         # 3. Preflight size BEFORE any durable write — an over-limit
@@ -1549,7 +1554,8 @@ class ContextSession:
         """
         # the pinned original is durable storage: screen credentials
         # exactly like ingest payloads before any bytes reach the store.
-        text = redact_secrets_in(text)
+        if has_secret_for_persistence(text):
+            text = redact_secrets_in(text)
         # every evidence ref the state cites must resolve before anything
         # derived from it may be dropped
         refs = {ev for r in self._state.records for ev in r.evidence}
@@ -1657,7 +1663,9 @@ class ContextSession:
         # prompt, tool schemas, pins, notes and history included — fits
         # both budgets. Nothing is pinned on this path.
         if original_input is not None:
-            screened = redact_secrets_in(original_input)
+            screened = original_input
+            if has_secret_for_persistence(screened):
+                screened = redact_secrets_in(screened)
             fb_labelled = label_lines(
                 screened.splitlines(), source_authority=source_authority)
             fb_quarantined = any(line.quarantined for line in fb_labelled)
@@ -2189,10 +2197,9 @@ class ContextSession:
         # durable replay guard: the committed state's applied-delta marker
         # survives restart — an in-memory set alone cannot see a replay.
         replay_key = _manifest_replay_key(manifest_id)
+        legacy_key = f"import:{manifest_id[:80]}"
         if (replay_key in self._state.applied_delta_ids
-                or (len(manifest_id) <= 80
-                    and f"import:{manifest_id}"
-                    in self._state.applied_delta_ids)):
+                or legacy_key in self._state.applied_delta_ids):
             return fail("manifest_replay", manifest_id)
         if manifest.get("downgrade") != "observation_untrusted":
             return fail("manifest_provenance_invalid", manifest_id)
