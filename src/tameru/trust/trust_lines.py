@@ -9,7 +9,7 @@ re-exports the exact legacy surface.
 import re
 
 from ..foundation.content_cache import _MEMO_MAX_CHARS, _MEMO_MIN_CHARS
-from ..foundation.scan_cache import _RX_LINE_CAP, _scan_line_cached
+from ..foundation.scan_cache import _RX_LINE_CAP
 from ..foundation.text import GUTTER_RE, strip_ansi
 from ..foundation.unicode_profile import is_default_ignorable
 from .secrets import (

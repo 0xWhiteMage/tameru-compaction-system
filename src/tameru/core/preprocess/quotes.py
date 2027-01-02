@@ -218,7 +218,7 @@ def _norm_header(s: str) -> str:
             out.append(ch)
     return "".join(out)
 
-def _delim_view(l: str, inside: bool) -> str:
+def _delim_view(line: str, inside: bool) -> str:
     """The part of a line where a ``'''``/``\"\"\"`` can act as a
     delimiter. Inside a multiline string the raw line is right — a
     closer inside a quoted-looking span still closes. Outside one,
@@ -226,9 +226,12 @@ def _delim_view(l: str, inside: bool) -> str:
     inside a single-line literal (``x = 'has \"\"\" triple'``) is
     content, not an opener."""
     if inside:
-        return l
-    blank = lambda m: " " * len(m.group(0))
-    s = _toml_code_part(l)
+        return line
+
+    def blank(m: re.Match[str]) -> str:
+        return " " * len(m.group(0))
+
+    s = _toml_code_part(line)
     s = _TRIPLE_QUOTED_SAME_LINE_RE.sub(blank, s)
     return _SINGLE_QUOTED_STRICT_RE.sub(blank, s)
 

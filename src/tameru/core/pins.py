@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import bisect
 import contextvars
-import copy
 import unicodedata
 import re
 from typing import Any

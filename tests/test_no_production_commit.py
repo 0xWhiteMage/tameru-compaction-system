@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import importlib
 
-import pytest
-
 
 def test_no_production_commit_symbol():
     try:

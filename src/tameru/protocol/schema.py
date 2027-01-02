@@ -39,8 +39,7 @@ from ..core.pipeline import RESULT_SCHEMA as RESULT_SCHEMA
 from ..foundation.version import ENGINE_VERSION as ENGINE_VERSION
 from ..core.gates import QUERY_BASES as QUERY_BASES
 from ..decide import _EV_STRENGTHS as _EV_STRENGTHS, EVPolicy as EVPolicy, Policy as Policy
-from ..loss import profile_names as profile_names
-loss_profile_names = profile_names
+from ..loss import profile_names as _loss_profile_names
 from ..plan import (
     ACTIONS as ACTIONS,
     EVENTS as EVENTS,
@@ -55,6 +54,8 @@ from ..plan import (
 )
 from ..presets import preset_names as preset_names, resolve_preset as resolve_preset
 from ..prices import profile_names as profile_names
+
+loss_profile_names = _loss_profile_names
 price_profile_names = profile_names
 
 PROTOCOL_VERSION = 3
