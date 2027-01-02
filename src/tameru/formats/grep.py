@@ -4,11 +4,12 @@ Byte-identical move: grouped by file, never a split pair.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
 from typing import Any
 
-from .detectors import _AmbiguousGrepRow, _grep_parse_lines, _grouped_grep_heading, _grouped_grep_parsed, _pathish, detect_grep_lines
+from .detectors import _AmbiguousGrepRow, _GREP_AMBIGUOUS, _grep_parse_lines, _grouped_grep_heading, _grouped_grep_parsed, _pathish, detect_grep_lines
 from .diff import AdapterResult, GapMarker, _Matcher, _marker, _matcher_for, _plural
 
 def _inlines(gap_marker: GapMarker | None, marker: str, dropped: str) -> bool:
@@ -35,24 +36,132 @@ _GREP_PATH_LINE_REF_RE = re.compile(
     # meaningful file:line citations, and the bound keeps the scan linear on
     # delimiter runs (each ``(`` is also a valid lookbehind position).
     r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))(?P<ref>[^\s'\"`]{1,512}?):"
-    r"(?P<start>\d{1,10})(?:\s{0,8}(?:-|–|—)\s{0,8}(?P<end>\d{1,10}))?"
+    r"(?P<start>\d{1,10})(?:\s{0,8}(?:-|–|—)\s{0,8}L?(?P<end>\d{1,10}))?"
     r"(?::\d{1,10})?(?!\w)"
 )
 _GREP_WORD_LINE_REF_RE = re.compile(
-    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?!\w)"
+    r"(?i)\blines?\s+(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?!\w)"
 )
 _GREP_TOKEN_LINE_REF_RE = re.compile(
-    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*(\d{1,10}))?(?=\s|$|[,;!?\)\]\"\'`])"
+    r"(?:^|[\s(\"'`\[])L(\d{1,10})(?:\s*(?:-|–|—|to)\s*L?(\d{1,10}))?(?=\s|$|[,;!?\)\]\"'`]|\.(?=\s|$))"
 )
 # A basename with this shape is itself a line-token spelling (``L18``,
 # ``L18-20``): it cannot suppress a standalone token, or ``L18 in
 # src/target.py`` would lose its line request to an unrelated ``logs/L18``.
+_GREP_OVER_WIDTH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{11,}"
+    r"|(?i:\blines?\s+\d{11,})"
+    r"|(?:^|[\s(\"'`\[])L\d{11,}(?=\D|$)"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{11,}"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{11,})"
+    r"|(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:\d{1,10}\s*[-–—]\s*L?\d{11,}"
+)
+
+_GREP_DANGLING_LINE_REF_RE = re.compile(
+    r"(?:^|[\s(\"'`\[])(?:L\d{1,10}|(?i:lines?\s+\d{1,10}))\s*(?:[-–—]|(?i:\bto\b))\s*(?!\s*L?\d)"
+)
+
+_GREP_UNBOUND_RANGE_RE = re.compile(
+    r"(?:^|[\s(\"'`\[])L\d{1,10}\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10}"
+    r"(?![\s\d,;!?\)\]\"\'`]|$|\.(?=\s|$))"
+    r"|(?i:\blines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10})(?=[^\W\d])"
+)
+
+_GREP_MALFORMED_PATH_LINE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s)|(?<=[(\"'`\[]))[^\s'\"`]+?:"
+    r"(?:"
+    r"-\d"
+    r"|\d+\.\d"
+    # ``name:N.x``/``name:N.:``/``name:N.-`` keep the integer prefix the
+    # same way ``N.5`` does: the dot is outside the line grammar, so a
+    # glued non-digit follower (letter or punctuation, never space or
+    # end — ``name:N.`` stays a valid sentence-period spelling) makes the
+    # whole reference-shaped spelling decline. Each alternative sits at
+    # the same spec position its ``.\d`` counterpart covers: start,
+    # range end and ``:column``.
+    r"|\d+\.(?=[^\s\d])"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\.(?=[^\s\d])"
+    r"|\d{1,10}:\d+\.(?=[^\s\d])"
+    r"|\d+[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*(?!L?\d)"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}[^\W\d]"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\.\d"
+    r"|\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—]"
+    r"|\d{1,10}:\d+[^\W\d]"
+    r"|\d{1,10}:\d+\.\d"
+    r"|\d{1,10}:(?!\d)"
+    # The same ``:column`` guard after a bound range: ``:3-8:``, ``:3-8::``,
+    # ``:3-8:to`` and ``:3-8:-`` leave a colon whose column never arrives or
+    # is not numeric, so the parser's optional column group skips it and the
+    # range binds while the tail stays behind as content. A digit after the
+    # colon is the only valid column start, so ``(?!\d)`` is the whole test.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:(?!\d)"
+    # ``:column`` must end the numeric spec: ANY range separator or a
+    # second colon after it is malformed — ``:101:3-``, ``:101:3--5``,
+    # ``:101:3~`` and ``:101:3 to`` are the same incomplete-shape class
+    # as ``:101:3-5`` and ``:101:3:5``, not a column plus tail digits
+    # the selector could still claim. No digit follower is required:
+    # an endpoint that never arrives leaves the same ambiguous
+    # partial binding.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?:\d{1,10}\s*[-–—:]"
+    # ``..``/``~``/prose ``to`` read as ranges the grammar cannot
+    # bind: without the guard the parser keeps one endpoint and the
+    # other stays behind as unrelated content digits. The separator
+    # needs no digit follower — ``100..``, ``100~`` and ``100 to``
+    # are equally unbound incomplete spellings.
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*\.\."
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s*~"
+    r"|\d{1,10}(?:\s*[-–—]\s*L?\d{1,10})?(?::\d{1,10})?\s+(?i:to)\b"
+    r")"
+)
+
+_GREP_MALFORMED_TOKEN_LINE_REF_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s(\"'`\[])L\s*[-–—]\s*\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}\.\d"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?!to\s*\d)[^\W\d]"
+    r"|\b(?i:lines?\s+[-–—]\s*\d)"
+    r"|\b(?i:lines?\s+\d{1,10}\.\d)"
+    r"|\b(?i:lines?\s+\d{1,10}(?!to\s*\d)[^\W\d])"
+    r"|\b(?i:lines?\s+\d{1,10}\s*(?:[-–—]|to\b)\s*L?\d{1,10}\.\d)"
+    # ``N.x``/``N.:``/``N.-`` after ``lines`` keep the integer prefix the
+    # same way ``N.5`` does: a dot with a glued non-digit, non-space
+    # follower is outside the word grammar. Space or end after the dot
+    # stays valid. The ``L`` token grammar gets no such alternative:
+    # ``L101.x`` is filename-shaped (``L100.py``), which the parser
+    # deliberately neither binds nor declines.
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\.(?=[^\s\d]))"
+    r"|\b(?i:lines?\s+\d{1,10}\s*[-–—]\s*L?\d{1,10}\s*[-–—])"
+    # ``..``/``~`` are range-shaped but not separators in these
+    # grammars: ``lines 100..102`` used to bind ``100`` while ``102``
+    # stayed behind as a content selector, and ``lines 100~`` /
+    # ``L100~`` kept the bare endpoint with the tilde tail outside the
+    # masked span. The optional spec groups cover the same position
+    # after a bound range, and no digit follower is required — an
+    # endpoint that never arrives is the same unbound spelling.
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*\.\.)"
+    r"|\b(?i:lines?\s+\d{1,10}(?:\s*(?:[-–—]|to\b)\s*L?\d{1,10})?\s*~)"
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*\.\."
+    r"|(?:^|[\s(\"'`\[])L\d{1,10}(?::\d{1,10})?(?:\s*(?:[-–—]|(?i:\bto\b))\s*L?\d{1,10})?\s*~"
+    r")"
+)
+
+
 _GREP_TOKEN_SHAPED_NAME_RE = re.compile(r"L\d{1,10}(?:(?:[-–—]|to)\d{1,10})?")
 
 
 def _grep_path_alias_matches(reference: str, path: str) -> bool:
-    ref = reference.strip("'\"`(),;[]<>").casefold()
-    candidate = path.casefold()
+    # ``_grep_separator_normalize`` treats ``,`` and ``;`` as the same query
+    # separator, so an alias spelled with either one names the same file:
+    # fold them before comparing or a ``Makefile;release`` reference can
+    # never resolve a ``src/Makefile,release`` path.
+    ref = reference.strip("'\"`(),;[]<>").casefold().replace(";", ",")
+    candidate = path.casefold().replace(";", ",")
+    # An exact match names the file even when the name itself contains
+    # spaces (``src/my jobs,L18``); the whitespace guard below rejects
+    # prose references, which can never equal a whole path.
+    if ref and ref == candidate:
+        return True
     # A spaced reference is prose (``show line 90 in ./src/x.py``), not a
     # bare file-name alias: its trailing ``/src/x.py`` must not swallow the
     # line request the prose carries.
@@ -60,8 +169,7 @@ def _grep_path_alias_matches(reference: str, path: str) -> bool:
         bool(ref)
         and not any(ch.isspace() for ch in ref)
         and (
-            ref == candidate
-            or candidate.endswith("/" + ref)
+            candidate.endswith("/" + ref)
             or candidate.endswith("\\" + ref)
             or ref.endswith("/" + candidate)
             or ref.endswith("\\" + candidate)
@@ -81,22 +189,40 @@ def _grouped_grep_headings(text: str) -> list[str]:
     return headings
 
 
-def _grep_query_declares_output(text: str, reference_query_text: str) -> bool:
+def _grep_query_declares_output(
+    text: str, reference_query_text: str, query_text: str
+) -> bool:
     """An extensionless ``NAME:line`` reference (``Makefile:73``) still
     declares grep output when the name resolves to exactly one grouped
     heading — ``src/Makefile`` heads the rows the query asks for. The
     spelling alone is not path-shaped (``HTTP:404`` must not declare), so
     the evidence is the output's own headings, matched with the same alias
     rule the row selection uses; ambiguous or absent aliases declare
-    nothing."""
+    nothing.
+
+    ``query_text`` is the unnormalized spelling: its references keep real
+    separators, so ``src/Makefile,release:23`` names one comma-containing
+    filename instead of the ``release`` fragment normalization leaves.
+    Raw references declare through the same unique-heading resolution, so
+    ``status.yaml,HTTP:404`` still cannot invent a file reference."""
     refs = [
         match.group("ref")
         for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
         if not _pathish(match.group("ref"))
     ]
+    refs.extend(
+        match.group("ref")
+        for match in _GREP_PATH_LINE_REF_RE.finditer(query_text)
+    )
     if not refs:
         return False
-    headings = _grouped_grep_headings(text)
+    headings: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line[:1].isspace() or line.endswith(":"):
+            continue
+        heading = _grouped_grep_heading(line)
+        if heading is not None:
+            headings.append(heading[0])
     for ref in refs:
         exact = [h for h in headings if h == ref]
         candidates = exact or [
@@ -124,6 +250,66 @@ def _grep_path_ref_declares(text: str, ref: str) -> bool:
         heading == ref or _grep_path_alias_matches(ref, heading)
         for heading in headings
     )
+
+
+def _grep_line_ref_query_spellings(query: str) -> list[str]:
+    """Raw spellings of every line-reference mention in ``query`` — bound,
+    unbound and malformed — expanded to whitespace-token boundaries.
+
+    ``_prune_query`` carries these through verbatim: term pruning rewrites
+    a long query into space-joined terms and would otherwise destroy the
+    ``path:line``/``lines N``/``L N`` structure the adapter's selection,
+    caps and fail-open guards are keyed on, making the hardening depend
+    on query length rather than the safety of the reference itself."""
+    if not query:
+        return []
+    normalized, raw_to_norm = _separator_normalized_query(query)
+    spans: list[tuple[int, int]] = []
+    for pattern in (
+        _GREP_PATH_LINE_REF_RE,
+        _GREP_WORD_LINE_REF_RE,
+        _GREP_TOKEN_LINE_REF_RE,
+        _GREP_DANGLING_LINE_REF_RE,
+        _GREP_UNBOUND_RANGE_RE,
+        _GREP_OVER_WIDTH_LINE_REF_RE,
+        _GREP_MALFORMED_PATH_LINE_REF_RE,
+        _GREP_MALFORMED_TOKEN_LINE_REF_RE,
+    ):
+        spans.extend(match.span() for match in pattern.finditer(normalized))
+    if not spans:
+        return []
+    # Whitespace positions in the raw query, computed once: each matched
+    # span widens to the whitespace-token boundaries around its raw
+    # offsets. A compact comma-separated reference list has no whitespace
+    # between references, so walking those boundaries per span would
+    # rescan the whole list for every reference — quadratic in the
+    # reference count inside ``_prune_query``, before the too-many
+    # references fail-open can engage.
+    spaces = [i for i, char in enumerate(query) if char.isspace()]
+    raw_spans: list[tuple[int, int]] = []
+    for norm_start, norm_end in spans:
+        lo_raw = bisect.bisect_left(raw_to_norm, norm_start)
+        hi_raw = bisect.bisect_left(raw_to_norm, norm_end)
+        left = bisect.bisect_left(spaces, lo_raw)
+        lo = spaces[left - 1] + 1 if left else 0
+        right = bisect.bisect_left(spaces, hi_raw)
+        hi = spaces[right] if right < len(spaces) else len(query)
+        raw_spans.append((lo, hi))
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in raw_spans:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    seen: set[str] = set()
+    spellings: list[str] = []
+    for lo, hi in merged:
+        spelling = query[lo:hi]
+        if spelling not in seen:
+            seen.add(spelling)
+            spellings.append(spelling)
+    return spellings
 
 
 def _separator_normalized_query(query: str) -> tuple[str, list[int]]:
@@ -157,9 +343,8 @@ def adapt_grep_lines(
     declared_grep: bool = False,
 ) -> AdapterResult | None:
     """Regroup grep/rg output by file: ``path  (N matches)`` then
-    ``  L<line>: <text>`` for the kept matches. Matches and context rows
-    that mention the query are kept; a file with none keeps its first
-    ``per_file_cap`` in ordinary
+    ``  L<line>: <text>`` for the kept matches. Matches that mention the query
+    are kept; a file with none keeps its first ``per_file_cap`` in ordinary
     grep rows. In input already grouped by path, a file with no hit is omitted
     once another file hits: its orientation sample cannot justify hiding the
     hit's source path. One marker per
@@ -185,27 +370,22 @@ def adapt_grep_lines(
         # A ``WORD:123`` status reference (``HTTP:404``) is not a located
         # row request: only a plausible file path — or an extensionless
         # name that resolves to exactly one grouped heading — declares
-        # grep output. Both the raw and the separator-normalized query are
-        # scanned: normalization splits tight reference lists
-        # (``a.py:1,b.py:2``) but also splits a comma inside a filename
-        # (``src/Makefile,release:23``), so each spelling covers the case
-        # the other misses.
+        # grep output. The scan reads the separator-normalized query so
+        # ``HTTP:404,src/core.py:20`` binds the same refs as the spaced
+        # form.
         declared_grep = (
             any(
-                pattern.search(candidate)
-                for candidate in (query_text, reference_query_text)
+                pattern.search(reference_query_text)
                 for pattern in (
                     _GREP_WORD_LINE_REF_RE,
                     _GREP_TOKEN_LINE_REF_RE,
                 )
             )
             or any(
-                _grep_path_ref_declares(text, match.group("ref"))
-                for candidate in (query_text, reference_query_text)
-                for match in _GREP_PATH_LINE_REF_RE.finditer(candidate)
+                _pathish(match.group("ref"))
+                for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text)
             )
-            or _grep_query_declares_output(text, query_text)
-            or _grep_query_declares_output(text, reference_query_text)
+            or _grep_query_declares_output(text, reference_query_text, query_text)
         )
     grouped_meta: dict[str, Any] = {}
     grouped_parsed = _grouped_grep_parsed(
@@ -239,7 +419,7 @@ def adapt_grep_lines(
         if raw == "--":
             group += 1
             continue
-        if isinstance(parsed, _AmbiguousGrepRow):
+        if parsed is _GREP_AMBIGUOUS or isinstance(parsed, _AmbiguousGrepRow):
             ambiguous.append(raw)
             continue
         if parsed is None:
@@ -284,14 +464,18 @@ def adapt_grep_lines(
         for _path, _declared, _omitted, _unparsed, _markers in _prior_meta:
             prior_groups[_path] = (_declared, _omitted, _unparsed, _markers)
         prior_cross = list(grouped_meta.get("cross", ()))
-    # Ordinary unparsed rows (diagnostics such as `grep: path: Permission
-    # denied`, noise) are not grep-shaped and carry no source-location
-    # ambiguity: they ride through the regrouped output verbatim via
-    # ``out.extend(other)`` while selection runs on the parsed rows, so an
-    # explicit `path:start-end` query keeps its requested rows instead of
-    # falling to generic scoring that cannot expand the range.
     matcher = _matcher_for(query)
     line_refs: dict[str, list[tuple[int, int]]] = {}
+    # Normalized-coordinate spans of line numbers claimed as ``path:line``
+    # or ``lines N`` requests. Once claimed, a number is structural — it
+    # must not also act as a content selector hitting unrelated rows.
+    claimed_spans: list[tuple[int, int]] = []
+    # The cap counts distinct ``(path, first, last)`` bindings, not raw
+    # mentions: ``f.py:1`` repeated is one request, while genuinely
+    # distinct references past the cap decline the input rather than
+    # silently leaving later endpoints unmasked as content selectors.
+    bound_line_refs: set[tuple[str, int, int]] = set()
+    selector_query = query or ""
 
     def add_line_ref(path: str, start: str, end: str | None) -> None:
         first = int(start)
@@ -299,7 +483,7 @@ def adapt_grep_lines(
         if first <= last:
             line_refs.setdefault(path, []).append((first, last))
 
-    def line_ref_paths(reference: str) -> list[str]:
+    def line_ref_paths(reference: str) -> list[str] | None:
         # Exact path equality settles the reference before any alias guess:
         # `src/auth.py` is `src/auth.py` even when `nested/src/auth.py` is
         # also present. Suffix/normalized aliases count only when they
@@ -312,10 +496,14 @@ def adapt_grep_lines(
         aliased = [
             path for path in per_file if _grep_path_alias_matches(reference, path)
         ]
-        return aliased if len(aliased) == 1 else []
+        return aliased if len(aliased) == 1 else (None if aliased else [])
 
-    filename_spans: list[tuple[int, int]] = []
-    covered_norm_spans: list[tuple[int, int]] = []
+    filename_spans: set[tuple[int, int]] = set()
+    # Normalized-coordinate positions a raw-spelled reference already
+    # claimed. The normalized scan asks only whether a candidate mention
+    # overlaps a claimed position, so a position set answers in
+    # O(mention width) where a growing span list cost O(mentions²).
+    covered_norm_positions: set[int] = set()
     if "," in query_text or ";" in query_text:
         # A comma or semicolon inside a real filename (``src/Makefile,
         # release``) is part of the reference, not a list separator:
@@ -324,113 +512,220 @@ def adapt_grep_lines(
         # already covers from binding a second, wrong file. Covered
         # spans are tracked in normalized coordinates.
         for match in _GREP_PATH_LINE_REF_RE.finditer(query_text):
-            if len(covered_norm_spans) >= _GREP_LINE_REF_CAP:
-                break
             matched_paths = line_ref_paths(match.group("ref"))
+            if matched_paths is None:
+                return AdapterResult(
+                    "grep", text, reason="ambiguous line reference; unchanged",
+                    preserve_input=True)
             if not matched_paths:
                 continue
-            filename_spans.append(
+            filename_spans.add(
                 (
                     raw_to_norm[match.start("ref")],
                     raw_to_norm[match.end("ref") - 1] + 1,
                 )
             )
-            covered_norm_spans.append(
-                (
+            covered_norm_positions.update(
+                range(
                     raw_to_norm[match.start()],
                     raw_to_norm[match.end() - 1] + 1,
                 )
             )
-            add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
-    direct_count = 0
+            end = match.group("end")
+            if end is not None and int(end) < int(match.group("start")):
+                # A descending range binds nothing: declining keeps every
+                # row instead of letting the filename fallback drop both
+                # endpoints the query named.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
+            binding = (
+                matched_paths[0],
+                int(match.group("start")),
+                int(match.group("end"))
+                if match.group("end") is not None
+                else int(match.group("start")),
+            )
+            if binding not in bound_line_refs:
+                if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                    return AdapterResult(
+                        "grep", text,
+                        reason="too many line references; unchanged",
+                        preserve_input=True)
+                bound_line_refs.add(binding)
+                # One stored range per distinct binding: repeated
+                # mentions still claim their spans below, but a
+                # duplicate range per mention would multiply the
+                # per-row ``any()`` walk in ``line_ref_hit``.
+                add_line_ref(
+                    matched_paths[0], match.group("start"),
+                    match.group("end"))
+            claimed_spans.append(
+                (
+                    raw_to_norm[match.start("start") - 1],
+                    raw_to_norm[match.end() - 1] + 1,
+                )
+            )
     for match in _GREP_PATH_LINE_REF_RE.finditer(reference_query_text):
         if any(
-            match.start() < covered_end and covered_start < match.end()
-            for covered_start, covered_end in covered_norm_spans
+            pos in covered_norm_positions
+            for pos in range(match.start(), match.end())
         ):
             continue
-        if direct_count >= _GREP_LINE_REF_CAP:
-            break
-        direct_count += 1
         reference = match.group("ref")
         matched_paths = line_ref_paths(reference)
-        if matched_paths:
-            filename_spans.append(match.span("ref"))
+        if matched_paths is None:
+            return AdapterResult(
+                "grep", text, reason="ambiguous line reference; unchanged",
+                preserve_input=True)
+        if not matched_paths:
+            # An explicit ``path:line`` reference that resolves to no
+            # grouped file — absent, or answered by several aliases — is
+            # not evidence for selecting same-numbered rows elsewhere:
+            # the line number must not degrade to a generic text
+            # selector. Preserve the input like the unparseable
+            # reference paths do.
+            return AdapterResult(
+                "grep", text, reason="unmatched line reference; unchanged",
+                preserve_input=True)
+        filename_spans.add(match.span("ref"))
+        end = match.group("end")
+        if end is not None and int(end) < int(match.group("start")):
+            # A descending range binds nothing: declining keeps every
+            # row instead of letting the filename fallback drop both
+            # endpoints the query named.
+            return AdapterResult(
+                "grep", text, reason="reversed line range; unchanged",
+                preserve_input=True)
+        binding = (
+            matched_paths[0],
+            int(match.group("start")),
+            int(match.group("end"))
+            if match.group("end") is not None
+            else int(match.group("start")),
+        )
+        if binding not in bound_line_refs:
+            if len(bound_line_refs) >= _GREP_LINE_REF_CAP:
+                return AdapterResult(
+                    "grep", text,
+                    reason="too many line references; unchanged",
+                    preserve_input=True)
+            bound_line_refs.add(binding)
             add_line_ref(matched_paths[0], match.group("start"), match.group("end"))
+        claimed_spans.append((match.start("start") - 1, match.end()))
 
-    # Collect word/token line-reference candidates before the per-path
-    # filename scan: with no candidates that scan is pure cost — a
-    # directory term can match every file — and its spans exist only to
-    # filter these candidates. Path-bound spans still apply first.
-    candidate_refs: list[re.Match[str]] = []
+    path_hits = [path for path in per_file if matcher.hit(path)]
+    # A path named in prose (``inspect src/foo[L18].py``) is a filename
+    # span too: an ``L<N>`` token inside it belongs to the name, not to
+    # a line request. Match the full path in either separator spelling
+    # and the basename, bounded by path characters so ``my-foo.py``
+    # cannot impersonate ``foo.py``.
+    for path in path_hits:
+        # Full-path spellings always mask tokens inside them. A basename
+        # that is itself a line-token shape (``L18``) must not suppress a
+        # standalone token — ``L18 in src/target.py`` names a line, while
+        # ``logs/L18`` still masks it through the full-path spelling.
+        spellings = {
+            path,
+            path.replace("/", "\\"),
+        }
+        spellings.update(
+            s
+            for s in {path.rsplit("/", 1)[-1], path.rsplit("\\", 1)[-1]}
+            if s and not _GREP_TOKEN_SHAPED_NAME_RE.fullmatch(s)
+        )
+        for spelling in spellings:
+            if not spelling:
+                continue
+            # Separator normalization inserts a space after each ``,``/``;``
+            # before this scan runs, so a punctuation-bearing filename only
+            # matches in its normalized spelling — ``src/jobs,L18`` arrives
+            # as ``src/jobs, L18``.
+            for variant in dict.fromkeys(
+                (spelling, re.sub(r"([,;])", r"\1 ", spelling))
+            ):
+                span_re = re.compile(
+                    r"(?<![\w./\\-])" + re.escape(variant) + r"(?![\w.\\/-])"
+                )
+                filename_spans.update(
+                    m.span() for m in span_re.finditer(reference_query_text)
+                )
+
+    # The unbound token scan only asks whether a ``lines N``/``L N`` digit
+    # span sits inside a filename span. Expand the spans to covered
+    # positions once so each mention costs its own width instead of a
+    # walk of every filename span — repeated path spellings would
+    # otherwise multiply the scan past the cap's resource bound.
+    covered_positions: set[int] = set()
+    for span_start, span_end in filename_spans:
+        covered_positions.update(range(span_start, span_end))
+
+    unbound_refs: list[tuple[int, int]] = []
+    unbound_spans: list[tuple[int, int]] = []
+    unbound_seen: set[tuple[int, int]] = set()
     for pattern in (_GREP_WORD_LINE_REF_RE, _GREP_TOKEN_LINE_REF_RE):
         # Same separator normalization as the path-bound scan: ``TARGET,L18``
         # and ``TARGET, L18`` must bind the same requested row. A token
         # inside a recognized filename span is part of the name, not a
-        # second line request — the numeric reference through its end must
-        # lie inside the span, not just the match's first character.
+        # second line request.
         for match in pattern.finditer(reference_query_text):
-            if any(
-                start <= match.start(1) and match.end() <= end
-                for start, end in filename_spans
-            ):
-                continue
-            candidate_refs.append(match)
-
-    unbound_refs: list[tuple[int, int]] = []
-    if candidate_refs:
-        path_hits = [path for path in per_file if matcher.hit(path)]
-        # A path named in prose (``show src/jobs(L18).py``) is a filename
-        # span too: an ``L<N>`` token inside it belongs to the name, not
-        # to a line request. Match the full path in either separator
-        # spelling and the basename, bounded by path characters so
-        # ``my-foo.py`` cannot impersonate ``foo.py``. A basename that is
-        # itself a line-token shape (``L18``) must not suppress a
-        # standalone token — ``L18 in src/target.py`` names a line, while
-        # ``logs/L18`` still masks it through the full-path spelling.
-        for path in path_hits:
-            spellings = {
-                path,
-                path.replace("/", "\\"),
-            }
-            spellings.update(
-                s
-                for s in {path.rsplit("/", 1)[-1], path.rsplit("\\", 1)[-1]}
-                if s and not _GREP_TOKEN_SHAPED_NAME_RE.fullmatch(s)
-            )
-            for spelling in spellings:
-                if not spelling:
-                    continue
-                # Separator normalization inserts a space after each
-                # ``,``/``;`` before this scan runs, so a
-                # punctuation-bearing filename only matches in its
-                # normalized spelling — ``src/jobs,L18`` arrives as
-                # ``src/jobs, L18``.
-                for variant in dict.fromkeys(
-                    (spelling, re.sub(r"([,;])", r"\1 ", spelling))
-                ):
-                    span_re = re.compile(
-                        r"(?<![\w./\\-])" + re.escape(variant) + r"(?![\w.\\/-])"
-                    )
-                    filename_spans.extend(
-                        m.span() for m in span_re.finditer(reference_query_text)
-                    )
-
-        for match in candidate_refs:
-            if any(
-                start <= match.start(1) and match.end() <= end
-                for start, end in filename_spans
+            if all(
+                pos in covered_positions
+                for pos in range(match.start(1), match.end())
             ):
                 continue
             first = int(match.group(1))
             last = int(match.group(2)) if match.group(2) is not None else first
-            if first <= last and len(unbound_refs) < _GREP_LINE_REF_CAP:
+            if last < first:
+                # Same terminal path as the dangling-reference guard: a
+                # descending range cannot bind, so preserve the input
+                # rather than silently dropping both endpoints.
+                return AdapterResult(
+                    "grep", text, reason="reversed line range; unchanged",
+                    preserve_input=True)
+            unbound_spans.append(match.span())
+            if (first, last) not in unbound_seen:
+                if len(unbound_seen) >= _GREP_LINE_REF_CAP:
+                    return AdapterResult(
+                        "grep", text,
+                        reason="too many line references; unchanged",
+                        preserve_input=True)
+                unbound_seen.add((first, last))
                 unbound_refs.append((first, last))
     if unbound_refs:
-        if len(path_hits) > 1:
+        # Selector extraction splits an alias at its own comma/semicolon
+        # (``Makefile,release`` never becomes a selector), so the generic
+        # matcher cannot see an explicit file reference the query still
+        # carries. Resolve each whitespace-separated reference token with
+        # the same exact-then-unique-alias rule ``path:line`` references
+        # use; an alias several files answer is ambiguity evidence, not
+        # silence.
+        ambiguous_alias = False
+        for token in query_text.split():
+            reference = token.strip("'\"`(),;[]<>")
+            if not reference:
+                continue
+            exact = [path for path in per_file if path == reference]
+            candidates = exact or [
+                path for path in per_file if _grep_path_alias_matches(token, path)
+            ]
+            if len(candidates) == 1:
+                if candidates[0] not in path_hits:
+                    path_hits.append(candidates[0])
+            elif len(candidates) > 1:
+                ambiguous_alias = True
+        if ambiguous_alias or len(path_hits) > 1:
             return AdapterResult(
                 "grep", text, reason="ambiguous line reference; unchanged", preserve_input=True
             )
+        if not path_hits:
+            # A ``lines N``/``L N`` no file reference resolves cannot
+            # bind: left in the selector query its digits would act as an
+            # independent content selector and keep unrelated rows.
+            return AdapterResult(
+                "grep", text,
+                reason="unbound line reference; unchanged",
+                preserve_input=True)
         # A query that IS a file name (``src/jobs,L18`` or a bracketed
         # ``src/feature[L18]``) requests the file's orientation sample, not
         # a line inside it: separator normalization and bracket stripping
@@ -443,6 +738,34 @@ def adapt_grep_lines(
             and not _grep_path_alias_matches(query_text, path_hits[0])
         ):
             line_refs.setdefault(path_hits[0], []).extend(unbound_refs)
+            claimed_spans.extend(unbound_spans)
+
+    if (
+        _GREP_DANGLING_LINE_REF_RE.search(reference_query_text)
+        or _GREP_UNBOUND_RANGE_RE.search(reference_query_text)
+        or _GREP_OVER_WIDTH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_PATH_LINE_REF_RE.search(reference_query_text)
+        or _GREP_MALFORMED_TOKEN_LINE_REF_RE.search(reference_query_text)
+    ):
+        # The query carries line-reference syntax that no pattern could
+        # bind: declining is safer than letting a filename hit keep only
+        # the orientation sample and silently drop the requested rows.
+        return AdapterResult(
+            "grep", text, reason="unparsed line reference; unchanged",
+            preserve_input=True)
+
+    if claimed_spans:
+        # Mask claimed line numbers out of the selector query (raw
+        # coordinates): a resolved ``path:line`` whose row is absent must
+        # not let its endpoint digits satisfy unrelated file content.
+        masked = list(query_text)
+        for norm_start, norm_end in claimed_spans:
+            raw_start = bisect.bisect_left(raw_to_norm, norm_start)
+            raw_end = bisect.bisect_left(raw_to_norm, norm_end)
+            for i in range(raw_start, raw_end):
+                masked[i] = " "
+        selector_query = "".join(masked)
+        matcher = _matcher_for(selector_query)
 
     def line_ref_hit(path: str, lineno: int) -> bool:
         return any(start <= lineno <= end for start, end in line_refs.get(path, ()))
@@ -462,7 +785,7 @@ def adapt_grep_lines(
             saturated = True
             from .format_adapters import _query_selectors
 
-            selectors = tuple(_query_selectors(query or ""))
+            selectors = tuple(_query_selectors(selector_query))
             remaining: list[str] = []
             for selector in selectors:
                 selector_matcher = _Matcher((selector,))
@@ -520,9 +843,6 @@ def adapt_grep_lines(
                 saturated_keep[path] = selected
 
     any_hit = [False]
-    # Query-bearing rows count as hits whatever their kind: with `grep -C`
-    # output a context line in a separate `--` window can carry the
-    # requested term even when no match row does.
     query_hit_anywhere = not matcher.empty and any(
         matcher.hit(path) or any(matcher.hit(r.text) for r in recs)
         for path, recs in per_file.items()
@@ -713,20 +1033,21 @@ def adapt_grep_lines(
                         keep[i] = True
                 else:
                     path_hit = not matcher.empty and matcher.hit(path)
-                    # Context rows are direct hits too: the compaction
-                    # query can differ from the original grep pattern, so
-                    # a `--` window's context line may be the only row
-                    # bearing the requested term.
                     hits = [
                         i
                         for i, r in enumerate(recs)
-                        if matcher.hit(r.text) or line_ref_hit(path, r.lineno)
+                        if matcher.hit(r.text)
+                        or line_ref_hit(path, r.lineno)
                     ] if not matcher.empty else []
                     any_hit[0] = any_hit[0] or bool(hits)
                     orient = matches[:per_file_cap] if grouped is None or not query_hit_anywhere or path_hit else []
                     for i in hits or orient:
                         keep[i] = True
-                    if path_hit and orient:
+                    # Orientation rows satisfy a path-name query, never a
+                    # line-specific one: when this file carried explicit
+                    # `path:line` requests and none of them hit, the opening
+                    # sample is not evidence the requested lines survived.
+                    if path_hit and orient and not line_refs.get(path):
                         any_hit[0] = True
                 for i, r in enumerate(recs):
                     if r.raw in protected_originals:
@@ -737,8 +1058,7 @@ def adapt_grep_lines(
                 # while its anchoring match is replaced by an omission
                 # marker. Never crosses a window boundary. Two passes keep
                 # this O(rows): collect the windows a kept context row
-                # anchors, then mark their matches — rescanning every match
-                # per context row is quadratic on hostile input.
+                # anchors, then mark their matches.
                 reinforced = {
                     r.group for i, r in enumerate(recs) if keep[i] and r.kind == "c"
                 }
@@ -908,6 +1228,21 @@ def adapt_grep_lines(
             hit=True,
         )
     body, kept = render(False)
+    if line_refs and not any_hit[0]:
+        # Every claimed ``path:line``/``lines N`` reference resolved to a
+        # file, yet none of the requested rows exist and nothing else
+        # hit: the kept orientation sample is not evidence the request
+        # was answered. Reporting the cut here would hand generic
+        # scoring the unmasked query, where the endpoint digits select
+        # unrelated rows — preserve the input like the unresolved
+        # reference paths do.
+        return AdapterResult(
+            "grep",
+            text,
+            reason="requested lines absent; unchanged",
+            hit=False,
+            preserve_input=True,
+        )
     return AdapterResult(
         "grep",
         body,

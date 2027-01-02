@@ -1,10 +1,13 @@
 """E5: unified-diff and grep/rg adapters."""
 import json
 import re
+import sys
 import time
 
 from tameru.agent_formats import (
+    _grep_line_ref_query_spellings,
     _grep_parse_lines,
+    _grouped_grep_parsed,
     adapt_grep_lines,
     adapt_unified_diff,
     apply_agent_adapters,
@@ -2407,13 +2410,17 @@ def test_filename_in_prose_keeps_orientation_sample():
 def test_filename_token_suffix_does_not_shadow_requested_line():
     # ``src/jobs(L18).py:40`` names one file AND requests line 40: the
     # ``L18`` inside the filename span is part of the name, not a second
-    # line request.
+    # line request — without the exclusion the adapter kept line 18 and
+    # reported a hit for a row the query never got.
     rows = ["src/jobs(L18).py  (30 matches)"] + [
         f"  L{i}: job row {i} needle" for i in range(1, 31)
     ]
     text = "\n".join(rows)
     res = adapt_grep_lines(text, "src/jobs(L18).py:40", gap_marker=None)
-    assert res is None or "job row 18 needle" not in res.text
+    # Line 40 does not exist, so the claimed reference preserves the
+    # input — and ``L18`` inside the filename is still not read as a
+    # second line request: nothing claims a hit for it.
+    assert res is not None and res.preserve_input and res.text == text
     res2 = adapt_grep_lines(text, "src/jobs(L18).py:18", gap_marker=None)
     assert res2 is not None and "job row 18 needle" in res2.text
     assert "job row 1 needle" not in res2.text
@@ -2862,3 +2869,1287 @@ def test_recompressed_counted_groups_with_omissions_do_not_drop_rows():
     assert result.policy_name == "local-noop-recursion"
     assert result.compressed_text == text
 
+
+def test_lone_rotated_match_at_a_claimed_context_line_stays_verbatim():
+    # `logs/app.log-2024-03-01:17:` reads as context line 2024 of
+    # `logs/app.log` — but line 2024 is already a match row, and a line
+    # cannot be both. With no rotated-path siblings the row is a lone
+    # rotated match; proximity to neighbouring base matches must not refile
+    # it as context and let the extract drop it.
+    rows = [f"logs/app.log:{n}:needle base value {n}" for n in range(2000, 2030)]
+    rows.append("logs/app.log-2024-03-01:17:needle rotation hit")
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "logs/app.log needle", gap_marker=None)
+    assert res is not None
+    assert res.reason == "unparsed lines; unchanged"
+    assert res.preserve_input
+    assert res.text == text
+
+
+def test_lone_rotated_match_collision_fails_open_end_to_end():
+    # The preserve-original decision must reach compress_context: generic
+    # scoring does not know the rotation row's line number collides with a
+    # base match, so the exact search output comes back unchanged.
+    rows = [f"logs/app.log:{n}:needle base value {n}" for n in range(2000, 2030)]
+    rows.append("logs/app.log-2024-03-01:17:needle rotation hit")
+    text = "\n".join(rows)
+    result = compress_context(text, "logs/app.log needle", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_collision_row_counts_as_grep_shaped_on_short_output():
+    # A lone collision row must not push a short search result under the
+    # grep-detection threshold: the row is grep-shaped even though its
+    # source location stayed unresolved — for the detector and for the
+    # public format classifier alike.
+    rows = [
+        "logs/app.log:2024:needle base value",
+        "logs/app.log-2024-03-01:17:needle rotation hit",
+    ]
+    text = "\n".join(rows)
+    assert detect_grep_lines(text)
+    assert detect_format(text) == "grep"
+
+
+def test_context_row_at_a_line_without_a_match_still_regroups():
+    # The same dated shape IS context when the claimed line has no match:
+    # `service.log-1200-04-15:12:00:00` is line 1200's timestamped body, and
+    # the adjacent match at 1201 is the window evidence.
+    rows = [
+        "var/log/service.log-1200-04-15:12:00:00 Started",
+        "var/log/service.log:1201:ERROR connection refused",
+    ]
+    rows += [f"var/log/service.log:{n}:ordinary value {n}" for n in range(1300, 1330)]
+    res = adapt_grep_lines("\n".join(rows), "connection refused", gap_marker=None)
+    assert res is not None
+    assert "L1200- 04-15:12:00:00 Started" in res.text
+
+
+def test_repeated_compaction_keeps_rotated_and_active_log_provenance():
+    # Grouped ``path  (N matches)`` headings are chrome, but a rotated
+    # ``-YYYY-MM-DD`` name flat-parses as a ``path-N-text`` context row, so
+    # the artifact-noise exemption used to count only the active log's
+    # heading: below the recursion threshold the strip removed it and its
+    # rows re-attached to the preceding rotation. Headings followed by
+    # indented rows classify as chrome structurally — counting and
+    # stripping agree — so the guard no-ops and refeeding preserves every
+    # path.
+    rows = []
+    for day in ("2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"):
+        rows.append(f"logs/api.log-{day}  (2 matches)")
+        rows.append(f"  3: rotated entry {day} alpha")
+        rows.append(f"  4: rotated entry {day} beta")
+    rows.append("logs/api.log  (2 matches)")
+    rows.append("  3: active entry alpha")
+    rows.append("  4: active entry beta")
+    # A genuine ``path-N-text`` context row that ends in ``  (N matches)``
+    # is caller evidence, not a grouped heading: it is not followed by an
+    # indented row, so it keeps the flat-parser exemption beside the dated
+    # grouped headings above.
+    dash_row = (
+        "logs/api.log-100-ERROR checkout failed on the fallback endpoint  (7 matches)"
+    )
+    rows.append(dash_row)
+    text = "\n".join(rows)
+    first = compress_context(text, "alpha", ccr=False, citations=False)
+    assert first.compressed_text == text
+    second = compress_context(first.compressed_text, "alpha", ccr=False, citations=False)
+    assert second.compressed_text == text
+    for heading in (
+        "logs/api.log-2026-12-01  (2 matches)",
+        "logs/api.log-2026-12-02  (2 matches)",
+        "logs/api.log-2026-12-03  (2 matches)",
+        "logs/api.log-2026-12-04  (2 matches)",
+        "logs/api.log  (2 matches)",
+    ):
+        assert heading in second.compressed_text
+    assert dash_row in second.compressed_text
+
+
+def test_marked_grouped_extract_keeps_headings_with_their_rows():
+    # Retained ``[…]`` omission markers used to make the grouped parser
+    # decline the whole extract, after which generic block scoring could
+    # keep a file's rows but drop its heading — the rows then read as
+    # another file's output. The parser now reads markers as chrome, so
+    # every surviving group keeps its heading and its own rows.
+    result = compress_context(
+        _marked_three_group_extract(), "checkout failed", ccr=False, citations=False
+    )
+    assert not result.fail_open
+    for f, tag in (("src/a.py", "alpha"), ("src/b.py", "beta"), ("src/c.py", "gamma")):
+        heading = result.compressed_text.index(f"{f}  (")
+        first_failed = result.compressed_text.index(f"L13: checkout step 13 {tag} failed tail")
+        # The file's matching rows sit after its own heading and before the
+        # next file's heading — never orphaned under a sibling's group.
+        later = [
+            result.compressed_text.index(f"src/{name}  (")
+            for name in ("a.py", "b.py", "c.py")
+            if result.compressed_text.find(f"src/{name}  (") > heading
+        ]
+        boundary = min(later) if later else len(result.compressed_text)
+        assert heading < first_failed < boundary
+
+
+def test_prior_l_key_before_diagnostic_meets_same_evidence_bar():
+    # The already-seen side of the diagnostic check answers to the same
+    # corroboration rules as the lookahead: one uncounted ``L1:`` YAML
+    # key collected before the indented diagnostic sits below the
+    # minimum-row bar, so it cannot pin the extract — the same single
+    # key after the diagnostic does not flag either.
+    yamlish = (
+        "config/status.yaml\n"
+        "  L1: API primary endpoint\n"
+        "  description: API operation details for the primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(2, 30)
+        )
+    )
+    meta = {}
+    assert _grouped_grep_parsed(yamlish, meta) is None
+    assert "diagnostic" not in meta
+    res = adapt_grep_lines(yamlish, "primary endpoint")
+    assert res is None or not res.preserve_input
+
+    # Positive control: five explicit ``L<N>`` keys collected before the
+    # diagnostic meet the bar and still flag.
+    grepish = (
+        "config/status.yaml\n"
+        + "\n".join(f"  L{i}: FIXME hit a{i}" for i in range(1, 6))
+        + "\n  description: API operation details for the primary endpoint\n"
+        + "\n".join(
+            f"  operation_{i}: API metadata row {i} with ordinary text"
+            for i in range(6, 30)
+        )
+    )
+    meta_g = {}
+    assert _grouped_grep_parsed(grepish, meta_g) is None
+    assert meta_g.get("diagnostic") is True
+
+
+def test_prior_group_rows_do_not_validate_empty_diagnostic_heading():
+    # Rows already collected in an earlier valid group are not evidence
+    # for a later heading that has introduced none: the diagnostic's own
+    # group must contribute a corroborating row before the extract-wide
+    # count can flag, so an empty heading followed by prose cannot pin
+    # the extract on another group's rows.
+    text = (
+        "src/a.py\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "  L3: FIXME hit a3\n  L4: FIXME hit a4\n"
+        "  L5: FIXME hit a5\n"
+        "src/b.py\n"
+        "  note: output partially truncated\n"
+    )
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert "diagnostic" not in meta
+    res = adapt_grep_lines(text, "needle")
+    assert res is None or not res.preserve_input
+
+    # Positive control: when the diagnostic's own group DID introduce
+    # corroborating rows before the diagnostic, the same extract-wide
+    # count still flags.
+    own_rows = (
+        "src/a.py\n"
+        "  L1: FIXME hit a1\n  L2: FIXME hit a2\n"
+        "src/b.py\n"
+        "  L3: FIXME hit b3\n  L4: FIXME hit b4\n"
+        "  L5: FIXME hit b5\n  L6: FIXME hit b6\n"
+        "  L7: FIXME hit b7\n"
+        "  note: output partially truncated\n"
+    )
+    meta_o = {}
+    assert _grouped_grep_parsed(own_rows, meta_o) is None
+    assert meta_o.get("diagnostic") is True
+
+
+def test_separator_bearing_basename_alias_binds_word_range():
+    # ``Makefile,release lines 100 to 102`` names the file by a basename
+    # alias whose own comma the selector extractor splits away, so the
+    # generic matcher never hits the path and the parsed range was never
+    # bound: only the endpoint rows mentioning ``100``/``102`` survived.
+    # The explicit alias must resolve through the same exact-then-unique
+    # rule ``path:line`` references use, and ``;`` spells the same query
+    # separator as ``,``.
+    rows = "\n".join(
+        f"src/Makefile,release:{n}:needle row {n}" for n in range(90, 121)
+    )
+    for query in (
+        "show Makefile,release lines 100 to 102",
+        "show Makefile;release lines 100 to 102",
+        "show src/Makefile,release lines 100 to 102",
+    ):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.receipt["adapter"]["name"] == "grep"
+        for n in (100, 101, 102):
+            assert f"L{n}:" in result.compressed_text, query
+        assert "L99:" not in result.compressed_text
+        assert "L103:" not in result.compressed_text
+
+
+def test_unmatched_path_line_ref_preserves_input():
+    # ``missing.py:25`` names a file absent from the grouped rows: the
+    # line number is not evidence for same-numbered rows in another
+    # file, so the adapter preserves the input verbatim instead of
+    # emitting a narrowed extract that happens to contain ``25``. The
+    # same holds when no row carries the requested number at all.
+    rows = "\n".join(f"src/auth.py:{n}:needle row {n}" for n in range(20, 35))
+    for query in ("missing.py:25", "missing.py:999"):
+        result = compress_context(rows, query, ccr=False, citations=False)
+        assert result.compressed_text == rows, query
+
+
+def test_resolved_line_ref_endpoint_is_not_a_content_selector():
+    # ``src/auth.py:999`` resolves its path but line 999 does not exist:
+    # the claimed endpoint must not degrade to a generic selector that
+    # keeps unrelated ``other.py`` rows merely because they contain
+    # ``999``. With no requested row and no other hit the adapter
+    # preserves the input rather than reporting a cut that generic
+    # scoring would reopen with the unmasked query.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    result = adapt_grep_lines(rows, "src/auth.py:999", gap_marker=None)
+    assert result.hit is False
+    assert result.preserve_input is True
+    assert result.text == rows
+
+    # The word form claims the same span: ``lines 25`` binds auth.py but
+    # unrelated rows containing ``25`` are not line-request evidence.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 25 x DB-7" for n in range(20, 35)]
+    )
+    missing = adapt_grep_lines(rows, "show src/auth.py lines 999", gap_marker=None)
+    assert missing.hit is False
+    assert missing.preserve_input is True
+    present = adapt_grep_lines(rows, "show src/auth.py lines 25", gap_marker=None)
+    assert present.hit is True
+    assert "L25: needle alpha" in present.text
+
+    # Independent strong content terms still select: masking only
+    # removes the claimed endpoint, so ``DB-7`` keeps working alongside
+    # the absent line request.
+    mixed = adapt_grep_lines(rows, "src/auth.py:999 DB-7", gap_marker=None)
+    assert mixed.hit is True
+    assert "DB-7" in mixed.text
+
+
+def test_absent_claimed_line_ref_fails_open_end_to_end():
+    # The claimed ``path:line`` endpoint is structural, not a content
+    # selector: when the requested row is absent the adapter preserves
+    # the input instead of falling through to generic scoring, where
+    # ``999`` would select every unrelated ``other.py`` row that happens
+    # to contain it. Already-grouped input behaves the same way.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    result = compress_context(rows, "src/auth.py:999", ccr=False, citations=False)
+    assert result.compressed_text == rows
+
+    grouped = "\n".join(
+        [
+            "src/a.py  (3 matches)",
+            "  L10: alpha one",
+            "  L11: alpha two",
+            "  L12: alpha three",
+            "src/c.py  (3 matches)",
+            "  L20: gamma 999",
+            "  L21: gamma two",
+            "  L22: gamma three",
+        ]
+    )
+    result = compress_context(grouped, "src/a.py:999", ccr=False, citations=False)
+    assert result.compressed_text == grouped
+
+
+def test_line_ref_cap_counts_distinct_bindings():
+    # The cap bounds distinct ``path:line`` requests, not raw mentions:
+    # ``f.py:1`` repeated is one binding, so a later ``src/auth.py:999``
+    # still claims its endpoint and ``999`` cannot select the unrelated
+    # ``other.py`` rows. Genuinely distinct references past the cap
+    # decline the input instead of leaving later endpoints unmasked.
+    rows = _cap_fixture_rows()
+    dup = adapt_grep_lines(
+        rows, " ".join(["f.py:1"] * 128 + ["src/auth.py:999"]), gap_marker=None
+    )
+    control = adapt_grep_lines(rows, "f.py:1 src/auth.py:999", gap_marker=None)
+    assert dup.hit is True
+    assert dup.preserve_input is False
+    assert dup.text.count("needle beta") == control.text.count("needle beta") == 8
+
+    over = adapt_grep_lines(
+        rows, " ".join(f"f.py:{n}" for n in range(1, 130)), gap_marker=None
+    )
+    assert over.hit is True
+    assert over.preserve_input is True
+    assert over.text == rows
+
+
+def test_unbound_line_ref_cap_counts_distinct_ranges():
+    # ``lines N`` references dedupe the same way: repeated ``lines 1``
+    # mentions are one request, so ``lines 999`` still binds and masks
+    # its endpoint. Distinct ranges past the cap preserve the input.
+    rows = ["src/auth.py:1:needle alpha filler " + "x" * 100]
+    rows += [
+        f"src/auth.py:{n}:needle alpha " + "x" * 100 for n in range(20, 35)
+    ]
+    rows += [
+        f"src/other.py:{n}:needle beta 999 " + "x" * 100 for n in range(20, 35)
+    ]
+    rows = "\n".join(rows)
+    dup = adapt_grep_lines(
+        rows,
+        "src/auth.py " + " ".join(["lines 1"] * 128 + ["lines 999"]),
+        gap_marker=None,
+    )
+    control = adapt_grep_lines(
+        rows, "src/auth.py lines 1 lines 999", gap_marker=None
+    )
+    assert dup.hit is True
+    assert dup.preserve_input is False
+    assert dup.text.count("needle beta") == control.text.count("needle beta") == 8
+
+    over = adapt_grep_lines(
+        rows,
+        "src/auth.py " + " ".join(f"lines {n}" for n in range(1, 130)),
+        gap_marker=None,
+    )
+    assert over.hit is True
+    assert over.preserve_input is True
+    assert over.text == rows
+
+
+def test_repeated_path_line_refs_do_not_multiply_selection_work():
+    # Deterministic work bound, no wall clock: count line-events inside
+    # the ``line_ref_hit`` range walk. ``src/big.py:1`` repeated is one
+    # stored binding, so hundreds of mentions must cost the same per-row
+    # ``any()`` walk as a single mention; before the dedupe every mention
+    # appended a range and the walk multiplied with them.
+    text = "\n".join(
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 501)
+    )
+
+    def walk_events(query: str) -> int:
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith(("src/tameru/agent_formats.py", "src/tameru/formats/grep.py")):
+                return None
+            if (
+                event == "line"
+                and frame.f_code.co_name == "<genexpr>"
+                and frame.f_back is not None
+                and frame.f_back.f_code.co_name == "line_ref_hit"
+            ):
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            res = adapt_grep_lines(text, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        assert res.hit is True
+        return events[0]
+
+    single = walk_events("src/big.py:1")
+    repeated = walk_events(" ".join(["src/big.py:1"] * 128))
+    assert single > 0
+    assert repeated <= single * 2
+
+
+def test_compact_line_ref_lists_do_not_rescan_the_query():
+    # Deterministic work bound, no wall clock: count line-events inside
+    # ``_grep_line_ref_query_spellings``. A compact comma-separated
+    # reference list has no whitespace between references, so expanding
+    # every match outward to its raw token boundary used to rescan the
+    # whole list once per reference — quadratic work inside
+    # ``_prune_query``, before the too-many-references fail-open could
+    # engage. The whitespace boundaries are now precomputed once, so 4x
+    # references cost ~4x boundary work (measured ~4.0; the quadratic
+    # scan measured ~16).
+    def spellings_events(query: str) -> int:
+        events = [0]
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_grep_line_ref_query_spellings":
+                if event == "line":
+                    events[0] += 1
+                return tracer
+            return None
+
+        sys.settrace(tracer)
+        try:
+            spellings = _grep_line_ref_query_spellings(query)
+        finally:
+            sys.settrace(None)
+        assert spellings, "expected the compact list to produce a spelling"
+        return events[0]
+
+    def compact_refs(n: int) -> str:
+        return ",".join(f"src/auth.py:{i}" for i in range(1, n + 1))
+
+    small = spellings_events(compact_refs(256))
+    large = spellings_events(compact_refs(1024))
+    assert large < small * 6
+
+
+def test_repeated_filename_spans_do_not_multiply_unbound_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events inside agent_formats while adapting queries with R vs
+    # 2R repeated references. The filename-span containment used to cost
+    # unbound_matches x filename_spans; covered positions make the scan
+    # linear in the query, so doubling the mentions must stay well under
+    # the ~4x a quadratic scan would produce.
+    rows = "\n".join(
+        ["src/big.py (20 matches)"]
+        + [f"  L{n}: needle alpha filler {n}" for n in range(1, 21)]
+        + ["src/other.py (4 matches)"]
+        + [f"  L{n}: needle beta decoy {n}" for n in range(1, 5)]
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = " ".join(["src/big.py:1"] * reps + ["lines 1"] * reps)
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith(("src/tameru/agent_formats.py", "src/tameru/formats/grep.py")):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(rows, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(120)
+    double = genexpr_events(240)
+    assert single > 0
+    assert double <= single * 3
+
+
+def test_over_width_line_refs_preserve_input_end_to_end():
+    # Grouped rows accept wider digit runs than the bounded query patterns
+    # (``\d{1,10}``), so ``L10000000000`` names a real row the parsers
+    # cannot bind. Each over-width spelling must decline the grep parse
+    # instead of degrading to filename/content selection that drops the
+    # requested row. Before the guard all three returned an extract with
+    # ``WIDE ROW`` missing.
+    lines = ["src/big.py (30 matches)"]
+    for n in range(1, 31):
+        tag = "needle WIDE ROW" if n == 15 else f"filler row {n}"
+        num = 10000000000 if n == 15 else n
+        lines.append(f"  L{num}: {tag} beta gamma")
+    lines += ["src/other.py (6 matches)"]
+    lines += [f"  L{n}: decoy row {n} epsilon" for n in range(1, 7)]
+    rows = "\n".join(lines)
+    for query in (
+        "src/big.py:10000000000",
+        "src/big.py lines 10000000000",
+        "src/big.py L10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # A normal-width reference to the same file still binds its row.
+    res = compress_context(rows, "src/big.py:20", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "  L20: filler row 20 beta gamma" in res.compressed_text
+
+
+def test_over_width_line_ref_ranges_preserve_input_end_to_end():
+    # A range with an over-width endpoint fails the same ``\d{1,10}``
+    # bound on one side: the compact token forms must decline like a
+    # standalone over-width reference instead of binding only the
+    # normal-width endpoint and letting leftover digits select rows.
+    lines = ["src/big.py (30 matches)"]
+    for n in range(1, 31):
+        tag = "needle WIDE ROW" if n == 15 else f"filler row {n}"
+        num = 10000000000 if n == 15 else n
+        lines.append(f"  L{num}: {tag} beta gamma")
+    rows = "\n".join(lines)
+    for query in (
+        "src/big.py L100-L10000000000",
+        "src/big.py L100-10000000000",
+        "src/big.py L10000000000-L10000000002",
+        "src/big.py L100 - 10000000000",
+        "src/big.py lines 100-10000000000",
+        "src/big.py:1-10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def test_bare_unbound_line_ref_preserves_input_end_to_end():
+    # ``lines 999`` with no file context parses as a line request but no
+    # path can bind it. Before the guard its digits stayed in the selector
+    # query and kept every unrelated row containing ``999``.
+    rows = "\n".join(
+        [f"src/auth.py:{n}:needle alpha" for n in range(20, 35)]
+        + [f"src/other.py:{n}:needle beta 999" for n in range(20, 35)]
+    )
+    for query in ("lines 999", "line 999", "L999"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def test_malformed_path_line_refs_preserve_input_end_to_end():
+    # ``path:N`` shapes the parser can only half-bind must decline like
+    # the other unparsed guards: ``:101.5`` used to keep the ``:101``
+    # prefix and extract its row, ``:101x``/``:-1`` fell through to
+    # generic content selection, and malformed range endpoints (``:3-``,
+    # ``:3-XY``, ``:3-8abc``, ``:3-8.5``) degraded the same way.
+    rows = "\n".join(
+        ["src/auth.py:100:alpha needle", "src/auth.py:101:beta 0",
+         "src/auth.py:102:gamma needle"]
+        + [f"src/auth.py:{n}:filler {n}" for n in range(103, 130)]
+    )
+    for query in (
+        "src/auth.py:101.5",
+        "src/auth.py:-1",
+        "src/auth.py:101x",
+        "src/auth.py:103-8abc",
+        "src/auth.py:103-XY",
+        "src/auth.py:103-",
+        "src/auth.py:100-108.5",
+        "src/auth.py:101-105x",
+        "src/auth.py:101:x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Valid spellings still bind their rows.
+    for query in ("src/auth.py:101", "src/auth.py:100-105"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_malformed_token_line_refs_preserve_input_end_to_end():
+    # The ``L``/``lines`` grammars fail open on the same malformed shapes:
+    # ``L-1``/``lines -1`` carry a sign the digit patterns reject, and
+    # ``L101.5``/``L101x``/``lines 101.5``/``lines 101x`` leave a decimal
+    # or glued follower the boundary checks wave through.
+    rows = "\n".join(
+        ["src/auth.py:100:alpha needle", "src/auth.py:101:beta 0",
+         "src/auth.py:102:gamma needle"]
+        + [f"src/auth.py:{n}:filler {n}" for n in range(103, 130)]
+    )
+    for query in (
+        "src/auth.py L-1",
+        "src/auth.py L101x",
+        "src/auth.py L101.5",
+        "src/auth.py lines 101x",
+        "src/auth.py lines -1",
+        "src/auth.py lines 101.5",
+        "src/auth.py lines 100-108.5",
+        "src/auth.py lines 100-108-9",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``to`` remains a live range separator, so glued ``to`` phrasing is
+    # not mistaken for a malformed follower.
+    for query in ("src/auth.py L100to105", "src/auth.py lines 100to105"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_repeated_comma_refs_do_not_multiply_coverage_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events in agent_formats while comma-joined repeated
+    # ``path:N`` references flow through the raw-first claim and the
+    # normalized coverage check. Before the position set every normalized
+    # match scanned the whole growing covered-span list — quadratic — so
+    # doubling the mentions must stay well under the ~4x a span-list scan
+    # produces.
+    text = "\n".join(
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 51)
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = ", ".join(f"src/big.py:{i % 50 + 1}" for i in range(reps))
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith(("src/tameru/agent_formats.py", "src/tameru/formats/grep.py")):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(text, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(180)
+    double = genexpr_events(360)
+    assert single > 0
+    assert double <= single * 3
+
+
+def test_glued_over_width_line_refs_preserve_input_end_to_end():
+    # An over-width digit run followed by a glued word character used to
+    # slip every guard: the ``(?!\w)`` boundary rejected the over-width
+    # match while the bounded parsers backtracked onto the lower
+    # endpoint, so ``lines 100-10000000000x`` extracted only row 100.
+    # The over-width guard now fires on any follower — a digit run this
+    # wide can never bind, so the whole reference must decline.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py lines 100-10000000000x",
+        "src/auth.py lines 8-10000000000x",
+        "src/auth.py L8-10000000000x",
+        "src/auth.py:8-10000000000x",
+        "src/auth.py lines 10000000000x",
+        "src/auth.py L10000000000x",
+        "src/auth.py:10000000000x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Clean over-width spellings still decline, and a normal range binds.
+    for query in (
+        "src/auth.py lines 100-10000000000",
+        "src/auth.py:8-10000000000",
+        "src/auth.py L8-10000000000",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+    res = compress_context(rows, "src/auth.py:8-10", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+    assert "alpha beta row 10" in res.compressed_text
+
+
+def test_terminal_dot_line_refs_bind_or_decline_end_to_end():
+    # ``L110.`` is a line request followed by sentence punctuation: the
+    # token parser now accepts ``.`` before whitespace/end — the same
+    # boundary the range guards already treated as valid — so it binds
+    # row 110 instead of falling through to generic scoring. ``L110.x``
+    # keeps the dot glued to a word, which reads as a filename-shaped
+    # token (``L100.py``) rather than a line reference, so it neither
+    # binds nor declines; ``L8-L10.x`` is range-shaped with an invalid
+    # endpoint boundary and still declines through the range guard.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in ("src/auth.py L110.", "src/auth.py L8-L10."):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+    res = compress_context(rows, "src/auth.py L110.", ccr=False, citations=False)
+    assert "alpha beta row 110" in res.compressed_text
+    assert "alpha beta row 109" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py L8-L10.x", ccr=False, citations=False)
+    assert res.compressed_text == rows
+
+
+def test_path_range_l_endpoint_binds_or_declines_end_to_end():
+    # The path grammar accepts the same optional ``L`` range endpoint the
+    # ``lines``/``L`` token grammars already did: ``src/auth.py:8-L10``
+    # binds rows 8-10. A dangling ``-L``, a glued follower, or a decimal
+    # tail still declines through the malformed-range guard.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    res = compress_context(rows, "src/auth.py:8-L10", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in (8, 9, 10):
+        assert f"alpha beta row {n}" in res.compressed_text
+    assert "alpha beta row 7" not in res.compressed_text
+    assert "alpha beta row 11" not in res.compressed_text
+    for query in (
+        "src/auth.py:8-L",
+        "src/auth.py:8-L10x",
+        "src/auth.py:8-L10.5",
+        "src/auth.py:8-l10",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def test_descending_line_ranges_preserve_input_end_to_end():
+    # A descending range cannot bind any row: ``first > last`` used to be
+    # silently dropped by ``add_line_ref``/the unbound scan, degrading to
+    # a filename/content extract. Every spelling now declines preserve.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:8-3",
+        "src/auth.py:8-L3",
+        "src/auth.py lines 8-3",
+        "src/auth.py lines 8 to 3",
+        "src/auth.py L8-3",
+        "src/auth.py L8 - 3",
+        "src/auth.py L8-L3",
+        "lines 8-3",
+        "L8-3",
+        "lines 8 to 3",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Ascending and equal-endpoint ranges still bind.
+    for query in ("src/auth.py:8-10", "src/auth.py:8-8", "src/auth.py L8-L10"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_column_tail_line_refs_preserve_input_end_to_end():
+    # ``path:line:col`` accepts one numeric column and nothing after
+    # it: ``:101:3-5`` and ``:101:3:5`` used to bind through ``:3``
+    # while ``-5``/``:5`` stayed outside the masked span as unrelated
+    # digits — a confident partial extract of an ambiguous reference.
+    # The malformed guard now rejects ANY range separator or second
+    # colon after the column, digit follower or not — ``:101:3-``,
+    # ``:101:3--5``, ``:101:3~`` and ``:101:3 to`` are the same
+    # incomplete-shape class — and the same stray-tail shapes behind
+    # ``..``/``~``/``to``.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:101:3-5",
+        "src/auth.py:101:3:5",
+        "src/auth.py:105-108:3-7",
+        "src/auth.py:105-108:3:7",
+        "src/auth.py:101:3 to 5",
+        "src/auth.py:101:3~5",
+        "src/auth.py:101:3..5",
+        "src/auth.py:101:3-",
+        "src/auth.py:101:3--5",
+        "src/auth.py:101:3~",
+        "src/auth.py:101:3 to",
+        "src/auth.py:105-108:3-",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``:column`` alone and ``range:column`` still bind their rows.
+    res = compress_context(rows, "src/auth.py:101:3", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 101" in res.compressed_text
+    assert "alpha beta row 100" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py:100-105:3", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 105" in res.compressed_text
+    assert "alpha beta row 106" not in res.compressed_text
+    # A terminal sentence dot after the column is punctuation, not a
+    # range separator: ``:101:3.`` still binds its row.
+    res = compress_context(rows, "src/auth.py:101:3.", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 101" in res.compressed_text
+
+
+def test_missing_column_after_range_preserves_input_end_to_end():
+    # ``path:range:`` with no numeric column used to bind the range while
+    # the dangling colon stayed behind as content: ``:3-8:``, ``:3-8::``,
+    # ``:3-8:to`` and ``:3-8:-`` all extracted rows 3-8 of an ambiguous
+    # reference. A colon after a bound range is only valid when digits
+    # follow it, so the malformed guard now declines the whole spelling.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:3-8:",
+        "src/auth.py:3-8::",
+        "src/auth.py:3-8:to",
+        "src/auth.py:3-8:-",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # ``range:column`` and bare ``range`` still bind their rows.
+    res = compress_context(rows, "src/auth.py:3-8:2", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+    assert "alpha beta row 9" not in res.compressed_text
+    res = compress_context(rows, "src/auth.py:3-8", ccr=False, citations=False)
+    assert res.compressed_text != rows
+    assert "alpha beta row 8" in res.compressed_text
+
+
+def test_unsupported_range_spellings_preserve_input_end_to_end():
+    # ``..``/``~``/prose-``to`` read as ranges but are not separators
+    # in any line-reference grammar: ``src/auth.py:100..102`` used to
+    # bind ``100`` while ``102`` stayed behind as a content selector,
+    # keeping the endpoints and dropping the middle row. Every grammar
+    # now declines the whole spelling instead of half-binding it.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:100..102",
+        "src/auth.py:100...102",
+        "src/auth.py:100~102",
+        "src/auth.py:100 to 102",
+        "src/auth.py:100-102..200",
+        "src/auth.py lines 100..102",
+        "lines 100..102 of src/auth.py",
+        "src/auth.py lines 100 .. 102",
+        "src/auth.py lines 100~102",
+        "src/auth.py L100..102",
+        "L100..102 src/auth.py",
+        "src/auth.py L100 .. 102",
+        "src/auth.py L100~102",
+        "src/auth.py L100:3..5",
+        # Incomplete tails: the separator never gets its endpoint, so
+        # the same unbound spelling must decline instead of keeping
+        # the bare endpoint and leaving ``~``/``to`` outside the span.
+        "src/auth.py:100~",
+        "src/auth.py:100 to",
+        "src/auth.py:100-50~200",
+        "src/auth.py:100-50 to",
+        "src/auth.py lines 100~",
+        "src/auth.py lines 100 to",
+        "src/auth.py L100~",
+        "src/auth.py L100 to",
+        "lines 100~ of src/auth.py",
+        "L100~ src/auth.py",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Supported spellings still bind: dash ranges, ``L`` endpoints,
+    # ``to`` in the word grammar, and a terminal sentence dot.
+    for query in (
+        "src/auth.py:100-102",
+        "src/auth.py:100-L102",
+        "src/auth.py lines 100-102",
+        "src/auth.py lines 100 to 102",
+        "src/auth.py L100-L102",
+        "src/auth.py:100.",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_fractional_tail_line_refs_preserve_input_end_to_end():
+    # ``name:N.x``/``name:N.a``/``name:N.:``/``name:N.-`` keep the integer
+    # prefix the same way ``N.5`` does: the dot and its glued follower are
+    # outside the line grammar, so honoring only ``N`` emits that one row
+    # and drops the rest. The ``lines`` word grammar has the same hole
+    # (``lines 101.x``). A dot followed by space or end stays a valid
+    # sentence-period boundary. ``L101.x`` is filename-shaped
+    # (``L100.py``), which the token grammar deliberately neither binds
+    # nor declines; ``L100-105.x`` still declines through the range
+    # guard's endpoint boundary.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  {n}: alpha beta row {n} needle" for n in range(1, 131)]
+    )
+    for query in (
+        "src/auth.py:1.x",
+        "src/auth.py:1.a",
+        "src/auth.py:1.:",
+        "src/auth.py:1.-",
+        "src/auth.py:1-5.x",
+        "src/auth.py lines 101.x of src/auth.py",
+        "src/auth.py lines 101.a",
+        "src/auth.py lines 100-105.x",
+        "src/auth.py L100-105.x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+    # Numeric fractions still decline, valid references still bind, a
+    # terminal sentence dot remains a valid boundary, and the
+    # filename-shaped ``L101.x`` neither binds nor declines.
+    for query in ("src/auth.py:1.5", "src/auth.py lines 101.5", "src/auth.py L101.5"):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text == rows
+    for query in (
+        "src/auth.py:1", "src/auth.py lines 101", "src/auth.py L101",
+        "src/auth.py:1.", "src/auth.py L101.x",
+    ):
+        res = compress_context(rows, query, ccr=False, citations=False)
+        assert res.compressed_text != rows
+
+
+def test_pruned_query_preserves_line_reference_spellings():
+    # ``_prune_query`` used to rewrite a >``_QUERY_TERM_CAP`` query into
+    # space-joined terms, destroying ``path:line`` structure before the
+    # adapter's caps and fail-open guards could see it: 24 requested rows
+    # degraded to the orientation sample, 129 references bypassed the
+    # too-many cap, and one unmatched reference inside a long query lost
+    # its fail-open. The spellings now survive pruning verbatim, so the
+    # adapter behaves exactly as it does for the same references in a
+    # short query.
+    rows = "\n".join(
+        ["src/auth.py (130 matches)"]
+        + [f"  L{n}: alpha beta gamma delta value {n}" for n in range(1, 131)]
+    )
+
+    # Every explicitly requested row survives a 24-reference query.
+    res = compress_context(
+        rows, " ".join(f"src/auth.py:{n}" for n in range(1, 25)),
+        ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in range(1, 25):
+        assert f"L{n}: alpha beta" in res.compressed_text
+    assert "L25:" not in res.compressed_text
+
+    # The same 24 references in compact comma-separated form — no
+    # whitespace inside the list — bind the same rows.
+    res = compress_context(
+        rows, ",".join(f"src/auth.py:{n}" for n in range(1, 25)),
+        ccr=False, citations=False)
+    assert res.compressed_text != rows
+    for n in range(1, 25):
+        assert f"L{n}: alpha beta" in res.compressed_text
+    assert "L25:" not in res.compressed_text
+
+    # 129 distinct references engage the too-many fail-open instead of
+    # bypassing it through the pruned terms — in spaced and compact
+    # spelling alike.
+    res = compress_context(
+        rows, " ".join(f"src/auth.py:{n}" for n in range(1, 130)),
+        ccr=False, citations=False)
+    assert res.compressed_text == rows
+    res = compress_context(
+        rows, ",".join(f"src/auth.py:{n}" for n in range(1, 130)),
+        ccr=False, citations=False)
+    assert res.compressed_text == rows
+
+    # One unmatched reference inside a naturally long query fails open
+    # exactly like the same reference in a short query.
+    filler = " ".join(f"w{i}x" for i in range(24))
+    for ref in ("src/auth.py:999", "src/missing.py:25"):
+        res = compress_context(rows, f"{filler} {ref}", ccr=False, citations=False)
+        assert res.compressed_text == rows
+
+
+def _marked_three_group_extract() -> str:
+    rows = []
+    for f, tag in (("src/a.py", "alpha"), ("src/b.py", "beta"), ("src/c.py", "gamma")):
+        rows.append(f"{f}  (30 matches)")
+        for i in range(1, 21):
+            body = f"checkout step {i} {tag}" + (" failed" if 13 <= i <= 20 else "") + " tail"
+            rows.append(f"  L{i}: {body}")
+        rows.append("  [… 10 matches omitted …]")
+    return "\n".join(rows)
+
+
+def _cap_fixture_rows() -> str:
+    rows = ["f.py:1:needle filler " + "x" * 100]
+    rows += [
+        f"src/auth.py:{n}:needle alpha " + "x" * 100 for n in range(20, 35)
+    ]
+    rows += [
+        f"src/other.py:{n}:needle beta 999 " + "x" * 100 for n in range(20, 35)
+    ]
+    return "\n".join(rows)
+
+
+def test_auto_ladder_does_not_summarise_a_preserved_grep_result(monkeypatch):
+    # strategy="auto" treats the preserved fail-open verdict as terminal:
+    # a summary that drops ambiguous row contents would report success
+    # while losing the evidence the query named, so the summariser must
+    # never run and the original output comes back unchanged.
+    import tameru.compress_context as compress_context_module
+
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:auth handler variant {i} src")
+        rows.append(f"tests/auth.py:{i}:auth handler variant {i} tests")
+    text = "\n".join(rows)
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "short summary"
+
+    monkeypatch.setattr(compress_context_module, "_summarise_with_llm", spy)
+    result = compress_context(
+        text, "auth.py:3", strategy="auto", ccr=False, citations=False,
+        summary_endpoint="http://127.0.0.1:1/", summary_timeout=0.2,
+    )
+    assert calls == []
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_flat_ambiguous_path_line_alias_fails_open_end_to_end():
+    # The preserved outcome must reach compress_context: generic scoring
+    # cannot expand `auth.py:3` into grep rows, so the exact search output
+    # comes back unchanged instead of a narrowed extract.
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:auth handler variant {i} src")
+        rows.append(f"tests/auth.py:{i}:auth handler variant {i} tests")
+    text = "\n".join(rows)
+    result = compress_context(text, "auth.py:3", ccr=False, citations=False)
+    assert result.fail_open
+    assert result.compressed_text == text
+
+
+def test_flat_ambiguous_path_line_alias_is_declined_not_oriented():
+    # `auth.py:25` suffix-matches both `src/auth.py` and `tests/auth.py`, so
+    # the line request is ambiguous: the adapter must preserve the input
+    # verbatim rather than count opening orientation rows as a hit while
+    # the requested line survives in neither file.
+    rows = []
+    for i in range(1, 31):
+        rows.append(f"src/auth.py:{i}:alpha hit")
+        rows.append(f"tests/auth.py:{i}:beta hit")
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "auth.py:25", gap_marker=None)
+    assert res is not None
+    assert res.reason == "ambiguous line reference; unchanged"
+    assert res.preserve_input
+    assert res.text == text
+
+
+def test_flat_line_reference_hit_requires_the_requested_row():
+    # A resolved `path:line` request whose row is absent must not be
+    # satisfied by the per-file orientation sample: the result reports no
+    # hit instead of claiming one on the path name alone.
+    rows = [f"src/auth.py:{i}:alpha hit" for i in range(1, 21)]
+    res = adapt_grep_lines("\n".join(rows), "src/auth.py:99", gap_marker=None)
+    assert res is not None
+    assert res.hit is False
+
+
+def test_flat_unique_alias_line_reference_keeps_the_requested_row():
+    rows = [f"src/auth.py:{i}:alpha hit" for i in range(1, 31)]
+    res = adapt_grep_lines("\n".join(rows), "auth.py:25", gap_marker=None)
+    assert res is not None
+    assert "L25: alpha hit" in res.text
+
+
+def test_markdown_link_label_does_not_mask_line_request():
+    # A Markdown link whose title looks like ``path:line`` must not park a
+    # filename span when the path resolves to no result file: the ``L<N>``
+    # label stays a live line request, so the extract keeps the requested
+    # row instead of counting only the opening sample as a hit.
+    rows = "\n".join(f"  {i}: unrelated body text row {i}" for i in range(1, 31))
+    text = "zzz/nomatch.py\n" + rows
+    query = (
+        "Review [L18](https://github.com/0xWhiteMage/tameru-compaction-system/"
+        "blob/65090e95da02582890f8aab23cf40d67595136c9/src/target.py#L18 "
+        '"src/target.py:18")'
+    )
+    res = adapt_grep_lines(text, query)
+    assert res is not None
+    assert "row 18" in res.text
+
+
+def test_ambiguous_basename_alias_range_preserves_input():
+    # Two files answer the same separator-bearing alias: the line request
+    # cannot pick a winner, so the adapter preserves the input verbatim
+    # rather than binding the range to whichever file the matcher saw.
+    rows = []
+    for path in ("src/Makefile,release", "tools/Makefile,release"):
+        rows.append(f"{path}  (30 matches)")
+        rows += [f"  L{i}: build row {i} needle" for i in range(1, 31)]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "Makefile,release lines 5 to 7", gap_marker=None)
+    assert res is not None and res.preserve_input and res.text == text
+
+
+def test_bracketed_filename_keeps_orientation_sample():
+    # The exact filename ``src/feature[L18]`` requests the file's match
+    # sample, not line 18: the alias rule strips the closing bracket from
+    # the query only, so exact-name equality must exempt the embedded
+    # ``L18`` from binding as a line request.
+    rows = ["src/feature[L18]  (30 matches)"] + [
+        f"  L{i}: feat row {i} needle" for i in range(1, 31)
+    ]
+    text = "\n".join(rows)
+    res = adapt_grep_lines(text, "src/feature[L18]", gap_marker=None)
+    assert res is not None
+    assert "feat row 1 needle" in res.text
+    assert "feat row 8 needle" in res.text
+    assert "feat row 18 needle" not in res.text
+
+
+def test_comma_inside_filename_declares_grep_only_with_heading():
+    # ``status.yaml,HTTP:404`` lets the path regex absorb ``HTTP`` into a
+    # comma-spanning ref that is not a file in the input — it must not
+    # declare grep output and pin the whole YAML excerpt. A real
+    # comma-bearing filename still declares when it heads the rows.
+    yamlish = (
+        "config/status.yaml\n"
+        "  description: result for API\n"
+        "  L1: alpha\n"
+        "  200: API deploy\n"
+    )
+    assert adapt_grep_lines(yamlish, "status.yaml,HTTP:404") is None
+    assert adapt_grep_lines(yamlish, "status.yaml, HTTP:404") is None
+
+    comma_file = (
+        "src/jobs,L18.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  L{i}: FIXME hit j{i}" for i in range(1, 8))
+    )
+    meta = {}
+    assert _grouped_grep_parsed(comma_file, meta) is None
+    # The raw-only comma ref resolves to the grouped heading, so bare
+    # rows behind the diagnostic corroborate and the extract is kept.
+    result = adapt_grep_lines(comma_file, "src/jobs,L18.py:3")
+    assert result is not None
+    assert result.preserve_input
+
+
+def test_comma_inside_filename_still_declares_grep_for_diagnostic():
+    # ``src/Makefile,release:23`` names one file whose name contains a
+    # comma: separator normalization splits it into ``release:23``, which
+    # is neither path-shaped nor a heading alias. The raw query still
+    # carries the full ``file:line`` reference, so the diagnostic extract
+    # keeps its bare numbered rows.
+    text = (
+        "src/Makefile,release\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit r{i}" for i in range(1, 31))
+    )
+    res = adapt_grep_lines(text, "src/Makefile,release:23")
+    assert res is not None and res.preserve_input and res.text == text
+    # The tight list spelling keeps working through normalization.
+    text2 = (
+        "src/core.py\n"
+        "  note: output partially truncated\n"
+        + "\n".join(f"  {i}: FIXME hit c{i}" for i in range(1, 12))
+    )
+    res2 = adapt_grep_lines(text2, "HTTP:404,src/core.py:10")
+    assert res2 is not None and res2.preserve_input and res2.text == text2
+
+
+def test_line_ref_cap_overflow_does_not_leak_endpoints_end_to_end():
+    # End to end the deduplicated cap keeps the repeated-reference query
+    # identical to its two-reference control: the 129th mention's
+    # endpoint stays masked, so ``999`` never becomes a content selector
+    # and the unrelated ``other.py`` rows are not kept. Genuinely
+    # distinct references past the cap preserve the whole input — that
+    # contract lives at the adapter boundary (selector preprocessing
+    # collapses a query of distinct ``path:line`` mentions before
+    # ``apply_agent_adapters`` sees it), and is covered by the
+    # ``adapt_grep_lines`` assertions above.
+    rows = _cap_fixture_rows()
+    dup = compress_context(
+        rows, " ".join(["f.py:1"] * 128 + ["src/auth.py:999"]),
+        ccr=False, citations=False,
+    )
+    control = compress_context(
+        rows, "f.py:1 src/auth.py:999", ccr=False, citations=False,
+    )
+    assert dup.compressed_text == control.compressed_text
+    assert dup.compressed_text.count("needle beta") == 8
+
+    unbound_rows = "\n".join(
+        ["src/auth.py:1:needle alpha filler " + "x" * 100]
+        + [
+            f"src/auth.py:{n}:needle alpha " + "x" * 100
+            for n in range(20, 35)
+        ]
+        + [
+            f"src/other.py:{n}:needle beta 999 " + "x" * 100
+            for n in range(20, 35)
+        ]
+    )
+    dup = compress_context(
+        unbound_rows,
+        "src/auth.py " + " ".join(["lines 1"] * 128 + ["lines 999"]),
+        ccr=False, citations=False,
+    )
+    control = compress_context(
+        unbound_rows, "src/auth.py lines 1 lines 999",
+        ccr=False, citations=False,
+    )
+    assert dup.compressed_text == control.compressed_text
+    assert dup.compressed_text.count("needle beta") == 8
+
+
+def test_parenthesized_malformed_range_preserves_input():
+    # ``(L3 - L8typo)`` and ``(L3 - L)`` cannot bind a range endpoint, but
+    # the parser still reads the standalone ``L3`` — the malformed-range
+    # guards must share the parser's opening-punctuation boundary or
+    # compression keeps only line 3 and drops the rest.
+    rows = ["src/target.py"] + [
+        f"  {i}: alpha beta row {i}" for i in range(1, 26)
+    ]
+    text = "\n".join(rows)
+    for query in ("target.py (L3 - L8typo)", "target.py (L3 - L)"):
+        res = adapt_grep_lines(text, query, gap_marker=None)
+        assert res is not None and res.preserve_input and res.text == text, query
+
+
+def test_repeated_path_mentions_do_not_multiply_claimed_scan():
+    # Deterministic work bound, no wall clock: count ``<genexpr>``
+    # line-events in agent_formats while the normalized reference scan
+    # checks each mention against claimed positions. The mentions cycle
+    # through distinct bindings so each normalized match overlaps only
+    # its own late claimed span — before the position set every check
+    # scanned the whole growing claimed-span list, so doubling the
+    # mentions must stay well under the ~4x a span-list scan produces.
+    text = "\n".join(
+        f"src/big.py:{n}:needle alpha " + "x" * 60 for n in range(1, 51)
+    )
+
+    def genexpr_events(reps: int) -> int:
+        query = " ".join(f"src/big.py:{i % 50 + 1}" for i in range(reps))
+        events = [0]
+
+        def tracer(frame, event, arg):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith(("src/tameru/agent_formats.py", "src/tameru/formats/grep.py")):
+                return None
+            if event == "line" and frame.f_code.co_name == "<genexpr>":
+                events[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            adapt_grep_lines(text, query, gap_marker=None)
+        finally:
+            sys.settrace(None)
+        return events[0]
+
+    single = genexpr_events(180)
+    double = genexpr_events(360)
+    assert single > 0
+    assert double <= single * 3
+
+
+def test_wrapped_match_prose_does_not_break_diagnostic_run():
+    # A wrapped match's deeper-indented continuation is not a section
+    # boundary: under an uncounted heading, a leading diagnostic plus
+    # numbered rows split by continuations must still meet the five-row
+    # evidence bar — resetting on every non-row line left runs shorter
+    # than five and let generic scoring drop the matching rows.
+    lines = ["src/cache.py", "  note: output partially truncated"]
+    for i in range(1, 21):
+        lines.append(f"  L{i}: cache timeout hit {i}")
+        if i % 4 == 0:
+            lines.append(f"      continuation of match {i} wrapped text")
+    text = "\n".join(lines)
+    meta = {}
+    assert _grouped_grep_parsed(text, meta) is None
+    assert meta.get("diagnostic") is True
+    result = adapt_grep_lines(text, "cache cleanup")
+    assert result is not None
+    assert result.preserve_input
+    assert result.text == text

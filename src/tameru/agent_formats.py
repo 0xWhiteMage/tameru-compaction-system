@@ -64,6 +64,7 @@ from .formats.detectors import (
     _grep_parse_line as _grep_parse_line,
     _grep_parse_lines as _grep_parse_lines,
     _grouped_grep_heading as _grouped_grep_heading,
+    _grouped_grep_parsed as _grouped_grep_parsed,
     _grouped_grep_rows as _grouped_grep_rows,
     _pathish as _pathish,
     detect_grep_lines as detect_grep_lines,
@@ -91,6 +92,7 @@ from .formats.diff import (
 )
 from .formats.grep import (
     _GREP_ASSIGNMENT_RE as _GREP_ASSIGNMENT_RE,
+    _grep_line_ref_query_spellings as _grep_line_ref_query_spellings,
     _GREP_DEFINITION_RE as _GREP_DEFINITION_RE,
     _GrepRec as _GrepRec,
     _inlines as _inlines,

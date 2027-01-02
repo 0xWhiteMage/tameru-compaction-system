@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
 
 from ..foundation.scan_cache import _RX_LINE_CAP as _RX_LINE_CAP, _scan_line_cached as _scan_line_cached
 from .fingerprints import _COUNT_PREFIX_RE as _COUNT_PREFIX_RE
@@ -1551,7 +1552,7 @@ _ASSERTION_OBJ_LIT_TAIL_NET_RE = re.compile(
 )
 
 
-def _assertion_obj_gap_ends(norm: str, start: int):
+def _assertion_obj_gap_ends(norm: str, start: int) -> Iterator[int]:
     """Yield every position where the object-position gap may end.
 
     Each state is ``(position, noun-phrase-used)``: units advance the
@@ -1597,7 +1598,7 @@ def _assertion_obj_gap_ends(norm: str, start: int):
                 stack.append(nxt)
 
 
-def _assertion_objgap_command(norm: str, start: int, payload_re) -> bool:
+def _assertion_objgap_command(norm: str, start: int, payload_re: re.Pattern[str]) -> bool:
     """True when ``payload_re`` matches at any object-gap end position."""
     for end in _assertion_obj_gap_ends(norm, start):
         if payload_re.match(norm, end) is not None:

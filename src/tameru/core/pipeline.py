@@ -42,6 +42,7 @@ from ..agent_formats import (
     _env_match,
     _grep_parse_line,
     _GROUPED_GREP_ROW_RE,
+    _grep_line_ref_query_spellings,
     apply_agent_adapters,
     malformed_numeric_agent_row,
     detect_grep_lines,
@@ -713,7 +714,11 @@ def _owned_grep_group_headings(text: str, res: tuple[Any, ...] = _ARTIFACT_NOISE
                 following_index += 1
                 continue
             row_count += 1
-            separator = row.group(2) if row is not None else malformed.group(1)
+            if row is not None:
+                separator = row.group(2)
+            else:
+                assert malformed is not None
+                separator = malformed.group(1)
             if separator == ":":
                 match_rows += 1
             following_index += 1
@@ -2156,10 +2161,10 @@ def _bounded_tool_meta(meta: dict[Any, Any]) -> dict:  # type: ignore[type-arg]
         # every suffix at an emitted fragment boundary: ordinary metadata at
         # the front must not keep a later key/value pair from recognising its
         # own anchored authority label.
-        candidate_fragments = []
-        structural_fragments = []
-        key_fragments = []
-        value_fragments = []
+        candidate_fragments: list[str] = []
+        structural_fragments: list[str] = []
+        key_fragments: list[str] = []
+        value_fragments: list[str] = []
         for item in candidate.items():
             key_part, value_part = (
                 part if isinstance(part, str) else _compact_json(part)
@@ -2355,8 +2360,10 @@ def _prune_query(query: str, source: str) -> str:
     ranked by how rarely they occur in the text (fewest occurrences first, then the longer term, then the term
     itself, so the order is fixed) and fill up to the cap. Only the query's own terms are ranked, never anything
     the text offers, and text that only a trust-risk line holds is not present. Terms the text lacks are dropped:
-    they cannot match, and they used to hold confidence down. A query with no term in the text is returned
-    unchanged (that is the "absent objective" case). No tokenizing pass over the text: one ``str.count`` per term."""
+    they cannot match, and they used to hold confidence down — except line-reference spellings (``path:line``,
+    ``lines N``, ``L N``), which select structurally and are carried through verbatim. A query with no term in
+    the text is returned unchanged (that is the "absent objective" case). No tokenizing pass over the text: one
+    ``str.count`` per term."""
     terms = _extract_terms(query)
     if len(terms) <= _QUERY_TERM_CAP:
         return query
@@ -2370,7 +2377,14 @@ def _prune_query(query: str, source: str) -> str:
     others = sorted((c, -len(t), t) for c, t in present if not _IDENTIFIER_RE.search(t))
     room = max(0, _QUERY_TERM_CAP - len(identifiers))
     kept = identifiers + [t for _c, _n, t in others[:room]]
-    return " ".join(dict.fromkeys([*ents, *kept]))
+    # Line-reference spellings (``path:line``, ``lines N``, ``L N`` — bound,
+    # unbound or malformed) are structural, not terms: a ``path:line`` ref
+    # selects by line number, so "absent from the text" is not a reason to
+    # drop it, and term-joining would destroy the shape the grep adapter's
+    # caps and fail-open guards parse. Carry the raw spellings through so
+    # pruning cannot make the hardening depend on query length.
+    spellings = _grep_line_ref_query_spellings(query)
+    return " ".join(dict.fromkeys([*spellings, *ents, *kept]))
 
 
 _LOCATOR_RE = re.compile(r"[\w./\\-]{1,512}\.[A-Za-z]{1,5}:\d+|[A-Za-z_][\w.$]{0,254}(?:Error|Exception)\b|\b[A-Za-z_][\w.]{3,1024}\b")
@@ -6285,10 +6299,11 @@ def _compress_context_impl(
     if malformed_numeric_reason is not None:
         # Exact fail-open needs no objective, and must not pay for or reuse the
         # recursive error-anchor probes ordinary resolution can run.
+        query = query if isinstance(query, str) else " ".join(query)
         query_as_given = query
-        derived_terms = []
-        anchor_lines = []
-        chosen_probe = None
+        derived_terms: list[str] = []
+        anchor_lines: list[int] = []
+        chosen_probe: Any = None
     else:
         query, query_as_given, derived_terms, anchor_lines, chosen_probe = _resolve_objective(
             ambiguity_fail_open=ambiguity_fail_open, anchor_errors=anchor_errors,
@@ -6552,7 +6567,7 @@ def _compress_context_impl(
                 hard_fail_open=True,
                 reason=malformed_numeric_reason,
             )
-        return _preflight_fail_open_result(
+        return _preflight_fail_open_result(  # type: ignore[no-any-return]
             budget_ratio=budget_ratio, caller_text=caller_text, citations=citations,
             content_hint=content_hint, industrial=industrial, query_as_given=query_as_given,
             requested_mode=requested_mode, strategy=strategy,

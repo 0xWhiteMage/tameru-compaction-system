@@ -302,6 +302,18 @@ def _grep_parse_lines(
                             break
                         parsed[index] = _GREP_AMBIGUOUS
                         break
+                    # A match row and a context row cannot share a line
+                    # number: when the base file already has a match AT the
+                    # claimed context line, the context reading is refuted.
+                    # Proximity alone cannot rescue it — a lone rotated-path
+                    # match reads identically — so the row stays unparsed and
+                    # the adapter preserves the input verbatim rather than
+                    # dropping the rotated match or minting a bogus context
+                    # row at a line that is already a match.
+                    at_line = bisect.bisect_left(positions, ctx_lineno)
+                    if at_line < len(positions) and positions[at_line] == ctx_lineno:
+                        parsed[index] = _GREP_AMBIGUOUS
+                        break
                 parsed[index] = ("c", line[: m.start()], int(m.group(1)), tail)
                 break
     return parsed
@@ -474,6 +486,41 @@ def _grouped_group_rows_ahead(
     return False
 
 
+def _grouped_prior_rows_corroborate(
+    grouped: list[_GroupedGrepEntry],
+    *,
+    declared_grep: bool,
+    min_rows: int,
+) -> bool:
+    r"""Rows already collected before an indented diagnostic line answer
+    to the same evidence rules the forward lookahead applies.
+
+    Each row corroborates through its own group's eligibility — explicit
+    \L<N>\ and \N-\ rows always, bare \N:\ rows only when that
+    group's heading declared a match count or the caller declared grep
+    output. The diagnostic's own group — the last entry — must contribute
+    a corroborating row before the extract-wide count can reach
+    \min_rows\: rows confined to earlier groups cannot validate a later
+    heading that has introduced none, and raw row presence anywhere in
+    the extract is not proof on its own.
+    """
+    seen = 0
+    own = grouped[-1]
+    own_corroborated = False
+    for entry in grouped:
+        group_bare = declared_grep or entry.declared is not None
+        for row in entry.rows:
+            explicit = row.group(0).lstrip().startswith("L")
+            if not (explicit or row.group(2) == "-" or group_bare):
+                continue
+            seen += 1
+            if entry is own:
+                own_corroborated = True
+            if own_corroborated and seen >= min_rows:
+                return True
+    return False
+
+
 def _grouped_grep_parsed(
     text: str, meta: dict[str, Any] | None = None, *, declared_grep: bool = False
 ) -> list[tuple[str, str, tuple[str, str, int, str] | None]] | None:
@@ -551,18 +598,21 @@ def _grouped_grep_parsed(
                     bare_corroborates = (
                         grouped[-1].declared is not None or declared_grep
                     )
-                    if any(entry.rows for entry in grouped) or (
-                        _grouped_rows_follow(
-                            lines,
-                            index + 1,
-                            bare_ok=bare_corroborates,
-                            declared_grep=declared_grep,
-                            min_rows=(
-                                1
-                                if bare_corroborates
-                                else _GROUPED_GREP_MIN_ROWS
-                            ),
-                        )
+                    min_rows = (
+                        1
+                        if bare_corroborates
+                        else _GROUPED_GREP_MIN_ROWS
+                    )
+                    if _grouped_prior_rows_corroborate(
+                        grouped,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
+                    ) or _grouped_rows_follow(
+                        lines,
+                        index + 1,
+                        bare_ok=bare_corroborates,
+                        declared_grep=declared_grep,
+                        min_rows=min_rows,
                     ):
                         meta["diagnostic"] = True
                 return None
