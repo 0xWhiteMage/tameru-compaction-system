@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tameru_auth::upstream::Upstream;
-use tameru_auth::TokenRegistry;
+use tameru_auth::{PrincipalSpec, TokenRegistry};
 use tameru_gateway::{self, Gateway, GatewayConfig};
 
 // ------------------------------------------------------------ mock upstream
@@ -210,7 +210,7 @@ async fn chat_completions_byte_transparent() {
     ))
     .await;
 
-    let (status, _h, body) = post(
+    let (status, h, body) = post(
         &client(),
         gw.addr,
         "/v1/chat/completions",
@@ -219,6 +219,10 @@ async fn chat_completions_byte_transparent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert!(
+        h.get("x-tameru-status").is_none(),
+        "omitting X-Tameru-Session-Id must remain header-transparent"
+    );
     let got: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(got["id"], "chatcmpl-1");
 
@@ -1338,4 +1342,414 @@ async fn chat_completions_sse_streaming_preserves_compaction_headers() {
     assert!(h.get("x-tameru-receipt-id").is_some());
     assert!(String::from_utf8_lossy(&b).contains("data: [DONE]"));
     assert!(seen.requests.lock().unwrap()[0].2.len() < raw.len());
+}
+
+#[tokio::test]
+async fn chat_completions_idempotency_isolates_principals_and_enforces_revoked_rights() {
+    // Three tokens in the SAME tenant ("t-shared") and branch ("main"):
+    // - tok-alice: principal "alice", full rights (including read)
+    // - tok-alice-revoked: SAME principal name "alice", epoch 1, but read right revoked
+    // - tok-bob: DIFFERENT principal "bob", full rights
+    // - tok-carol: DIFFERENT principal "carol", no read right
+    let auth = Arc::new(
+        TokenRegistry::from_specs(&[
+            PrincipalSpec {
+                token: "tok-alice".into(),
+                principal: "alice".into(),
+                tenant: Some("t-shared".into()),
+                branch: "main".into(),
+                rights: vec![],
+                epoch: 1,
+                ingest_authority: "observation".into(),
+                provider_access: true,
+            },
+            PrincipalSpec {
+                token: "tok-alice-revoked".into(),
+                principal: "alice".into(),
+                tenant: Some("t-shared".into()),
+                branch: "main".into(),
+                rights: vec!["commit".into()],
+                epoch: 1,
+                ingest_authority: "observation".into(),
+                provider_access: true,
+            },
+            PrincipalSpec {
+                token: "tok-bob".into(),
+                principal: "bob".into(),
+                tenant: Some("t-shared".into()),
+                branch: "main".into(),
+                rights: vec![],
+                epoch: 1,
+                ingest_authority: "observation".into(),
+                provider_access: true,
+            },
+            PrincipalSpec {
+                token: "tok-carol".into(),
+                principal: "carol".into(),
+                tenant: Some("t-shared".into()),
+                branch: "main".into(),
+                rights: vec!["commit".into()],
+                epoch: 1,
+                ingest_authority: "observation".into(),
+                provider_access: true,
+            },
+        ])
+        .unwrap(),
+    );
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+
+    let raw =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+
+    // 1. Alice compacts and caches under idempotency key "shared-key".
+    let (s1, h1, _) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("tok-alice"),
+        &[
+            ("x-tameru-session-id", "idem-authz-1"),
+            ("x-tameru-idempotency-key", "shared-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let alice_receipt = h1
+        .get("x-tameru-receipt-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h1.get("x-tameru-idempotent-replay"), None);
+
+    // 2. Same principal name ("alice") with revoked `read` right must fail
+    // CLOSED with 403 and NEVER receive cached replay or receipt metadata.
+    let (s_revoked, h_revoked, _) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("tok-alice-revoked"),
+        &[
+            ("x-tameru-session-id", "idem-authz-1"),
+            ("x-tameru-idempotency-key", "shared-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s_revoked, StatusCode::FORBIDDEN);
+    assert!(h_revoked.get("x-tameru-receipt-id").is_none());
+    assert!(h_revoked.get("x-tameru-idempotent-replay").is_none());
+
+    // 3. Different principal ("carol") in same tenant/branch without `read`
+    // right must also fail CLOSED with 403.
+    let (s_carol, h_carol, _) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("tok-carol"),
+        &[
+            ("x-tameru-session-id", "idem-authz-1"),
+            ("x-tameru-idempotency-key", "shared-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s_carol, StatusCode::FORBIDDEN);
+    assert!(h_carol.get("x-tameru-receipt-id").is_none());
+
+    // 4. Different authorized principal ("bob") in same tenant/branch must NOT
+    // receive Alice's cached replay; Bob executes under his own identity.
+    let (s_bob, h_bob, _) = post_with_headers(
+        &client(),
+        gw.addr,
+        "/v1/chat/completions",
+        Some("tok-bob"),
+        &[
+            ("x-tameru-session-id", "idem-authz-1"),
+            ("x-tameru-idempotency-key", "shared-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s_bob, StatusCode::OK);
+    assert_eq!(h_bob.get("x-tameru-idempotent-replay"), None);
+    let bob_receipt = h_bob
+        .get("x-tameru-receipt-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(bob_receipt, alice_receipt);
+
+    // Upstream saw Alice + Bob only (never revoked Alice or Carol).
+    assert_eq!(seen.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn chat_completions_idempotency_enforces_revision_on_replay() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_router = tameru_context_api::router(api_state.clone());
+    let _api_task = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    // Seed session at revision 1 via Context API ingest.
+    let (si, _, bi) = post(
+        &cli,
+        api_addr,
+        "/v1/context/sessions/idem-rev-1/ingest",
+        Some("caller-token"),
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "event_id": "evt-rev-1",
+                "text": "initial fact at revision 1",
+                "kind": "fact"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(si, StatusCode::OK, "{bi:?}");
+
+    let raw =
+        Bytes::from(serde_json::to_vec(&sample_chat_payload("Why did the build fail?")).unwrap());
+
+    // 1. Initial call with matching X-Tameru-Revision: 1 succeeds and caches.
+    let (s1, h1, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-rev-1"),
+            ("x-tameru-revision", "1"),
+            ("x-tameru-idempotency-key", "rev-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(h1.get("x-tameru-revision").unwrap(), "1");
+
+    // 2. Exact retry with X-Tameru-Revision: 1 while live revision is still 1
+    // returns idempotent replay.
+    let (s2, h2, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-rev-1"),
+            ("x-tameru-revision", "1"),
+            ("x-tameru-idempotency-key", "rev-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(h2.get("x-tameru-idempotent-replay").unwrap(), "true");
+
+    // 3. Replay supplying a DIFFERENT mismatched X-Tameru-Revision (99) fails
+    // CLOSED with 409 stale_revision instead of returning the cached 200.
+    let (s3, h3, b3) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-rev-1"),
+            ("x-tameru-revision", "99"),
+            ("x-tameru-idempotency-key", "rev-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CONFLICT, "{b3:?}");
+    assert_eq!(h3.get("x-tameru-revision").unwrap(), "1");
+
+    // 4. Advance the session via Context API ingest (rev 1 -> rev 2).
+    let (si2, _, bi2) = post(
+        &cli,
+        api_addr,
+        "/v1/context/sessions/idem-rev-1/ingest",
+        Some("caller-token"),
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "event_id": "evt-rev-2",
+                "text": "second fact advancing to revision 2",
+                "kind": "fact"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(si2, StatusCode::OK, "{bi2:?}");
+
+    // 5. Replaying ("rev-key", X-Tameru-Revision: 1) now that live revision
+    // moved to 2 must fail CLOSED with 409 stale_revision (actual: 2).
+    let (s5, h5, b5) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "idem-rev-1"),
+            ("x-tameru-revision", "1"),
+            ("x-tameru-idempotency-key", "rev-key"),
+        ],
+        raw.clone(),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::CONFLICT, "{b5:?}");
+    assert_eq!(h5.get("x-tameru-revision").unwrap(), "2");
+
+    // Only calls 1 and 2 reached upstream; rejected calls 3 and 5 did not.
+    assert_eq!(seen.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn chat_completions_oversized_candidates_skip_per_candidate_and_preserve_revision() {
+    let auth = Arc::new(TokenRegistry::single_token("caller-token").unwrap());
+    let Some(api_state) = build_api_state(auth.clone()) else {
+        eprintln!("skip: no engine src");
+        return;
+    };
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_router = tameru_context_api::router(api_state.clone());
+    let _api_task = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+
+    let (up_addr, seen) =
+        mock_upstream(|_p, _h, _b| async move { json_resp(StatusCode::OK, &json!({"ok": true})) })
+            .await;
+    let mut cfg = gw_config(Some(upstream_for(up_addr, Some("sk-provider"))), None);
+    cfg.auth = auth;
+    cfg.context = Some(api_state);
+    let gw = serve_gateway(cfg).await;
+    let cli = client();
+
+    // Seed session at revision 1 via Context API ingest so non-zero revision
+    // preservation is tested directly.
+    let (si, _, bi) = post(
+        &cli,
+        api_addr,
+        "/v1/context/sessions/oversize-1/ingest",
+        Some("caller-token"),
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "event_id": "evt-over-1",
+                "text": "seed session at revision 1",
+                "kind": "fact"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(si, StatusCode::OK, "{bi:?}");
+
+    // 1. Mixed request: one normal compressible tool + one near-limit tool
+    // (> MAX_V4_TEXT_CHARS = 1,048,576 chars, < MAX_V4_FRAME_BYTES = 2 MiB)
+    // + protected latest tool. Pre-validation skips ONLY the oversized tool
+    // without aborting the batch or falling back to fallback-passthrough.
+    let over_text_cap = "x".repeat(tameru_context_api::MAX_V4_TEXT_CHARS + 512);
+    let mixed_payload = json!({
+        "model": "gpt-4o-mini",
+        "messages": [
+            {"role": "system", "content": "You are concise."},
+            {"role": "user", "content": "Why did the build fail?"},
+            {"role": "tool", "tool_call_id": "call_ok", "content": bulky_build_log()},
+            {"role": "tool", "tool_call_id": "call_huge", "content": over_text_cap},
+            {"role": "tool", "tool_call_id": "call_latest", "content": "latest tool output"}
+        ]
+    });
+    let mixed_raw = Bytes::from(serde_json::to_vec(&mixed_payload).unwrap());
+    let (s1, h1, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "oversize-1"),
+            ("x-tameru-revision", "1"),
+        ],
+        mixed_raw.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(h1.get("x-tameru-status").unwrap(), "compacted");
+    assert_eq!(h1.get("x-tameru-messages-compacted").unwrap(), "1");
+    assert_eq!(h1.get("x-tameru-revision").unwrap(), "1");
+
+    let forwarded_mixed: Value =
+        serde_json::from_slice(&seen.requests.lock().unwrap()[0].2).unwrap();
+    assert_eq!(
+        forwarded_mixed["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        tameru_context_api::MAX_V4_TEXT_CHARS + 512,
+        "oversized tool message must be skipped verbatim"
+    );
+
+    // 2. All-candidates-too-large request at matching X-Tameru-Revision: 1:
+    // every candidate is skipped cleanly, original body forwards unchanged,
+    // and X-Tameru-Revision reports the ACTUAL session revision (1, NOT 0).
+    let over_frame_cap = "y".repeat(2 * 1024 * 1024 + 1024);
+    let all_large_payload = json!({
+        "model": "gpt-4o-mini",
+        "messages": [
+            {"role": "user", "content": "Summarize"},
+            {"role": "tool", "tool_call_id": "call_too_big", "content": over_frame_cap},
+            {"role": "tool", "tool_call_id": "call_latest", "content": "latest"}
+        ]
+    });
+    let all_large_raw = Bytes::from(serde_json::to_vec(&all_large_payload).unwrap());
+    let (s2, h2, _) = post_with_headers(
+        &cli,
+        gw.addr,
+        "/v1/chat/completions",
+        Some("caller-token"),
+        &[
+            ("x-tameru-session-id", "oversize-1"),
+            ("x-tameru-revision", "1"),
+        ],
+        all_large_raw.clone(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(h2.get("x-tameru-status").unwrap(), "unchanged");
+    assert_eq!(
+        h2.get("x-tameru-revision").unwrap(),
+        "1",
+        "all-skipped request must report actual session revision (1), never 0"
+    );
+    assert_eq!(seen.requests.lock().unwrap()[1].2, all_large_raw);
 }

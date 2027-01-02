@@ -360,7 +360,7 @@ pub async fn handle(
         )
         .await
         {
-            Ok((b, meta)) => (b, Some(meta)),
+            Ok((b, meta)) => (b, meta),
             Err(reject) => {
                 return Ok(err_response_with_revision(
                     reject.status,

@@ -1287,13 +1287,133 @@ fn sanitize_correlation(raw: &str) -> String {
     }
 }
 
+/// v4 protocol text cap (`protocol/v4.py::_MAX_TEXT_CHARS`): maximum Unicode
+/// scalar length for `original_input` and `query` on a `step` frame.
+pub const MAX_V4_TEXT_CHARS: usize = 1_048_576;
+
 impl ApiState {
+    /// Run an authoritative `session_state` check under `principal` and return
+    /// `(revision, state_digest)`.
+    ///
+    /// Security/authorization errors (missing `read` right, epoch mismatch,
+    /// poison refusal) fail CLOSED as `GatewaySessionError::Forbidden`.
+    pub async fn gateway_verify_session_access(
+        &self,
+        principal: &Principal,
+        session: &str,
+        correlation_id: &str,
+    ) -> Result<(i64, String), GatewaySessionError> {
+        if !valid_session_id(session) {
+            return Err(GatewaySessionError::BadRequest("bad_session"));
+        }
+        let admission = self
+            .pool
+            .try_acquire_admission()
+            .map_err(|_| GatewaySessionError::Functional("queue_saturated"))?;
+
+        let tenant = canonical_tenant_key(principal.tenant.as_deref());
+        let branch = principal.branch.clone();
+        let config = session_config(self, principal, session);
+        let identity = SessionIdentity::new(&tenant, &branch, session, &config);
+
+        let lock_key = format!("{tenant}\u{0}{branch}\u{0}{session}");
+        let session_lock = {
+            let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, arc| Arc::strong_count(arc) > 1);
+            locks
+                .entry(lock_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = session_lock.lock().await;
+
+        let corr_base = sanitize_correlation(correlation_id);
+        self.gateway_session_state_locked(
+            principal,
+            session,
+            &tenant,
+            &identity,
+            &config,
+            &admission,
+            &format!("{corr_base}-auth"),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gateway_session_state_locked(
+        &self,
+        principal: &Principal,
+        session: &str,
+        tenant: &str,
+        identity: &SessionIdentity,
+        config: &Value,
+        admission: &tokio::sync::OwnedSemaphorePermit,
+        correlation_id: &str,
+    ) -> Result<(i64, String), GatewaySessionError> {
+        let head = load_session_head(self, principal, session)
+            .map_err(|_| GatewaySessionError::Functional("store_unavailable"))?;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let frame_bytes = serde_json::to_vec(&json!({
+            "id": format!("gw-{seq}"),
+            "op": "session_state",
+            "protocol": 4,
+            "correlation_id": correlation_id,
+        }))
+        .map_err(|_| GatewaySessionError::Functional("encode_failed"))?;
+        let reply = self
+            .pool
+            .call_scoped_session_admitted(
+                tenant,
+                identity,
+                &frame_bytes,
+                config,
+                head.tip.as_ref(),
+                || load_session_ops(self, principal, session, &head),
+                admission,
+            )
+            .await
+            .map_err(|e| match e {
+                PoolError::PoisonRefused => GatewaySessionError::Forbidden("poison_refused"),
+                _ => GatewaySessionError::Functional("worker_failed"),
+            })?;
+        let reply_json: Value = serde_json::from_slice(&reply)
+            .map_err(|_| GatewaySessionError::Functional("protocol_violation"))?;
+        if reply_json.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            let code = reply_json
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("engine_error");
+            if is_security_error_code(code) {
+                return Err(GatewaySessionError::Forbidden("forbidden"));
+            }
+            return Err(GatewaySessionError::Functional("engine_error"));
+        }
+        let actual_rev = reply_json
+            .get("state")
+            .and_then(|s| s.get("revision"))
+            .and_then(|r| r.as_i64())
+            .unwrap_or(0);
+        let digest = reply_json
+            .get("state")
+            .and_then(|s| s.get("state_digest"))
+            .and_then(|d| d.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok((actual_rev, digest))
+    }
+
     /// Execute a batch of `ContextSession.step` operations on behalf of the
     /// inference gateway under the shared per-session lock and durable op-log.
     ///
-    /// - Enforces `expected_revision` (when supplied) BEFORE any lossy step
-    ///   runs, via an authoritative `session_state` check (which also enforces
-    ///   read authorization fail-closed).
+    /// - Runs an authoritative `session_state` check BEFORE any lossy step
+    ///   (verifying read authorization fail-closed, enforcing
+    ///   `expected_revision` when supplied, and seeding the live revision even
+    ///   when every candidate is skipped).
+    /// - Pre-sizes and validates every candidate against both
+    ///   `MAX_V4_TEXT_CHARS` and `MAX_V4_FRAME_BYTES` before executing any step
+    ///   so oversized entries skip per-candidate without aborting the batch or
+    ///   leaving partial durable state.
     /// - When `steps` is empty, executes one non-lossy `step` so the gateway
     ///   still records an authoritative receipt and returns the live revision.
     /// - Security/authorization errors fail CLOSED (`Forbidden`); stale
@@ -1333,75 +1453,73 @@ impl ApiState {
 
         let corr_base = sanitize_correlation(correlation_id);
 
-        // Enforce optimistic concurrency against the live ContextSession
-        // revision BEFORE any lossy step pins blobs or mints receipts.
+        // Always establish the authoritative live session state (and enforce
+        // read authorization + optimistic concurrency) BEFORE any lossy step
+        // pins blobs or mints receipts, and seed `last_revision`/`last_digest`
+        // so an all-skipped batch still reports the true session revision.
+        let (initial_revision, initial_digest) = self
+            .gateway_session_state_locked(
+                principal,
+                session,
+                &tenant,
+                &identity,
+                &config,
+                &admission,
+                &format!("{corr_base}-rev"),
+            )
+            .await?;
         if let Some(expected) = expected_revision {
-            let head = load_session_head(self, principal, session)
-                .map_err(|_| GatewaySessionError::Functional("store_unavailable"))?;
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-            let frame_bytes = serde_json::to_vec(&json!({
-                "id": format!("gw-{seq}"),
-                "op": "session_state",
-                "protocol": 4,
-                "correlation_id": format!("{corr_base}-rev"),
-            }))
-            .map_err(|_| GatewaySessionError::Functional("encode_failed"))?;
-            let reply = self
-                .pool
-                .call_scoped_session_admitted(
-                    &tenant,
-                    &identity,
-                    &frame_bytes,
-                    &config,
-                    head.tip.as_ref(),
-                    || load_session_ops(self, principal, session, &head),
-                    &admission,
-                )
-                .await
-                .map_err(|e| match e {
-                    PoolError::PoisonRefused => GatewaySessionError::Forbidden("poison_refused"),
-                    _ => GatewaySessionError::Functional("worker_failed"),
-                })?;
-            let reply_json: Value = serde_json::from_slice(&reply)
-                .map_err(|_| GatewaySessionError::Functional("protocol_violation"))?;
-            if reply_json.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-                let code = reply_json
-                    .get("error")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("engine_error");
-                if is_security_error_code(code) {
-                    return Err(GatewaySessionError::Forbidden("forbidden"));
-                }
-                return Err(GatewaySessionError::Functional("engine_error"));
-            }
-            let actual = reply_json
-                .get("state")
-                .and_then(|s| s.get("revision"))
-                .and_then(|r| r.as_i64())
-                .unwrap_or(0);
-            if actual != expected {
-                return Err(GatewaySessionError::StaleRevision { expected, actual });
+            if initial_revision != expected {
+                return Err(GatewaySessionError::StaleRevision {
+                    expected,
+                    actual: initial_revision,
+                });
             }
         }
 
-        // Run either one non-lossy step (when no tool message qualified) or
-        // one lossy step per qualifying candidate.
-        let planned: Vec<Option<&GatewayStepInput>> = if steps.is_empty() {
-            vec![None]
-        } else {
-            steps.iter().map(Some).collect()
-        };
+        // Pre-size and validate EVERY candidate BEFORE executing ANY step so
+        // oversized or unvalidatable candidates skip per-candidate without
+        // leaving partial durable step/receipt state in the session.
+        enum PreparedStep {
+            Execute {
+                is_lossy: bool,
+                frame_bytes: Vec<u8>,
+            },
+            Skip(&'static str),
+        }
 
-        let mut results = Vec::with_capacity(planned.len());
-        let mut last_revision = 0_i64;
-        let mut last_digest = String::new();
-
-        for (idx, maybe_step) in planned.into_iter().enumerate() {
-            let head = load_session_head(self, principal, session)
-                .map_err(|_| GatewaySessionError::Functional("store_unavailable"))?;
+        let prepared: Vec<PreparedStep> = if steps.is_empty() {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-            let frame_value = match maybe_step {
-                Some(s) => json!({
+            let frame_bytes = serde_json::to_vec(&json!({
+                "id": format!("gw-{seq}"),
+                "op": "step",
+                "protocol": 4,
+                "correlation_id": format!("{corr_base}-0"),
+                "event_kind": "optional",
+                "cache_state": "unknown",
+                "lossy_compress": false,
+            }))
+            .map_err(|_| GatewaySessionError::Functional("encode_failed"))?;
+            if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES
+                || tameru_wire::validate_frame(&frame_bytes).is_err()
+            {
+                return Err(GatewaySessionError::Functional("invalid_frame"));
+            }
+            vec![PreparedStep::Execute {
+                is_lossy: false,
+                frame_bytes,
+            }]
+        } else {
+            let mut out = Vec::with_capacity(steps.len());
+            for (idx, s) in steps.iter().enumerate() {
+                if s.original_input.chars().count() > MAX_V4_TEXT_CHARS
+                    || s.query.chars().count() > MAX_V4_TEXT_CHARS
+                {
+                    out.push(PreparedStep::Skip("text_too_large"));
+                    continue;
+                }
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                let frame_value = json!({
                     "id": format!("gw-{seq}"),
                     "op": "step",
                     "protocol": 4,
@@ -1411,36 +1529,56 @@ impl ApiState {
                     "lossy_compress": true,
                     "original_input": s.original_input,
                     "query": s.query,
-                }),
-                None => json!({
-                    "id": format!("gw-{seq}"),
-                    "op": "step",
-                    "protocol": 4,
-                    "correlation_id": format!("{corr_base}-0"),
-                    "event_kind": "optional",
-                    "cache_state": "unknown",
-                    "lossy_compress": false,
-                }),
-            };
-            let frame_bytes = serde_json::to_vec(&frame_value)
-                .map_err(|_| GatewaySessionError::Functional("encode_failed"))?;
-            if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
-                // Single oversized tool output skips compaction fail-open so
-                // the rest of the request can still proceed safely.
-                results.push(GatewayStepResult {
-                    revision: last_revision,
-                    receipt_id: String::new(),
-                    state_digest: last_digest.clone(),
-                    compacted_text: None,
-                    handle: None,
-                    reject_reason: Some("frame_too_large".to_string()),
-                    degraded: false,
                 });
-                continue;
+                let frame_bytes = match serde_json::to_vec(&frame_value) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        out.push(PreparedStep::Skip("encode_failed"));
+                        continue;
+                    }
+                };
+                if frame_bytes.len() + 1 > MAX_V4_FRAME_BYTES {
+                    out.push(PreparedStep::Skip("frame_too_large"));
+                    continue;
+                }
+                if tameru_wire::validate_frame(&frame_bytes).is_err() {
+                    out.push(PreparedStep::Skip("invalid_frame"));
+                    continue;
+                }
+                out.push(PreparedStep::Execute {
+                    is_lossy: true,
+                    frame_bytes,
+                });
             }
-            if tameru_wire::validate_frame(&frame_bytes).is_err() {
-                return Err(GatewaySessionError::Functional("invalid_frame"));
-            }
+            out
+        };
+
+        let mut results = Vec::with_capacity(prepared.len());
+        let mut last_revision = initial_revision;
+        let mut last_digest = initial_digest;
+
+        for item in prepared {
+            let (is_lossy, frame_bytes) = match item {
+                PreparedStep::Skip(reason) => {
+                    results.push(GatewayStepResult {
+                        revision: last_revision,
+                        receipt_id: String::new(),
+                        state_digest: last_digest.clone(),
+                        compacted_text: None,
+                        handle: None,
+                        reject_reason: Some(reason.to_string()),
+                        degraded: false,
+                    });
+                    continue;
+                }
+                PreparedStep::Execute {
+                    is_lossy,
+                    frame_bytes,
+                } => (is_lossy, frame_bytes),
+            };
+
+            let head = load_session_head(self, principal, session)
+                .map_err(|_| GatewaySessionError::Functional("store_unavailable"))?;
             let reply = self
                 .pool
                 .call_scoped_session_admitted(
@@ -1522,7 +1660,7 @@ impl ApiState {
                 .get("degraded")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
-            let compacted_text = if maybe_step.is_some() && reject_reason.is_none() && !degraded {
+            let compacted_text = if is_lossy && reject_reason.is_none() && !degraded {
                 step_result_text
             } else {
                 None

@@ -54,7 +54,15 @@ pub const PROTECT_LAST_TOOL: usize = 1;
 const MAX_COMPACT_CANDIDATES: usize = 16;
 
 /// Maximum entries retained in the in-memory idempotency cache.
-const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
+pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
+
+/// Maximum outbound body size eligible for idempotency caching (1 MiB).
+/// Larger payloads still succeed normally but are not retained in memory.
+pub const MAX_IDEMPOTENCY_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// Hard total body-byte budget for the in-memory idempotency cache (16 MiB).
+/// Oldest entries are evicted FIFO until the new entry fits within this cap.
+pub const MAX_IDEMPOTENCY_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed explicit Tameru control headers from an inbound gateway request.
 #[derive(Debug, Clone)]
@@ -153,23 +161,40 @@ pub struct GatewayReject {
     pub actual_revision: Option<i64>,
 }
 
-/// Bounded in-memory idempotency cache for repeated gateway requests.
-#[derive(Default)]
+/// Byte- and count-bounded in-memory idempotency cache for repeated gateway
+/// requests.
 pub struct IdempotencyCache {
+    max_entries: usize,
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
     inner: Mutex<IdempotencyInner>,
+}
+
+impl Default for IdempotencyCache {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_IDEMPOTENCY_ENTRIES,
+            MAX_IDEMPOTENCY_ENTRY_BYTES,
+            MAX_IDEMPOTENCY_TOTAL_BYTES,
+        )
+    }
 }
 
 #[derive(Default)]
 struct IdempotencyInner {
     map: HashMap<IdempotencyKey, CachedCompaction>,
     order: VecDeque<IdempotencyKey>,
+    total_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IdempotencyKey {
+    principal: String,
+    epoch: i64,
     tenant: Option<String>,
     branch: String,
     session_id: String,
+    expected_revision: Option<i64>,
     key: String,
 }
 
@@ -181,10 +206,48 @@ struct CachedCompaction {
 }
 
 impl IdempotencyCache {
+    pub fn with_limits(max_entries: usize, max_entry_bytes: usize, max_total_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_entry_bytes,
+            max_total_bytes,
+            inner: Mutex::new(IdempotencyInner::default()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
+    }
+
+    fn contains_key(&self, key: &IdempotencyKey) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .contains_key(key)
+    }
+
     fn get(
         &self,
         key: &IdempotencyKey,
         input_sha256: &str,
+        expected_revision: Option<i64>,
+        live_revision: i64,
     ) -> Result<Option<(Bytes, CompactionHeaders)>, GatewayReject> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.map.get(key) else {
@@ -194,8 +257,17 @@ impl IdempotencyCache {
             return Err(GatewayReject {
                 status: StatusCode::CONFLICT,
                 code: "idempotency_conflict",
-                actual_revision: entry.headers.revision,
+                actual_revision: Some(live_revision),
             });
+        }
+        if let Some(exp) = expected_revision {
+            if live_revision != exp && entry.headers.revision != Some(live_revision) {
+                return Err(GatewayReject {
+                    status: StatusCode::CONFLICT,
+                    code: "stale_revision",
+                    actual_revision: Some(live_revision),
+                });
+            }
         }
         let mut headers = entry.headers.clone();
         headers.idempotent_replay = true;
@@ -209,15 +281,28 @@ impl IdempotencyCache {
         body: Bytes,
         headers: CompactionHeaders,
     ) {
+        let body_len = body.len();
+        if self.max_entries == 0
+            || body_len > self.max_entry_bytes
+            || body_len > self.max_total_bytes
+        {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.map.contains_key(&key) {
             return;
         }
-        if guard.order.len() >= MAX_IDEMPOTENCY_ENTRIES {
-            if let Some(oldest) = guard.order.pop_front() {
-                guard.map.remove(&oldest);
+        while guard.order.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(body_len) > self.max_total_bytes
+        {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = guard.map.remove(&oldest) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.body.len());
             }
         }
+        guard.total_bytes = guard.total_bytes.saturating_add(body_len);
         guard.order.push_back(key.clone());
         guard.map.insert(
             key,
@@ -407,49 +492,106 @@ fn select_compact_candidates(messages: &[Value], query: &str) -> Vec<usize> {
 
 /// Run OpenAI Chat Completions gateway-mode compaction when enabled.
 ///
-/// Returns `(body_to_forward, response_headers)` on success or fail-open
-/// passthrough, or `Err(GatewayReject)` for fail-closed authz / revision /
-/// idempotency errors.
+/// Returns `(body_to_forward, Some(response_headers))` when the caller opted
+/// into Tameru session controls, `(raw_body, None)` when `X-Tameru-Session-Id`
+/// is omitted (preserving byte- and header-transparent passthrough), or
+/// `Err(GatewayReject)` for fail-closed authz / revision / idempotency errors.
 pub async fn maybe_compact_chat_completions(
     context: Option<&ApiState>,
     idempotency: &IdempotencyCache,
     principal: &Principal,
     req_headers: &TameruRequestHeaders,
     raw_body: Bytes,
-) -> Result<(Bytes, CompactionHeaders), GatewayReject> {
+) -> Result<(Bytes, Option<CompactionHeaders>), GatewayReject> {
     let Some(session_id) = req_headers.session_id.as_deref() else {
-        return Ok((raw_body, CompactionHeaders::passthrough(None)));
+        return Ok((raw_body, None));
     };
     if req_headers.mode == GatewayMode::Passthrough {
         return Ok((
             raw_body,
-            CompactionHeaders::passthrough(Some(session_id.to_string())),
+            Some(CompactionHeaders::passthrough(Some(session_id.to_string()))),
         ));
     }
     let Some(api) = context else {
         return Ok((
             raw_body.clone(),
-            CompactionHeaders::fallback(
+            Some(CompactionHeaders::fallback(
                 session_id.to_string(),
                 "context_unconfigured",
                 raw_body.len(),
-            ),
+            )),
         ));
     };
 
     let input_hash = sha256_hex(&raw_body);
+    let corr_id = req_headers
+        .idempotency_key
+        .as_deref()
+        .unwrap_or(&input_hash[..16]);
+
     let idem_key = req_headers
         .idempotency_key
         .as_ref()
         .map(|k| IdempotencyKey {
+            principal: principal.name.clone(),
+            epoch: principal.epoch,
             tenant: principal.tenant.clone(),
             branch: principal.branch.clone(),
             session_id: session_id.to_string(),
+            expected_revision: req_headers.expected_revision,
             key: k.clone(),
         });
     if let Some(ref key) = idem_key {
-        if let Some(hit) = idempotency.get(key, &input_hash)? {
-            return Ok(hit);
+        if idempotency.contains_key(key) {
+            // Never return cached metadata or body without first verifying
+            // current session read authorization and live revision fail-closed.
+            let (live_rev, _) = match api
+                .gateway_verify_session_access(principal, session_id, corr_id)
+                .await
+            {
+                Ok(state) => state,
+                Err(GatewaySessionError::Forbidden(code)) => {
+                    return Err(GatewayReject {
+                        status: StatusCode::FORBIDDEN,
+                        code,
+                        actual_revision: None,
+                    });
+                }
+                Err(GatewaySessionError::BadRequest(code)) => {
+                    return Err(GatewayReject {
+                        status: StatusCode::BAD_REQUEST,
+                        code,
+                        actual_revision: None,
+                    });
+                }
+                Err(GatewaySessionError::StaleRevision { actual, .. }) => {
+                    return Err(GatewayReject {
+                        status: StatusCode::CONFLICT,
+                        code: "stale_revision",
+                        actual_revision: Some(actual),
+                    });
+                }
+                Err(GatewaySessionError::Functional(reason)) => {
+                    tracing::warn!(
+                        session = session_id,
+                        reason,
+                        "gateway replay authz check functional failure; failing open to passthrough"
+                    );
+                    return Ok((
+                        raw_body.clone(),
+                        Some(CompactionHeaders::fallback(
+                            session_id.to_string(),
+                            reason,
+                            raw_body.len(),
+                        )),
+                    ));
+                }
+            };
+            if let Some((cached_body, cached_headers)) =
+                idempotency.get(key, &input_hash, req_headers.expected_revision, live_rev)?
+            {
+                return Ok((cached_body, Some(cached_headers)));
+            }
         }
     }
 
@@ -460,18 +602,22 @@ pub async fn maybe_compact_chat_completions(
         _ => {
             return Ok((
                 raw_body.clone(),
-                CompactionHeaders::fallback(
+                Some(CompactionHeaders::fallback(
                     session_id.to_string(),
                     "non_object_body",
                     raw_body.len(),
-                ),
+                )),
             ));
         }
     };
     let Some(messages) = doc.get("messages").and_then(Value::as_array) else {
         return Ok((
             raw_body.clone(),
-            CompactionHeaders::fallback(session_id.to_string(), "missing_messages", raw_body.len()),
+            Some(CompactionHeaders::fallback(
+                session_id.to_string(),
+                "missing_messages",
+                raw_body.len(),
+            )),
         ));
     };
 
@@ -489,11 +635,6 @@ pub async fn maybe_compact_chat_completions(
                 })
         })
         .collect();
-
-    let corr_id = req_headers
-        .idempotency_key
-        .as_deref()
-        .unwrap_or(&input_hash[..16]);
 
     let outcome = match api
         .gateway_compact_steps(
@@ -535,7 +676,11 @@ pub async fn maybe_compact_chat_completions(
             );
             return Ok((
                 raw_body.clone(),
-                CompactionHeaders::fallback(session_id.to_string(), reason, raw_body.len()),
+                Some(CompactionHeaders::fallback(
+                    session_id.to_string(),
+                    reason,
+                    raw_body.len(),
+                )),
             ));
         }
     };
@@ -602,5 +747,61 @@ pub async fn maybe_compact_chat_completions(
         idempotency.insert(key, input_hash, out_body.clone(), headers.clone());
     }
 
-    Ok((out_body, headers))
+    Ok((out_body, Some(headers)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_key(k: &str) -> IdempotencyKey {
+        IdempotencyKey {
+            principal: "alice".to_string(),
+            epoch: 1,
+            tenant: Some("t1".to_string()),
+            branch: "main".to_string(),
+            session_id: "sess-1".to_string(),
+            expected_revision: None,
+            key: k.to_string(),
+        }
+    }
+
+    #[test]
+    fn idempotency_cache_enforces_per_entry_and_total_byte_caps() {
+        let cache = IdempotencyCache::default();
+
+        // Single body above MAX_IDEMPOTENCY_ENTRY_BYTES is skipped rather than
+        // bloating memory.
+        let oversized = Bytes::from(vec![b'x'; MAX_IDEMPOTENCY_ENTRY_BYTES + 1]);
+        cache.insert(
+            test_key("oversized"),
+            "h-over".to_string(),
+            oversized,
+            CompactionHeaders::default(),
+        );
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.retained_bytes(), 0);
+
+        // Many large (900 KiB) entries must evict FIFO so total retained bytes
+        // never exceed MAX_IDEMPOTENCY_TOTAL_BYTES (16 MiB).
+        let chunk_size = 900 * 1024;
+        for i in 0..30 {
+            let body = Bytes::from(vec![b'a'; chunk_size]);
+            cache.insert(
+                test_key(&format!("k-{i}")),
+                format!("h-{i}"),
+                body,
+                CompactionHeaders::default(),
+            );
+            assert!(
+                cache.retained_bytes() <= MAX_IDEMPOTENCY_TOTAL_BYTES,
+                "retained bytes {} exceeded cap {} at iteration {i}",
+                cache.retained_bytes(),
+                MAX_IDEMPOTENCY_TOTAL_BYTES,
+            );
+        }
+        assert!(cache.len() <= MAX_IDEMPOTENCY_TOTAL_BYTES / chunk_size);
+        assert!(!cache.contains_key(&test_key("k-0")));
+        assert!(cache.contains_key(&test_key("k-29")));
+    }
 }
