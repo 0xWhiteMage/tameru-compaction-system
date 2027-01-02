@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -701,6 +702,266 @@ def decode_telegraphic_en(text: str) -> StructuredPayload:
     )
 
 
+# ---------------------------------------------------------------------------
+# modal_telegraphic_en (wire header ``m1``) — atomic-line modal codec.
+#
+# One item per line, section tags ``C``/``D``/``T``/``E`` in canonical order,
+# modal operators (``MUST``/``NOT``/``IF``/``AFTER``/``DONE``/``HYP``/
+# ``INVALID``/``REF``) carried verbatim as content prefixes produced by the
+# intent bridge — never parsed or reordered by the codec itself.  Born
+# strict: line breaks (incl. U+2028/U+2029/NEL), C0/C1 controls, bidi
+# controls and format characters (Cf, except ZWJ/ZWNJ) force JSON string
+# form where they are emitted as ``\uXXXX`` escapes, so ``str.splitlines``
+# and ``split("\n")`` always agree and no invisible spoofing rides bare
+# text.  Decoding enforces the single canonical encoding of every string:
+# a value that renders bare must be bare, a JSON string must match the
+# exact canonical escape form, digits are ASCII with no leading zeros.
+# ---------------------------------------------------------------------------
+
+_MODAL_HEADER = "m1 "
+_MODAL_LINE_TAGS = {"C": 0, "D": 1, "T": 2, "E": 3}
+_MODAL_BIDI = frozenset(
+    (0x061C, 0x200E, 0x200F)
+    + tuple(range(0x202A, 0x202F))
+    + tuple(range(0x2066, 0x206A))
+)
+
+
+def _modal_char_needs_escape(ch: str) -> bool:
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    if 0xD800 <= code <= 0xDFFF:  # lone surrogate: invalid UTF-8 if emitted raw
+        return True
+    if code in (0x2028, 0x2029) or code in _MODAL_BIDI:
+        return True
+    return unicodedata.category(ch) == "Cf" and code not in (0x200C, 0x200D)
+
+
+def _modal_json_escape(value: str) -> str:
+    """Canonical JSON string form with every structural char escaped —
+    surrogate pairs for supplementary-plane characters, since JSON
+    ``\\u`` escapes are exactly four hex digits."""
+    out: list[str] = []
+    for ch in json.dumps(value, ensure_ascii=False):
+        if _modal_char_needs_escape(ch):
+            # json.dumps with ensure_ascii=True emits correct \uXXXX
+            # forms, including surrogate pairs above the BMP.
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _modal_bare_ok(value: str) -> bool:
+    return bool(
+        value
+        and value == value.strip()
+        and not value.startswith('"')
+        and not any(_modal_char_needs_escape(ch) for ch in value)
+    )
+
+
+def _modal_text(value: str) -> str:
+    """Item/goal encoding: bare when safe, canonical JSON string otherwise."""
+    if _modal_bare_ok(value):
+        return value
+    return _modal_json_escape(value)
+
+
+def _modal_scalar(value: str) -> str:
+    """Token encoding for header fields, extra keys/values and span kinds."""
+    if _BARE_TOKEN.fullmatch(value):
+        return value
+    return _modal_json_escape(value)
+
+
+def _modal_key(value: str) -> str:
+    if "=" not in value and _BARE_TOKEN.fullmatch(value):
+        return value
+    return _modal_json_escape(value)
+
+
+def _modal_uint(raw: str, what: str) -> int:
+    if not re.fullmatch(r"[0-9]+", raw, re.ASCII) or raw != str(int(raw)):
+        raise ValueError(f"{what} is a canonical ASCII non-negative integer")
+    return int(raw)
+
+
+def _decode_modal_value(rest: str) -> str:
+    """Decode one end-of-line item/goal value, enforcing canonical form."""
+    if not rest:
+        raise ValueError("empty modal value")
+    if rest.startswith('"'):
+        value, end = json.JSONDecoder().raw_decode(rest, 0)
+        if not isinstance(value, str):
+            raise ValueError("expected JSON string")
+        if end != len(rest):
+            raise ValueError("trailing content after JSON string")
+        if _modal_text(value) != rest[:end]:
+            raise ValueError("non-canonical modal string encoding")
+        return value
+    if not _modal_bare_ok(rest):
+        raise ValueError("malformed bare modal value")
+    return rest
+
+
+def _scan_modal_token(
+    line: str, pos: int, prefer: Callable[[str], str]
+) -> tuple[str, int]:
+    """Read one space-delimited scalar enforcing its canonical encoding."""
+    if pos >= len(line):
+        raise ValueError("truncated modal scalar")
+    if line[pos] == '"':
+        value, end = json.JSONDecoder().raw_decode(line, pos)
+        if not isinstance(value, str):
+            raise ValueError("expected JSON string")
+        if prefer(value) != line[pos:end]:
+            raise ValueError("non-canonical modal scalar encoding")
+        return value, end
+    end = pos
+    while end < len(line) and line[end] not in (" ", "="):
+        end += 1
+    raw = line[pos:end]
+    if not _BARE_TOKEN.fullmatch(raw):
+        raise ValueError(f"malformed modal scalar: {raw!r}")
+    return raw, end
+
+
+def _decode_modal_extra(rest: str) -> tuple[tuple[str, str], ...]:
+    if not rest:
+        raise ValueError("empty modal extra_fields line")
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    pos = 0
+    n = len(rest)
+    while True:
+        key, pos = _scan_modal_token(rest, pos, _modal_key)
+        if pos >= n or rest[pos] != "=":
+            raise ValueError("expected '=' in modal extra_fields entry")
+        if key in seen:
+            raise ValueError(f"duplicate extra_fields key: {key!r}")
+        seen.add(key)
+        val, pos = _scan_modal_token(rest, pos + 1, _modal_scalar)
+        pairs.append((key, val))
+        if pos == n:
+            return tuple(pairs)
+        if rest[pos] != " " or pos + 1 >= n:
+            raise ValueError("expected single space between extra_fields entries")
+        pos += 1
+
+
+def encode_modal_telegraphic_en(payload: StructuredPayload) -> str:
+    """Atomic-line modal encoding; empty sections omitted, spans raw.
+
+    Verbatim spans ride unescaped in counted trailing blocks — exact pins,
+    filenames, hashes, units, quotations, error signatures and tool protocol
+    bytes are never normalised, translated or re-tokenised.  Empty spans are
+    not representable: they carry no information and weaken the registry's
+    verbatim-span verification, so encoding declines by raising.
+    """
+    lines = [
+        f"{_MODAL_HEADER}{_modal_scalar(payload.checkpoint_id)} "
+        f"{_modal_scalar(payload.branch)} {payload.revision}",
+        f"G:{_modal_text(payload.goal)}",
+    ]
+    for tag, field in _TG_TUPLE_TAGS:
+        for item in getattr(payload, field):
+            lines.append(f"{tag}:{_modal_text(item)}")
+    if payload.extra_fields:
+        lines.append(
+            "X:" + " ".join(
+                f"{_modal_key(k)}={_modal_scalar(v)}"
+                for k, v in payload.extra_fields
+            )
+        )
+    for span in payload.verbatim_spans:
+        if not span.value:
+            raise ValueError("empty verbatim spans are not representable")
+        lines.append(f"V:{_modal_scalar(span.kind)} {len(span.value)}\n{span.value}")
+    return "\n".join(lines)
+
+
+def decode_modal_telegraphic_en(text: str) -> StructuredPayload:
+    """Strict inverse of :func:`encode_modal_telegraphic_en`; tampering raises."""
+    cur = _CharCursor(text)
+    head = cur.read_line()
+    if not head.startswith(_MODAL_HEADER):
+        raise ValueError("wrong modal_telegraphic_en header")
+    pos = len(_MODAL_HEADER)
+    checkpoint_id, pos = _scan_modal_token(head, pos, _modal_scalar)
+    if pos >= len(head) or head[pos] != " ":
+        raise ValueError("expected space after checkpoint_id")
+    branch, pos = _scan_modal_token(head, pos + 1, _modal_scalar)
+    if pos >= len(head) or head[pos] != " ":
+        raise ValueError("expected space after branch")
+    revision = _modal_uint(head[pos + 1 :], "revision")
+
+    goal_line = cur.read_line()
+    if not goal_line.startswith("G:"):
+        raise ValueError("expected G: goal line")
+    goal = _decode_modal_value(goal_line[2:])
+
+    tuples: dict[str, list[str]] = {field: [] for _, field in _TG_TUPLE_TAGS}
+    extra: tuple[tuple[str, str], ...] = ()
+    spans: list[VerbatimSpan] = []
+    stage = -1
+    span_terminal = False
+    while not cur.finished:
+        line = cur.read_line()
+        if len(line) < 2 or line[1] != ":":
+            raise ValueError(f"malformed modal line: {line[:40]!r}")
+        tag = line[0]
+        rest = line[2:]
+        if tag in _MODAL_LINE_TAGS:
+            idx = _MODAL_LINE_TAGS[tag]
+            if idx < stage:
+                raise ValueError(f"out-of-order modal section {tag}:")
+            stage = idx
+            field = dict(_TG_TUPLE_TAGS)[tag]
+            tuples[field].append(_decode_modal_value(rest))
+        elif tag == "X":
+            if stage >= 4:
+                raise ValueError("duplicate or out-of-order section X:")
+            stage = 4
+            extra = _decode_modal_extra(rest)
+        elif tag == "V":
+            stage = 5
+            kind, sp_pos = _scan_modal_token(rest, 0, _modal_scalar)
+            if sp_pos >= len(rest) or rest[sp_pos] != " ":
+                raise ValueError("expected space before verbatim span length")
+            chars = _modal_uint(rest[sp_pos + 1 :], "span chars")
+            if chars == 0:
+                raise ValueError("empty verbatim spans are not representable")
+            value = cur.read_chars(chars)
+            span_terminal = cur.finished
+            if not span_terminal:
+                cur.expect_newline()
+                if cur.finished:
+                    raise ValueError("trailing newline after verbatim span")
+            spans.append(VerbatimSpan(kind=kind, value=value))
+        else:
+            raise ValueError(f"unknown modal section tag: {tag!r}")
+        if tag != "V":
+            span_terminal = False
+
+    if not span_terminal and text.endswith("\n"):
+        raise ValueError("trailing newline is not canonical")
+
+    return StructuredPayload(
+        checkpoint_id=checkpoint_id,
+        branch=branch,
+        revision=revision,
+        goal=goal,
+        constraints=tuple(tuples["constraints"]),
+        decisions=tuple(tuples["decisions"]),
+        open_tasks=tuple(tuples["open_tasks"]),
+        evidence_refs=tuple(tuples["evidence_refs"]),
+        verbatim_spans=tuple(spans),
+        extra_fields=extra,
+    )
+
+
 def verify_verbatim_spans(
     rendered: str, spans: tuple[VerbatimSpan, ...]
 ) -> tuple[str, ...]:
@@ -719,4 +980,8 @@ CODECS: dict[
     "minified_json": (encode_minified_json, decode_minified_json),
     "typed_kv_s06": (encode_typed_kv_s06, decode_typed_kv_s06),
     "telegraphic_en": (encode_telegraphic_en, decode_telegraphic_en),
+    "modal_telegraphic_en": (
+        encode_modal_telegraphic_en,
+        decode_modal_telegraphic_en,
+    ),
 }

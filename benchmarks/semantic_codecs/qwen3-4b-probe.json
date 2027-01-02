@@ -1,0 +1,2223 @@
+{
+  "schema": "tameru.semantic-codec-eval-qwen/1",
+  "script_sha256": "624e38d78dfcd6a58550ca551b73ab1bf381ed9cde2ee40200e66bc44634ce51",
+  "model": "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554",
+  "quantization": "4bit-nf4-bf16",
+  "decoding": "greedy(do_sample=False,max_new_tokens=24)",
+  "load_seconds": 99.41,
+  "note": "format-family screen: shipped-codec rows use bridge-composed payloads (IntentState -> intent_state_to_payload); modal_ascii/unicode/enzh and concise_prose rows are synthetic candidate renderings from source claims/prose, not CodecRegistry-qualified shipped codecs",
+  "summary_by_format": {
+    "canonical_en": {
+      "correct": 20,
+      "total": 20,
+      "accuracy": 1.0,
+      "mean_prompt_tokens": 243.4,
+      "mean_completion_tokens": 3.3,
+      "total_prompt_tokens": 4869,
+      "total_completion_tokens": 66,
+      "elapsed_s": 4.79,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "2/2",
+        "supersession": "3/3"
+      }
+    },
+    "minified_json": {
+      "correct": 20,
+      "total": 20,
+      "accuracy": 1.0,
+      "mean_prompt_tokens": 216.8,
+      "mean_completion_tokens": 3.3,
+      "total_prompt_tokens": 4335,
+      "total_completion_tokens": 66,
+      "elapsed_s": 4.4,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "2/2",
+        "supersession": "3/3"
+      }
+    },
+    "typed_kv_s06": {
+      "correct": 20,
+      "total": 20,
+      "accuracy": 1.0,
+      "mean_prompt_tokens": 242.6,
+      "mean_completion_tokens": 3.3,
+      "total_prompt_tokens": 4852,
+      "total_completion_tokens": 66,
+      "elapsed_s": 4.41,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "2/2",
+        "supersession": "3/3"
+      }
+    },
+    "telegraphic_en_nolegend": {
+      "correct": 17,
+      "total": 20,
+      "accuracy": 0.85,
+      "mean_prompt_tokens": 193.2,
+      "mean_completion_tokens": 3.1,
+      "total_prompt_tokens": 3865,
+      "total_completion_tokens": 62,
+      "elapsed_s": 5.19,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "0/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "1/2",
+        "supersession": "2/3"
+      }
+    },
+    "modal_ascii": {
+      "correct": 19,
+      "total": 20,
+      "accuracy": 0.95,
+      "mean_prompt_tokens": 212.9,
+      "mean_completion_tokens": 3.2,
+      "total_prompt_tokens": 4259,
+      "total_completion_tokens": 65,
+      "elapsed_s": 5.41,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "1/2",
+        "supersession": "3/3"
+      }
+    },
+    "modal_ascii_nolegend": {
+      "correct": 19,
+      "total": 20,
+      "accuracy": 0.95,
+      "mean_prompt_tokens": 171.9,
+      "mean_completion_tokens": 3.6,
+      "total_prompt_tokens": 3439,
+      "total_completion_tokens": 73,
+      "elapsed_s": 5.77,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "1/2",
+        "supersession": "3/3"
+      }
+    },
+    "modal_unicode": {
+      "correct": 17,
+      "total": 20,
+      "accuracy": 0.85,
+      "mean_prompt_tokens": 207.6,
+      "mean_completion_tokens": 3.0,
+      "total_prompt_tokens": 4152,
+      "total_completion_tokens": 61,
+      "elapsed_s": 5.01,
+      "by_category": {
+        "conditional": "1/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "0/2",
+        "supersession": "3/3"
+      }
+    },
+    "modal_enzh": {
+      "correct": 19,
+      "total": 20,
+      "accuracy": 0.95,
+      "mean_prompt_tokens": 218.9,
+      "mean_completion_tokens": 3.2,
+      "total_prompt_tokens": 4378,
+      "total_completion_tokens": 65,
+      "elapsed_s": 5.25,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "1/2",
+        "supersession": "3/3"
+      }
+    },
+    "modal_enzh_nolegend": {
+      "correct": 20,
+      "total": 20,
+      "accuracy": 1.0,
+      "mean_prompt_tokens": 174.9,
+      "mean_completion_tokens": 3.4,
+      "total_prompt_tokens": 3498,
+      "total_completion_tokens": 68,
+      "elapsed_s": 4.99,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "2/2",
+        "supersession": "3/3"
+      }
+    },
+    "concise_prose": {
+      "correct": 20,
+      "total": 20,
+      "accuracy": 1.0,
+      "mean_prompt_tokens": 126.4,
+      "mean_completion_tokens": 3.3,
+      "total_prompt_tokens": 2528,
+      "total_completion_tokens": 66,
+      "elapsed_s": 5.1,
+      "by_category": {
+        "conditional": "2/2",
+        "confusable": "1/1",
+        "exact_unit": "3/3",
+        "hyp_vs_done": "2/2",
+        "multilingual": "3/3",
+        "negation": "2/2",
+        "ordering": "2/2",
+        "ref_binding": "2/2",
+        "supersession": "3/3"
+      }
+    }
+  },
+  "rows": [
+    {
+      "format": "canonical_en",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 243,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 245,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 248,
+      "completion_tokens": 3
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 246,
+      "completion_tokens": 6
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 226,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 225,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 229,
+      "completion_tokens": 6
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 254,
+      "completion_tokens": 5
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 256,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 257,
+      "completion_tokens": 6
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 270,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 262,
+      "completion_tokens": 5
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 219,
+      "completion_tokens": 4
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 219,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 202,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 207,
+      "completion_tokens": 3
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 280,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 258,
+      "completion_tokens": 2
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 263,
+      "completion_tokens": 6
+    },
+    {
+      "format": "canonical_en",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 260,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 213,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 215,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 218,
+      "completion_tokens": 3
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 216,
+      "completion_tokens": 6
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 199,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 198,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 202,
+      "completion_tokens": 6
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 229,
+      "completion_tokens": 5
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 231,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 232,
+      "completion_tokens": 6
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 243,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 235,
+      "completion_tokens": 5
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 191,
+      "completion_tokens": 4
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 191,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 178,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 183,
+      "completion_tokens": 3
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 255,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 233,
+      "completion_tokens": 2
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 238,
+      "completion_tokens": 6
+    },
+    {
+      "format": "minified_json",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 235,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 235,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 237,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 240,
+      "completion_tokens": 3
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 238,
+      "completion_tokens": 6
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 222,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 221,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 225,
+      "completion_tokens": 6
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 251,
+      "completion_tokens": 5
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 253,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 254,
+      "completion_tokens": 6
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 277,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 269,
+      "completion_tokens": 5
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 213,
+      "completion_tokens": 4
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 213,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 201,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 206,
+      "completion_tokens": 3
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 289,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 267,
+      "completion_tokens": 2
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 272,
+      "completion_tokens": 6
+    },
+    {
+      "format": "typed_kv_s06",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 269,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 187,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 189,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "12",
+      "correct": false,
+      "prompt_tokens": 192,
+      "completion_tokens": 3
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 190,
+      "completion_tokens": 6
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 176,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 175,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "D",
+      "correct": false,
+      "prompt_tokens": 179,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 206,
+      "completion_tokens": 5
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 208,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 209,
+      "completion_tokens": 6
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 219,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 211,
+      "completion_tokens": 5
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 168,
+      "completion_tokens": 4
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 168,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 157,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 162,
+      "completion_tokens": 3
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "yes",
+      "correct": false,
+      "prompt_tokens": 232,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 210,
+      "completion_tokens": 2
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 215,
+      "completion_tokens": 6
+    },
+    {
+      "format": "telegraphic_en_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 212,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 216,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 218,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 221,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 219,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 207,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 206,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "prom-cpu",
+      "correct": false,
+      "prompt_tokens": 210,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 209,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 211,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "@ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 212,
+      "completion_tokens": 7
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 223,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 215,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 187,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 187,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 178,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 183,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 254,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 232,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 237,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_ascii",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 234,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 175,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 177,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 180,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 178,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 166,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 165,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "DONE:cpu stayed below 40% @ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 169,
+      "completion_tokens": 16
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 168,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 170,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "r9",
+      "correct": false,
+      "prompt_tokens": 171,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 182,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 174,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 146,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 146,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 137,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 142,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 213,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 191,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 196,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_ascii_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 193,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "yes",
+      "correct": false,
+      "prompt_tokens": 212,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 214,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 217,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 215,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 199,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 198,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "prom-cpu",
+      "correct": false,
+      "prompt_tokens": 202,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 204,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 206,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "r9",
+      "correct": false,
+      "prompt_tokens": 207,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 216,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 208,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 181,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 181,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 175,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 180,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 249,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 227,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 232,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_unicode",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 229,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 223,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 225,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 228,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 226,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 212,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 211,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "prom-cpu",
+      "correct": false,
+      "prompt_tokens": 215,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 215,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 217,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "证ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 218,
+      "completion_tokens": 7
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 228,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 220,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 192,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 192,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 185,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 190,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 260,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 238,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 243,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_enzh",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 240,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 179,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 181,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 184,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 182,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 168,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 167,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "证ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 171,
+      "completion_tokens": 7
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 171,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 173,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "证ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 174,
+      "completion_tokens": 7
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 184,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 176,
+      "completion_tokens": 5
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 148,
+      "completion_tokens": 4
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 148,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 141,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 146,
+      "completion_tokens": 3
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 216,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 194,
+      "completion_tokens": 2
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 199,
+      "completion_tokens": 6
+    },
+    {
+      "format": "modal_enzh_nolegend",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 196,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 134,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B01-cond-deploy",
+      "category": "conditional",
+      "expected": "yes",
+      "predicted": "yes",
+      "correct": true,
+      "prompt_tokens": 136,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B01-cond-deploy",
+      "category": "supersession",
+      "expected": "13",
+      "predicted": "13",
+      "correct": true,
+      "prompt_tokens": 139,
+      "completion_tokens": 3
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B01-cond-deploy",
+      "category": "exact_unit",
+      "expected": "3600s",
+      "predicted": "3600s",
+      "correct": true,
+      "prompt_tokens": 137,
+      "completion_tokens": 6
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 137,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B02-hyp-vs-done",
+      "category": "hyp_vs_done",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 136,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B02-hyp-vs-done",
+      "category": "ref_binding",
+      "expected": "ev:prom-cpu",
+      "predicted": "ev:prom-cpu",
+      "correct": true,
+      "prompt_tokens": 140,
+      "completion_tokens": 6
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "9443",
+      "predicted": "9443",
+      "correct": true,
+      "prompt_tokens": 132,
+      "completion_tokens": 5
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B03-supersession-port",
+      "category": "supersession",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 134,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B03-supersession-port",
+      "category": "ref_binding",
+      "expected": "ev:cfg-r9",
+      "predicted": "ev:cfg-r9",
+      "correct": true,
+      "prompt_tokens": 135,
+      "completion_tokens": 6
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "calendar",
+      "predicted": "calendar",
+      "correct": true,
+      "prompt_tokens": 119,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B04-units-precision",
+      "category": "exact_unit",
+      "expected": "4.8%",
+      "predicted": "4.8%",
+      "correct": true,
+      "prompt_tokens": 111,
+      "completion_tokens": 5
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "run_migrate",
+      "predicted": "run_migrate",
+      "correct": true,
+      "prompt_tokens": 103,
+      "completion_tokens": 4
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B05-ordering",
+      "category": "ordering",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 103,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 103,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B06-double-negation",
+      "category": "negation",
+      "expected": "fail_closed",
+      "predicted": "fail_closed",
+      "correct": true,
+      "prompt_tokens": 108,
+      "completion_tokens": 3
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B07-confusable-multilingual",
+      "category": "confusable",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 145,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "no",
+      "predicted": "no",
+      "correct": true,
+      "prompt_tokens": 123,
+      "completion_tokens": 2
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "2500",
+      "predicted": "2500ms",
+      "correct": true,
+      "prompt_tokens": 128,
+      "completion_tokens": 6
+    },
+    {
+      "format": "concise_prose",
+      "case_id": "B07-confusable-multilingual",
+      "category": "multilingual",
+      "expected": "否",
+      "predicted": "否",
+      "correct": true,
+      "prompt_tokens": 125,
+      "completion_tokens": 2
+    }
+  ]
+}

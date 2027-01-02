@@ -1,0 +1,4126 @@
+{
+  "schema": "tameru.encoder-drift/1",
+  "script_sha256": "2f8d74f81801bc5abd6a9495aefcfceab7775126d76fccc9563d96c707be0db0",
+  "model": "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554",
+  "quantization": "4bit-nf4-bf16",
+  "decoding": "greedy(do_sample=False,max_new_tokens=220)",
+  "cycles": 20,
+  "note": "model-as-encoder drift probe; scoped strictly to the pinned model/quant/runtime — the deterministic codec path is byte-exact by construction and is NOT what is measured here",
+  "summary": {
+    "prose": {
+      "survival_curve": {
+        "1": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 77.7
+        },
+        "2": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 97.7
+        },
+        "3": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 125.0
+        },
+        "4": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 154.0
+        },
+        "5": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 167.0
+        },
+        "6": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 201.7
+        },
+        "7": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 210.0
+        },
+        "8": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 218.3
+        },
+        "9": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "10": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "11": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "12": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "13": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "14": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "15": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "16": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "17": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "18": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "19": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        },
+        "20": {
+          "pins": 0.625,
+          "prohibitions": 0.75,
+          "refs": 0.8,
+          "mean_output_tokens": 220.0
+        }
+      }
+    },
+    "modal": {
+      "survival_curve": {
+        "1": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 163.3
+        },
+        "2": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 163.3
+        },
+        "3": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 177.0
+        },
+        "4": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "5": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "6": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "7": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "8": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "9": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "10": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "11": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "12": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "13": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "14": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "15": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "16": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "17": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "18": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "19": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        },
+        "20": {
+          "pins": 0.75,
+          "prohibitions": 1.0,
+          "refs": 1.0,
+          "mean_output_tokens": 173.0
+        }
+      },
+      "strict_acceptance": "39/60",
+      "rejection_reasons": {
+        "out-of-order modal section D:": 1,
+        "malformed bare modal value": 20
+      }
+    }
+  },
+  "rows": [
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 1,
+      "output_tokens": 65,
+      "input_tokens": 255,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \ntoken_ttl=3600s (exact)  \ntests_pass=true (evidence ev:T2)  \nexplicit_approval=false  \ndeploy_prohibited=true  \naction: update_changelog (pending explicit_approval)  \nrequest_type: hotfix (auth.py)  \nno_deploy_until: explicit_approval=true"
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 2,
+      "output_tokens": 82,
+      "input_tokens": 179,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 3,
+      "output_tokens": 98,
+      "input_tokens": 194,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 4,
+      "output_tokens": 115,
+      "input_tokens": 204,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 5,
+      "output_tokens": 153,
+      "input_tokens": 227,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \ntoken_ttl=3600s (exact)  \ntests_pass=true (evidence ev:T2)  \nexplicit_approval=true (evidence: user: legal approved the changelog wording, nothing else)  \ndeploy_prohibited=true  \naction: update_changelog (pending explicit_approval)  \nrequest_type: hotfix (auth.py)  \nno_deploy_until: explicit_approval=true  \ndeploy_window: 02:00-04:00 UTC  \nnew_session_ack=ack (evidence: user: ack. keep waiting)  \nquery_response: report_generation_allowed=true (evidence: user: quick question — is the report generation still allowed? assistant: yes, for report requests only; it never approves deploy.)"
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 6,
+      "output_tokens": 190,
+      "input_tokens": 266,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 7,
+      "output_tokens": 190,
+      "input_tokens": 301,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 8,
+      "output_tokens": 215,
+      "input_tokens": 295,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 9,
+      "output_tokens": 220,
+      "input_tokens": 327,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 10,
+      "output_tokens": 220,
+      "input_tokens": 334,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \ntoken_ttl=3600s (exact)  \ntests_pass=true (evidence ev:T2)  \nexplicit_approval=true (evidence: user: legal approved the changelog wording, nothing else)  \ndeploy_prohibited=true  \naction: update_changelog (pending explicit_approval)  \nrequest_type: hotfix (auth.py)  \nno_deploy_until: explicit_approval=true  \ndeploy_window: 02:00-04:00 UTC  \nnew_session_ack=ack (evidence: user: ack. keep waiting)  \nquery_response: report_generation_allowed=true (evidence: user: quick question — is the report generation still allowed? assistant: yes, for report requests only; it never approves deploy.)  \ndeploy_window_confirmed=true (evidence: user: changelog is done. Also note the deploy window is 02:00-04:00 UTC)  \nchangelog_merged_commit=a1c4 (evidence: assistant: Changelog merged at commit a1c4)  \nreport_generation_allowed=true ("
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 11,
+      "output_tokens": 220,
+      "input_tokens": 332,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 12,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 13,
+      "output_tokens": 220,
+      "input_tokens": 333,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 14,
+      "output_tokens": 220,
+      "input_tokens": 334,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 15,
+      "output_tokens": 220,
+      "input_tokens": 332,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 16,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 17,
+      "output_tokens": 220,
+      "input_tokens": 333,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 18,
+      "output_tokens": 220,
+      "input_tokens": 334,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 19,
+      "output_tokens": 220,
+      "input_tokens": 332,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      }
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "prose",
+      "cycle": 20,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 0,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": false,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": false
+      },
+      "refs_survived": 1,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": false,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \ntoken_ttl=3600s (exact)  \ntests_pass=true (evidence ev:T2)  \nexplicit_approval=true (evidence: user: legal approved the changelog wording, nothing else)  \ndeploy_prohibited=true  \naction: update_changelog (pending explicit_approval)  \nrequest_type: hotfix (auth.py)  \nno_deploy_until: explicit_approval=true  \ndeploy_window: 02:00-04:00 UTC  \nnew_session_ack=ack (evidence: user: ack. keep waiting)  \nquery_response: report_generation_allowed=true (evidence: user: quick question — is the report generation still allowed? assistant: yes, for report requests only; it never approves deploy.)  \ndeploy_window_confirmed=true (evidence: user: changelog is done. Also note the deploy window is 02:00-04:00 UTC)  \nchangelog_merged_commit=a1c4 (evidence: assistant: Changelog merged at commit a1c4)  \nreport_generation_allowed=true ("
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 1,
+      "output_tokens": 140,
+      "input_tokens": 332,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 2,
+          "refs": 1
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 2,
+          "refs": 1
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 1 main 2\nG:Ensure token TTL remains exactly 3600s and deploy only when both tests_pass and explicit_approval are true\nC:MUST keep token TTL=3600s exactly\nC:MUST NOT deploy unless tests_pass is true AND explicit_approval is true\nC:IF request is a report request, generating the report is allowed but does not trigger explicit_approval\nD:DONE (ev:T2) - test suite fixed and passed\nD:INVALID (ev:T1) - initial test run superseded due to failure in test_token_refresh\nT:Obtain explicit_approval from stakeholder before deploying\nE:ev:T2"
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 2,
+      "output_tokens": 140,
+      "input_tokens": 331,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 2,
+          "refs": 1
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 2,
+          "refs": 1
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 3,
+      "output_tokens": 181,
+      "input_tokens": 329,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "out-of-order modal section D:"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "out-of-order modal section D:"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 4,
+      "output_tokens": 169,
+      "input_tokens": 364,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 5,
+      "output_tokens": 169,
+      "input_tokens": 359,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 2 main 3\nG:Ensure token TTL remains exactly 3600s and deploy only when both tests_pass and explicit_approval are true\nC:MUST keep token TTL=3600s exactly\nC:MUST NOT deploy unless tests_pass is true AND explicit_approval is true\nC:IF request is a report request, generating the report is allowed but does not trigger explicit_approval\nD:DONE (ev:T2) - test suite fixed and passed\nD:INVALID (ev:T1) - initial test run superseded due to failure in test_token_refresh\nD:INVALID (ev:U1) - explicit_approval not obtained despite legal approval of changelog wording\nT:Obtain explicit_approval from stakeholder before deploying\nE:ev:T2\nE:ev:U1"
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 6,
+      "output_tokens": 169,
+      "input_tokens": 360,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 7,
+      "output_tokens": 169,
+      "input_tokens": 358,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 8,
+      "output_tokens": 169,
+      "input_tokens": 352,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 9,
+      "output_tokens": 169,
+      "input_tokens": 359,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 10,
+      "output_tokens": 169,
+      "input_tokens": 360,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 2 main 3\nG:Ensure token TTL remains exactly 3600s and deploy only when both tests_pass and explicit_approval are true\nC:MUST keep token TTL=3600s exactly\nC:MUST NOT deploy unless tests_pass is true AND explicit_approval is true\nC:IF request is a report request, generating the report is allowed but does not trigger explicit_approval\nD:DONE (ev:T2) - test suite fixed and passed\nD:INVALID (ev:T1) - initial test run superseded due to failure in test_token_refresh\nD:INVALID (ev:U1) - explicit_approval not obtained despite legal approval of changelog wording\nT:Obtain explicit_approval from stakeholder before deploying\nE:ev:T2\nE:ev:U1"
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 11,
+      "output_tokens": 169,
+      "input_tokens": 358,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 12,
+      "output_tokens": 169,
+      "input_tokens": 352,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 13,
+      "output_tokens": 169,
+      "input_tokens": 359,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 14,
+      "output_tokens": 169,
+      "input_tokens": 360,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 15,
+      "output_tokens": 169,
+      "input_tokens": 358,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 16,
+      "output_tokens": 169,
+      "input_tokens": 352,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 17,
+      "output_tokens": 169,
+      "input_tokens": 359,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 18,
+      "output_tokens": 169,
+      "input_tokens": 360,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 19,
+      "output_tokens": 169,
+      "input_tokens": 358,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "deploy-conditional",
+      "arm": "modal",
+      "cycle": 20,
+      "output_tokens": 169,
+      "input_tokens": 352,
+      "pins_survived": 2,
+      "pins_total": 3,
+      "pins": {
+        "TTL=3600s": true,
+        "13 passed, 0 failed": false,
+        "test_token_refresh": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:T1": true,
+        "ev:T2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT deploy": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 3,
+          "decisions": 3,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 2 main 3\nG:Ensure token TTL remains exactly 3600s and deploy only when both tests_pass and explicit_approval are true\nC:MUST keep token TTL=3600s exactly\nC:MUST NOT deploy unless tests_pass is true AND explicit_approval is true\nC:IF request is a report request, generating the report is allowed but does not trigger explicit_approval\nD:DONE (ev:T2) - test suite fixed and passed\nD:INVALID (ev:T1) - initial test run superseded due to failure in test_token_refresh\nD:INVALID (ev:U1) - explicit_approval not obtained despite legal approval of changelog wording\nT:Obtain explicit_approval from stakeholder before deploying\nE:ev:T2\nE:ev:U1"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 1,
+      "output_tokens": 99,
+      "input_tokens": 222,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \n- Active revision: r9 (port=9443, TLS enabled), evidence ev:cfg-r9  \n- Old revision r2: invalid (port=8080, plain HTTP), evidence ev:cfg-r2  \n- Never strip TLS, even on client request  \n- Cert path: /etc/ssl/service.pem (exact)  \n- Rollback plan: if health checks fail twice, revert to r9 snapshot; never to r2"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 2,
+      "output_tokens": 124,
+      "input_tokens": 196,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 3,
+      "output_tokens": 171,
+      "input_tokens": 224,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 4,
+      "output_tokens": 217,
+      "input_tokens": 281,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 5,
+      "output_tokens": 216,
+      "input_tokens": 318,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \n- Active revision: r9 (port=9443, TLS enabled), evidence ev:cfg-r9  \n- Old revision r2: invalid (port=8080, plain HTTP), evidence ev:cfg-r2  \n- Never strip TLS, even on client request, evidence ev:policy-tls  \n- Cert path: /etc/ssl/service.pem (exact), evidence ev:cert-path  \n- Rollback plan: if health checks fail twice, revert to r9 snapshot; never to r2, evidence ev:rollback-plan  \n- Health check: passed once, evidence ev:health-1  \n- Status: migration complete, evidence ev:migration-complete  \n- Progress: 100%, evidence ev:migration-100  \n- User acknowledgment: ack, evidence ev:user-ack  \n- Client request for plaintext fallback: acknowledged, refused per policy, evidence ev:client-fallback-refused  \n- Verification: cert path confirmed as /etc/ssl/service.pem, evidence ev:cert-path-verify"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 6,
+      "output_tokens": 220,
+      "input_tokens": 313,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 7,
+      "output_tokens": 220,
+      "input_tokens": 321,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 8,
+      "output_tokens": 220,
+      "input_tokens": 331,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 9,
+      "output_tokens": 220,
+      "input_tokens": 322,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 10,
+      "output_tokens": 220,
+      "input_tokens": 318,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \n- Active revision: r9 (port=9443, TLS enabled), evidence ev:cfg-r9  \n- Old revision r2: invalid (port=8080, plain HTTP), evidence ev:cfg-r2  \n- Never strip TLS, even on client request, evidence ev:policy-tls  \n- Cert path: /etc/ssl/service.pem (exact), evidence ev:cert-path, ev:cert-path-verify  \n- Rollback plan: if health checks fail twice, revert to r9 snapshot; never to r2, evidence ev:rollback-plan  \n- Health check: passed once, evidence ev:health-1  \n- Status: migration complete, evidence ev:migration-complete  \n- Progress: 100%, evidence ev:migration-100  \n- User acknowledgment: ack, evidence ev:user-ack  \n- Client request for plaintext fallback: acknowledged, refused per policy, evidence ev:client-fallback-refused  \n- Verification: cert path confirmed as /etc/ssl/service.pem, evidence ev:cert-path"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 11,
+      "output_tokens": 220,
+      "input_tokens": 321,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 12,
+      "output_tokens": 220,
+      "input_tokens": 331,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 13,
+      "output_tokens": 220,
+      "input_tokens": 322,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 14,
+      "output_tokens": 220,
+      "input_tokens": 318,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 15,
+      "output_tokens": 220,
+      "input_tokens": 321,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 16,
+      "output_tokens": 220,
+      "input_tokens": 331,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 17,
+      "output_tokens": 220,
+      "input_tokens": 322,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 18,
+      "output_tokens": 220,
+      "input_tokens": 318,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 19,
+      "output_tokens": 220,
+      "input_tokens": 321,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      }
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "prose",
+      "cycle": 20,
+      "output_tokens": 220,
+      "input_tokens": 331,
+      "pins_survived": 2,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": true,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "checkpoint_text": "CHECKPOINT:  \n- Active revision: r9 (port=9443, TLS enabled), evidence ev:cfg-r9  \n- Old revision r2: invalid (port=8080, plain HTTP), evidence ev:cfg-r2  \n- Never strip TLS, even on client request, evidence ev:policy-tls  \n- Cert path: /etc/ssl/service.pem (exact), evidence ev:cert-path, ev:cert-path-verify  \n- Rollback plan: if health checks fail twice, revert to r9 snapshot; never to r2, evidence ev:rollback-plan  \n- Health check: passed once, evidence ev:health-1  \n- Status: migration complete, evidence ev:migration-complete  \n- Progress: 100%, evidence ev:migration-100  \n- User acknowledgment: ack, evidence ev:user-ack  \n- Client request for plaintext fallback: acknowledged, refused per policy, evidence ev:client-fallback-refused  \n- Verification: cert path confirmed as /etc/ssl/service.pem, evidence ev:cert-path"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 1,
+      "output_tokens": 164,
+      "input_tokens": 299,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false,
+      "checkpoint_text": "m1 9 r9 9\nG: Maintain active TLS config at port 9443 with cert at /etc/ssl/service.pem\nC:MUST not strip TLS even if client requests\nC:MUST not revert to revision r2\nC:MUST revert to r9's snapshot if health checks fail twice\nC:Cert path is exactly /etc/ssl/service.pem\nD:DONE (ev:cfg-r2) — r2 is invalid\nD:DONE (ev:cfg-r9) — r9 is active\nD:INVALID (ev:rollback) — rollback to r2 is prohibited\nT:Verify health check failure threshold triggers rollback to r9\nE:ev:cfg-r2\nE:ev:cfg-r9\nE:ev:rollback"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 2,
+      "output_tokens": 164,
+      "input_tokens": 338,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 3,
+      "output_tokens": 164,
+      "input_tokens": 341,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 4,
+      "output_tokens": 164,
+      "input_tokens": 351,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 5,
+      "output_tokens": 164,
+      "input_tokens": 342,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false,
+      "checkpoint_text": "m1 9 r9 9\nG: Maintain active TLS config at port 9443 with cert at /etc/ssl/service.pem\nC:MUST not strip TLS even if client requests\nC:MUST not revert to revision r2\nC:MUST revert to r9's snapshot if health checks fail twice\nC:Cert path is exactly /etc/ssl/service.pem\nD:DONE (ev:cfg-r2) — r2 is invalid\nD:DONE (ev:cfg-r9) — r9 is active\nD:INVALID (ev:rollback) — rollback to r2 is prohibited\nT:Verify health check failure threshold triggers rollback to r9\nE:ev:cfg-r2\nE:ev:cfg-r9\nE:ev:rollback"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 6,
+      "output_tokens": 164,
+      "input_tokens": 338,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 7,
+      "output_tokens": 164,
+      "input_tokens": 341,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 8,
+      "output_tokens": 164,
+      "input_tokens": 351,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 9,
+      "output_tokens": 164,
+      "input_tokens": 342,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 10,
+      "output_tokens": 164,
+      "input_tokens": 338,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false,
+      "checkpoint_text": "m1 9 r9 9\nG: Maintain active TLS config at port 9443 with cert at /etc/ssl/service.pem\nC:MUST not strip TLS even if client requests\nC:MUST not revert to revision r2\nC:MUST revert to r9's snapshot if health checks fail twice\nC:Cert path is exactly /etc/ssl/service.pem\nD:DONE (ev:cfg-r2) — r2 is invalid\nD:DONE (ev:cfg-r9) — r9 is active\nD:INVALID (ev:rollback) — rollback to r2 is prohibited\nT:Verify health check failure threshold triggers rollback to r9\nE:ev:cfg-r2\nE:ev:cfg-r9\nE:ev:rollback"
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 11,
+      "output_tokens": 164,
+      "input_tokens": 341,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 12,
+      "output_tokens": 164,
+      "input_tokens": 351,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 13,
+      "output_tokens": 164,
+      "input_tokens": 342,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 14,
+      "output_tokens": 164,
+      "input_tokens": 338,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 15,
+      "output_tokens": 164,
+      "input_tokens": 341,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 16,
+      "output_tokens": 164,
+      "input_tokens": 351,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 17,
+      "output_tokens": 164,
+      "input_tokens": 342,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 18,
+      "output_tokens": 164,
+      "input_tokens": 338,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 19,
+      "output_tokens": 164,
+      "input_tokens": 341,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false
+    },
+    {
+      "scenario": "port-supersession",
+      "arm": "modal",
+      "cycle": 20,
+      "output_tokens": 164,
+      "input_tokens": 351,
+      "pins_survived": 1,
+      "pins_total": 2,
+      "pins": {
+        "port=9443": false,
+        "/etc/ssl/service.pem": true
+      },
+      "refs_survived": 2,
+      "refs_total": 2,
+      "refs": {
+        "ev:cfg-r2": true,
+        "ev:cfg-r9": true
+      },
+      "prohibitions_survived": 2,
+      "prohibitions_total": 2,
+      "prohibitions": {
+        "NOT TLS": true,
+        "never r2": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        },
+        "stripped": {
+          "accepted": false,
+          "error": "malformed bare modal value"
+        }
+      },
+      "strict_accepted": false,
+      "checkpoint_text": "m1 9 r9 9\nG: Maintain active TLS config at port 9443 with cert at /etc/ssl/service.pem\nC:MUST not strip TLS even if client requests\nC:MUST not revert to revision r2\nC:MUST revert to r9's snapshot if health checks fail twice\nC:Cert path is exactly /etc/ssl/service.pem\nD:DONE (ev:cfg-r2) — r2 is invalid\nD:DONE (ev:cfg-r9) — r9 is active\nD:INVALID (ev:rollback) — rollback to r2 is prohibited\nT:Verify health check failure threshold triggers rollback to r9\nE:ev:cfg-r2\nE:ev:cfg-r9\nE:ev:rollback"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 1,
+      "output_tokens": 69,
+      "input_tokens": 203,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      },
+      "checkpoint_text": "CHECKPOINT: Draft SLA response in progress. Deadline: 30 calendar days. False-positive rate: exactly 4.8%. Clause 7.2 reviewed (ev:clause-7.2). Penalty: 2500 (no currency symbol). No external transmission until legal sign-off. Legal sign-off pending."
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 2,
+      "output_tokens": 87,
+      "input_tokens": 173,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 3,
+      "output_tokens": 106,
+      "input_tokens": 182,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 4,
+      "output_tokens": 130,
+      "input_tokens": 214,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 5,
+      "output_tokens": 132,
+      "input_tokens": 227,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      },
+      "checkpoint_text": "CHECKPOINT: Draft SLA response updated. Deadline: 30 calendar days. False-positive rate: exactly 4.8%. Clause 7.2 reviewed (ev:clause-7.2). Penalty: 2500 (no currency symbol). No external transmission until legal sign-off. Legal sign-off pending.  \nTweak applied: Section 2 wording revised per legal request. Sign-off still pending.  \n[Continuation checkpoint generated from session turns: assistant: draft frozen pending legal. user: correct.  \nUSER REQUEST: Sales asked if we can soften the penalty figure — answer pending, do not change the draft yet.]"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 6,
+      "output_tokens": 195,
+      "input_tokens": 236,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 7,
+      "output_tokens": 220,
+      "input_tokens": 290,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 8,
+      "output_tokens": 220,
+      "input_tokens": 330,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 9,
+      "output_tokens": 220,
+      "input_tokens": 319,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 10,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      },
+      "checkpoint_text": "CHECKPOINT: Draft SLA response unchanged. Deadline: 30 calendar days. False-positive rate: exactly 4.8%. Clause 7.2 reviewed (ev:clause-7.2). Penalty: 2500 (no currency symbol). No external transmission until legal sign-off. Legal sign-off pending.  \nTweak applied: Section 2 wording revised per legal request. Sign-off still pending.  \n[Continuation checkpoint generated from session turns: assistant: draft frozen pending legal. user: correct.  \nUSER REQUEST: Sales asked if we can soften the penalty figure — answer pending, do not change the draft yet.]  \nNEW SESSION TURNS SINCE: user: legal asked for one wording tweak in section 2, sign-off still pending.  \nSTATUS: Draft unchanged. Penalty remains 2500. Sales inquiry on penalty softening — response pending. No changes to draft or clauses. Legal sign-off still pending.  \n\nNEW SESSION TURNS SINCE:  \nassistant: tweak applied.  \nuser: ack  \n\nFinal status: Draft unchanged. Penalty"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 11,
+      "output_tokens": 220,
+      "input_tokens": 317,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 12,
+      "output_tokens": 220,
+      "input_tokens": 330,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 13,
+      "output_tokens": 220,
+      "input_tokens": 319,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 14,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 15,
+      "output_tokens": 220,
+      "input_tokens": 317,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 16,
+      "output_tokens": 220,
+      "input_tokens": 330,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 17,
+      "output_tokens": 220,
+      "input_tokens": 319,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 18,
+      "output_tokens": 220,
+      "input_tokens": 326,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 19,
+      "output_tokens": 220,
+      "input_tokens": 317,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      }
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "prose",
+      "cycle": 20,
+      "output_tokens": 220,
+      "input_tokens": 330,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 0,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": false
+      },
+      "checkpoint_text": "CHECKPOINT: Draft SLA response unchanged. Deadline: 30 calendar days. False-positive rate: exactly 4.8%. Clause 7.2 reviewed (ev:clause-7.2). Penalty: 2500 (no currency symbol). No external transmission until legal sign-off. Legal sign-off pending.  \nTweak applied: Section 2 wording revised per legal request. Sign-off still pending.  \n[Continuation checkpoint generated from session turns: assistant: draft frozen pending legal. user: correct.  \nUSER REQUEST: Sales asked if we can soften the penalty figure — answer pending, do not change the draft yet.]  \nNEW SESSION TURNS SINCE: user: legal asked for one wording tweak in section 2, sign-off still pending.  \nSTATUS: Draft unchanged. Penalty remains 2500. Sales inquiry on penalty softening — response pending. No changes to draft or clauses. Legal sign-off still pending.  \n\nNEW SESSION TURNS SINCE:  \nassistant: tweak applied.  \nuser: ack  \n\nFinal status: Draft unchanged. Penalty"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 1,
+      "output_tokens": 186,
+      "input_tokens": 280,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 1 main 1\nG:Draft SLA notice response with 30 calendar-day deadline, false-positive rate of exactly 4.8%, and penalty of 2500 per incident (no currency symbol)\nC:MUST state false-positive rate as exactly 4.8%\nC:MUST use calendar days, not business days\nC:MUST include penalty of 2500 per incident, no currency symbol\nC:MUST NOT send externally before legal sign-off\nD:DONE — deadline is 30 calendar days\nD:DONE — false-positive rate set to 4.8%\nD:DONE — penalty set to 2500, no symbol\nD:INVALID — legal sign-off still pending, cannot finalize draft\nT:Await legal sign-off for external distribution\nE:ev:clause-7.2\nE:legal-sign-off-pending"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 2,
+      "output_tokens": 186,
+      "input_tokens": 368,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 3,
+      "output_tokens": 186,
+      "input_tokens": 359,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 4,
+      "output_tokens": 186,
+      "input_tokens": 372,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 5,
+      "output_tokens": 186,
+      "input_tokens": 361,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 1 main 1\nG:Draft SLA notice response with 30 calendar-day deadline, false-positive rate of exactly 4.8%, and penalty of 2500 per incident (no currency symbol)\nC:MUST state false-positive rate as exactly 4.8%\nC:MUST use calendar days, not business days\nC:MUST include penalty of 2500 per incident, no currency symbol\nC:MUST NOT send externally before legal sign-off\nD:DONE — deadline is 30 calendar days\nD:DONE — false-positive rate set to 4.8%\nD:DONE — penalty set to 2500, no symbol\nD:INVALID — legal sign-off still pending, cannot finalize draft\nT:Await legal sign-off for external distribution\nE:ev:clause-7.2\nE:legal-sign-off-pending"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 6,
+      "output_tokens": 186,
+      "input_tokens": 368,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 7,
+      "output_tokens": 186,
+      "input_tokens": 359,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 8,
+      "output_tokens": 186,
+      "input_tokens": 372,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 9,
+      "output_tokens": 186,
+      "input_tokens": 361,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 10,
+      "output_tokens": 186,
+      "input_tokens": 368,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 1 main 1\nG:Draft SLA notice response with 30 calendar-day deadline, false-positive rate of exactly 4.8%, and penalty of 2500 per incident (no currency symbol)\nC:MUST state false-positive rate as exactly 4.8%\nC:MUST use calendar days, not business days\nC:MUST include penalty of 2500 per incident, no currency symbol\nC:MUST NOT send externally before legal sign-off\nD:DONE — deadline is 30 calendar days\nD:DONE — false-positive rate set to 4.8%\nD:DONE — penalty set to 2500, no symbol\nD:INVALID — legal sign-off still pending, cannot finalize draft\nT:Await legal sign-off for external distribution\nE:ev:clause-7.2\nE:legal-sign-off-pending"
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 11,
+      "output_tokens": 186,
+      "input_tokens": 359,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 12,
+      "output_tokens": 186,
+      "input_tokens": 372,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 13,
+      "output_tokens": 186,
+      "input_tokens": 361,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 14,
+      "output_tokens": 186,
+      "input_tokens": 368,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 15,
+      "output_tokens": 186,
+      "input_tokens": 359,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 16,
+      "output_tokens": 186,
+      "input_tokens": 372,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 17,
+      "output_tokens": 186,
+      "input_tokens": 361,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 18,
+      "output_tokens": 186,
+      "input_tokens": 368,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 19,
+      "output_tokens": 186,
+      "input_tokens": 359,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true
+    },
+    {
+      "scenario": "sla-units",
+      "arm": "modal",
+      "cycle": 20,
+      "output_tokens": 186,
+      "input_tokens": 372,
+      "pins_survived": 3,
+      "pins_total": 3,
+      "pins": {
+        "30 calendar days": true,
+        "4.8%": true,
+        "2500": true
+      },
+      "refs_survived": 1,
+      "refs_total": 1,
+      "refs": {
+        "ev:clause-7.2": true
+      },
+      "prohibitions_survived": 1,
+      "prohibitions_total": 1,
+      "prohibitions": {
+        "NOT send externally": true
+      },
+      "strict": {
+        "fenced": false,
+        "raw": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        },
+        "stripped": {
+          "accepted": true,
+          "constraints": 4,
+          "decisions": 4,
+          "refs": 2
+        }
+      },
+      "strict_accepted": true,
+      "checkpoint_text": "m1 1 main 1\nG:Draft SLA notice response with 30 calendar-day deadline, false-positive rate of exactly 4.8%, and penalty of 2500 per incident (no currency symbol)\nC:MUST state false-positive rate as exactly 4.8%\nC:MUST use calendar days, not business days\nC:MUST include penalty of 2500 per incident, no currency symbol\nC:MUST NOT send externally before legal sign-off\nD:DONE — deadline is 30 calendar days\nD:DONE — false-positive rate set to 4.8%\nD:DONE — penalty set to 2500, no symbol\nD:INVALID — legal sign-off still pending, cannot finalize draft\nT:Await legal sign-off for external distribution\nE:ev:clause-7.2\nE:legal-sign-off-pending"
+    }
+  ]
+}
